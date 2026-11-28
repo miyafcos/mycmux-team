@@ -10,12 +10,19 @@ pub struct GrokUsage {
     pub model_windows: Vec<NamedWindow>,
 }
 
-pub async fn fetch_with_token(
+pub async fn fetch_with_token_at(
     client: &reqwest::Client,
     access_token: &str,
+    endpoint: &str,
 ) -> Result<GrokUsage, (Option<u16>, String)> {
+    #[cfg(test)]
+    {
+        let url = reqwest::Url::parse(endpoint).expect("a Grok billing test URL");
+        assert!(url.scheme() == "http" && url.host_str() == Some("127.0.0.1")
+            && url.port().is_some(), "Grok billing tests require a loopback fixture");
+    }
     let response = client
-        .get(GROK_BILLING_URL)
+        .get(endpoint)
         .bearer_auth(access_token)
         .send()
         .await

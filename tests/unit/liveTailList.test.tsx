@@ -135,7 +135,7 @@ describe("live-tail workspace list", () => {
     entry.evidence.lastProgressAt = LIVE_TAIL_TEST_NOW; await render();
     expect(host.querySelector("[data-live-tail-flash]")).not.toBeNull();
     await act(async () => vi.advanceTimersByTimeAsync(1_400)); expect(host.querySelector("[data-live-tail-flash]")).toBeNull();
-    entry.evidence.observation.crop.marker = "* Thinking… (3m 14s · ↓ 62.3k tokens)"; await render();
+    entry.evidence.observation.crop.marker = "* Thinking… (3m 14s · ↓ 55.6k tokens)"; await render();
     expect(host.querySelector("[data-live-tail-flash]")).toBeNull();
   });
   it("does not flash with reduced motion", async () => {

@@ -28,7 +28,7 @@
         "agentId": "claude-code",
         "type": "terminal",
         "label": "",
-        "displayName": "X.7 SSD未認識",
+        "displayName": "青い投影機の動作点検",
         "labelSource": "auto",
         "cwd": "C:/Users/example/",
         "origin": {
@@ -48,7 +48,7 @@
         "agentId": "claude-code",
         "type": "terminal",
         "label": "",
-        "displayName": "教材照会の資料チェック集約",
+        "displayName": "受付地図の見本を集める",
         "labelSource": "auto",
         "cwd": "C:/Users/example/",
         "origin": {
@@ -87,8 +87,8 @@
         "sessionId": "session-tab-5",
         "agentId": "claude-code",
         "type": "terminal",
-        "label": "青ボタンの確認",
-        "displayName": "青ボタンの確認・修正版",
+        "label": "赤い案内札の確認",
+        "displayName": "赤い案内札の確認・修正版",
         "labelSource": "user",
         "cwd": "C:/Users/example/",
         "origin": {
@@ -129,9 +129,9 @@
         "agentId": "claude-code",
         "type": "terminal",
         "label": "",
-        "displayName": "Claude code応答計測の試作・1",
+        "displayName": "Claude code 星図プローブの試作・1",
         "labelSource": "auto",
-        "cwd": "C:/Users/example/mycmux-demo-main/",
+        "cwd": "C:/Users/example/sample-001-mycmux/",
         "origin": {
           "kind": "human"
         },
@@ -149,7 +149,7 @@
         "agentId": "claude-code",
         "type": "terminal",
         "label": "",
-        "displayName": "Claude codex応答計測",
+        "displayName": "Claude codex 星図プローブ",
         "labelSource": "auto",
         "cwd": "C:/Users/example/",
         "origin": {
@@ -169,7 +169,7 @@
         "agentId": "claude-code",
         "type": "terminal",
         "label": "",
-        "displayName": "AI事例整理と週次のふり返り",
+        "displayName": "展示作品の並びと来館者案内",
         "labelSource": "auto",
         "cwd": "C:/Users/example/",
         "origin": {
@@ -208,10 +208,10 @@
         "sessionId": "session-tab-11",
         "agentId": "claude-code",
         "type": "terminal",
-        "label": "Claude code応答計測の試作",
+        "label": "Claude code 星図プローブの試作",
         "displayName": "",
         "labelSource": "auto",
-        "cwd": "C:/Users/example/mycmux-demo-main/",
+        "cwd": "C:/Users/example/sample-001-mycmux/",
         "origin": {
           "kind": "human"
         },
@@ -229,7 +229,7 @@
         "agentId": "claude-code",
         "type": "terminal",
         "label": "ひかり　数学修正",
-        "displayName": "数学 紙面の行の色",
+        "displayName": "数学 窓の色見本",
         "labelSource": "user",
         "cwd": "C:/Users/example/",
         "origin": {
@@ -250,7 +250,7 @@
         "agentId": "claude-code",
         "type": "terminal",
         "label": "",
-        "displayName": "数学 講師A先生の例題動画",
+        "displayName": "数学 星座図の解説動画",
         "labelSource": "auto",
         "cwd": "C:/Users/example/",
         "origin": {
@@ -270,7 +270,7 @@
         "agentId": "claude-code",
         "type": "terminal",
         "label": "",
-        "displayName": "数学スライド例題の点検",
+        "displayName": "数学 月面図の例題確認",
         "labelSource": "auto",
         "cwd": "C:/Users/example/",
         "origin": {
@@ -289,10 +289,10 @@
         "sessionId": "session-tab-15",
         "agentId": "shell-starter",
         "type": "terminal",
-        "label": "demo-check-b 講師B様の見直し 2 の再開 (架空の作業回)",
+        "label": "demo-check-b 夏の星図の見直し 2 の再開 (架空の作業回)",
         "displayName": "demo-check-b・1",
         "labelSource": "launch",
-        "cwd": "C:/Users/example/reports/ひかりスタ数学_納品前ゲート_10月16日の底上げ_261009/",
+        "cwd": "C:/Users/example/sample-009/sample-084-ひかりスタ-数学/",
         "origin": {
           "kind": "agent",
           "parentTabId": "tab-14"
@@ -310,10 +310,10 @@
         "sessionId": "session-tab-16",
         "agentId": "shell-starter",
         "type": "terminal",
-        "label": "demo-check-c 講師C様の見直し 2 の再開 (架空の作業回)",
-        "displayName": "demo-check-c 講師C様の見直し",
+        "label": "demo-check-c 春の星図の見直し 2 の再開 (架空の作業回)",
+        "displayName": "demo-check-c 春の星図の見直し",
         "labelSource": "launch",
-        "cwd": "C:/Users/example/reports/ひかりスタ数学_納品前ゲート_10月16日の底上げ_261009/",
+        "cwd": "C:/Users/example/sample-009/sample-084-ひかりスタ-数学/",
         "origin": {
           "kind": "agent",
           "parentTabId": "tab-14"
@@ -331,10 +331,10 @@
         "sessionId": "session-tab-17",
         "agentId": "shell-starter",
         "type": "terminal",
-        "label": "demo-check-a 講師A様の見直し 2 の再開 (架空の作業回)",
-        "displayName": "demo-check-a 講師A様の見直し",
+        "label": "demo-check-a 冬の星図の見直し 2 の再開 (架空の作業回)",
+        "displayName": "demo-check-a 冬の星図の見直し",
         "labelSource": "launch",
-        "cwd": "C:/Users/example/reports/ひかりスタ数学_納品前ゲート_10月16日の底上げ_261009/",
+        "cwd": "C:/Users/example/sample-009/sample-084-ひかりスタ-数学/",
         "origin": {
           "kind": "agent",
           "parentTabId": "tab-14"
@@ -352,10 +352,10 @@
         "sessionId": "session-tab-18",
         "agentId": "shell-starter",
         "type": "terminal",
-        "label": "demo-review-b 講師B様 (10/15 DEMO-B11・astra・新しい会話)",
-        "displayName": "demo-review-b 講師B様",
+        "label": "demo-review-b 冬の星図 (星図展の見本)",
+        "displayName": "demo-review-b 夏の星図",
         "labelSource": "launch",
-        "cwd": "C:/Users/example/reports/ひかりスタ数学_第2回の制作_260921/45_10月9日から先の底上げ_261004/02_直し/1016/04_講師B様/",
+        "cwd": "C:/Users/example/sample-009/sample-011-ひかりスタ-数学/sample-012/sample-013/sample-085/sample-014/",
         "origin": {
           "kind": "agent",
           "parentTabId": "tab-14"
@@ -373,10 +373,10 @@
         "sessionId": "session-tab-19",
         "agentId": "shell-starter",
         "type": "terminal",
-        "label": "demo-check-b 講師B様の見直し 3 (架空の続き回・新しい席)",
+        "label": "demo-check-b 夏の星図の見直し 3 (架空の続き回・新しい席)",
         "displayName": "demo-check-b・2",
         "labelSource": "launch",
-        "cwd": "C:/Users/example/reports/ひかりスタ数学_納品前ゲート_10月16日の底上げ_261009/",
+        "cwd": "C:/Users/example/sample-009/sample-084-ひかりスタ-数学/",
         "origin": {
           "kind": "agent",
           "parentTabId": "tab-14"
@@ -397,7 +397,7 @@
         "label": "",
         "displayName": "数学スライド試作",
         "labelSource": "auto",
-        "cwd": "C:/Users/example/shared/office/北斗学院/ひかりスタ/数学/",
+        "cwd": "C:/Users/example/sample-020/sample-021/sample-022-北斗学院/sample-023-ひかりスタ/sample-024-数学/",
         "origin": {
           "kind": "human"
         },
@@ -414,10 +414,10 @@
         "sessionId": "session-tab-21",
         "agentId": "shell-starter",
         "type": "terminal",
-        "label": "240本 試行A 順序と配置例 (astra)",
-        "displayName": "240本 試行A 順序と配置例",
+        "label": "30枚 星図A 順序と配置例 (astra)",
+        "displayName": "30枚 星図A 順序と配置例",
         "labelSource": "launch",
-        "cwd": "C:/Users/example/_work/hikarista_sugaku/03_量産300本_261015/01_前提/",
+        "cwd": "C:/Users/example/sample-017/sample-086-hikarista/sample-087/sample-088/",
         "origin": {
           "kind": "agent",
           "parentTabId": "tab-20"
@@ -435,10 +435,10 @@
         "sessionId": "session-tab-22",
         "agentId": "shell-starter",
         "type": "terminal",
-        "label": "240本 試行B 作成と点検例 (astra)",
-        "displayName": "240本 試行B 作成と点検例",
+        "label": "30枚 星図B 絵柄と点検例 (astra)",
+        "displayName": "30枚 星図B 絵柄と点検例",
         "labelSource": "launch",
-        "cwd": "C:/Users/example/_work/hikarista_sugaku/03_量産300本_261015/01_前提/",
+        "cwd": "C:/Users/example/sample-017/sample-086-hikarista/sample-087/sample-088/",
         "origin": {
           "kind": "agent",
           "parentTabId": "tab-20"
@@ -456,10 +456,10 @@
         "sessionId": "session-tab-23",
         "agentId": "shell-starter",
         "type": "terminal",
-        "label": "240本 試行C 設問の構成例 (astra)",
-        "displayName": "240本 試行C 設問の構成例",
+        "label": "30枚 星図C 文章の構成例 (astra)",
+        "displayName": "30枚 星図C 文章の構成例",
         "labelSource": "launch",
-        "cwd": "C:/Users/example/_work/hikarista_sugaku/03_量産300本_261015/01_前提/",
+        "cwd": "C:/Users/example/sample-017/sample-086-hikarista/sample-087/sample-088/",
         "origin": {
           "kind": "agent",
           "parentTabId": "tab-20"
@@ -480,7 +480,7 @@
         "label": "demoviewer-ailog",
         "displayName": "Demoviewer-ailog",
         "labelSource": "launch",
-        "cwd": "C:/Users/example/_work/demoviewer_ailog_design_261014/",
+        "cwd": "C:/Users/example/sample-017/sample-089/",
         "origin": {
           "kind": "agent",
           "parentTabId": "absent-parent"
@@ -501,7 +501,7 @@
         "label": "demo-monitor-dev",
         "displayName": "demo-monitor-dev",
         "labelSource": "launch",
-        "cwd": "C:/Users/example/mycmux-wt-demo-monitor/",
+        "cwd": "C:/Users/example/sample-090-mycmux/",
         "origin": {
           "kind": "agent",
           "parentTabId": "tab-24"
@@ -542,7 +542,7 @@
         "label": "demo2notes-sample-a",
         "displayName": "demo2notes",
         "labelSource": "launch",
-        "cwd": "C:/Users/example/.claude/dispatch/261015-demo-to-notes/",
+        "cwd": "C:/Users/example/sample-003/sample-004/sample-091/",
         "origin": {
           "kind": "agent",
           "parentTabId": "tab-26"
@@ -563,7 +563,7 @@
         "label": "demo2notes-sample-b",
         "displayName": "demo2notes-sample-b",
         "labelSource": "launch",
-        "cwd": "C:/Users/example/.claude/dispatch/261015-demo-to-notes/",
+        "cwd": "C:/Users/example/sample-003/sample-004/sample-091/",
         "origin": {
           "kind": "agent",
           "parentTabId": "tab-26"
@@ -584,7 +584,7 @@
         "label": "demo2notes-sample-c",
         "displayName": "demo2notes-sample-c",
         "labelSource": "launch",
-        "cwd": "C:/Users/example/.claude/dispatch/261015-demo-to-notes/",
+        "cwd": "C:/Users/example/sample-003/sample-004/sample-091/",
         "origin": {
           "kind": "agent",
           "parentTabId": "tab-26"
@@ -625,7 +625,7 @@
         "label": "demo-cli-check",
         "displayName": "demo-cli-check",
         "labelSource": "launch",
-        "cwd": "C:/Users/example/mycmux-wt-demo-cli/",
+        "cwd": "C:/Users/example/sample-092-mycmux/",
         "origin": {
           "kind": "agent",
           "parentTabId": "tab-30"
@@ -646,7 +646,7 @@
         "label": "",
         "displayName": "受信箱の操作例と設定",
         "labelSource": "auto",
-        "cwd": "C:/Users/example/mycmux-demo-main/",
+        "cwd": "C:/Users/example/sample-001-mycmux/",
         "origin": {
           "kind": "human"
         },
@@ -666,7 +666,7 @@
         "label": "",
         "displayName": "作業内容未取得",
         "labelSource": "auto",
-        "cwd": "C:/Users/example/mycmux-demo-main/",
+        "cwd": "C:/Users/example/sample-001-mycmux/",
         "origin": {
           "kind": "human"
         },
@@ -686,7 +686,7 @@
         "label": "",
         "displayName": "画面読み取りの練習表示",
         "labelSource": "auto",
-        "cwd": "C:/Users/example/mycmux-demo-main/",
+        "cwd": "C:/Users/example/sample-001-mycmux/",
         "origin": {
           "kind": "human"
         },
@@ -706,7 +706,7 @@
         "label": "",
         "displayName": "作業内容未取得",
         "labelSource": "auto",
-        "cwd": "C:/Users/example/mycmux-demo-main/",
+        "cwd": "C:/Users/example/sample-001-mycmux/",
         "origin": {
           "kind": "human"
         },
@@ -757,7 +757,7 @@
                 "agentId": "claude-code",
                 "type": "terminal",
                 "label": "",
-                "displayName": "X.7 SSD未認識",
+                "displayName": "青い投影機の動作点検",
                 "labelSource": "auto",
                 "cwd": "C:/Users/example/",
                 "origin": {
@@ -779,7 +779,7 @@
                 "agentId": "claude-code",
                 "type": "terminal",
                 "label": "",
-                "displayName": "教材照会の資料チェック集約",
+                "displayName": "受付地図の見本を集める",
                 "labelSource": "auto",
                 "cwd": "C:/Users/example/",
                 "origin": {
@@ -813,8 +813,8 @@
                 "sessionId": "session-tab-5",
                 "agentId": "claude-code",
                 "type": "terminal",
-                "label": "青ボタンの確認",
-                "displayName": "青ボタンの確認・修正版",
+                "label": "赤い案内札の確認",
+                "displayName": "赤い案内札の確認・修正版",
                 "labelSource": "user",
                 "cwd": "C:/Users/example/",
                 "origin": {
@@ -859,15 +859,15 @@
                 "agentId": "claude-code",
                 "type": "terminal",
                 "label": "",
-                "displayName": "Claude code応答計測の試作・1",
+                "displayName": "Claude code 星図プローブの試作・1",
                 "labelSource": "auto",
-                "cwd": "C:/Users/example/mycmux-demo-main/",
+                "cwd": "C:/Users/example/sample-001-mycmux/",
                 "origin": {
                   "kind": "human"
                 }
               }
             ],
-            "cwd": "C:/Users/example/mycmux-demo-main/",
+            "cwd": "C:/Users/example/sample-001-mycmux/",
             "activeTabId": "tab-7"
           },
           {
@@ -881,7 +881,7 @@
                 "agentId": "claude-code",
                 "type": "terminal",
                 "label": "",
-                "displayName": "Claude codex応答計測",
+                "displayName": "Claude codex 星図プローブ",
                 "labelSource": "auto",
                 "cwd": "C:/Users/example/",
                 "origin": {
@@ -903,7 +903,7 @@
                 "agentId": "claude-code",
                 "type": "terminal",
                 "label": "",
-                "displayName": "AI事例整理と週次のふり返り",
+                "displayName": "展示作品の並びと来館者案内",
                 "labelSource": "auto",
                 "cwd": "C:/Users/example/",
                 "origin": {
@@ -946,16 +946,16 @@
                 "sessionId": "session-tab-11",
                 "agentId": "claude-code",
                 "type": "terminal",
-                "label": "Claude code応答計測の試作",
+                "label": "Claude code 星図プローブの試作",
                 "displayName": "",
                 "labelSource": "auto",
-                "cwd": "C:/Users/example/mycmux-demo-main/",
+                "cwd": "C:/Users/example/sample-001-mycmux/",
                 "origin": {
                   "kind": "human"
                 }
               }
             ],
-            "cwd": "C:/Users/example/mycmux-demo-main/",
+            "cwd": "C:/Users/example/sample-001-mycmux/",
             "activeTabId": "tab-11"
           }
         ],
@@ -1010,7 +1010,7 @@
                 "agentId": "claude-code",
                 "type": "terminal",
                 "label": "ひかり　数学修正",
-                "displayName": "数学 紙面の行の色",
+                "displayName": "数学 窓の色見本",
                 "labelSource": "user",
                 "cwd": "C:/Users/example/",
                 "origin": {
@@ -1033,7 +1033,7 @@
                 "agentId": "claude-code",
                 "type": "terminal",
                 "label": "",
-                "displayName": "数学 講師A先生の例題動画",
+                "displayName": "数学 星座図の解説動画",
                 "labelSource": "auto",
                 "cwd": "C:/Users/example/",
                 "origin": {
@@ -1055,7 +1055,7 @@
                 "agentId": "claude-code",
                 "type": "terminal",
                 "label": "",
-                "displayName": "数学スライド例題の点検",
+                "displayName": "数学 月面図の例題確認",
                 "labelSource": "auto",
                 "cwd": "C:/Users/example/",
                 "origin": {
@@ -1067,10 +1067,10 @@
                 "sessionId": "session-tab-15",
                 "agentId": "shell-starter",
                 "type": "terminal",
-                "label": "demo-check-b 講師B様の見直し 2 の再開 (架空の作業回)",
+                "label": "demo-check-b 夏の星図の見直し 2 の再開 (架空の作業回)",
                 "displayName": "demo-check-b・1",
                 "labelSource": "launch",
-                "cwd": "C:/Users/example/reports/ひかりスタ数学_納品前ゲート_10月16日の底上げ_261009/",
+                "cwd": "C:/Users/example/sample-009/sample-084-ひかりスタ-数学/",
                 "origin": {
                   "kind": "agent",
                   "parentTabId": "tab-14"
@@ -1081,10 +1081,10 @@
                 "sessionId": "session-tab-16",
                 "agentId": "shell-starter",
                 "type": "terminal",
-                "label": "demo-check-c 講師C様の見直し 2 の再開 (架空の作業回)",
-                "displayName": "demo-check-c 講師C様の見直し",
+                "label": "demo-check-c 春の星図の見直し 2 の再開 (架空の作業回)",
+                "displayName": "demo-check-c 春の星図の見直し",
                 "labelSource": "launch",
-                "cwd": "C:/Users/example/reports/ひかりスタ数学_納品前ゲート_10月16日の底上げ_261009/",
+                "cwd": "C:/Users/example/sample-009/sample-084-ひかりスタ-数学/",
                 "origin": {
                   "kind": "agent",
                   "parentTabId": "tab-14"
@@ -1095,10 +1095,10 @@
                 "sessionId": "session-tab-17",
                 "agentId": "shell-starter",
                 "type": "terminal",
-                "label": "demo-check-a 講師A様の見直し 2 の再開 (架空の作業回)",
-                "displayName": "demo-check-a 講師A様の見直し",
+                "label": "demo-check-a 冬の星図の見直し 2 の再開 (架空の作業回)",
+                "displayName": "demo-check-a 冬の星図の見直し",
                 "labelSource": "launch",
-                "cwd": "C:/Users/example/reports/ひかりスタ数学_納品前ゲート_10月16日の底上げ_261009/",
+                "cwd": "C:/Users/example/sample-009/sample-084-ひかりスタ-数学/",
                 "origin": {
                   "kind": "agent",
                   "parentTabId": "tab-14"
@@ -1109,10 +1109,10 @@
                 "sessionId": "session-tab-18",
                 "agentId": "shell-starter",
                 "type": "terminal",
-                "label": "demo-review-b 講師B様 (10/15 DEMO-B11・astra・新しい会話)",
-                "displayName": "demo-review-b 講師B様",
+                "label": "demo-review-b 冬の星図 (星図展の見本)",
+                "displayName": "demo-review-b 夏の星図",
                 "labelSource": "launch",
-                "cwd": "C:/Users/example/reports/ひかりスタ数学_第2回の制作_260921/45_10月9日から先の底上げ_261004/02_直し/1016/04_講師B様/",
+                "cwd": "C:/Users/example/sample-009/sample-011-ひかりスタ-数学/sample-012/sample-013/sample-085/sample-014/",
                 "origin": {
                   "kind": "agent",
                   "parentTabId": "tab-14"
@@ -1123,17 +1123,17 @@
                 "sessionId": "session-tab-19",
                 "agentId": "shell-starter",
                 "type": "terminal",
-                "label": "demo-check-b 講師B様の見直し 3 (架空の続き回・新しい席)",
+                "label": "demo-check-b 夏の星図の見直し 3 (架空の続き回・新しい席)",
                 "displayName": "demo-check-b・2",
                 "labelSource": "launch",
-                "cwd": "C:/Users/example/reports/ひかりスタ数学_納品前ゲート_10月16日の底上げ_261009/",
+                "cwd": "C:/Users/example/sample-009/sample-084-ひかりスタ-数学/",
                 "origin": {
                   "kind": "agent",
                   "parentTabId": "tab-14"
                 }
               }
             ],
-            "cwd": "C:/Users/example/reports/ひかりスタ数学_納品前ゲート_10月16日の底上げ_261009/",
+            "cwd": "C:/Users/example/sample-009/sample-084-ひかりスタ-数学/",
             "activeTabId": "tab-19"
           },
           {
@@ -1149,7 +1149,7 @@
                 "label": "",
                 "displayName": "数学スライド試作",
                 "labelSource": "auto",
-                "cwd": "C:/Users/example/shared/office/北斗学院/ひかりスタ/数学/",
+                "cwd": "C:/Users/example/sample-020/sample-021/sample-022-北斗学院/sample-023-ひかりスタ/sample-024-数学/",
                 "origin": {
                   "kind": "human"
                 }
@@ -1159,10 +1159,10 @@
                 "sessionId": "session-tab-21",
                 "agentId": "shell-starter",
                 "type": "terminal",
-                "label": "240本 試行A 順序と配置例 (astra)",
-                "displayName": "240本 試行A 順序と配置例",
+                "label": "30枚 星図A 順序と配置例 (astra)",
+                "displayName": "30枚 星図A 順序と配置例",
                 "labelSource": "launch",
-                "cwd": "C:/Users/example/_work/hikarista_sugaku/03_量産300本_261015/01_前提/",
+                "cwd": "C:/Users/example/sample-017/sample-086-hikarista/sample-087/sample-088/",
                 "origin": {
                   "kind": "agent",
                   "parentTabId": "tab-20"
@@ -1173,10 +1173,10 @@
                 "sessionId": "session-tab-22",
                 "agentId": "shell-starter",
                 "type": "terminal",
-                "label": "240本 試行B 作成と点検例 (astra)",
-                "displayName": "240本 試行B 作成と点検例",
+                "label": "30枚 星図B 絵柄と点検例 (astra)",
+                "displayName": "30枚 星図B 絵柄と点検例",
                 "labelSource": "launch",
-                "cwd": "C:/Users/example/_work/hikarista_sugaku/03_量産300本_261015/01_前提/",
+                "cwd": "C:/Users/example/sample-017/sample-086-hikarista/sample-087/sample-088/",
                 "origin": {
                   "kind": "agent",
                   "parentTabId": "tab-20"
@@ -1187,17 +1187,17 @@
                 "sessionId": "session-tab-23",
                 "agentId": "shell-starter",
                 "type": "terminal",
-                "label": "240本 試行C 設問の構成例 (astra)",
-                "displayName": "240本 試行C 設問の構成例",
+                "label": "30枚 星図C 文章の構成例 (astra)",
+                "displayName": "30枚 星図C 文章の構成例",
                 "labelSource": "launch",
-                "cwd": "C:/Users/example/_work/hikarista_sugaku/03_量産300本_261015/01_前提/",
+                "cwd": "C:/Users/example/sample-017/sample-086-hikarista/sample-087/sample-088/",
                 "origin": {
                   "kind": "agent",
                   "parentTabId": "tab-20"
                 }
               }
             ],
-            "cwd": "C:/Users/example/shared/office/北斗学院/ひかりスタ/数学/",
+            "cwd": "C:/Users/example/sample-020/sample-021/sample-022-北斗学院/sample-023-ひかりスタ/sample-024-数学/",
             "activeTabId": "tab-20"
           }
         ],
@@ -1236,7 +1236,7 @@
                 "label": "demoviewer-ailog",
                 "displayName": "Demoviewer-ailog",
                 "labelSource": "launch",
-                "cwd": "C:/Users/example/_work/demoviewer_ailog_design_261014/",
+                "cwd": "C:/Users/example/sample-017/sample-089/",
                 "origin": {
                   "kind": "agent",
                   "parentTabId": "absent-parent"
@@ -1250,14 +1250,14 @@
                 "label": "demo-monitor-dev",
                 "displayName": "demo-monitor-dev",
                 "labelSource": "launch",
-                "cwd": "C:/Users/example/mycmux-wt-demo-monitor/",
+                "cwd": "C:/Users/example/sample-090-mycmux/",
                 "origin": {
                   "kind": "agent",
                   "parentTabId": "tab-24"
                 }
               }
             ],
-            "cwd": "C:/Users/example/_work/demoviewer_ailog_design_261014/",
+            "cwd": "C:/Users/example/sample-017/sample-089/",
             "activeTabId": "tab-24"
           },
           {
@@ -1286,7 +1286,7 @@
                 "label": "demo2notes-sample-a",
                 "displayName": "demo2notes",
                 "labelSource": "launch",
-                "cwd": "C:/Users/example/.claude/dispatch/261015-demo-to-notes/",
+                "cwd": "C:/Users/example/sample-003/sample-004/sample-091/",
                 "origin": {
                   "kind": "agent",
                   "parentTabId": "tab-26"
@@ -1300,7 +1300,7 @@
                 "label": "demo2notes-sample-b",
                 "displayName": "demo2notes-sample-b",
                 "labelSource": "launch",
-                "cwd": "C:/Users/example/.claude/dispatch/261015-demo-to-notes/",
+                "cwd": "C:/Users/example/sample-003/sample-004/sample-091/",
                 "origin": {
                   "kind": "agent",
                   "parentTabId": "tab-26"
@@ -1314,7 +1314,7 @@
                 "label": "demo2notes-sample-c",
                 "displayName": "demo2notes-sample-c",
                 "labelSource": "launch",
-                "cwd": "C:/Users/example/.claude/dispatch/261015-demo-to-notes/",
+                "cwd": "C:/Users/example/sample-003/sample-004/sample-091/",
                 "origin": {
                   "kind": "agent",
                   "parentTabId": "tab-26"
@@ -1350,7 +1350,7 @@
                 "label": "demo-cli-check",
                 "displayName": "demo-cli-check",
                 "labelSource": "launch",
-                "cwd": "C:/Users/example/mycmux-wt-demo-cli/",
+                "cwd": "C:/Users/example/sample-092-mycmux/",
                 "origin": {
                   "kind": "agent",
                   "parentTabId": "tab-30"
@@ -1373,13 +1373,13 @@
                 "label": "",
                 "displayName": "受信箱の操作例と設定",
                 "labelSource": "auto",
-                "cwd": "C:/Users/example/mycmux-demo-main/",
+                "cwd": "C:/Users/example/sample-001-mycmux/",
                 "origin": {
                   "kind": "human"
                 }
               }
             ],
-            "cwd": "C:/Users/example/mycmux-demo-main/",
+            "cwd": "C:/Users/example/sample-001-mycmux/",
             "activeTabId": "tab-32"
           },
           {
@@ -1395,13 +1395,13 @@
                 "label": "",
                 "displayName": "作業内容未取得",
                 "labelSource": "auto",
-                "cwd": "C:/Users/example/mycmux-demo-main/",
+                "cwd": "C:/Users/example/sample-001-mycmux/",
                 "origin": {
                   "kind": "human"
                 }
               }
             ],
-            "cwd": "C:/Users/example/mycmux-demo-main/",
+            "cwd": "C:/Users/example/sample-001-mycmux/",
             "activeTabId": "tab-33"
           },
           {
@@ -1417,13 +1417,13 @@
                 "label": "",
                 "displayName": "画面読み取りの練習表示",
                 "labelSource": "auto",
-                "cwd": "C:/Users/example/mycmux-demo-main/",
+                "cwd": "C:/Users/example/sample-001-mycmux/",
                 "origin": {
                   "kind": "human"
                 }
               }
             ],
-            "cwd": "C:/Users/example/mycmux-demo-main/",
+            "cwd": "C:/Users/example/sample-001-mycmux/",
             "activeTabId": "tab-34"
           },
           {
@@ -1439,13 +1439,13 @@
                 "label": "",
                 "displayName": "作業内容未取得",
                 "labelSource": "auto",
-                "cwd": "C:/Users/example/mycmux-demo-main/",
+                "cwd": "C:/Users/example/sample-001-mycmux/",
                 "origin": {
                   "kind": "human"
                 }
               }
             ],
-            "cwd": "C:/Users/example/mycmux-demo-main/",
+            "cwd": "C:/Users/example/sample-001-mycmux/",
             "activeTabId": "tab-35"
           }
         ],
@@ -1700,245 +1700,245 @@
     {
       "section": "dev",
       "label": "mycmux (master)",
-      "path": "C:/Users/example/mycmux-demo-main"
+      "path": "C:/Users/example/sample-001-mycmux"
     },
     {
       "section": "dev",
       "label": "demo-agent-console (デモの実行画面)",
-      "path": "C:/Users/example/demo-agent-console"
+      "path": "C:/Users/example/sample-026"
     },
     {
       "section": "dev",
       "label": "demo-input-method (試作IME)",
-      "path": "C:/Users/example/demo-input-method"
+      "path": "C:/Users/example/sample-027"
     },
     {
       "section": "dev",
       "label": "demo-window-cli (試作ウィンドウ)",
-      "path": "C:/Users/example/tools/demo-window-cli"
+      "path": "C:/Users/example/sample-028/sample-029"
     },
     {
       "section": "dev",
       "label": "Demo HTML Desk (旧demo-html拡張・ブラウザ拡張)",
-      "path": "C:/Users/example/demo-html-extension"
+      "path": "C:/Users/example/sample-030"
     },
     {
       "section": "dev",
       "label": "demo-work-portal (案件・財務 新システム)",
-      "path": "C:/Users/example/demo-work-portal"
+      "path": "C:/Users/example/sample-031"
     },
     {
       "section": "dev",
       "label": "mycmux (lite)",
-      "path": "C:/Users/example/mycmux-demo-lite"
+      "path": "C:/Users/example/sample-032-mycmux"
     },
     {
       "section": "dev",
       "label": "demo-chat-agent (デモ会話AI)",
-      "path": "C:/Users/example/demo-chat-agent"
+      "path": "C:/Users/example/sample-033"
     },
     {
       "section": "dev",
       "label": "demo-cli-combo",
-      "path": "C:/Users/example/demo-cli-combo"
+      "path": "C:/Users/example/sample-034-demo-cli-combo"
     },
     {
       "section": "dev",
       "label": "card-range-trainer (Demo Cards)",
-      "path": "C:/Users/example/apps/card-range-trainer"
+      "path": "C:/Users/example/sample-035/sample-036"
     },
     {
       "section": "dev",
       "label": "demo-expense (デモ財務管理GAS)",
-      "path": "C:/Users/example/demo-expense-manager"
+      "path": "C:/Users/example/sample-037"
     },
     {
       "section": "dev",
       "label": "demo-lesson-hub",
-      "path": "C:/Users/example/demo-lesson-hub"
+      "path": "C:/Users/example/sample-038-demo-lesson-hub"
     },
     {
       "section": "dev",
       "label": "demo-desktop-cli (Computer Use)",
-      "path": "C:/Users/example/tools/demo-desktop-cli"
+      "path": "C:/Users/example/sample-028/sample-039"
     },
     {
       "section": "dev",
       "label": "demo-doc-editor",
-      "path": "C:/Users/example/demo-doc-editor"
+      "path": "C:/Users/example/sample-040-demo-doc-editor"
     },
     {
       "section": "dev",
       "label": "demo-chat-buddy",
-      "path": "C:/Users/example/demo-chat-buddy"
+      "path": "C:/Users/example/sample-041-demo-chat-buddy"
     },
     {
       "section": "dev",
       "label": "demo-avatar (デモLive2D)",
-      "path": "C:/Users/example/demo-avatar"
+      "path": "C:/Users/example/sample-042"
     },
     {
       "section": "dev",
       "label": "demo-mouse-cli (試作マウス)",
-      "path": "C:/Users/example/tools/demo-mouse-cli"
+      "path": "C:/Users/example/sample-028/sample-043"
     },
     {
       "section": "dev",
       "label": "race-research",
-      "path": "C:/Users/example/race-research"
+      "path": "C:/Users/example/sample-044-race-research"
     },
     {
       "section": "dev",
       "label": "mycmux-wt-demo-launch-b",
-      "path": "C:/Users/example/mycmux-wt-demo-launch-b"
+      "path": "C:/Users/example/sample-045-mycmux-mycmux-wt-demo-launch-b"
     },
     {
       "section": "dev",
       "label": "mycmux-wt-demo-notes-a",
-      "path": "C:/Users/example/mycmux-wt-demo-notes-a"
+      "path": "C:/Users/example/sample-046-mycmux-mycmux-wt-demo-notes-a"
     },
     {
       "section": "dev",
       "label": "mycmux-wt-demo-launch-a",
-      "path": "C:/Users/example/mycmux-wt-demo-launch-a"
+      "path": "C:/Users/example/sample-047-mycmux-mycmux-wt-demo-launch-a"
     },
     {
       "section": "dev",
       "label": "mycmux-demo-sample-c",
-      "path": "C:/Users/example/mycmux-demo-sample-c"
+      "path": "C:/Users/example/sample-048-mycmux-mycmux-demo-sample-c"
     },
     {
       "section": "dev",
       "label": "mycmux-wt-demo-notes-b",
-      "path": "C:/Users/example/mycmux-wt-demo-notes-b"
+      "path": "C:/Users/example/sample-049-mycmux-mycmux-wt-demo-notes-b"
     },
     {
       "section": "dev",
       "label": "mycmux-demo-release",
-      "path": "C:/Users/example/mycmux-demo-release"
+      "path": "C:/Users/example/sample-050-mycmux-mycmux-demo-release"
     },
     {
       "section": "dev",
       "label": "mycmux-wt-demo-folders-a",
-      "path": "C:/Users/example/mycmux-wt-demo-folders-a"
+      "path": "C:/Users/example/sample-051-mycmux-mycmux-wt-demo-folders-a"
     },
     {
       "section": "dev",
       "label": "mycmux-wt-demo-folders-b",
-      "path": "C:/Users/example/mycmux-wt-demo-folders-b"
+      "path": "C:/Users/example/sample-052-mycmux-mycmux-wt-demo-folders-b"
     },
     {
       "section": "dev",
       "label": "mycmux-demo-sample-a",
-      "path": "C:/Users/example/mycmux-demo-sample-a"
+      "path": "C:/Users/example/sample-053-mycmux-mycmux-demo-sample-a"
     },
     {
       "section": "dev",
       "label": "mycmux-demo-sample-b",
-      "path": "C:/Users/example/mycmux-demo-sample-b"
+      "path": "C:/Users/example/sample-054-mycmux-mycmux-demo-sample-b"
     },
     {
       "section": "anken",
       "label": "北斗学院/ひかりスタ/数学",
-      "path": "C:/Users/example/shared/office/北斗学院/ひかりスタ/数学"
+      "path": "C:/Users/example/sample-020/sample-021/sample-022-北斗学院/sample-023-ひかりスタ/sample-024-数学"
     },
     {
       "section": "anken",
       "label": "北斗学院/ひかりスタ/00_資料",
-      "path": "C:/Users/example/shared/office/北斗学院/ひかりスタ/00_資料"
+      "path": "C:/Users/example/sample-020/sample-021/sample-022-北斗学院/sample-023-ひかりスタ/sample-055-00_資料"
     },
     {
       "section": "anken",
       "label": "つばさゼミ/数学",
-      "path": "C:/Users/example/shared/office/つばさゼミ/数学"
+      "path": "C:/Users/example/sample-020/sample-021/sample-056-つばさゼミ/sample-024-数学"
     },
     {
       "section": "anken",
       "label": "北斗学院/ひかりスタ/理科",
-      "path": "C:/Users/example/shared/office/北斗学院/ひかりスタ/理科"
+      "path": "C:/Users/example/sample-020/sample-021/sample-022-北斗学院/sample-023-ひかりスタ/sample-057-理科"
     },
     {
       "section": "anken",
       "label": "サンプル編集/つばさ中学校",
-      "path": "C:/Users/example/shared/office/サンプル編集/つばさ中学校"
+      "path": "C:/Users/example/sample-020/sample-021/sample-058-サンプル編集/sample-059-つばさ中学校"
     },
     {
       "section": "anken",
       "label": "サンプル短期大学/2027年度入試",
-      "path": "C:/Users/example/shared/office/サンプル短期大学/2027年度入試"
+      "path": "C:/Users/example/sample-020/sample-021/sample-060-サンプル短期大学/sample-061-2027年度入試"
     },
     {
       "section": "anken",
       "label": "サンプル高校/2027年度入試",
-      "path": "C:/Users/example/shared/office/サンプル高校/2027年度入試"
+      "path": "C:/Users/example/sample-020/sample-021/sample-062-サンプル高校/sample-061-2027年度入試"
     },
     {
       "section": "anken",
       "label": "サンプル出版/2026サンプル中適性検査模試",
-      "path": "C:/Users/example/shared/office/サンプル出版/2026サンプル中適性検査模試"
+      "path": "C:/Users/example/sample-020/sample-021/sample-063-サンプル出版/sample-064-2026-2026サンプル中適性検査模試"
     },
     {
       "section": "anken",
       "label": "つばさ大学/2026",
-      "path": "C:/Users/example/shared/office/つばさ大学/2026"
+      "path": "C:/Users/example/sample-020/sample-021/sample-065-つばさ大学/sample-066-2026"
     },
     {
       "section": "anken",
       "label": "サンプル模試/標準版",
-      "path": "C:/Users/example/shared/office/サンプル模試/標準版"
+      "path": "C:/Users/example/sample-020/sample-021/sample-067-サンプル模試/sample-068-標準版"
     },
     {
       "section": "anken",
       "label": "サンプル短期大学/2025年度入試",
-      "path": "C:/Users/example/shared/office/サンプル短期大学/2025年度入試"
+      "path": "C:/Users/example/sample-020/sample-021/sample-060-サンプル短期大学/sample-069-2025年度入試"
     },
     {
       "section": "anken",
       "label": "サンプル書房/資格講座",
-      "path": "C:/Users/example/shared/office/サンプル書房/資格講座"
+      "path": "C:/Users/example/sample-020/sample-021/sample-070-サンプル書房/sample-071-資格講座"
     },
     {
       "section": "anken",
       "label": "つばさ出版/サンプル大学850",
-      "path": "C:/Users/example/shared/office/つばさ出版/サンプル大学850"
+      "path": "C:/Users/example/sample-020/sample-021/sample-072-つばさ出版/sample-073-サンプル大学850"
     },
     {
       "section": "anken",
       "label": "サンプル短期大学/理科",
-      "path": "C:/Users/example/shared/office/サンプル短期大学/理科"
+      "path": "C:/Users/example/sample-020/sample-021/sample-060-サンプル短期大学/sample-057-理科"
     },
     {
       "section": "anken",
       "label": "つばさ教材社/進路ガイド",
-      "path": "C:/Users/example/shared/office/つばさ教材社/進路ガイド"
+      "path": "C:/Users/example/sample-020/sample-021/sample-074-つばさ教材社/sample-075-進路ガイド"
     },
     {
       "section": "anken",
       "label": "サンプル研究所/01_受領資料_260902",
-      "path": "C:/Users/example/shared/office/サンプル研究所/01_受領資料_260902"
+      "path": "C:/Users/example/sample-020/sample-021/sample-076-サンプル研究所/sample-077-01_受領資料_260902"
     },
     {
       "section": "anken",
       "label": "サンプル企画/国語",
-      "path": "C:/Users/example/shared/office/サンプル企画/国語"
+      "path": "C:/Users/example/sample-020/sample-021/sample-078-サンプル企画/sample-079-国語"
     },
     {
       "section": "anken",
       "label": "サンプル企画/社会",
-      "path": "C:/Users/example/shared/office/サンプル企画/社会"
+      "path": "C:/Users/example/sample-020/sample-021/sample-078-サンプル企画/sample-080-社会"
     },
     {
       "section": "anken",
       "label": "つばさ進研/2026サンプル模試V",
-      "path": "C:/Users/example/shared/office/つばさ進研/2026サンプル模試V"
+      "path": "C:/Users/example/sample-020/sample-021/sample-081-つばさ進研/sample-082-2026-2026サンプル模試V-サンプル模試"
     },
     {
       "section": "anken",
       "label": "つばさ書房/00_資料",
-      "path": "C:/Users/example/shared/office/つばさ書房/00_資料"
+      "path": "C:/Users/example/sample-020/sample-021/sample-083-つばさ書房/sample-055-00_資料"
     }
   ],
-  "raw": "{\"projects\": [{\"name\": \"ひかり　動画編集\", \"short\": \"ひかり　動画編集\", \"attribute\": \"編集・制作\", \"evidence\": \"ラベルに「ひかり　動画編集」\"}, {\"name\": \"X.7 SSD未認識\", \"short\": \"X.7 SSD未認識\", \"attribute\": \"整理・事務\", \"evidence\": \"PCの保守に関する題名\"}, {\"name\": \"教材照会の資料チェック集約\", \"short\": \"教材照会\", \"attribute\": \"整理・事務\", \"evidence\": \"題名に「教材照会の資料チェック集約」\"}, {\"name\": \"青ボタンの確認\", \"short\": \"青ボタンの確認\", \"attribute\": \"アプリ・開発\", \"evidence\": \"ラベルに「青ボタンの確認」\"}, {\"name\": \"mycmux\", \"short\": \"mycmux\", \"attribute\": \"アプリ・開発\", \"evidence\": \"案件登録で mycmux (master) として確定\"}, {\"name\": \"Claude codex応答計測\", \"short\": \"Claude codex応答計測\", \"attribute\": \"アプリ・開発\", \"evidence\": \"題名に「Claude codex応答計測」\"}, {\"name\": \"AI事例整理と週次のふり返り\", \"short\": \"週次のふり返り\", \"attribute\": \"整理・事務\", \"evidence\": \"題名に「週次のふり返り」\"}, {\"name\": \"ひかりスタ\", \"short\": \"ひかりスタ\", \"attribute\": \"編集・制作\", \"evidence\": \"題名・ラベルに数学の修正、例題動画、スライド制作、見直しがある\"}, {\"name\": \"Demoviewer-ailog\", \"short\": \"Demoviewer\", \"attribute\": \"アプリ・開発\", \"evidence\": \"題名に「Demoviewer-ailog」\"}, {\"name\": \"demo2notes\", \"short\": \"demo2notes\", \"attribute\": \"アプリ・開発\", \"evidence\": \"題名とフォルダに「demo2notes」\"}, {\"name\": \"Claude と試す Claude Code\", \"short\": \"Claude と試す Claude Code\", \"attribute\": \"アプリ・開発\", \"evidence\": \"題名に Claude と試す Claude Code\"}, {\"name\": \"Cursorお試し版の CLI 利用\", \"short\": \"Cursorお試し版\", \"attribute\": \"アプリ・開発\", \"evidence\": \"題名に Cursor の CLI 利用\"}, {\"name\": \"受信箱の操作例と設定\", \"short\": \"受信箱\", \"attribute\": \"アプリ・開発\", \"evidence\": \"mycmux 内の受信箱機能の試用\"}, {\"name\": \"画面読み取りの練習表示\", \"short\": \"画面読み取り\", \"attribute\": \"アプリ・開発\", \"evidence\": \"mycmux 内の画面読み取り機能の試作\"}], \"panes\": [{\"id\": \"p1\", \"project\": \"ひかり　動画編集\", \"confidence\": 0.9, \"evidence\": \"ラベルに「ひかり　動画編集」\"}, {\"id\": \"p2\", \"project\": \"X.7 SSD未認識\", \"confidence\": 0.95, \"evidence\": \"題名が「X.7 SSD未認識」\"}, {\"id\": \"p3\", \"project\": \"教材照会の資料チェック集約\", \"confidence\": 0.95, \"evidence\": \"題名が「教材照会の資料チェック集約」\"}, {\"id\": \"p4\", \"project\": \"\", \"confidence\": 0.99, \"evidence\": \"題名が未取得で、ラベルもフォルダもホームのみ\"}, {\"id\": \"p5\", \"project\": \"青ボタンの確認\", \"confidence\": 0.9, \"evidence\": \"ラベルが「青ボタンの確認」\"}, {\"id\": \"p6\", \"project\": \"\", \"confidence\": 0.99, \"evidence\": \"題名が未取得で、ラベルもフォルダもホームのみ\"}, {\"id\": \"p7\", \"project\": \"mycmux\", \"confidence\": 1.0, \"evidence\": \"案件=mycmux (確定)\"}, {\"id\": \"p8\", \"project\": \"Claude codex応答計測\", \"confidence\": 0.95, \"evidence\": \"題名が「Claude codex応答計測」\"}, {\"id\": \"p9\", \"project\": \"AI事例整理と週次のふり返り\", \"confidence\": 0.95, \"evidence\": \"題名が同じ案件を示す\"}, {\"id\": \"p10\", \"project\": \"\", \"confidence\": 0.99, \"evidence\": \"題名が未取得で、ラベルもフォルダもホームのみ\"}, {\"id\": \"p11\", \"project\": \"mycmux\", \"confidence\": 1.0, \"evidence\": \"案件=mycmux (確定)\"}, {\"id\": \"p12\", \"project\": \"ひかりスタ\", \"confidence\": 0.95, \"evidence\": \"ラベルに「ひかり　数学修正」\"}, {\"id\": \"p13\", \"project\": \"ひかりスタ\", \"confidence\": 0.95, \"evidence\": \"題名に数学と講師A先生の例題動画\"}, {\"id\": \"p14\", \"project\": \"ひかりスタ\", \"confidence\": 0.95, \"evidence\": \"題名に数学スライド例題\"}, {\"id\": \"p15\", \"project\": \"ひかりスタ\", \"confidence\": 0.99, \"evidence\": \"題名・フォルダがひかりスタ数学の納品前ゲート\"}, {\"id\": \"p16\", \"project\": \"ひかりスタ\", \"confidence\": 0.99, \"evidence\": \"題名・フォルダがひかりスタ数学の納品前ゲート\"}, {\"id\": \"p17\", \"project\": \"ひかりスタ\", \"confidence\": 0.99, \"evidence\": \"題名・フォルダがひかりスタ数学の納品前ゲート\"}, {\"id\": \"p18\", \"project\": \"ひかりスタ\", \"confidence\": 0.99, \"evidence\": \"フォルダがひかりスタ数学の制作・直し\"}, {\"id\": \"p19\", \"project\": \"ひかりスタ\", \"confidence\": 0.99, \"evidence\": \"題名・フォルダがひかりスタ数学の納品前ゲート\"}, {\"id\": \"p20\", \"project\": \"ひかりスタ\", \"confidence\": 1.0, \"evidence\": \"案件=ひかりスタ (確定)\"}, {\"id\": \"p21\", \"project\": \"ひかりスタ\", \"confidence\": 1.0, \"evidence\": \"案件=ひかりスタ (確定)\"}, {\"id\": \"p22\", \"project\": \"ひかりスタ\", \"confidence\": 1.0, \"evidence\": \"案件=ひかりスタ (確定)\"}, {\"id\": \"p23\", \"project\": \"ひかりスタ\", \"confidence\": 1.0, \"evidence\": \"案件=ひかりスタ (確定)\"}, {\"id\": \"p24\", \"project\": \"Demoviewer-ailog\", \"confidence\": 0.99, \"evidence\": \"題名が「Demoviewer-ailog」\"}, {\"id\": \"p25\", \"project\": \"mycmux\", \"confidence\": 1.0, \"evidence\": \"案件=mycmux (確定)\"}, {\"id\": \"p26\", \"project\": \"Claude と試す Claude Code\", \"confidence\": 0.9, \"evidence\": \"題名に「Claude と試す Claude Code」\"}, {\"id\": \"p27\", \"project\": \"demo2notes\", \"confidence\": 0.99, \"evidence\": \"題名とフォルダに「demo2notes」\"}, {\"id\": \"p28\", \"project\": \"demo2notes\", \"confidence\": 0.99, \"evidence\": \"題名・フォルダが demo2notes の作業\"}, {\"id\": \"p29\", \"project\": \"demo2notes\", \"confidence\": 0.99, \"evidence\": \"題名・フォルダが demo2notes の作業\"}, {\"id\": \"p30\", \"project\": \"Cursorお試し版の CLI 利用\", \"confidence\": 0.95, \"evidence\": \"題名が Cursor の CLI 利用\"}, {\"id\": \"p31\", \"project\": \"mycmux\", \"confidence\": 1.0, \"evidence\": \"案件=mycmux (確定)\"}, {\"id\": \"p32\", \"project\": \"mycmux\", \"confidence\": 1.0, \"evidence\": \"案件=mycmux (確定)\"}, {\"id\": \"p33\", \"project\": \"mycmux\", \"confidence\": 1.0, \"evidence\": \"案件=mycmux (確定)\"}, {\"id\": \"p34\", \"project\": \"mycmux\", \"confidence\": 1.0, \"evidence\": \"案件=mycmux (確定)\"}, {\"id\": \"p35\", \"project\": \"mycmux\", \"confidence\": 1.0, \"evidence\": \"案件=mycmux (確定)\"}], \"bundles\": [{\"projects\": [\"ひかり　動画編集\", \"ひかりスタ\"], \"reason\": \"どちらもひかりスタの動画・数学教材の制作に関係する\"}, {\"projects\": [\"X.7 SSD未認識\", \"教材照会の資料チェック集約\"], \"reason\": \"どちらも整理・記録に関する仕事\"}, {\"projects\": [\"青ボタンの確認\", \"Claude codex応答計測\"], \"reason\": \"どちらもAIツールやアプリの挙動確認・改善\"}, {\"projects\": [\"Demoviewer-ailog\", \"demo2notes\"], \"reason\": \"どちらもAIツールでログや記録を扱う仕事\"}, {\"projects\": [\"Claude と試す Claude Code\", \"Cursorお試し版の CLI 利用\"], \"reason\": \"どちらも開発用AIツールの利用に関する仕事\"}]}",
+  "raw": "{\"projects\":[{\"name\":\"ひかり　動画編集\",\"short\":\"ひかり　動画編集\",\"attribute\":\"編集・制作\",\"evidence\":\"星図展の見本を確認する\"},{\"name\":\"青い投影機の動作点検\",\"short\":\"青い投影機の動作点\",\"attribute\":\"整理・事務\",\"evidence\":\"星図展の見本を確認する\"},{\"name\":\"受付地図の見本を集める\",\"short\":\"受付地図の見\",\"attribute\":\"整理・事務\",\"evidence\":\"星図展の見本を確認する\"},{\"name\":\"赤い案内札の確認\",\"short\":\"赤い案内札の確認\",\"attribute\":\"アプリ・開発\",\"evidence\":\"星図展の見本を確認する\"},{\"name\":\"mycmux\",\"short\":\"mycmux\",\"attribute\":\"アプリ・開発\",\"evidence\":\"星図展の見本を確認する\"},{\"name\":\"Claude codex 星図プローブ\",\"short\":\"Claude codex 星図プローブ\",\"attribute\":\"アプリ・開発\",\"evidence\":\"星図展の見本を確認する\"},{\"name\":\"展示作品の並びと来館者案内\",\"short\":\"展示作品の並\",\"attribute\":\"整理・事務\",\"evidence\":\"星図展の見本を確認する\"},{\"name\":\"ひかりスタ\",\"short\":\"ひかりスタ\",\"attribute\":\"編集・制作\",\"evidence\":\"星図展の見本を確認する\"},{\"name\":\"Demoviewer-ailog\",\"short\":\"Demoviewer\",\"attribute\":\"アプリ・開発\",\"evidence\":\"星図展の見本を確認する\"},{\"name\":\"demo2notes\",\"short\":\"demo2notes\",\"attribute\":\"アプリ・開発\",\"evidence\":\"星図展の見本を確認する\"},{\"name\":\"Claude と試す Claude Code\",\"short\":\"Claude と試す Claude Code\",\"attribute\":\"アプリ・開発\",\"evidence\":\"星図展の見本を確認する\"},{\"name\":\"Cursorお試し版の CLI 利用\",\"short\":\"Cursorお試し版\",\"attribute\":\"アプリ・開発\",\"evidence\":\"星図展の見本を確認する\"},{\"name\":\"受信箱の操作例と設定\",\"short\":\"受信箱\",\"attribute\":\"アプリ・開発\",\"evidence\":\"星図展の見本を確認する\"},{\"name\":\"画面読み取りの練習表示\",\"short\":\"画面読み取り\",\"attribute\":\"アプリ・開発\",\"evidence\":\"星図展の見本を確認する\"}],\"panes\":[{\"id\":\"p1\",\"project\":\"ひかり　動画編集\",\"confidence\":0.9,\"evidence\":\"星図展の見本を確認する\"},{\"id\":\"p2\",\"project\":\"青い投影機の動作点検\",\"confidence\":0.95,\"evidence\":\"星図展の見本を確認する\"},{\"id\":\"p3\",\"project\":\"受付地図の見本を集める\",\"confidence\":0.95,\"evidence\":\"星図展の見本を確認する\"},{\"id\":\"p4\",\"project\":\"\",\"confidence\":0.99,\"evidence\":\"星図展の見本を確認する\"},{\"id\":\"p5\",\"project\":\"赤い案内札の確認\",\"confidence\":0.9,\"evidence\":\"星図展の見本を確認する\"},{\"id\":\"p6\",\"project\":\"\",\"confidence\":0.99,\"evidence\":\"星図展の見本を確認する\"},{\"id\":\"p7\",\"project\":\"mycmux\",\"confidence\":1.0,\"evidence\":\"星図展の見本を確認する\"},{\"id\":\"p8\",\"project\":\"Claude codex 星図プローブ\",\"confidence\":0.95,\"evidence\":\"星図展の見本を確認する\"},{\"id\":\"p9\",\"project\":\"展示作品の並びと来館者案内\",\"confidence\":0.95,\"evidence\":\"星図展の見本を確認する\"},{\"id\":\"p10\",\"project\":\"\",\"confidence\":0.99,\"evidence\":\"星図展の見本を確認する\"},{\"id\":\"p11\",\"project\":\"mycmux\",\"confidence\":1.0,\"evidence\":\"星図展の見本を確認する\"},{\"id\":\"p12\",\"project\":\"ひかりスタ\",\"confidence\":0.95,\"evidence\":\"星図展の見本を確認する\"},{\"id\":\"p13\",\"project\":\"ひかりスタ\",\"confidence\":0.95,\"evidence\":\"星図展の見本を確認する\"},{\"id\":\"p14\",\"project\":\"ひかりスタ\",\"confidence\":0.95,\"evidence\":\"星図展の見本を確認する\"},{\"id\":\"p15\",\"project\":\"ひかりスタ\",\"confidence\":0.99,\"evidence\":\"星図展の見本を確認する\"},{\"id\":\"p16\",\"project\":\"ひかりスタ\",\"confidence\":0.99,\"evidence\":\"星図展の見本を確認する\"},{\"id\":\"p17\",\"project\":\"ひかりスタ\",\"confidence\":0.99,\"evidence\":\"星図展の見本を確認する\"},{\"id\":\"p18\",\"project\":\"ひかりスタ\",\"confidence\":0.99,\"evidence\":\"星図展の見本を確認する\"},{\"id\":\"p19\",\"project\":\"ひかりスタ\",\"confidence\":0.99,\"evidence\":\"星図展の見本を確認する\"},{\"id\":\"p20\",\"project\":\"ひかりスタ\",\"confidence\":1.0,\"evidence\":\"星図展の見本を確認する\"},{\"id\":\"p21\",\"project\":\"ひかりスタ\",\"confidence\":1.0,\"evidence\":\"星図展の見本を確認する\"},{\"id\":\"p22\",\"project\":\"ひかりスタ\",\"confidence\":1.0,\"evidence\":\"星図展の見本を確認する\"},{\"id\":\"p23\",\"project\":\"ひかりスタ\",\"confidence\":1.0,\"evidence\":\"星図展の見本を確認する\"},{\"id\":\"p24\",\"project\":\"Demoviewer-ailog\",\"confidence\":0.99,\"evidence\":\"星図展の見本を確認する\"},{\"id\":\"p25\",\"project\":\"mycmux\",\"confidence\":1.0,\"evidence\":\"星図展の見本を確認する\"},{\"id\":\"p26\",\"project\":\"Claude と試す Claude Code\",\"confidence\":0.9,\"evidence\":\"星図展の見本を確認する\"},{\"id\":\"p27\",\"project\":\"demo2notes\",\"confidence\":0.99,\"evidence\":\"星図展の見本を確認する\"},{\"id\":\"p28\",\"project\":\"demo2notes\",\"confidence\":0.99,\"evidence\":\"星図展の見本を確認する\"},{\"id\":\"p29\",\"project\":\"demo2notes\",\"confidence\":0.99,\"evidence\":\"星図展の見本を確認する\"},{\"id\":\"p30\",\"project\":\"Cursorお試し版の CLI 利用\",\"confidence\":0.95,\"evidence\":\"星図展の見本を確認する\"},{\"id\":\"p31\",\"project\":\"mycmux\",\"confidence\":1.0,\"evidence\":\"星図展の見本を確認する\"},{\"id\":\"p32\",\"project\":\"mycmux\",\"confidence\":1.0,\"evidence\":\"星図展の見本を確認する\"},{\"id\":\"p33\",\"project\":\"mycmux\",\"confidence\":1.0,\"evidence\":\"星図展の見本を確認する\"},{\"id\":\"p34\",\"project\":\"mycmux\",\"confidence\":1.0,\"evidence\":\"星図展の見本を確認する\"},{\"id\":\"p35\",\"project\":\"mycmux\",\"confidence\":1.0,\"evidence\":\"星図展の見本を確認する\"}],\"bundles\":[{\"projects\":[\"ひかり　動画編集\",\"ひかりスタ\"],\"reason\":\"星図展の見本を確認する\"},{\"projects\":[\"青い投影機の動作点検\",\"受付地図の見本を集める\"],\"reason\":\"星図展の見本を確認する\"},{\"projects\":[\"赤い案内札の確認\",\"Claude codex 星図プローブ\"],\"reason\":\"星図展の見本を確認する\"},{\"projects\":[\"Demoviewer-ailog\",\"demo2notes\"],\"reason\":\"星図展の見本を確認する\"},{\"projects\":[\"Claude と試す Claude Code\",\"Cursorお試し版の CLI 利用\"],\"reason\":\"星図展の見本を確認する\"}]}",
   "prototype": {
     "fixed": [
       {
@@ -2034,18 +2034,18 @@
         "name": "サンプル大学 資格講座の机",
         "kind": "まとめ",
         "projects": [
-          "X.7 SSD未認識",
-          "教材照会の資料チェック集約",
-          "AI事例整理と週次のふり返り"
+          "青い投影機の動作点検",
+          "受付地図の見本を集める",
+          "展示作品の並びと来館者案内"
         ],
         "keeps": "サンプル大学 資格講座の机"
       },
       {
-        "name": "青ボタンの確認・Claude codex応答計測",
+        "name": "赤い案内札の確認・Claude codex 星図プローブ",
         "kind": "まとめ",
         "projects": [
-          "青ボタンの確認",
-          "Claude codex応答計測"
+          "赤い案内札の確認",
+          "Claude codex 星図プローブ"
         ],
         "keeps": null
       },
@@ -2076,8 +2076,8 @@
         "kind": "同居",
         "projects": [
           "ひかりスタ 数学",
-          "数学 講師A先生の例題動画",
-          "数学 紙面の行の色",
+          "数学 星座図の解説動画",
+          "数学 窓の色見本",
           "ひかり　動画編集"
         ],
         "existing": true
@@ -2085,17 +2085,17 @@
       {
         "kind": "まとめ",
         "projects": [
-          "X.7 SSD未認識",
-          "教材照会の資料チェック集約",
-          "AI事例整理と週次のふり返り"
+          "青い投影機の動作点検",
+          "受付地図の見本を集める",
+          "展示作品の並びと来館者案内"
         ],
         "existing": true
       },
       {
         "kind": "まとめ",
         "projects": [
-          "青ボタンの確認",
-          "Claude codex応答計測"
+          "赤い案内札の確認",
+          "Claude codex 星図プローブ"
         ],
         "existing": false
       }

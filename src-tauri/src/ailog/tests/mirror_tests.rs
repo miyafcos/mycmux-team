@@ -287,6 +287,51 @@ fn lane_a_full_text_mirror_setting_requires_an_absolute_path_and_persists_off() 
 }
 
 #[test]
+fn lane_a_0917_mirror_root_save_and_disable_keep_raw_layout() {
+    use crate::db::storage::{self, AppSettings, CURRENT_SCHEMA_VERSION};
+    use serde_json::{json, Value};
+
+    let serial = storage::persistence_test_lock();
+    storage::reset_quarantined_schema_for_test();
+    let fixture = MirrorFixture::new();
+    let path = fixture._dir.path().join("data.json");
+    let destination = fixture.tier2_root.to_string_lossy().into_owned();
+    let mut expected = json!({
+        "schema_version": CURRENT_SCHEMA_VERSION,
+        "workspaces": [{
+            "id": "fixture-workspace", "name": "Fixture", "grid_template_id": "1x1", "created_at": 0,
+            "panes": [{
+                "agent_id": "shell",
+                "session_id": "fixture-old-pane-session",
+                "fixture_future_pane_setting": {"when": 1_712_345_678_901_234_567_u64}
+            }]
+        }],
+        "settings": AppSettings::default(),
+        "fixture_future_layout_setting": {"enabled": true}
+    });
+    expected["settings"].as_object_mut().unwrap().remove("ailog_mirror_full_text_root_migrated");
+    expected["settings"]["fixture_future_setting"] = json!(["keep", 1, null]);
+    fs::write(&path, serde_json::to_vec(&expected).unwrap()).unwrap();
+
+    let mut observed = Vec::new();
+    for root in [Some(destination), None] {
+        let saved = set_full_text_root(path.as_path(), root.clone()).unwrap();
+        expected["settings"]["ailog_mirror_full_text_root"] = json!(root);
+        expected["settings"]["ailog_mirror_full_text_root_migrated"] = json!(true);
+        let wire: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        observed.push((root, saved.root, wire, expected.clone()));
+    }
+    drop(serial);
+
+    for (root, saved_root, wire, expected) in observed {
+        assert_eq!(saved_root, root);
+        assert_eq!(wire["settings"]["ailog_mirror_full_text_root_migrated"], true, "{root:?}");
+        assert_eq!(wire["workspaces"][0]["panes"][0]["session_id"], "fixture-old-pane-session", "{root:?}");
+        assert_eq!(wire, expected, "{root:?}");
+    }
+}
+
+#[test]
 fn full_mirror_writes_replaces_and_skips_destinations_over_260_chars() {
     let mut fixture = MirrorFixture::new();
     for _ in 0..7 {

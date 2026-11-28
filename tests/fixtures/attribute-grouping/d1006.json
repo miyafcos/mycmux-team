@@ -10,7 +10,7 @@
         "label": "",
         "displayName": "mycmux demo-release-A…",
         "labelSource": "auto",
-        "cwd": "C:/Users/example/mycmux-demo-main/",
+        "cwd": "C:/Users/example/sample-001-mycmux/",
         "origin": {
           "kind": "human"
         },
@@ -30,7 +30,7 @@
         "label": "demo integrate sample",
         "displayName": "demo integrate sample",
         "labelSource": "auto",
-        "cwd": "C:/Users/example/mycmux-wt-demo-merge/",
+        "cwd": "C:/Users/example/sample-002-mycmux/",
         "origin": {
           "kind": "agent",
           "parentTabId": "tab-1"
@@ -51,7 +51,7 @@
         "label": "demo platform check",
         "displayName": "demo platform check",
         "labelSource": "auto",
-        "cwd": "C:/Users/example/.claude/dispatch/demo-mycmux-platform-check/mv/",
+        "cwd": "C:/Users/example/sample-003/sample-004/sample-005-mycmux/sample-006/",
         "origin": {
           "kind": "agent",
           "parentTabId": "tab-1"
@@ -72,7 +72,7 @@
         "label": "demo toast sample",
         "displayName": "demo toast sample",
         "labelSource": "auto",
-        "cwd": "C:/Users/example/mycmux-wt-demo-toast/",
+        "cwd": "C:/Users/example/sample-007-mycmux/",
         "origin": {
           "kind": "agent",
           "parentTabId": "tab-1"
@@ -112,9 +112,9 @@
         "agentId": "claude-code",
         "type": "terminal",
         "label": "demo-hikarista-send-a",
-        "displayName": "ひかりスタ 送付の手順の試行整理",
+        "displayName": "ひかりスタ 図書見本の向き",
         "labelSource": "auto",
-        "cwd": "C:/Users/example/.claude/dispatch/demo-hikarista-send-a/",
+        "cwd": "C:/Users/example/sample-003/sample-004/sample-008-hikarista/",
         "origin": {
           "kind": "agent",
           "parentTabId": "tab-5"
@@ -133,9 +133,9 @@
         "agentId": "claude-code",
         "type": "terminal",
         "label": "demo-hikarista-send-b",
-        "displayName": "ひかりスタ 10/9 の底上げの納品前ゲ…",
+        "displayName": "ひかりスタ 校章案の整形…",
         "labelSource": "auto",
-        "cwd": "C:/Users/example/reports/ひかりスタ数学_納品前ゲート_10月9日の底上げ_261004/",
+        "cwd": "C:/Users/example/sample-009/sample-010-ひかりスタ-数学/",
         "origin": {
           "kind": "agent",
           "parentTabId": "absent-parent"
@@ -154,9 +154,9 @@
         "agentId": "codex",
         "type": "terminal",
         "label": "demo-hikarista-send-d",
-        "displayName": "ひかりスタ 10月9日から先の底上げ 直…",
+        "displayName": "ひかりスタ 星図ラベルの確認…",
         "labelSource": "auto",
-        "cwd": "C:/Users/example/reports/ひかりスタ数学_第2回の制作_260921/45_10月9日から先の底上げ_261004/02_直し/04_講師B様/",
+        "cwd": "C:/Users/example/sample-009/sample-011-ひかりスタ-数学/sample-012/sample-013/sample-014/",
         "origin": {
           "kind": "agent",
           "parentTabId": "tab-6"
@@ -175,9 +175,9 @@
         "agentId": "claude-code",
         "type": "terminal",
         "label": "demo-hikarista-send-e",
-        "displayName": "ひかりスタ 10/2 の講師A様・講師C様の…",
+        "displayName": "ひかりスタ 施設の掲示例…",
         "labelSource": "auto",
-        "cwd": "C:/Users/example/reports/ひかりスタ数学_納品前ゲート_10月2日の底上げ_261002/",
+        "cwd": "C:/Users/example/sample-009/sample-015-ひかりスタ-数学/",
         "origin": {
           "kind": "agent",
           "parentTabId": "tab-6"
@@ -196,9 +196,9 @@
         "agentId": "codex",
         "type": "terminal",
         "label": "demo-hikarista-send-c",
-        "displayName": "ひかりスタ 10月9日から先の底上げ 直…",
+        "displayName": "ひかりスタ 星図ラベルの確認…",
         "labelSource": "auto",
-        "cwd": "C:/Users/example/reports/ひかりスタ数学_第2回の制作_260921/45_10月9日から先の底上げ_261004/02_直し/03_講師D様/",
+        "cwd": "C:/Users/example/sample-009/sample-011-ひかりスタ-数学/sample-012/sample-013/sample-016/",
         "origin": {
           "kind": "agent",
           "parentTabId": "tab-6"
@@ -217,9 +217,9 @@
         "agentId": "claude-code",
         "type": "terminal",
         "label": "",
-        "displayName": "当番のシフト管理の移行",
+        "displayName": "受付の当番表の移行",
         "labelSource": "auto",
-        "cwd": "C:/Users/example/_work/hikarista_spec_demo/",
+        "cwd": "C:/Users/example/sample-017/sample-018-hikarista/",
         "origin": {
           "kind": "human"
         },
@@ -257,7 +257,7 @@
         "agentId": "claude-code",
         "type": "terminal",
         "label": "",
-        "displayName": "Claude Codeのデモ設定パ…",
+        "displayName": "Claude Codeの星図展示…",
         "labelSource": "auto",
         "cwd": "C:/Users/example/",
         "origin": {
@@ -338,7 +338,7 @@
         "agentId": "claude-code",
         "type": "terminal",
         "label": "",
-        "displayName": "応答時間とメモリのボトルネック",
+        "displayName": "星図表示の読み込みを確認",
         "labelSource": "auto",
         "cwd": "C:/Users/example/",
         "origin": {
@@ -378,9 +378,9 @@
         "agentId": "claude-code",
         "type": "terminal",
         "label": "hikarista-spec-demo",
-        "displayName": "ひかりスタ 統合制作仕様書 v1.3 の…",
+        "displayName": "ひかりスタ 展示用の星図例…",
         "labelSource": "auto",
-        "cwd": "C:/Users/example/_work/hikarista_spec_demo/",
+        "cwd": "C:/Users/example/sample-017/sample-018-hikarista/",
         "origin": {
           "kind": "agent",
           "parentTabId": "absent-parent"
@@ -398,10 +398,10 @@
         "sessionId": "session-tab-20",
         "agentId": "codex",
         "type": "terminal",
-        "label": "講師の連絡準備",
-        "displayName": "講師の連絡準備",
+        "label": "図書室の展示相談",
+        "displayName": "図書室の展示相談",
         "labelSource": "auto",
-        "cwd": "C:/Users/example/reports/hikarista_math_instructor_demo_20260101/",
+        "cwd": "C:/Users/example/sample-009/sample-019-2026-hikarista/",
         "origin": {
           "kind": "agent",
           "parentTabId": "absent-parent"
@@ -420,9 +420,9 @@
         "agentId": "claude-code",
         "type": "terminal",
         "label": "",
-        "displayName": "ひかりスタ 台割の設問数案",
+        "displayName": "ひかりスタ 入口の掲示例",
         "labelSource": "auto",
-        "cwd": "C:/Users/example/shared/office/北斗学院/ひかりスタ/数学/",
+        "cwd": "C:/Users/example/sample-020/sample-021/sample-022-北斗学院/sample-023-ひかりスタ/sample-024-数学/",
         "origin": {
           "kind": "human"
         },
@@ -440,7 +440,7 @@
         "agentId": "claude-code",
         "type": "terminal",
         "label": "",
-        "displayName": "サンプル企画 小学校 科ドリル 問…",
+        "displayName": "サンプル企画 風景写真の配置…",
         "labelSource": "auto",
         "cwd": "C:/Users/example/",
         "origin": {
@@ -480,7 +480,7 @@
         "agentId": "claude-code",
         "type": "terminal",
         "label": "",
-        "displayName": "次期の予算作成",
+        "displayName": "展示会の予算案",
         "labelSource": "auto",
         "cwd": "C:/Users/example/",
         "origin": {
@@ -488,7 +488,7 @@
         },
         "agentKind": "claude",
         "workspaceId": "ws-5",
-        "workspaceName": "次期の予算作成の机",
+        "workspaceName": "展示会の予算案の机",
         "paneId": "place-5-1",
         "column": 1,
         "lastOutputAt": null,
@@ -500,7 +500,7 @@
         "agentId": "claude-code",
         "type": "terminal",
         "label": "",
-        "displayName": "Memory Demo Directo…",
+        "displayName": "Memory Sample Shelf…",
         "labelSource": "auto",
         "cwd": "C:/Users/example/",
         "origin": {
@@ -508,7 +508,7 @@
         },
         "agentKind": "claude",
         "workspaceId": "ws-5",
-        "workspaceName": "次期の予算作成の机",
+        "workspaceName": "展示会の予算案の机",
         "paneId": "place-5-2",
         "column": 2,
         "lastOutputAt": null,
@@ -522,7 +522,7 @@
         "label": "",
         "displayName": "mycmux Shift-trial …",
         "labelSource": "auto",
-        "cwd": "C:/Users/example/mycmux-demo-main/",
+        "cwd": "C:/Users/example/sample-001-mycmux/",
         "origin": {
           "kind": "human"
         },
@@ -540,7 +540,7 @@
         "agentId": "claude-code",
         "type": "terminal",
         "label": "",
-        "displayName": "見積もり請求書tool共通化",
+        "displayName": "展示の費用表の欄をそろえる",
         "labelSource": "auto",
         "cwd": "C:/Users/example/",
         "origin": {
@@ -560,9 +560,9 @@
         "agentId": "codex",
         "type": "terminal",
         "label": "demo-estimate-check",
-        "displayName": "見積書・請求書の書式をそろえる hoo…",
+        "displayName": "展示の費用表の書式をそろえる hoo…",
         "labelSource": "auto",
-        "cwd": "C:/Users/example/_work/estimate_demo_check/",
+        "cwd": "C:/Users/example/sample-017/sample-025/",
         "origin": {
           "kind": "agent",
           "parentTabId": "tab-27"
@@ -580,8 +580,8 @@
         "sessionId": "session-tab-29",
         "agentId": "claude-code",
         "type": "terminal",
-        "label": "理科の担当Aから校正紙が届きました これ担当Bに連絡かな？メール確認してもらって今後のスケジュール予定の確認をお願いします。これいつまでに私はなにをせなあかんかの整理をお願いしますｌ",
-        "displayName": "理科の担当Aから校正紙が届きました これ…",
+        "label": "星図の巻末資料を並べる。来館者のために、見本の地図と案内の順番を確認してください。",
+        "displayName": "星図の巻末資料を並べる",
         "labelSource": "auto",
         "cwd": "C:/Users/example/",
         "origin": {
@@ -601,7 +601,7 @@
         "agentId": "claude-code",
         "type": "terminal",
         "label": "",
-        "displayName": "デモのセッション の階層関係と整理",
+        "displayName": "星図ノートの分類を確認",
         "labelSource": "auto",
         "cwd": "C:/Users/example/",
         "origin": {
@@ -620,8 +620,8 @@
         "sessionId": "session-tab-31",
         "agentId": "claude-code",
         "type": "terminal",
-        "label": "sid a1b2c3d4 このセッションの整理を試し、デモの画面の表示を見分ける",
-        "displayName": "sid a1b2c3d4 このセッショ…",
+        "label": "案内図の整理手順を試し、展示室の案内を見分ける",
+        "displayName": "案内図の整理手順…",
         "labelSource": "auto",
         "cwd": "C:/Users/example/",
         "origin": {
@@ -654,7 +654,7 @@
                 "label": "",
                 "displayName": "mycmux demo-release-A…",
                 "labelSource": "auto",
-                "cwd": "C:/Users/example/mycmux-demo-main/",
+                "cwd": "C:/Users/example/sample-001-mycmux/",
                 "origin": {
                   "kind": "human"
                 }
@@ -667,7 +667,7 @@
                 "label": "demo integrate sample",
                 "displayName": "demo integrate sample",
                 "labelSource": "auto",
-                "cwd": "C:/Users/example/mycmux-wt-demo-merge/",
+                "cwd": "C:/Users/example/sample-002-mycmux/",
                 "origin": {
                   "kind": "agent",
                   "parentTabId": "tab-1"
@@ -681,7 +681,7 @@
                 "label": "demo platform check",
                 "displayName": "demo platform check",
                 "labelSource": "auto",
-                "cwd": "C:/Users/example/.claude/dispatch/demo-mycmux-platform-check/mv/",
+                "cwd": "C:/Users/example/sample-003/sample-004/sample-005-mycmux/sample-006/",
                 "origin": {
                   "kind": "agent",
                   "parentTabId": "tab-1"
@@ -695,14 +695,14 @@
                 "label": "demo toast sample",
                 "displayName": "demo toast sample",
                 "labelSource": "auto",
-                "cwd": "C:/Users/example/mycmux-wt-demo-toast/",
+                "cwd": "C:/Users/example/sample-007-mycmux/",
                 "origin": {
                   "kind": "agent",
                   "parentTabId": "tab-1"
                 }
               }
             ],
-            "cwd": "C:/Users/example/mycmux-demo-main/",
+            "cwd": "C:/Users/example/sample-001-mycmux/",
             "activeTabId": "tab-1",
             "pinnedTabId": "tab-1"
           },
@@ -731,9 +731,9 @@
                 "agentId": "claude-code",
                 "type": "terminal",
                 "label": "demo-hikarista-send-a",
-                "displayName": "ひかりスタ 送付の手順の試行整理",
+                "displayName": "ひかりスタ 図書見本の向き",
                 "labelSource": "auto",
-                "cwd": "C:/Users/example/.claude/dispatch/demo-hikarista-send-a/",
+                "cwd": "C:/Users/example/sample-003/sample-004/sample-008-hikarista/",
                 "origin": {
                   "kind": "agent",
                   "parentTabId": "tab-5"
@@ -745,9 +745,9 @@
                 "agentId": "claude-code",
                 "type": "terminal",
                 "label": "demo-hikarista-send-b",
-                "displayName": "ひかりスタ 10/9 の底上げの納品前ゲ…",
+                "displayName": "ひかりスタ 校章案の整形…",
                 "labelSource": "auto",
-                "cwd": "C:/Users/example/reports/ひかりスタ数学_納品前ゲート_10月9日の底上げ_261004/",
+                "cwd": "C:/Users/example/sample-009/sample-010-ひかりスタ-数学/",
                 "origin": {
                   "kind": "agent",
                   "parentTabId": "absent-parent"
@@ -759,9 +759,9 @@
                 "agentId": "codex",
                 "type": "terminal",
                 "label": "demo-hikarista-send-d",
-                "displayName": "ひかりスタ 10月9日から先の底上げ 直…",
+                "displayName": "ひかりスタ 星図ラベルの確認…",
                 "labelSource": "auto",
-                "cwd": "C:/Users/example/reports/ひかりスタ数学_第2回の制作_260921/45_10月9日から先の底上げ_261004/02_直し/04_講師B様/",
+                "cwd": "C:/Users/example/sample-009/sample-011-ひかりスタ-数学/sample-012/sample-013/sample-014/",
                 "origin": {
                   "kind": "agent",
                   "parentTabId": "tab-6"
@@ -773,9 +773,9 @@
                 "agentId": "claude-code",
                 "type": "terminal",
                 "label": "demo-hikarista-send-e",
-                "displayName": "ひかりスタ 10/2 の講師A様・講師C様の…",
+                "displayName": "ひかりスタ 施設の掲示例…",
                 "labelSource": "auto",
-                "cwd": "C:/Users/example/reports/ひかりスタ数学_納品前ゲート_10月2日の底上げ_261002/",
+                "cwd": "C:/Users/example/sample-009/sample-015-ひかりスタ-数学/",
                 "origin": {
                   "kind": "agent",
                   "parentTabId": "tab-6"
@@ -787,9 +787,9 @@
                 "agentId": "codex",
                 "type": "terminal",
                 "label": "demo-hikarista-send-c",
-                "displayName": "ひかりスタ 10月9日から先の底上げ 直…",
+                "displayName": "ひかりスタ 星図ラベルの確認…",
                 "labelSource": "auto",
-                "cwd": "C:/Users/example/reports/ひかりスタ数学_第2回の制作_260921/45_10月9日から先の底上げ_261004/02_直し/03_講師D様/",
+                "cwd": "C:/Users/example/sample-009/sample-011-ひかりスタ-数学/sample-012/sample-013/sample-016/",
                 "origin": {
                   "kind": "agent",
                   "parentTabId": "tab-6"
@@ -810,15 +810,15 @@
                 "agentId": "claude-code",
                 "type": "terminal",
                 "label": "",
-                "displayName": "当番のシフト管理の移行",
+                "displayName": "受付の当番表の移行",
                 "labelSource": "auto",
-                "cwd": "C:/Users/example/_work/hikarista_spec_demo/",
+                "cwd": "C:/Users/example/sample-017/sample-018-hikarista/",
                 "origin": {
                   "kind": "human"
                 }
               }
             ],
-            "cwd": "C:/Users/example/_work/hikarista_spec_demo/",
+            "cwd": "C:/Users/example/sample-017/sample-018-hikarista/",
             "activeTabId": "tab-11"
           },
           {
@@ -854,7 +854,7 @@
                 "agentId": "claude-code",
                 "type": "terminal",
                 "label": "",
-                "displayName": "Claude Codeのデモ設定パ…",
+                "displayName": "Claude Codeの星図展示…",
                 "labelSource": "auto",
                 "cwd": "C:/Users/example/",
                 "origin": {
@@ -978,7 +978,7 @@
                 "agentId": "claude-code",
                 "type": "terminal",
                 "label": "",
-                "displayName": "応答時間とメモリのボトルネック",
+                "displayName": "星図表示の読み込みを確認",
                 "labelSource": "auto",
                 "cwd": "C:/Users/example/",
                 "origin": {
@@ -1039,16 +1039,16 @@
                 "agentId": "claude-code",
                 "type": "terminal",
                 "label": "hikarista-spec-demo",
-                "displayName": "ひかりスタ 統合制作仕様書 v1.3 の…",
+                "displayName": "ひかりスタ 展示用の星図例…",
                 "labelSource": "auto",
-                "cwd": "C:/Users/example/_work/hikarista_spec_demo/",
+                "cwd": "C:/Users/example/sample-017/sample-018-hikarista/",
                 "origin": {
                   "kind": "agent",
                   "parentTabId": "absent-parent"
                 }
               }
             ],
-            "cwd": "C:/Users/example/_work/hikarista_spec_demo/",
+            "cwd": "C:/Users/example/sample-017/sample-018-hikarista/",
             "activeTabId": "tab-19"
           },
           {
@@ -1061,17 +1061,17 @@
                 "sessionId": "session-tab-20",
                 "agentId": "codex",
                 "type": "terminal",
-                "label": "講師の連絡準備",
-                "displayName": "講師の連絡準備",
+                "label": "図書室の展示相談",
+                "displayName": "図書室の展示相談",
                 "labelSource": "auto",
-                "cwd": "C:/Users/example/reports/hikarista_math_instructor_demo_20260101/",
+                "cwd": "C:/Users/example/sample-009/sample-019-2026-hikarista/",
                 "origin": {
                   "kind": "agent",
                   "parentTabId": "absent-parent"
                 }
               }
             ],
-            "cwd": "C:/Users/example/reports/hikarista_math_instructor_demo_20260101/",
+            "cwd": "C:/Users/example/sample-009/sample-019-2026-hikarista/",
             "activeTabId": "tab-20"
           },
           {
@@ -1085,15 +1085,15 @@
                 "agentId": "claude-code",
                 "type": "terminal",
                 "label": "",
-                "displayName": "ひかりスタ 台割の設問数案",
+                "displayName": "ひかりスタ 入口の掲示例",
                 "labelSource": "auto",
-                "cwd": "C:/Users/example/shared/office/北斗学院/ひかりスタ/数学/",
+                "cwd": "C:/Users/example/sample-020/sample-021/sample-022-北斗学院/sample-023-ひかりスタ/sample-024-数学/",
                 "origin": {
                   "kind": "human"
                 }
               }
             ],
-            "cwd": "C:/Users/example/shared/office/北斗学院/ひかりスタ/数学/",
+            "cwd": "C:/Users/example/sample-020/sample-021/sample-022-北斗学院/sample-023-ひかりスタ/sample-024-数学/",
             "activeTabId": "tab-21"
           }
         ],
@@ -1127,7 +1127,7 @@
                 "agentId": "claude-code",
                 "type": "terminal",
                 "label": "",
-                "displayName": "サンプル企画 小学校 科ドリル 問…",
+                "displayName": "サンプル企画 風景写真の配置…",
                 "labelSource": "auto",
                 "cwd": "C:/Users/example/",
                 "origin": {
@@ -1175,7 +1175,7 @@
       },
       {
         "id": "ws-5",
-        "name": "次期の予算作成の机",
+        "name": "展示会の予算案の机",
         "panes": [
           {
             "id": "place-5-1",
@@ -1188,7 +1188,7 @@
                 "agentId": "claude-code",
                 "type": "terminal",
                 "label": "",
-                "displayName": "次期の予算作成",
+                "displayName": "展示会の予算案",
                 "labelSource": "auto",
                 "cwd": "C:/Users/example/",
                 "origin": {
@@ -1210,7 +1210,7 @@
                 "agentId": "claude-code",
                 "type": "terminal",
                 "label": "",
-                "displayName": "Memory Demo Directo…",
+                "displayName": "Memory Sample Shelf…",
                 "labelSource": "auto",
                 "cwd": "C:/Users/example/",
                 "origin": {
@@ -1251,13 +1251,13 @@
                 "label": "",
                 "displayName": "mycmux Shift-trial …",
                 "labelSource": "auto",
-                "cwd": "C:/Users/example/mycmux-demo-main/",
+                "cwd": "C:/Users/example/sample-001-mycmux/",
                 "origin": {
                   "kind": "human"
                 }
               }
             ],
-            "cwd": "C:/Users/example/mycmux-demo-main/",
+            "cwd": "C:/Users/example/sample-001-mycmux/",
             "activeTabId": "tab-26"
           },
           {
@@ -1271,7 +1271,7 @@
                 "agentId": "claude-code",
                 "type": "terminal",
                 "label": "",
-                "displayName": "見積もり請求書tool共通化",
+                "displayName": "展示の費用表の欄をそろえる",
                 "labelSource": "auto",
                 "cwd": "C:/Users/example/",
                 "origin": {
@@ -1284,9 +1284,9 @@
                 "agentId": "codex",
                 "type": "terminal",
                 "label": "demo-estimate-check",
-                "displayName": "見積書・請求書の書式をそろえる hoo…",
+                "displayName": "展示の費用表の書式をそろえる hoo…",
                 "labelSource": "auto",
-                "cwd": "C:/Users/example/_work/estimate_demo_check/",
+                "cwd": "C:/Users/example/sample-017/sample-025/",
                 "origin": {
                   "kind": "agent",
                   "parentTabId": "tab-27"
@@ -1306,8 +1306,8 @@
                 "sessionId": "session-tab-29",
                 "agentId": "claude-code",
                 "type": "terminal",
-                "label": "理科の担当Aから校正紙が届きました これ担当Bに連絡かな？メール確認してもらって今後のスケジュール予定の確認をお願いします。これいつまでに私はなにをせなあかんかの整理をお願いしますｌ",
-                "displayName": "理科の担当Aから校正紙が届きました これ…",
+                "label": "星図の巻末資料を並べる。来館者のために、見本の地図と案内の順番を確認してください。",
+                "displayName": "星図の巻末資料を並べる",
                 "labelSource": "auto",
                 "cwd": "C:/Users/example/",
                 "origin": {
@@ -1349,7 +1349,7 @@
                 "agentId": "claude-code",
                 "type": "terminal",
                 "label": "",
-                "displayName": "デモのセッション の階層関係と整理",
+                "displayName": "星図ノートの分類を確認",
                 "labelSource": "auto",
                 "cwd": "C:/Users/example/",
                 "origin": {
@@ -1370,8 +1370,8 @@
                 "sessionId": "session-tab-31",
                 "agentId": "claude-code",
                 "type": "terminal",
-                "label": "sid a1b2c3d4 このセッションの整理を試し、デモの画面の表示を見分ける",
-                "displayName": "sid a1b2c3d4 このセッショ…",
+                "label": "案内図の整理手順を試し、展示室の案内を見分ける",
+                "displayName": "案内図の整理手順…",
                 "labelSource": "auto",
                 "cwd": "C:/Users/example/",
                 "origin": {
@@ -1599,245 +1599,245 @@
     {
       "section": "dev",
       "label": "mycmux (master)",
-      "path": "C:/Users/example/mycmux-demo-main"
+      "path": "C:/Users/example/sample-001-mycmux"
     },
     {
       "section": "dev",
       "label": "demo-agent-console (デモの実行画面)",
-      "path": "C:/Users/example/demo-agent-console"
+      "path": "C:/Users/example/sample-026"
     },
     {
       "section": "dev",
       "label": "demo-input-method (試作IME)",
-      "path": "C:/Users/example/demo-input-method"
+      "path": "C:/Users/example/sample-027"
     },
     {
       "section": "dev",
       "label": "demo-window-cli (試作ウィンドウ)",
-      "path": "C:/Users/example/tools/demo-window-cli"
+      "path": "C:/Users/example/sample-028/sample-029"
     },
     {
       "section": "dev",
       "label": "Demo HTML Desk (旧demo-html拡張・ブラウザ拡張)",
-      "path": "C:/Users/example/demo-html-extension"
+      "path": "C:/Users/example/sample-030"
     },
     {
       "section": "dev",
       "label": "demo-work-portal (案件・財務 新システム)",
-      "path": "C:/Users/example/demo-work-portal"
+      "path": "C:/Users/example/sample-031"
     },
     {
       "section": "dev",
       "label": "mycmux (lite)",
-      "path": "C:/Users/example/mycmux-demo-lite"
+      "path": "C:/Users/example/sample-032-mycmux"
     },
     {
       "section": "dev",
       "label": "demo-chat-agent (デモ会話AI)",
-      "path": "C:/Users/example/demo-chat-agent"
+      "path": "C:/Users/example/sample-033"
     },
     {
       "section": "dev",
       "label": "demo-cli-combo",
-      "path": "C:/Users/example/demo-cli-combo"
+      "path": "C:/Users/example/sample-034-demo-cli-combo"
     },
     {
       "section": "dev",
       "label": "card-range-trainer (Demo Cards)",
-      "path": "C:/Users/example/apps/card-range-trainer"
+      "path": "C:/Users/example/sample-035/sample-036"
     },
     {
       "section": "dev",
       "label": "demo-expense (デモ財務管理GAS)",
-      "path": "C:/Users/example/demo-expense-manager"
+      "path": "C:/Users/example/sample-037"
     },
     {
       "section": "dev",
       "label": "demo-lesson-hub",
-      "path": "C:/Users/example/demo-lesson-hub"
+      "path": "C:/Users/example/sample-038-demo-lesson-hub"
     },
     {
       "section": "dev",
       "label": "demo-desktop-cli (Computer Use)",
-      "path": "C:/Users/example/tools/demo-desktop-cli"
+      "path": "C:/Users/example/sample-028/sample-039"
     },
     {
       "section": "dev",
       "label": "demo-doc-editor",
-      "path": "C:/Users/example/demo-doc-editor"
+      "path": "C:/Users/example/sample-040-demo-doc-editor"
     },
     {
       "section": "dev",
       "label": "demo-chat-buddy",
-      "path": "C:/Users/example/demo-chat-buddy"
+      "path": "C:/Users/example/sample-041-demo-chat-buddy"
     },
     {
       "section": "dev",
       "label": "demo-avatar (デモLive2D)",
-      "path": "C:/Users/example/demo-avatar"
+      "path": "C:/Users/example/sample-042"
     },
     {
       "section": "dev",
       "label": "demo-mouse-cli (試作マウス)",
-      "path": "C:/Users/example/tools/demo-mouse-cli"
+      "path": "C:/Users/example/sample-028/sample-043"
     },
     {
       "section": "dev",
       "label": "race-research",
-      "path": "C:/Users/example/race-research"
+      "path": "C:/Users/example/sample-044-race-research"
     },
     {
       "section": "dev",
       "label": "mycmux-wt-demo-launch-b",
-      "path": "C:/Users/example/mycmux-wt-demo-launch-b"
+      "path": "C:/Users/example/sample-045-mycmux-mycmux-wt-demo-launch-b"
     },
     {
       "section": "dev",
       "label": "mycmux-wt-demo-notes-a",
-      "path": "C:/Users/example/mycmux-wt-demo-notes-a"
+      "path": "C:/Users/example/sample-046-mycmux-mycmux-wt-demo-notes-a"
     },
     {
       "section": "dev",
       "label": "mycmux-wt-demo-launch-a",
-      "path": "C:/Users/example/mycmux-wt-demo-launch-a"
+      "path": "C:/Users/example/sample-047-mycmux-mycmux-wt-demo-launch-a"
     },
     {
       "section": "dev",
       "label": "mycmux-demo-sample-c",
-      "path": "C:/Users/example/mycmux-demo-sample-c"
+      "path": "C:/Users/example/sample-048-mycmux-mycmux-demo-sample-c"
     },
     {
       "section": "dev",
       "label": "mycmux-wt-demo-notes-b",
-      "path": "C:/Users/example/mycmux-wt-demo-notes-b"
+      "path": "C:/Users/example/sample-049-mycmux-mycmux-wt-demo-notes-b"
     },
     {
       "section": "dev",
       "label": "mycmux-demo-release",
-      "path": "C:/Users/example/mycmux-demo-release"
+      "path": "C:/Users/example/sample-050-mycmux-mycmux-demo-release"
     },
     {
       "section": "dev",
       "label": "mycmux-wt-demo-folders-a",
-      "path": "C:/Users/example/mycmux-wt-demo-folders-a"
+      "path": "C:/Users/example/sample-051-mycmux-mycmux-wt-demo-folders-a"
     },
     {
       "section": "dev",
       "label": "mycmux-wt-demo-folders-b",
-      "path": "C:/Users/example/mycmux-wt-demo-folders-b"
+      "path": "C:/Users/example/sample-052-mycmux-mycmux-wt-demo-folders-b"
     },
     {
       "section": "dev",
       "label": "mycmux-demo-sample-a",
-      "path": "C:/Users/example/mycmux-demo-sample-a"
+      "path": "C:/Users/example/sample-053-mycmux-mycmux-demo-sample-a"
     },
     {
       "section": "dev",
       "label": "mycmux-demo-sample-b",
-      "path": "C:/Users/example/mycmux-demo-sample-b"
+      "path": "C:/Users/example/sample-054-mycmux-mycmux-demo-sample-b"
     },
     {
       "section": "anken",
       "label": "北斗学院/ひかりスタ/数学",
-      "path": "C:/Users/example/shared/office/北斗学院/ひかりスタ/数学"
+      "path": "C:/Users/example/sample-020/sample-021/sample-022-北斗学院/sample-023-ひかりスタ/sample-024-数学"
     },
     {
       "section": "anken",
       "label": "北斗学院/ひかりスタ/00_資料",
-      "path": "C:/Users/example/shared/office/北斗学院/ひかりスタ/00_資料"
+      "path": "C:/Users/example/sample-020/sample-021/sample-022-北斗学院/sample-023-ひかりスタ/sample-055-00_資料"
     },
     {
       "section": "anken",
       "label": "つばさゼミ/数学",
-      "path": "C:/Users/example/shared/office/つばさゼミ/数学"
+      "path": "C:/Users/example/sample-020/sample-021/sample-056-つばさゼミ/sample-024-数学"
     },
     {
       "section": "anken",
       "label": "北斗学院/ひかりスタ/理科",
-      "path": "C:/Users/example/shared/office/北斗学院/ひかりスタ/理科"
+      "path": "C:/Users/example/sample-020/sample-021/sample-022-北斗学院/sample-023-ひかりスタ/sample-057-理科"
     },
     {
       "section": "anken",
       "label": "サンプル編集/つばさ中学校",
-      "path": "C:/Users/example/shared/office/サンプル編集/つばさ中学校"
+      "path": "C:/Users/example/sample-020/sample-021/sample-058-サンプル編集/sample-059-つばさ中学校"
     },
     {
       "section": "anken",
       "label": "サンプル短期大学/2027年度入試",
-      "path": "C:/Users/example/shared/office/サンプル短期大学/2027年度入試"
+      "path": "C:/Users/example/sample-020/sample-021/sample-060-サンプル短期大学/sample-061-2027年度入試"
     },
     {
       "section": "anken",
       "label": "サンプル高校/2027年度入試",
-      "path": "C:/Users/example/shared/office/サンプル高校/2027年度入試"
+      "path": "C:/Users/example/sample-020/sample-021/sample-062-サンプル高校/sample-061-2027年度入試"
     },
     {
       "section": "anken",
       "label": "サンプル出版/2026サンプル中適性検査模試",
-      "path": "C:/Users/example/shared/office/サンプル出版/2026サンプル中適性検査模試"
+      "path": "C:/Users/example/sample-020/sample-021/sample-063-サンプル出版/sample-064-2026-2026サンプル中適性検査模試"
     },
     {
       "section": "anken",
       "label": "つばさ大学/2026",
-      "path": "C:/Users/example/shared/office/つばさ大学/2026"
+      "path": "C:/Users/example/sample-020/sample-021/sample-065-つばさ大学/sample-066-2026"
     },
     {
       "section": "anken",
       "label": "サンプル模試/標準版",
-      "path": "C:/Users/example/shared/office/サンプル模試/標準版"
+      "path": "C:/Users/example/sample-020/sample-021/sample-067-サンプル模試/sample-068-標準版"
     },
     {
       "section": "anken",
       "label": "サンプル短期大学/2025年度入試",
-      "path": "C:/Users/example/shared/office/サンプル短期大学/2025年度入試"
+      "path": "C:/Users/example/sample-020/sample-021/sample-060-サンプル短期大学/sample-069-2025年度入試"
     },
     {
       "section": "anken",
       "label": "サンプル書房/資格講座",
-      "path": "C:/Users/example/shared/office/サンプル書房/資格講座"
+      "path": "C:/Users/example/sample-020/sample-021/sample-070-サンプル書房/sample-071-資格講座"
     },
     {
       "section": "anken",
       "label": "つばさ出版/サンプル大学850",
-      "path": "C:/Users/example/shared/office/つばさ出版/サンプル大学850"
+      "path": "C:/Users/example/sample-020/sample-021/sample-072-つばさ出版/sample-073-サンプル大学850"
     },
     {
       "section": "anken",
       "label": "サンプル短期大学/理科",
-      "path": "C:/Users/example/shared/office/サンプル短期大学/理科"
+      "path": "C:/Users/example/sample-020/sample-021/sample-060-サンプル短期大学/sample-057-理科"
     },
     {
       "section": "anken",
       "label": "つばさ教材社/進路ガイド",
-      "path": "C:/Users/example/shared/office/つばさ教材社/進路ガイド"
+      "path": "C:/Users/example/sample-020/sample-021/sample-074-つばさ教材社/sample-075-進路ガイド"
     },
     {
       "section": "anken",
       "label": "サンプル研究所/01_受領資料_260902",
-      "path": "C:/Users/example/shared/office/サンプル研究所/01_受領資料_260902"
+      "path": "C:/Users/example/sample-020/sample-021/sample-076-サンプル研究所/sample-077-01_受領資料_260902"
     },
     {
       "section": "anken",
       "label": "サンプル企画/国語",
-      "path": "C:/Users/example/shared/office/サンプル企画/国語"
+      "path": "C:/Users/example/sample-020/sample-021/sample-078-サンプル企画/sample-079-国語"
     },
     {
       "section": "anken",
       "label": "サンプル企画/社会",
-      "path": "C:/Users/example/shared/office/サンプル企画/社会"
+      "path": "C:/Users/example/sample-020/sample-021/sample-078-サンプル企画/sample-080-社会"
     },
     {
       "section": "anken",
       "label": "つばさ進研/2026サンプル模試V",
-      "path": "C:/Users/example/shared/office/つばさ進研/2026サンプル模試V"
+      "path": "C:/Users/example/sample-020/sample-021/sample-081-つばさ進研/sample-082-2026-2026サンプル模試V-サンプル模試"
     },
     {
       "section": "anken",
       "label": "つばさ書房/00_資料",
-      "path": "C:/Users/example/shared/office/つばさ書房/00_資料"
+      "path": "C:/Users/example/sample-020/sample-021/sample-083-つばさ書房/sample-055-00_資料"
     }
   ],
-  "raw": "{\"projects\": [{\"name\": \"mycmux (master)\", \"short\": \"mycmux\", \"attribute\": \"アプリ・開発\", \"evidence\": \"案件登録「mycmux (master)」\"}, {\"name\": \"ひかりスタ\", \"short\": \"ひかりスタ\", \"attribute\": \"編集・制作\", \"evidence\": \"ひかりスタ数学の教材制作・納品前校正\"}, {\"name\": \"当番のシフト管理\", \"short\": \"当番のシフト\", \"attribute\": \"整理・事務\", \"evidence\": \"題名に「当番のシフト管理の移行」\"}, {\"name\": \"mycmux\", \"short\": \"mycmux\", \"attribute\": \"アプリ・開発\", \"evidence\": \"題名に「mycmux」\"}, {\"name\": \"Claude Codeのデモ設定パ…\", \"short\": \"Claude Code\", \"attribute\": \"アプリ・開発\", \"evidence\": \"題名に「Claude Codeのデモ設定パ…」\"}, {\"name\": \"応答時間とメモリのボトルネック\", \"short\": \"応答時間\", \"attribute\": \"アプリ・開発\", \"evidence\": \"題名に「応答時間とメモリのボトルネック」\"}, {\"name\": \"mycmux demo research\", \"short\": \"demo\", \"attribute\": \"アプリ・開発\", \"evidence\": \"題名に「mycmux demo research」\"}, {\"name\": \"サンプル企画\", \"short\": \"サンプル企画\", \"attribute\": \"編集・制作\", \"evidence\": \"題名に「サンプル企画 小学校 科ドリル 問…」\"}, {\"name\": \"次期の予算作成\", \"short\": \"予算作成\", \"attribute\": \"整理・事務\", \"evidence\": \"題名に「次期の予算作成」\"}, {\"name\": \"Memory Demo Directo…\", \"short\": \"Memory\", \"attribute\": \"アプリ・開発\", \"evidence\": \"題名に「Memory Demo Directo…」\"}, {\"name\": \"見積書・請求書\", \"short\": \"見積書\", \"attribute\": \"整理・事務\", \"evidence\": \"題名が「見積もり請求書tool共通化」「見積書・請求書の書式をそろえる」\"}, {\"name\": \"理科の担当Aから校正紙が届きました これ…\", \"short\": \"校正紙\", \"attribute\": \"整理・事務\", \"evidence\": \"校正紙の受領後の連絡・予定整理\"}, {\"name\": \"デモのセッション の階層関係と整理\", \"short\": \"デモのセッション\", \"attribute\": \"アプリ・開発\", \"evidence\": \"題名に「デモのセッション」\"}, {\"name\": \"sid a1b2c3d4 このセッショ…\", \"short\": \"sid a1b2\", \"attribute\": \"アプリ・開発\", \"evidence\": \"題名に「セッション」の可視化\"}, {\"name\": \"未分類\", \"short\": \"未分類\", \"attribute\": \"整理・事務\", \"evidence\": \"題名・ラベル・フォルダから案件を特定できない\"}], \"panes\": [{\"id\": \"p1\", \"project\": \"mycmux (master)\", \"confidence\": 1.0, \"evidence\": \"案件= mycmux (確定)、登録も一致\"}, {\"id\": \"p2\", \"project\": \"mycmux (master)\", \"confidence\": 1.0, \"evidence\": \"案件= mycmux (確定)\"}, {\"id\": \"p3\", \"project\": \"mycmux (master)\", \"confidence\": 1.0, \"evidence\": \"案件= mycmux (確定)\"}, {\"id\": \"p4\", \"project\": \"mycmux (master)\", \"confidence\": 1.0, \"evidence\": \"案件= mycmux (確定)\"}, {\"id\": \"p5\", \"project\": \"ひかりスタ\", \"confidence\": 0.99, \"evidence\": \"題名に「ひかりスタ数学」\"}, {\"id\": \"p6\", \"project\": \"ひかりスタ\", \"confidence\": 1.0, \"evidence\": \"案件=ひかりスタ (確定)\"}, {\"id\": \"p7\", \"project\": \"ひかりスタ\", \"confidence\": 1.0, \"evidence\": \"題名・フォルダにひかりスタ数学の納品前ゲート\"}, {\"id\": \"p8\", \"project\": \"ひかりスタ\", \"confidence\": 1.0, \"evidence\": \"題名・フォルダにひかりスタ数学の制作・直し\"}, {\"id\": \"p9\", \"project\": \"ひかりスタ\", \"confidence\": 1.0, \"evidence\": \"題名・フォルダにひかりスタ数学の納品前ゲート\"}, {\"id\": \"p10\", \"project\": \"ひかりスタ\", \"confidence\": 1.0, \"evidence\": \"題名・フォルダにひかりスタ数学の制作・直し\"}, {\"id\": \"p11\", \"project\": \"ひかりスタ\", \"confidence\": 1.0, \"evidence\": \"案件=ひかりスタ (確定)\"}, {\"id\": \"p12\", \"project\": \"mycmux\", \"confidence\": 0.93, \"evidence\": \"題名に「mycmux」。サンプル企画は納品語として含まれる\"}, {\"id\": \"p13\", \"project\": \"Claude Codeのデモ設定パ…\", \"confidence\": 0.9, \"evidence\": \"題名のテーマを案件名に採用\"}, {\"id\": \"p14\", \"project\": \"mycmux\", \"confidence\": 0.98, \"evidence\": \"題名に「mycmux」\"}, {\"id\": \"p15\", \"project\": \"\", \"confidence\": 0.99, \"evidence\": \"題名なし、ラベルなし、フォルダはホーム\"}, {\"id\": \"p16\", \"project\": \"\", \"confidence\": 0.99, \"evidence\": \"題名なし、ラベルなし、フォルダはホーム\"}, {\"id\": \"p17\", \"project\": \"応答時間とメモリのボトルネック\", \"confidence\": 0.9, \"evidence\": \"題名のテーマを案件名に採用\"}, {\"id\": \"p18\", \"project\": \"mycmux\", \"confidence\": 0.95, \"evidence\": \"題名に「mycmux」\"}, {\"id\": \"p19\", \"project\": \"ひかりスタ\", \"confidence\": 1.0, \"evidence\": \"案件=ひかりスタ (確定)\"}, {\"id\": \"p20\", \"project\": \"ひかりスタ\", \"confidence\": 1.0, \"evidence\": \"案件=ひかりスタ (確定)\"}, {\"id\": \"p21\", \"project\": \"ひかりスタ\", \"confidence\": 1.0, \"evidence\": \"案件=ひかりスタ (確定)\"}, {\"id\": \"p22\", \"project\": \"サンプル企画\", \"confidence\": 0.99, \"evidence\": \"題名に「サンプル企画」\"}, {\"id\": \"p23\", \"project\": \"\", \"confidence\": 0.99, \"evidence\": \"題名なし、ラベルなし、フォルダはホーム\"}, {\"id\": \"p24\", \"project\": \"次期の予算作成\", \"confidence\": 0.99, \"evidence\": \"題名そのまま\"}, {\"id\": \"p25\", \"project\": \"Memory Demo Directo…\", \"confidence\": 0.9, \"evidence\": \"題名のテーマを案件名に採用\"}, {\"id\": \"p26\", \"project\": \"mycmux (master)\", \"confidence\": 1.0, \"evidence\": \"登録 mycmux (master)、確定案件の指示はないがフォルダと登録が一致\"}, {\"id\": \"p27\", \"project\": \"見積書・請求書\", \"confidence\": 0.96, \"evidence\": \"見積書・請求書の共通化\"}, {\"id\": \"p28\", \"project\": \"見積書・請求書\", \"confidence\": 0.96, \"evidence\": \"題名の見積書・請求書テーマをp27と統一\"}, {\"id\": \"p29\", \"project\": \"理科の担当Aから校正紙が届きました これ…\", \"confidence\": 0.9, \"evidence\": \"題名の校正紙に関する連絡・日程整理\"}, {\"id\": \"p30\", \"project\": \"デモのセッション の階層関係と整理\", \"confidence\": 0.9, \"evidence\": \"題名のテーマを案件名に採用\"}, {\"id\": \"p31\", \"project\": \"sid a1b2c3d4 このセッショ…\", \"confidence\": 0.9, \"evidence\": \"題名・ラベルのセッション可視化テーマ\"}], \"bundles\": [{\"projects\": [\"次期の予算作成\", \"見積書・請求書\"], \"reason\": \"どちらも予算・見積・請求に関する事務\"}, {\"projects\": [\"応答時間とメモリのボトルネック\", \"Memory Demo Directo…\"], \"reason\": \"どちらもメモリの扱いに関する道具の調査・改善\"}, {\"projects\": [\"デモのセッション の階層関係と整理\", \"sid a1b2c3d4 このセッショ…\"], \"reason\": \"どちらもセッションの構造や可視化を扱う開発\"}]}",
+  "raw": "{\"projects\":[{\"name\":\"mycmux (master)\",\"short\":\"mycmux\",\"attribute\":\"アプリ・開発\",\"evidence\":\"星図展の見本を確認する\"},{\"name\":\"ひかりスタ\",\"short\":\"ひかりスタ\",\"attribute\":\"編集・制作\",\"evidence\":\"星図展の見本を確認する\"},{\"name\":\"受付の当番表\",\"short\":\"受付の当番表\",\"attribute\":\"整理・事務\",\"evidence\":\"星図展の見本を確認する\"},{\"name\":\"mycmux\",\"short\":\"mycmux\",\"attribute\":\"アプリ・開発\",\"evidence\":\"星図展の見本を確認する\"},{\"name\":\"Claude Codeの星図展示…\",\"short\":\"Claude Code\",\"attribute\":\"アプリ・開発\",\"evidence\":\"星図展の見本を確認する\"},{\"name\":\"星図表示の読み込みを確認\",\"short\":\"星図表示の読\",\"attribute\":\"アプリ・開発\",\"evidence\":\"星図展の見本を確認する\"},{\"name\":\"mycmux demo research\",\"short\":\"demo\",\"attribute\":\"アプリ・開発\",\"evidence\":\"星図展の見本を確認する\"},{\"name\":\"サンプル企画\",\"short\":\"サンプル企画\",\"attribute\":\"編集・制作\",\"evidence\":\"星図展の見本を確認する\"},{\"name\":\"展示会の予算案\",\"short\":\"展示会の予算\",\"attribute\":\"整理・事務\",\"evidence\":\"星図展の見本を確認する\"},{\"name\":\"Memory Sample Shelf…\",\"short\":\"Memory\",\"attribute\":\"アプリ・開発\",\"evidence\":\"星図展の見本を確認する\"},{\"name\":\"展示の費用表\",\"short\":\"展示の費用表\",\"attribute\":\"整理・事務\",\"evidence\":\"星図展の見本を確認する\"},{\"name\":\"星図の巻末資料を並べる\",\"short\":\"星図の巻末資\",\"attribute\":\"整理・事務\",\"evidence\":\"星図展の見本を確認する\"},{\"name\":\"星図ノートの分類を確認\",\"short\":\"星図ノートの\",\"attribute\":\"アプリ・開発\",\"evidence\":\"星図展の見本を確認する\"},{\"name\":\"案内図の整理手順…\",\"short\":\"案内図の整理\",\"attribute\":\"アプリ・開発\",\"evidence\":\"星図展の見本を確認する\"},{\"name\":\"未分類\",\"short\":\"未分類\",\"attribute\":\"整理・事務\",\"evidence\":\"星図展の見本を確認する\"}],\"panes\":[{\"id\":\"p1\",\"project\":\"mycmux (master)\",\"confidence\":1.0,\"evidence\":\"星図展の見本を確認する\"},{\"id\":\"p2\",\"project\":\"mycmux (master)\",\"confidence\":1.0,\"evidence\":\"星図展の見本を確認する\"},{\"id\":\"p3\",\"project\":\"mycmux (master)\",\"confidence\":1.0,\"evidence\":\"星図展の見本を確認する\"},{\"id\":\"p4\",\"project\":\"mycmux (master)\",\"confidence\":1.0,\"evidence\":\"星図展の見本を確認する\"},{\"id\":\"p5\",\"project\":\"ひかりスタ\",\"confidence\":0.99,\"evidence\":\"星図展の見本を確認する\"},{\"id\":\"p6\",\"project\":\"ひかりスタ\",\"confidence\":1.0,\"evidence\":\"星図展の見本を確認する\"},{\"id\":\"p7\",\"project\":\"ひかりスタ\",\"confidence\":1.0,\"evidence\":\"星図展の見本を確認する\"},{\"id\":\"p8\",\"project\":\"ひかりスタ\",\"confidence\":1.0,\"evidence\":\"星図展の見本を確認する\"},{\"id\":\"p9\",\"project\":\"ひかりスタ\",\"confidence\":1.0,\"evidence\":\"星図展の見本を確認する\"},{\"id\":\"p10\",\"project\":\"ひかりスタ\",\"confidence\":1.0,\"evidence\":\"星図展の見本を確認する\"},{\"id\":\"p11\",\"project\":\"ひかりスタ\",\"confidence\":1.0,\"evidence\":\"星図展の見本を確認する\"},{\"id\":\"p12\",\"project\":\"mycmux\",\"confidence\":0.93,\"evidence\":\"星図展の見本を確認する\"},{\"id\":\"p13\",\"project\":\"Claude Codeの星図展示…\",\"confidence\":0.9,\"evidence\":\"星図展の見本を確認する\"},{\"id\":\"p14\",\"project\":\"mycmux\",\"confidence\":0.98,\"evidence\":\"星図展の見本を確認する\"},{\"id\":\"p15\",\"project\":\"\",\"confidence\":0.99,\"evidence\":\"星図展の見本を確認する\"},{\"id\":\"p16\",\"project\":\"\",\"confidence\":0.99,\"evidence\":\"星図展の見本を確認する\"},{\"id\":\"p17\",\"project\":\"星図表示の読み込みを確認\",\"confidence\":0.9,\"evidence\":\"星図展の見本を確認する\"},{\"id\":\"p18\",\"project\":\"mycmux\",\"confidence\":0.95,\"evidence\":\"星図展の見本を確認する\"},{\"id\":\"p19\",\"project\":\"ひかりスタ\",\"confidence\":1.0,\"evidence\":\"星図展の見本を確認する\"},{\"id\":\"p20\",\"project\":\"ひかりスタ\",\"confidence\":1.0,\"evidence\":\"星図展の見本を確認する\"},{\"id\":\"p21\",\"project\":\"ひかりスタ\",\"confidence\":1.0,\"evidence\":\"星図展の見本を確認する\"},{\"id\":\"p22\",\"project\":\"サンプル企画\",\"confidence\":0.99,\"evidence\":\"星図展の見本を確認する\"},{\"id\":\"p23\",\"project\":\"\",\"confidence\":0.99,\"evidence\":\"星図展の見本を確認する\"},{\"id\":\"p24\",\"project\":\"展示会の予算案\",\"confidence\":0.99,\"evidence\":\"星図展の見本を確認する\"},{\"id\":\"p25\",\"project\":\"Memory Sample Shelf…\",\"confidence\":0.9,\"evidence\":\"星図展の見本を確認する\"},{\"id\":\"p26\",\"project\":\"mycmux (master)\",\"confidence\":1.0,\"evidence\":\"星図展の見本を確認する\"},{\"id\":\"p27\",\"project\":\"展示の費用表\",\"confidence\":0.96,\"evidence\":\"星図展の見本を確認する\"},{\"id\":\"p28\",\"project\":\"展示の費用表\",\"confidence\":0.96,\"evidence\":\"星図展の見本を確認する\"},{\"id\":\"p29\",\"project\":\"星図の巻末資料を並べる\",\"confidence\":0.9,\"evidence\":\"星図展の見本を確認する\"},{\"id\":\"p30\",\"project\":\"星図ノートの分類を確認\",\"confidence\":0.9,\"evidence\":\"星図展の見本を確認する\"},{\"id\":\"p31\",\"project\":\"案内図の整理手順…\",\"confidence\":0.9,\"evidence\":\"星図展の見本を確認する\"}],\"bundles\":[{\"projects\":[\"展示会の予算案\",\"展示の費用表\"],\"reason\":\"星図展の見本を確認する\"},{\"projects\":[\"星図表示の読み込みを確認\",\"Memory Sample Shelf…\"],\"reason\":\"星図展の見本を確認する\"},{\"projects\":[\"星図ノートの分類を確認\",\"案内図の整理手順…\"],\"reason\":\"星図展の見本を確認する\"}]}",
   "prototype": {
     "fixed": [
       {
@@ -1902,9 +1902,9 @@
         "name": "シフトの机",
         "kind": "まとめ",
         "projects": [
-          "次期の予算作成",
-          "見積書・請求書",
-          "理科の担当Aから校正紙が届きました これ…"
+          "展示会の予算案",
+          "展示の費用表",
+          "星図の巻末資料を並べる"
         ],
         "keeps": "シフトの机"
       },
@@ -1912,8 +1912,8 @@
         "name": "mycmux 調査の机",
         "kind": "まとめ",
         "projects": [
-          "応答時間とメモリのボトルネック",
-          "Memory Demo Directo…",
+          "星図表示の読み込みを確認",
+          "Memory Sample Shelf…",
           "mycmux"
         ],
         "keeps": "mycmux 調査の机"
@@ -1922,8 +1922,8 @@
         "name": "デモのセッション テスト机",
         "kind": "まとめ",
         "projects": [
-          "デモのセッション の階層関係と整理",
-          "sid a1b2c3d4 このセッショ…"
+          "星図ノートの分類を確認",
+          "案内図の整理手順…"
         ],
         "keeps": "デモのセッション テスト机"
       },
@@ -1944,17 +1944,17 @@
       {
         "kind": "まとめ",
         "projects": [
-          "次期の予算作成",
-          "見積書・請求書",
-          "理科の担当Aから校正紙が届きました これ…"
+          "展示会の予算案",
+          "展示の費用表",
+          "星図の巻末資料を並べる"
         ],
         "existing": true
       },
       {
         "kind": "まとめ",
         "projects": [
-          "応答時間とメモリのボトルネック",
-          "Memory Demo Directo…",
+          "星図表示の読み込みを確認",
+          "Memory Sample Shelf…",
           "mycmux"
         ],
         "existing": true
@@ -1962,8 +1962,8 @@
       {
         "kind": "まとめ",
         "projects": [
-          "デモのセッション の階層関係と整理",
-          "sid a1b2c3d4 このセッショ…"
+          "星図ノートの分類を確認",
+          "案内図の整理手順…"
         ],
         "existing": true
       },
@@ -1972,7 +1972,7 @@
         "projects": [
           "ひかりスタ 数学",
           "サンプル企画",
-          "講師の連絡準備"
+          "図書室の展示相談"
         ],
         "existing": true
       }

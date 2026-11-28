@@ -333,9 +333,9 @@ mod tests {
 
     #[test]
     fn claude_project_key_keeps_a_key_of_exactly_the_limit_whole() {
-        let key = claude_project_key(&format!("/Users/edu/{}", "b".repeat(189)));
+        let key = claude_project_key(&format!("/Users/qux/{}", "b".repeat(189)));
         assert_eq!(key.len(), 200);
-        assert_eq!(key, format!("-Users-edu-{}", "b".repeat(189)));
+        assert_eq!(key, format!("-Users-qux-{}", "b".repeat(189)));
     }
 
     #[test]
@@ -344,12 +344,12 @@ mod tests {
         // only by the hash — which is why the hash runs over the path, not
         // over the truncated key.
         assert_eq!(
-            claude_project_key(&format!("/Users/edu/{}", "b".repeat(199))),
-            format!("-Users-edu-{}-rd488d", "b".repeat(189)),
+            claude_project_key(&format!("/Users/qux/{}", "b".repeat(199))),
+            format!("-Users-qux-{}-ttqstt", "b".repeat(189)),
         );
         assert_eq!(
-            claude_project_key(&format!("/Users/edu/{}", "b".repeat(200))),
-            format!("-Users-edu-{}-42pkkv", "b".repeat(189)),
+            claude_project_key(&format!("/Users/qux/{}", "b".repeat(200))),
+            format!("-Users-qux-{}-17m429", "b".repeat(189)),
         );
     }
 
@@ -359,14 +359,14 @@ mod tests {
         // mangled, so Claude wrote the truncated directory and mycmux looked
         // for the full one.
         let cwd = format!(
-            "/Users/edu/Library/CloudStorage/Dropbox/{}work",
+            "/Users/qux/Library/CloudStorage/Dropbox/{}work",
             "日本語のとても長いフォルダ名/".repeat(12),
         );
         let key = claude_project_key(&cwd);
         assert_eq!(key.len(), 207);
         assert_eq!(
             key,
-            format!("-Users-edu-Library-CloudStorage-Dropbox{}-mtdr4m", "-".repeat(161)),
+            format!("-Users-qux-Library-CloudStorage-Dropbox{}-7bam14", "-".repeat(161)),
         );
     }
 
@@ -376,8 +376,8 @@ mod tests {
         // surrogate pair becomes two dashes, and it costs two of the 200.
         assert_eq!(claude_project_key("😀/x"), "---x");
         assert_eq!(
-            claude_project_key(&format!("/Users/edu/😀{}", "c".repeat(200))),
-            format!("-Users-edu---{}-lx6sfi", "c".repeat(187)),
+            claude_project_key(&format!("/Users/qux/😀{}", "c".repeat(200))),
+            format!("-Users-qux---{}-3t4k7g", "c".repeat(187)),
         );
     }
 

@@ -177,11 +177,10 @@ pub fn codex_tokens(auth_text: &str) -> Result<CodexTokens, String> {
 }
 
 pub fn grok_tokens(auth_text: &str) -> Result<GrokTokens, String> {
-    let value: Value = serde_json::from_str(auth_text).map_err(|error| error.to_string())?;
-    let entry = value
-        .as_object()
-        .and_then(|entries| entries.values().find(|entry| entry.is_object()))
-        .ok_or_else(|| "Missing Grok auth identity".to_string())?;
+    use crate::cli_accounts::grok::{self, EntryPurpose};
+    let value = grok::parse_document(auth_text).map_err(|_| "Invalid Grok auth document".to_string())?;
+    let (_, entry) = grok::select_entry(&value, EntryPurpose::Refresh)
+        .map_err(|_| "Missing Grok refresh credentials".to_string())?;
     Ok(GrokTokens {
         access_token: required_string(entry, "key")?,
         refresh_token: required_string(entry, "refresh_token")?,
@@ -189,17 +188,14 @@ pub fn grok_tokens(auth_text: &str) -> Result<GrokTokens, String> {
     })
 }
 
-pub fn grok_auth_with(auth_text: &str, access_token: &str, refresh_token: Option<&str>) -> Result<String, String> {
-    let mut value: Value = serde_json::from_str(auth_text).map_err(|error| error.to_string())?;
-    let entry = value
-        .as_object_mut()
-        .and_then(|entries| entries.values_mut().find_map(Value::as_object_mut))
-        .ok_or_else(|| "Missing Grok auth identity".to_string())?;
-    entry.insert("key".to_string(), Value::String(access_token.to_string()));
-    if let Some(refresh_token) = refresh_token {
-        entry.insert("refresh_token".to_string(), Value::String(refresh_token.to_string()));
+pub(crate) fn grok_access_token(auth_text: &str, identity: &str) -> Option<String> {
+    use crate::cli_accounts::grok::{self, EntryPurpose};
+    let value = grok::parse_document(auth_text).ok()?;
+    let (_, entry) = grok::select_entry(&value, EntryPurpose::Access).ok()?;
+    if grok::auth_string(entry, "user_id") != Some(identity) {
+        return None;
     }
-    serde_json::to_string(&value).map_err(|error| error.to_string())
+    grok::auth_string(entry, "key").map(str::to_string)
 }
 
 /// Best-effort expiry for a Codex access token. Reuses the identity decoder, so
@@ -468,12 +464,6 @@ mod tests {
         let tokens = grok_tokens(include_str!("../cli_accounts/fixtures/grok_auth_sample.json")).unwrap();
         assert_eq!(tokens.client_id, "fixture-client-id");
         assert!(format!("{tokens:?}").contains("<redacted"));
-        let updated = grok_auth_with(
-            include_str!("../cli_accounts/fixtures/grok_auth_sample.json"),
-            "next-access",
-            Some("next-refresh"),
-        ).unwrap();
-        assert_eq!(grok_tokens(&updated).unwrap().access_token, "next-access");
     }
 
     #[test]

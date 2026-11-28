@@ -10,12 +10,12 @@ import type { PaneConfig, WorkspaceConfig } from "../../src/lib/ipc";
 // wrote "<kind>-handoff:<source pane id>" into the pane mapping file, and the
 // pre-fix reader surfaced the whole line as a session id.
 const JUNK_SESSION_ID =
-  "claude-handoff:pty-75da675d-8076-4086-8235-67aff0ce61e5-802524c0-4990-44a8-b3cf-5d2dbb1634b2-dbb8059e-7430-4fe7-be6a-92cb048407bf";
+  "claude-handoff:pty-5f0eca56-319f-4139-a2c0-ccbe16e669a7-0b7dc793-a41d-4cc5-ae8c-adaa3b65298c-e898a80a-4ad9-4d88-82c9-735224557a8a";
 
-// Real ids, sampled from ~/.mycmux/pane-sessions: claude writes UUIDv4, codex
-// writes UUIDv7. Neither may be discarded by the junk filter.
-const CLAUDE_SESSION_ID = "561f2273-4b78-4558-b460-6cb8804a5664";
-const CODEX_SESSION_ID = "019fe63e-4417-7c62-89bd-c4a3f0e6a70f";
+// Synthetic ids in the same formats: Claude writes UUIDv4 and Codex writes UUIDv7.
+// Neither format may be discarded by the junk filter.
+const CLAUDE_SESSION_ID = "2eeb40f0-2c6d-4c05-81ed-2518029632a9";
+const CODEX_SESSION_ID = "01c2570e-6815-7096-bfae-f47023ef8aab";
 
 function workspaceConfig(panes: PaneConfig[]): WorkspaceConfig {
   return {

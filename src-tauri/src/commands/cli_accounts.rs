@@ -252,10 +252,17 @@ async fn switch_cli_account_inner(app: AppHandle, provider: CliProvider, profile
             prewarm_claude_token(&app, &token).await;
         }
     }
-    let result = if api_request {
-        cli_accounts::api::switch_resolved(&base, provider, &profile_id)
+    let switch = move || {
+        if api_request {
+            cli_accounts::api::switch_resolved(&base, provider, &profile_id)
+        } else {
+            cli_accounts::switch_resolved(&base, provider, &profile_id)
+        }
+    };
+    let result = if cfg!(windows) && provider == CliProvider::Grok {
+        run_blocking("grok account switch", switch).await
     } else {
-        cli_accounts::switch_resolved(&base, provider, &profile_id)
+        switch()
     };
     if !api_request {
         if let Err(error) = &result {

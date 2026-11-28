@@ -1,8 +1,6 @@
 {
   "schema": "B12-reader-parity-seed-v1",
-  "source_head": "8e8151144190364d26027317a0e99e7ff257b27e",
-  "source_recording_sha256": "615e5af7230e426481dbc33060eb2b1ba246d6695dafb1cb2788b1eeb19aad51",
-  "source_case": "b11-real-193",
+  "source_case": "sample-reader-one",
   "frames": [
     {
       "at": 0,
@@ -11,12 +9,12 @@
         "activitySourceEventId": null,
         "activityText": null,
         "agentKind": "claude",
-        "agentSessionId": "agent-b11-real-193-0",
+        "agentSessionId": "agent-sample-reader-one-0",
         "briefRevision": 0,
         "checkpoint": null,
         "checkpointEvidenceEventIds": [],
         "eventSeq": 1,
-        "lastEventAt": 1791631280131,
+        "lastEventAt": 1910420579106,
         "lastSuccessfulReadAt": 2000000,
         "latestInstruction": "動画を編集する",
         "namingSourceEventIds": [
@@ -31,7 +29,7 @@
         "ptyGeneration": 1,
         "ptyInputRevision": 0,
         "ptyInstanceId": "instance",
-        "ptySessionId": "pty-b11-real-193-0",
+        "ptySessionId": "pty-sample-reader-one-0",
         "serviceEpoch": "B11",
         "sourceRevision": 1,
         "task": "動画を編集する",
@@ -50,7 +48,7 @@
             "text": "動画を編集する",
             "type": "userMessage"
           },
-          "occurredAt": 1791631280131,
+          "occurredAt": 1910420579106,
           "sourceByteEnd": 89,
           "sourceByteStart": 0,
           "sourceRevision": 0
@@ -58,7 +56,7 @@
       ],
       "material": {
         "agent_kind": "claude",
-        "agent_session_id": "agent-b11-real-193-0",
+        "agent_session_id": "agent-sample-reader-one-0",
         "cwd": "/fixture",
         "events": [],
         "incomplete_event_ids": [],
@@ -68,8 +66,8 @@
         "latest_instruction_complete": true,
         "latest_instruction_event_id": "u-0:0",
         "latest_instruction_kind": "taskStart",
-        "pty_session_id": "pty-b11-real-193-0",
-        "tab_id": "b11-real-193-0",
+        "pty_session_id": "pty-sample-reader-one-0",
+        "tab_id": "sample-reader-one-0",
         "task_title": null,
         "task_title_complete": true
       },
@@ -91,12 +89,12 @@
         "activitySourceEventId": null,
         "activityText": null,
         "agentKind": "claude",
-        "agentSessionId": "agent-b11-real-193-0",
+        "agentSessionId": "agent-sample-reader-one-0",
         "briefRevision": 0,
         "checkpoint": null,
         "checkpointEvidenceEventIds": [],
         "eventSeq": 2,
-        "lastEventAt": 1791631280131,
+        "lastEventAt": 1910420579106,
         "lastSuccessfulReadAt": 2060000,
         "latestInstruction": "解説スライドを作る",
         "namingSourceEventIds": [
@@ -112,7 +110,7 @@
         "ptyGeneration": 1,
         "ptyInputRevision": 0,
         "ptyInstanceId": "instance",
-        "ptySessionId": "pty-b11-real-193-0",
+        "ptySessionId": "pty-sample-reader-one-0",
         "serviceEpoch": "B11",
         "sourceRevision": 2,
         "task": "動画を編集する / 解説スライドを作る",
@@ -132,7 +130,7 @@
             "text": "動画を編集する",
             "type": "userMessage"
           },
-          "occurredAt": 1791631280131,
+          "occurredAt": 1910420579106,
           "sourceByteEnd": 89,
           "sourceByteStart": 0,
           "sourceRevision": 0
@@ -145,7 +143,7 @@
             "text": "解説スライドを作る",
             "type": "userMessage"
           },
-          "occurredAt": 1791631280131,
+          "occurredAt": 1910420579106,
           "sourceByteEnd": 184,
           "sourceByteStart": 89,
           "sourceRevision": 1
@@ -153,7 +151,7 @@
       ],
       "material": {
         "agent_kind": "claude",
-        "agent_session_id": "agent-b11-real-193-0",
+        "agent_session_id": "agent-sample-reader-one-0",
         "cwd": "/fixture",
         "events": [
           {
@@ -164,7 +162,7 @@
               "text": "動画を編集する",
               "type": "userMessage"
             },
-            "occurredAt": 1791631280131,
+            "occurredAt": 1910420579106,
             "sourceByteEnd": 89,
             "sourceByteStart": 0,
             "sourceRevision": 0
@@ -177,8 +175,8 @@
         "latest_instruction_complete": true,
         "latest_instruction_event_id": "u-1:0",
         "latest_instruction_kind": "taskChange",
-        "pty_session_id": "pty-b11-real-193-0",
-        "tab_id": "b11-real-193-0",
+        "pty_session_id": "pty-sample-reader-one-0",
+        "tab_id": "sample-reader-one-0",
         "task_title": null,
         "task_title_complete": true
       },
@@ -208,12 +206,12 @@
         "activitySourceEventId": null,
         "activityText": null,
         "agentKind": "claude",
-        "agentSessionId": "agent-b11-real-193-0",
+        "agentSessionId": "agent-sample-reader-one-0",
         "briefRevision": 0,
         "checkpoint": null,
         "checkpointEvidenceEventIds": [],
         "eventSeq": 3,
-        "lastEventAt": 1791631280131,
+        "lastEventAt": 1910420579106,
         "lastSuccessfulReadAt": 2065000,
         "latestInstruction": "続きをお願いします",
         "namingSourceEventIds": [
@@ -230,7 +228,7 @@
         "ptyGeneration": 1,
         "ptyInputRevision": 0,
         "ptyInstanceId": "instance",
-        "ptySessionId": "pty-b11-real-193-0",
+        "ptySessionId": "pty-sample-reader-one-0",
         "serviceEpoch": "B11",
         "sourceRevision": 3,
         "task": "動画を編集する / 解説スライドを作る / 続きをお願いします",
@@ -251,7 +249,7 @@
             "text": "動画を編集する",
             "type": "userMessage"
           },
-          "occurredAt": 1791631280131,
+          "occurredAt": 1910420579106,
           "sourceByteEnd": 89,
           "sourceByteStart": 0,
           "sourceRevision": 0
@@ -264,7 +262,7 @@
             "text": "解説スライドを作る",
             "type": "userMessage"
           },
-          "occurredAt": 1791631280131,
+          "occurredAt": 1910420579106,
           "sourceByteEnd": 184,
           "sourceByteStart": 89,
           "sourceRevision": 1
@@ -277,7 +275,7 @@
             "text": "続きをお願いします",
             "type": "userMessage"
           },
-          "occurredAt": 1791631280131,
+          "occurredAt": 1910420579106,
           "sourceByteEnd": 279,
           "sourceByteStart": 184,
           "sourceRevision": 2
@@ -285,7 +283,7 @@
       ],
       "material": {
         "agent_kind": "claude",
-        "agent_session_id": "agent-b11-real-193-0",
+        "agent_session_id": "agent-sample-reader-one-0",
         "cwd": "/fixture",
         "events": [
           {
@@ -296,7 +294,7 @@
               "text": "動画を編集する",
               "type": "userMessage"
             },
-            "occurredAt": 1791631280131,
+            "occurredAt": 1910420579106,
             "sourceByteEnd": 89,
             "sourceByteStart": 0,
             "sourceRevision": 0
@@ -309,7 +307,7 @@
               "text": "解説スライドを作る",
               "type": "userMessage"
             },
-            "occurredAt": 1791631280131,
+            "occurredAt": 1910420579106,
             "sourceByteEnd": 184,
             "sourceByteStart": 89,
             "sourceRevision": 1
@@ -322,8 +320,8 @@
         "latest_instruction_complete": true,
         "latest_instruction_event_id": "u-2:0",
         "latest_instruction_kind": "taskChange",
-        "pty_session_id": "pty-b11-real-193-0",
-        "tab_id": "b11-real-193-0",
+        "pty_session_id": "pty-sample-reader-one-0",
+        "tab_id": "sample-reader-one-0",
         "task_title": null,
         "task_title_complete": true
       },

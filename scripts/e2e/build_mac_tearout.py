@@ -10,6 +10,8 @@ import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
+from mac_home import local_mac_home
+
 ROOT = Path(__file__).resolve().parents[2]
 parser = argparse.ArgumentParser()
 parser.add_argument('--user', action='store_true', help='Build without e2e hooks for a physical acceptance test')
@@ -34,7 +36,7 @@ else:
     env['VITE_E2E'] = '1'
 env['CARGO_BUILD_JOBS'] = '2'
 env['CARGO_NET_OFFLINE'] = 'true'
-env['NODE_PATH'] = '/Users/edu/Developer/mycmux/node_modules'
+env['NODE_PATH'] = str(local_mac_home() / 'Developer/mycmux/node_modules')
 command = ['nice', '-n', '10', 'npm', 'run', 'tauri', '--', 'build', '--target', 'aarch64-apple-darwin',
            '--bundles', 'app', '--no-sign']
 if not args.user:

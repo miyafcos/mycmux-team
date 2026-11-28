@@ -40,7 +40,7 @@ const encoder = new TextEncoder();
 const startTime = 1_800_000_000_000;
 const sid = "invariant-session";
 let messageInput = { text: "", accepted: false };
-const working = "* Thinking… (3m 12s · ↓ 62.3k tokens)";
+const working = "* Thinking… (3m 12s · ↓ 55.6k tokens)";
 function deferred<T>() {
   let resolve!: (value: T) => void, reject!: (reason: Error) => void;
   const promise = new Promise<T>((yes, no) => { resolve = yes; reject = no; });

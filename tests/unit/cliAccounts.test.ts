@@ -168,6 +168,20 @@ describe("account UX helpers", () => {
     expect(orderCliAccountProfiles(input).map((item) => item.id)).toEqual(["null-a", "invalid", "null-b"]);
   });
 
+  it("distinguishes a Grok lock access error from contention in the message dictionary", () => {
+    const unavailable = "cli_account.error.grok_auth_lock_unavailable";
+    const timeout = "cli_account.error.grok_auth_lock_timeout";
+    vi.stubGlobal("document", { documentElement: { lang: "ja" } });
+    try {
+      expect(cliAccountMessage(unavailable)).toContain("アクセス権");
+      expect(cliAccountMessage(timeout)).toContain("他のプロセス");
+      vi.stubGlobal("document", { documentElement: { lang: "en-US" } });
+      expect(cliAccountMessage(unavailable)).toContain("access permissions");
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("resolves coded messages and hides unknown backend text", () => {
     expect(cliAccountMessage("cli_account.error.needs_relogin")).toContain("再ログイン");
     expect(cliAccountMessage(new Error("raw backend details"))).not.toContain("raw backend details");

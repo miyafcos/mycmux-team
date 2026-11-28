@@ -351,6 +351,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         repo = resolve_agent_cli()
         cli = load_agent_cli(repo)
         bridge = Bridge(cli.send_request)
+        if args.subcommand == "answer-ask":
+            runtime_dir = getattr(cli, "runtime_dir", None)
+            if callable(runtime_dir):
+                bridge.review_directory = runtime_dir() / "bridge-review-choices"
         if args.subcommand == "list":
             result = bridge.list_tabs()
         elif args.subcommand == "read":

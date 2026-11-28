@@ -236,7 +236,7 @@ pub(crate) fn metadata_from_stored(
             {
                 return Err(ERR_ORPHAN_INVALID.to_string());
             }
-            let value: Value = serde_json::from_str(&stored.grok_auth_text)
+            let value = grok::parse_document(&stored.grok_auth_text)
                 .map_err(|_| ERR_ORPHAN_INVALID.to_string())?;
             let live = grok::live_identity_from_value(&value)
                 .map_err(|_| ERR_ORPHAN_INVALID.to_string())?;

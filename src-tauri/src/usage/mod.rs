@@ -1,4 +1,6 @@
 pub mod credentials;
+#[cfg(any(windows, test))]
+pub(crate) mod grok_keepalive;
 pub mod legacy;
 pub mod logging;
 pub mod oauth_claude;
@@ -274,6 +276,9 @@ mod tests {
         let grok_refreshed = crate::usage::refresh::RefreshedGrok {
             access_token: synthetic_access.into(),
             refresh_token: Some(synthetic_refresh.into()),
+            expires_in: None,
+            invalid_expiry_hint: false,
+            server_date: None,
         };
         let debug = format!("{refreshed:?} {codex:?} {grok:?} {grok_refreshed:?}");
         assert!(!debug.contains(synthetic_access));

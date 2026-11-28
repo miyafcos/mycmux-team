@@ -1,6 +1,11 @@
+use crate::cli_accounts::json_splice::{
+    array_element_ranges, ensure_unique_top_level_member, ensure_unique_top_level_members,
+    find_top_level_member, replace_top_level_member, without_top_level_members, SpliceError,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -195,11 +200,19 @@ fn optional_delegation_timestamp<'de, D: serde::Deserializer<'de>>(deserializer:
     Ok(value.as_i64().filter(|at| (0..=9_007_199_254_740_991).contains(at)))
 }
 
+fn is_blocked_launch_env_key(key: &str) -> bool {
+    [
+        "CLAUDE_CODE_OAUTH_TOKEN", "MYCMUX_LAUNCH_ACCOUNT", "CODEX_HOME", "GROK_HOME",
+        "CODEX_SQLITE_HOME", "GROK_AUTH_PATH", "GROK_LEADER_SOCKET", "MYCMUX_ACCOUNT_HOME_KIND",
+        "MYCMUX_CLI_LOGIN_ID", "MYCMUX_GROK_KEEPALIVE",
+    ]
+    .iter()
+    .any(|name| key.eq_ignore_ascii_case(name))
+}
+
 fn scrub_launch_secrets(env: Option<HashMap<String, String>>) -> Option<HashMap<String, String>> {
     env.map(|mut env| {
-        env.retain(|key, _| !["CLAUDE_CODE_OAUTH_TOKEN", "MYCMUX_LAUNCH_ACCOUNT",
-            "CODEX_HOME", "GROK_HOME", "CODEX_SQLITE_HOME", "GROK_AUTH_PATH", "GROK_LEADER_SOCKET",
-            "MYCMUX_ACCOUNT_HOME_KIND", "MYCMUX_CLI_LOGIN_ID"].iter().any(|name| key.eq_ignore_ascii_case(name)));
+        env.retain(|key, _| !is_blocked_launch_env_key(key));
         env
     })
 }
@@ -601,8 +614,36 @@ fn default_ailog_usd_jpy_rate() -> f64 {
     DEFAULT_AILOG_USD_JPY_RATE
 }
 
-const LEGACY_AILOG_MIRROR_FULL_TEXT_ROOT: &str =
-    "G:\\\u{30de}\u{30a4}\u{30c9}\u{30e9}\u{30a4}\u{30d6}\\pc-backup\\mycmux-ailog";
+const LEGACY_AILOG_MIRROR_ROOT_SHA256: [u8; 32] = [
+    0xec, 0x5f, 0x23, 0x11, 0x57, 0xf9, 0x71, 0x86, 0xdc, 0x77, 0x4c, 0x51, 0x89, 0xab, 0x49, 0x38,
+    0x11, 0x6e, 0xda, 0x2a, 0x8e, 0x16, 0x7e, 0xf2, 0x8e, 0xe8, 0x79, 0xdf, 0xcd, 0x52, 0xb6, 0xad,
+];
+
+#[cfg(test)]
+thread_local! {
+    static TEST_AILOG_MIRROR_ROOT_SHA256: std::cell::Cell<Option<[u8; 32]>> =
+        const { std::cell::Cell::new(None) };
+}
+
+fn migrate_pending_ailog_mirror_full_text_root(
+    settings: &mut AppSettings,
+    legacy_digest: &[u8; 32],
+) -> Option<bool> {
+    use sha2::{Digest, Sha256};
+
+    if settings.ailog_mirror_full_text_root_migrated {
+        return None;
+    }
+    settings.ailog_mirror_full_text_root_migrated = true;
+    let cleared = settings.ailog_mirror_full_text_root.as_deref().is_some_and(|root| {
+        let digest: [u8; 32] = Sha256::digest(root.as_bytes()).into();
+        &digest == legacy_digest
+    });
+    if cleared {
+        settings.ailog_mirror_full_text_root = None;
+    }
+    Some(cleared)
+}
 
 fn default_ailog_mirror_full_text_root() -> Option<String> {
     None
@@ -723,15 +764,11 @@ impl Default for AppSettings {
 impl AppSettings {
     /// Returns whether a pending migration cleared the old destination.
     fn migrate_ailog_mirror_full_text_root(&mut self) -> Option<bool> {
-        if self.ailog_mirror_full_text_root_migrated {
-            return None;
+        #[cfg(test)]
+        if let Some(digest) = TEST_AILOG_MIRROR_ROOT_SHA256.with(|digest| digest.get()) {
+            return migrate_pending_ailog_mirror_full_text_root(self, &digest);
         }
-        self.ailog_mirror_full_text_root_migrated = true;
-        let cleared = self.ailog_mirror_full_text_root.as_deref() == Some(LEGACY_AILOG_MIRROR_FULL_TEXT_ROOT);
-        if cleared {
-            self.ailog_mirror_full_text_root = None;
-        }
-        Some(cleared)
+        migrate_pending_ailog_mirror_full_text_root(self, &LEGACY_AILOG_MIRROR_ROOT_SHA256)
     }
 }
 
@@ -997,11 +1034,17 @@ fn pre_replace_backups(path: &Path) -> Vec<PathBuf> {
     pre_replace_backup_list(path).unwrap_or_default()
 }
 
-fn cleanup_old_pre_replace_backups(path: &Path, keep: &Path, archive_available: bool) {
+fn cleanup_old_pre_replace_backups(
+    path: &Path, keep: &Path, archive_available: bool, recovered: Option<&RecoveryBackupSource>,
+) {
     const MAX_DEFERRED_SHRINK_BACKUPS: usize = 20;
     let mut backups: Vec<_> = pre_replace_backups(path)
         .into_iter()
-        .filter(|backup| backup != keep)
+        .filter(|backup| {
+            backup != keep && !recovered.is_some_and(|source| {
+                source.path == *backup && source.stamp.order == pre_replace_stamp(path, backup).order
+            })
+        })
         .map(|backup| (deferred_shrink_backup_timestamp(path, &backup), backup))
         .collect();
     backups.sort_unstable_by_key(|(stamp, backup)| {
@@ -1105,9 +1148,15 @@ fn ensure_existing_schema_supported(path: &Path) -> Result<(), PersistentStorage
 }
 
 #[cfg(test)]
+type MirrorLayoutReadHook = Box<dyn FnMut(&Path)>;
+
+#[cfg(test)]
 thread_local! {
     static FAIL_NEXT_LAYOUT_COPY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static BLOCK_LAYOUT_ARCHIVE_FOR: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+    static AFTER_MIRROR_LAYOUT_READ: std::cell::RefCell<Option<MirrorLayoutReadHook>> = const { std::cell::RefCell::new(None) };
+    static FAIL_MIRROR_REPLACE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static MIRROR_SPLICE_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -1310,7 +1359,9 @@ impl BackupClock {
     }
 }
 
-fn prune_layout_backups_with_clock(path: &Path, now: SystemTime, clock: &BackupClock) {
+fn prune_layout_backups_with_clock(
+    path: &Path, now: SystemTime, clock: &BackupClock, recovered: Option<&RecoveryBackupSource>,
+) {
     let now = timestamp_nanos(now);
     let mut generations = 0;
     let mut shrinks = 0;
@@ -1332,7 +1383,10 @@ fn prune_layout_backups_with_clock(path: &Path, now: SystemTime, clock: &BackupC
                 generations <= MIN_RECENT_GENERATIONS || hourly || daily
             }
         };
-        if keep { continue; }
+        let used_for_recovery = recovered.is_some_and(|source| {
+            source.path == backup.path && source.stamp.order == backup.order
+        });
+        if keep || used_for_recovery { continue; }
         let outcome = if future_date_present {
             crate::util::atomic_write::preserve_in_old(&backup.path).map(|_| ())
         } else {
@@ -1346,10 +1400,14 @@ fn prune_layout_backups_with_clock(path: &Path, now: SystemTime, clock: &BackupC
 
 #[cfg(test)]
 fn prune_layout_backups(path: &Path, now: SystemTime) {
-    prune_layout_backups_with_clock(path, now, &BackupClock::load(path));
+    prune_layout_backups_with_clock(path, now, &BackupClock::load(path), None);
 }
 
 pub(crate) fn scan_recovery_backups(path: &Path) -> std::io::Result<Vec<PathBuf>> {
+    Ok(recovery_backup_candidates(path)?.into_iter().map(|(_, backup)| backup).collect())
+}
+
+fn recovery_backup_candidates(path: &Path) -> std::io::Result<Vec<(BackupStamp, PathBuf)>> {
     let legacy = pre_replace_backup_list(path)?.into_iter()
         .map(|backup| (pre_replace_stamp(path, &backup), backup));
     let mut backups: Vec<_> = layout_backup_list(path)?.into_iter()
@@ -1357,7 +1415,7 @@ pub(crate) fn scan_recovery_backups(path: &Path) -> std::io::Result<Vec<PathBuf>
         .chain(legacy)
         .collect();
     backups.sort_unstable_by(|a, b| b.cmp(a));
-    Ok(backups.into_iter().map(|(_, backup)| backup).collect())
+    Ok(backups)
 }
 
 pub(crate) fn parse_layout_bytes(contents: &[u8]) -> Result<PersistentDataEnvelope, String> {
@@ -1371,24 +1429,46 @@ pub(crate) fn parse_layout_bytes(contents: &[u8]) -> Result<PersistentDataEnvelo
         .map_err(|error| error.to_string())
 }
 
+struct RecoveryBackupSource {
+    path: PathBuf,
+    stamp: BackupStamp,
+}
+
+struct LayoutRecoveryBackup {
+    source: RecoveryBackupSource,
+    bytes: Vec<u8>,
+    envelope: PersistentDataEnvelope,
+}
+
+fn select_layout_recovery_backup(path: &Path) -> Result<Option<LayoutRecoveryBackup>, String> {
+    let candidates = recovery_backup_candidates(path)
+        .map_err(|error| format!("layout recovery deferred: could not list backups ({:?})", error.kind()))?;
+    for (stamp, path) in candidates {
+        let bytes = fs::read(&path)
+            .map_err(|error| format!("layout recovery deferred: could not read a backup ({:?})", error.kind()))?;
+        let Ok(envelope) = parse_layout_bytes(&bytes) else { continue; };
+        return Ok(Some(LayoutRecoveryBackup {
+            source: RecoveryBackupSource { path, stamp },
+            bytes,
+            envelope,
+        }));
+    }
+    Ok(None)
+}
+
 fn recover_from_pre_replace_backup(
     path: &Path,
     reason: &str,
 ) -> Result<Option<PersistentDataEnvelope>, String> {
-    let candidates = scan_recovery_backups(path)
-        .map_err(|error| format!("layout recovery deferred: could not list backups ({:?})", error.kind()))?;
-    for backup_path in candidates {
-        let bytes = fs::read(&backup_path)
-            .map_err(|error| format!("layout recovery deferred: could not read a backup ({:?})", error.kind()))?;
-        let Ok(envelope) = parse_layout_bytes(&bytes) else { continue; };
-        if path.exists() {
-            quarantine_data_file(path, reason)?;
-        }
-        copy_layout_file(&backup_path, path)?;
-        crate::diag_warn!("storage", "restored layout from recovery backup ({reason})");
-        return Ok(Some(envelope));
+    let Some(backup) = select_layout_recovery_backup(path)? else {
+        return Ok(None);
+    };
+    if path.exists() {
+        quarantine_data_file(path, reason)?;
     }
-    Ok(None)
+    copy_layout_file(&backup.source.path, path)?;
+    crate::diag_warn!("storage", "restored layout from recovery backup ({reason})");
+    Ok(Some(backup.envelope))
 }
 
 fn recover_unusable_data(path: &Path, reason: &str) -> Result<PersistentDataEnvelope, String> {
@@ -1442,6 +1522,7 @@ fn replace_data_file(
     now: SystemTime,
     layout_reduced: bool,
     shrink: Option<(LayoutCounts, LayoutCounts)>,
+    recovered: Option<&RecoveryBackupSource>,
 ) -> Result<(), String> {
     let prior_order = next_backup_order(path)?.saturating_sub(1);
     let backup_clock = BackupClock::before_save(path);
@@ -1490,6 +1571,10 @@ fn replace_data_file(
         None
     };
 
+    #[cfg(test)]
+    if FAIL_MIRROR_REPLACE.with(|fault| fault.get()) {
+        return Err("injected mirror Replace failure".into());
+    }
     fs::rename(tmp_path, path).map_err(|error| {
         format!(
             "Failed to replace {} with {}: {error}",
@@ -1499,10 +1584,10 @@ fn replace_data_file(
     })?;
 
     if let Some(backup_path) = backup_path.as_deref() {
-        cleanup_old_pre_replace_backups(path, backup_path, archive_available);
+        cleanup_old_pre_replace_backups(path, backup_path, archive_available, recovered);
     }
     let clock = backup_clock.observe_save(path, now, prior_order);
-    prune_layout_backups_with_clock(path, now, &clock);
+    prune_layout_backups_with_clock(path, now, &clock, recovered);
     if let Some((before, after, _)) = shrink_backup {
         crate::diag::log(&format!(
             "[persist] shrink tabs {}->{} workspaces {}->{} kept pre-shrink layout backup",
@@ -1535,11 +1620,15 @@ fn save_preflighted_to_path(
     layout_reduced: bool,
     shrink: Option<(LayoutCounts, LayoutCounts)>,
 ) -> Result<(), PersistentStorageError> {
+    let json = serialize_layout(data)?;
+    save_layout_json(path, &json, now, layout_reduced, shrink, None)
+}
+
+fn serialize_layout(data: &PersistentData) -> Result<String, PersistentStorageError> {
     ensure_payload_schema_supported(data)?;
-    let json = serde_json::to_string(data).map_err(|error| {
+    serde_json::to_string(data).map_err(|error| {
         PersistentStorageError::storage(format!("Failed to serialize data: {error}"))
-    })?;
-    save_layout_json(path, &json, now, layout_reduced, shrink)
+    })
 }
 
 fn save_layout_json(
@@ -1548,6 +1637,7 @@ fn save_layout_json(
     now: SystemTime,
     layout_reduced: bool,
     shrink: Option<(LayoutCounts, LayoutCounts)>,
+    recovered: Option<&RecoveryBackupSource>,
 ) -> Result<(), PersistentStorageError> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|error| {
@@ -1562,7 +1652,7 @@ fn save_layout_json(
         std::process::id()
     ));
     write_json_file(&tmp_path, json).map_err(PersistentStorageError::from)?;
-    replace_data_file(path, &tmp_path, now, layout_reduced, shrink)
+    replace_data_file(path, &tmp_path, now, layout_reduced, shrink, recovered)
         .map_err(PersistentStorageError::from)
         .inspect_err(|replace_error| {
             crate::diag_warn!("storage", "failed to save {file_name}: {replace_error}");
@@ -1607,21 +1697,267 @@ fn retain_interrupted_writes(path: &Path) {
     }
 }
 
-fn persist_ailog_mirror_migration(path: &Path, cleared: bool) -> Result<(), String> {
-    // Keep any keys unknown to this build when the only write is a migration.
-    let contents = fs::read(path)
-        .map_err(|error| format!("Could not re-read data.json for settings migration: {:?}", error.kind()))?;
-    let contents = contents.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&contents);
-    let mut wire: serde_json::Value =
-        serde_json::from_slice(contents).map_err(|error| error.to_string())?;
-    let settings = wire.get_mut("settings").and_then(serde_json::Value::as_object_mut)
-        .ok_or("data.json settings are missing")?;
-    settings.insert("ailog_mirror_full_text_root_migrated".into(), true.into());
-    if cleared {
-        settings.insert("ailog_mirror_full_text_root".into(), serde_json::Value::Null);
+fn read_ailog_mirror_layout_json(
+    path: &Path,
+) -> Result<Option<Vec<u8>>, PersistentStorageError> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(PersistentStorageError::storage(format!(
+            "Could not read data.json for mirror settings: {:?}", error.kind()
+        ))),
     }
-    let json = serde_json::to_string(&wire).map_err(|error| error.to_string())?;
-    save_layout_json(path, &json, layout_write_time(), false, None).map_err(String::from)
+}
+
+fn mirror_layout_text(bytes: &[u8]) -> Result<&str, PersistentStorageError> {
+    std::str::from_utf8(bytes)
+        .map_err(|_| PersistentStorageError::storage("Invalid UTF-8 in data.json"))
+}
+
+fn mirror_layout_body(wire: &str) -> Range<usize> {
+    let bom_len = wire.len() - wire.strip_prefix('\u{feff}').unwrap_or(wire).len();
+    bom_len..wire.len()
+}
+
+fn layout_member_range(
+    wire: &str, object: Range<usize>, member: &str,
+) -> Result<Option<Range<usize>>, SpliceError> {
+    let offset = object.start;
+    Ok(find_top_level_member(&wire[object], member)?
+        .map(|(start, end)| offset + start..offset + end))
+}
+
+fn layout_array_member_ranges(
+    wire: &str, object: Range<usize>, member: &str,
+) -> Result<Vec<Range<usize>>, SpliceError> {
+    let Some(range) = layout_member_range(wire, object, member)? else {
+        return Ok(Vec::new());
+    };
+    let offset = range.start;
+    let value = &wire[range];
+    if !value.starts_with('[') {
+        return Ok(Vec::new());
+    }
+    Ok(array_element_ranges(value)?.into_iter()
+        .map(|element| offset + element.start..offset + element.end)
+        .collect())
+}
+
+type LayoutReplacement = (Range<usize>, String);
+
+fn named_mirror_config(wire: &str) -> Result<bool, PersistentStorageError> {
+    if wire.starts_with('[') {
+        return Err(PersistentStorageError::storage("Positional layout cannot be edited for mirror settings"));
+    }
+    Ok(wire.starts_with('{'))
+}
+
+// Detect positional records before a type error elsewhere can select recovery.
+fn mirror_launch_env_replacements(
+    wire: &str, body: Range<usize>,
+) -> Result<Vec<LayoutReplacement>, PersistentStorageError> {
+    let mut replacements = Vec::new();
+    for workspace in layout_array_member_ranges(wire, body, "workspaces").map_err(mirror_splice_error)? {
+        if !named_mirror_config(&wire[workspace.clone()])? {
+            continue;
+        }
+        for pane in layout_array_member_ranges(wire, workspace, "panes").map_err(mirror_splice_error)? {
+            if !named_mirror_config(&wire[pane.clone()])? {
+                continue;
+            }
+            let tabs = layout_array_member_ranges(wire, pane.clone(), "tabs").map_err(mirror_splice_error)?;
+            for config in tabs.into_iter().chain([pane]) {
+                if !named_mirror_config(&wire[config.clone()])? {
+                    continue;
+                }
+                let Some(range) = layout_member_range(wire, config, "launch_env").map_err(mirror_splice_error)? else {
+                    continue;
+                };
+                let env = &wire[range.clone()];
+                if !env.starts_with('{') {
+                    continue;
+                }
+                if let Some(cleaned) = without_top_level_members(env, is_blocked_launch_env_key).map_err(mirror_splice_error)? {
+                    replacements.push((range, cleaned));
+                }
+            }
+        }
+    }
+    Ok(replacements)
+}
+
+fn apply_layout_replacements(wire: &str, mut replacements: Vec<LayoutReplacement>) -> String {
+    replacements.sort_unstable_by_key(|(range, _)| range.start);
+    let output_len = replacements.iter()
+        .fold(wire.len(), |len, (range, value)| len - range.len() + value.len());
+    let mut edited = String::with_capacity(output_len);
+    let mut cursor = 0;
+    for (range, replacement) in replacements {
+        let unchanged = &wire[cursor..range.start];
+        #[cfg(test)]
+        MIRROR_SPLICE_BYTES.with(|bytes| bytes.set(bytes.get() + unchanged.len() + replacement.len()));
+        edited.push_str(unchanged);
+        edited.push_str(&replacement);
+        cursor = range.end;
+    }
+    let unchanged = &wire[cursor..];
+    #[cfg(test)]
+    MIRROR_SPLICE_BYTES.with(|bytes| bytes.set(bytes.get() + unchanged.len()));
+    edited.push_str(unchanged);
+    edited
+}
+
+const MIRROR_ROOT_SETTING: &str = "ailog_mirror_full_text_root";
+const MIRROR_MIGRATED_SETTING: &str = "ailog_mirror_full_text_root_migrated";
+
+enum MirrorRootEdit<'a> {
+    Set(Option<&'a str>),
+    Keep,
+}
+
+fn mirror_splice_error(error: SpliceError) -> PersistentStorageError {
+    PersistentStorageError::storage(format!("Could not splice data.json mirror settings: {error}"))
+}
+
+fn mirror_settings_range(path: &Path, wire: &str) -> Result<Range<usize>, PersistentStorageError> {
+    let body = mirror_layout_body(wire);
+    let json = &wire[body.clone()];
+    // Latch a uniquely identified future schema before checking unrelated keys.
+    ensure_unique_top_level_member(json, "schema_version").map_err(mirror_splice_error)?;
+    let schema = schema_version_from_contents(path, json)
+        .map_err(|_| PersistentStorageError::storage("Invalid data.json for mirror settings"))?;
+    if schema != CURRENT_SCHEMA_VERSION {
+        latch_unsupported_schema(schema);
+        return Err(PersistentStorageError::unsupported_schema(schema));
+    }
+
+    ensure_unique_top_level_members(json).map_err(mirror_splice_error)?;
+    let settings_range = layout_member_range(wire, body, "settings").map_err(mirror_splice_error)?
+        .ok_or_else(|| PersistentStorageError::storage("data.json settings are missing"))?;
+    let settings = &wire[settings_range.clone()];
+    ensure_unique_top_level_members(settings).map_err(mirror_splice_error)?;
+    if let Some((start, end)) = find_top_level_member(settings, MIRROR_ROOT_SETTING).map_err(mirror_splice_error)? {
+        let _ = serde_json::from_str::<Option<String>>(&settings[start..end])
+            .map_err(|_| PersistentStorageError::storage("Invalid data.json mirror root"))?;
+    }
+    if let Some((start, end)) = find_top_level_member(settings, MIRROR_MIGRATED_SETTING).map_err(mirror_splice_error)? {
+        serde_json::from_str::<bool>(&settings[start..end])
+            .map_err(|_| PersistentStorageError::storage("Invalid data.json mirror migration marker"))?;
+    }
+    Ok(settings_range)
+}
+
+fn edited_mirror_layout(
+    wire: &str,
+    settings_range: Range<usize>,
+    data: &PersistentData,
+    root_edit: MirrorRootEdit<'_>,
+    mut replacements: Vec<LayoutReplacement>,
+) -> Result<String, PersistentStorageError> {
+    let expected_root = match root_edit {
+        MirrorRootEdit::Set(root) => root.map(str::to_owned),
+        MirrorRootEdit::Keep => data.settings.ailog_mirror_full_text_root.clone(),
+    };
+    let settings = &wire[settings_range.clone()];
+    let replace_root = matches!(root_edit, MirrorRootEdit::Set(_))
+        || find_top_level_member(settings, MIRROR_ROOT_SETTING).map_err(mirror_splice_error)?.is_none();
+    let settings = if replace_root {
+        let value = serde_json::to_string(&expected_root)
+            .map_err(|_| PersistentStorageError::storage("Could not serialize the mirror root"))?;
+        std::borrow::Cow::Owned(
+            replace_top_level_member(settings, MIRROR_ROOT_SETTING, &value).map_err(mirror_splice_error)?
+        )
+    } else {
+        std::borrow::Cow::Borrowed(settings)
+    };
+    let settings = replace_top_level_member(&settings, MIRROR_MIGRATED_SETTING, "true")
+        .map_err(mirror_splice_error)?;
+    replacements.push((settings_range, settings));
+    let edited = apply_layout_replacements(wire, replacements);
+    let verified: PersistentData = serde_json::from_str(&edited[mirror_layout_body(&edited)])
+        .map_err(|_| PersistentStorageError::storage("Could not verify edited mirror settings"))?;
+    if !verified.settings.ailog_mirror_full_text_root_migrated
+        || verified.settings.ailog_mirror_full_text_root != expected_root
+    {
+        return Err(PersistentStorageError::storage("Edited mirror settings do not match"));
+    }
+    Ok(edited)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MirrorRecoveryReason {
+    Missing,
+    InvalidLayoutType,
+}
+
+impl MirrorRecoveryReason {
+    fn diagnostic(self) -> &'static str {
+        match self {
+            Self::Missing => "missing",
+            Self::InvalidLayoutType => "invalid layout type",
+        }
+    }
+}
+
+struct MirrorRecovery {
+    reason: MirrorRecoveryReason,
+    source: Option<RecoveryBackupSource>,
+}
+
+struct PreparedMirrorSave {
+    json: String,
+    recovery: Option<MirrorRecovery>,
+}
+
+fn prepare_ailog_mirror_save(
+    path: &Path, original: Option<&[u8]>, root: Option<&str>,
+) -> Result<PreparedMirrorSave, PersistentStorageError> {
+    if let Some(bytes) = original {
+        let wire = mirror_layout_text(bytes)?;
+        let settings = mirror_settings_range(path, wire)?;
+        let replacements = mirror_launch_env_replacements(wire, mirror_layout_body(wire))?;
+        if let Ok(data) = serde_json::from_str::<PersistentData>(&wire[mirror_layout_body(wire)]) {
+            let json = edited_mirror_layout(wire, settings, &data, MirrorRootEdit::Set(root), replacements)?;
+            return Ok(PreparedMirrorSave { json, recovery: None });
+        }
+        // The mirror fields are readable. Recover the layout as an ordinary
+        // save would, keeping the candidate in memory until it is edited.
+    }
+    let (json, source) = if let Some(backup) = select_layout_recovery_backup(path)? {
+        let wire = mirror_layout_text(&backup.bytes)?;
+        let settings = mirror_settings_range(path, wire)?;
+        let data = supported_data_for_write(backup.envelope)?;
+        let replacements = mirror_launch_env_replacements(wire, mirror_layout_body(wire))?;
+        let json = edited_mirror_layout(wire, settings, &data, MirrorRootEdit::Set(root), replacements)?;
+        (json, Some(backup.source))
+    } else {
+        let mut data = PersistentData::default();
+        data.settings.ailog_mirror_full_text_root = root.map(str::to_owned);
+        data.settings.ailog_mirror_full_text_root_migrated = true;
+        (serialize_layout(&data)?, None)
+    };
+    let recovery = if original.is_some() {
+        Some(MirrorRecovery { reason: MirrorRecoveryReason::InvalidLayoutType, source })
+    } else {
+        source.map(|source| MirrorRecovery { reason: MirrorRecoveryReason::Missing, source: Some(source) })
+    };
+    Ok(PreparedMirrorSave { json, recovery })
+}
+
+fn persist_ailog_mirror_migration(path: &Path, cleared: bool) -> Result<(), PersistentStorageError> {
+    let bytes = read_ailog_mirror_layout_json(path)?
+        .ok_or_else(|| PersistentStorageError::storage("data.json vanished during settings migration"))?;
+    let wire = mirror_layout_text(&bytes)?;
+    let settings = mirror_settings_range(path, wire)?;
+    let replacements = mirror_launch_env_replacements(wire, mirror_layout_body(wire))?;
+    let data = serde_json::from_str::<PersistentData>(&wire[mirror_layout_body(wire)])
+        .map_err(|_| PersistentStorageError::storage("Invalid data.json for mirror settings"))?;
+    let root_edit = if cleared { MirrorRootEdit::Set(None) } else { MirrorRootEdit::Keep };
+    let edited = edited_mirror_layout(wire, settings, &data, root_edit, replacements)?;
+    if let Some(schema_version) = quarantined_schema_version() {
+        return Err(PersistentStorageError::unsupported_schema(schema_version));
+    }
+    save_layout_json(path, &edited, layout_write_time(), false, None, None)
 }
 
 pub(crate) fn load_envelope<T: PersistentDataTarget + ?Sized>(
@@ -1668,6 +2004,56 @@ where
     update_reporting_layout(target, updater, |_| {})
 }
 
+pub(crate) fn save_ailog_mirror_full_text_root<T: PersistentDataTarget + ?Sized>(
+    target: &T,
+    root: Option<&str>,
+) -> Result<(), PersistentStorageError> {
+    with_save_locks(|| {
+        let now = layout_write_time();
+        if let Some(schema_version) = quarantined_schema_version() {
+            return Err(PersistentStorageError::unsupported_schema(schema_version));
+        }
+        let path = target.persistent_data_path()?;
+        let _activity = lock_layout_directory(
+            path.parent().unwrap_or(Path::new(".")), Duration::from_secs(30),
+        )?;
+        const MAX_REREADS: usize = 3;
+        let mut original = read_ailog_mirror_layout_json(&path)?;
+        for _ in 0..=MAX_REREADS {
+            #[cfg(test)]
+            AFTER_MIRROR_LAYOUT_READ.with(|slot| {
+                if let Some(hook) = slot.borrow_mut().as_mut() {
+                    hook(&path);
+                }
+            });
+            let prepared = prepare_ailog_mirror_save(&path, original.as_deref(), root)?;
+            if let Some(schema_version) = quarantined_schema_version() {
+                return Err(PersistentStorageError::unsupported_schema(schema_version));
+            }
+            // Compare the live snapshot before quarantine or the save path.
+            let live = read_ailog_mirror_layout_json(&path)?;
+            if live != original {
+                original = live;
+                continue;
+            }
+            let recovery = prepared.recovery.as_ref();
+            if recovery.is_some_and(|value| value.reason == MirrorRecoveryReason::InvalidLayoutType) {
+                quarantine_data_file(&path, "corrupt")?;
+            }
+            let recovered = recovery.and_then(|value| value.source.as_ref());
+            save_layout_json(&path, &prepared.json, now, false, None, recovered)?;
+            if let Some(recovery) = recovery.filter(|value| value.source.is_some()) {
+                crate::diag_warn!(
+                    "storage", "restored layout from recovery backup for mirror settings ({})",
+                    recovery.reason.diagnostic()
+                );
+            }
+            return Ok(());
+        }
+        Err(PersistentStorageError::storage("data.json changed during mirror settings save"))
+    })
+}
+
 pub(crate) fn update_reporting_layout<T, F>(
     target: &T,
     updater: F,
@@ -1690,12 +2076,18 @@ where
     T: PersistentDataTarget + ?Sized,
     F: FnOnce(&mut PersistentData) -> bool,
 {
+    with_save_locks(|| update_if_changed_while_locked(target, layout_write_time(), None, updater))
+}
+
+fn with_save_locks<R>(
+    operation: impl FnOnce() -> Result<R, PersistentStorageError>,
+) -> Result<R, PersistentStorageError> {
     ensure_persistence_write_platform_supported()?;
     let _guard = save_lock().lock().map_err(|error| {
         PersistentStorageError::storage(format!("Failed to lock data file: {error}"))
     })?;
-    let _process_guard = interprocess_data_lock::acquire().map_err(PersistentStorageError::from)?;
-    update_if_changed_while_locked(target, layout_write_time(), None, updater)
+    let _process_guard = interprocess_data_lock::acquire()?;
+    operation()
 }
 
 fn save_lock_until(lock: &Mutex<()>, deadline: Instant) -> Result<std::sync::MutexGuard<'_, ()>, PersistentStorageError> {
@@ -1737,6 +2129,20 @@ where
     })
 }
 
+fn load_supported_data_for_write(path: &Path) -> Result<PersistentData, PersistentStorageError> {
+    supported_data_for_write(load_envelope_from_path(path)?)
+}
+
+fn supported_data_for_write(envelope: PersistentDataEnvelope) -> Result<PersistentData, PersistentStorageError> {
+    if !envelope.supported {
+        latch_unsupported_schema(envelope.schema_version);
+        return Err(PersistentStorageError::unsupported_schema(envelope.schema_version));
+    }
+    envelope.data.ok_or_else(|| {
+        PersistentStorageError::storage("supported data.json load returned no data")
+    })
+}
+
 fn update_if_changed_while_locked<T, F>(
     target: &T, now: SystemTime, deadline: Option<Instant>, updater: F,
 ) -> Result<LayoutCounts, PersistentStorageError>
@@ -1758,16 +2164,7 @@ where
     }
     // This locked read is also the writer preflight. Reuse the parsed payload
     // rather than reopening and reparsing the same bytes in save_to_path.
-    let envelope = load_envelope_from_path(&path).map_err(PersistentStorageError::from)?;
-    if !envelope.supported {
-        latch_unsupported_schema(envelope.schema_version);
-        return Err(PersistentStorageError::unsupported_schema(
-            envelope.schema_version,
-        ));
-    }
-    let mut data = envelope.data.ok_or_else(|| {
-        PersistentStorageError::storage("supported data.json load returned no data")
-    })?;
+    let mut data = load_supported_data_for_write(&path)?;
     let _ = data.settings.migrate_ailog_mirror_full_text_root();
     let before = data.layout_counts();
     if !updater(&mut data) {
@@ -2470,7 +2867,7 @@ mod tests {
         write_json_file(&path, &old_json).unwrap();
         write_json_file(&tmp_path, &next_json).unwrap();
 
-        replace_data_file(&path, &tmp_path, SystemTime::now(), false, None).unwrap();
+        replace_data_file(&path, &tmp_path, SystemTime::now(), false, None, None).unwrap();
 
         assert!(path.exists());
         assert!(!tmp_path.exists());
@@ -2702,9 +3099,59 @@ mod tests {
         assert_eq!(settings.ailog_mirror_full_text_root, None);
     }
 
+    const SAMPLE_AILOG_MIRROR_ROOT: &str = r"Q:\Sample projects\mirror-copy";
+
+    struct MirrorDigestFixture(Option<[u8; 32]>);
+
+    impl MirrorDigestFixture {
+        fn install(root: &str) -> Self {
+            use sha2::{Digest, Sha256};
+
+            let digest = Sha256::digest(root.as_bytes()).into();
+            Self(TEST_AILOG_MIRROR_ROOT_SHA256.with(|current| current.replace(Some(digest))))
+        }
+    }
+
+    impl Drop for MirrorDigestFixture {
+        fn drop(&mut self) {
+            TEST_AILOG_MIRROR_ROOT_SHA256.with(|current| current.set(self.0));
+        }
+    }
+
+    #[test]
+    fn fs2_legacy_mirror_migration_runs_through_load() {
+        let _serial = persistence_test_lock();
+        reset_quarantined_schema_for_test();
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("data.json");
+        let root = SAMPLE_AILOG_MIRROR_ROOT;
+        let _digest = MirrorDigestFixture::install(root);
+        let mut wire = serde_json::to_value(PersistentData::default()).unwrap();
+        wire["settings"].as_object_mut().unwrap().remove("ailog_mirror_full_text_root_migrated");
+        wire["settings"]["ailog_mirror_full_text_root"] = serde_json::json!(root);
+        wire["settings"]["fs2_future_field"] = serde_json::json!({"enabled": true});
+        fs::write(&path, serde_json::to_vec(&wire).unwrap()).unwrap();
+
+        let migrated = load(path.as_path()).unwrap();
+        assert!(migrated.settings.ailog_mirror_full_text_root.is_none(), "the ordinary load must clear a matching fixture root");
+        let saved: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert!(saved["settings"]["ailog_mirror_full_text_root"].is_null());
+        assert_eq!(saved["settings"]["ailog_mirror_full_text_root_migrated"], true);
+        assert_eq!(saved["settings"]["fs2_future_field"], wire["settings"]["fs2_future_field"]);
+
+        save_ailog_mirror_full_text_root(path.as_path(), Some(root)).unwrap();
+        let bytes = fs::read(&path).unwrap();
+        assert_eq!(load(path.as_path()).unwrap().settings.ailog_mirror_full_text_root.as_deref(), Some(root));
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+    }
+
     #[test]
     fn lane_a_mirror_clears_only_the_legacy_default_and_persists_the_migration_once() {
-        const LEGACY: &str = "G:\\\u{30de}\u{30a4}\u{30c9}\u{30e9}\u{30a4}\u{30d6}\\pc-backup\\mycmux-ailog";
+        use sha2::{Digest, Sha256};
+
+        const LEGACY: &str = SAMPLE_AILOG_MIRROR_ROOT;
+        let _digest = MirrorDigestFixture::install(LEGACY);
+        let digest = Sha256::digest(LEGACY.as_bytes()).into();
         const MARKER: &str = "ailog_mirror_full_text_root_migrated";
         let _serial = persistence_test_lock();
         reset_quarantined_schema_for_test();
@@ -2716,14 +3163,26 @@ mod tests {
         wire["settings"]["fixture_setting_from_a_different_build"] = serde_json::json!({"value": true});
         fs::write(&path, serde_json::to_vec(&wire).unwrap()).unwrap();
 
-        let migrated = load(path.as_path()).unwrap().settings.ailog_mirror_full_text_root;
+        let settings = load(path.as_path()).unwrap().settings;
+        assert!(settings.ailog_mirror_full_text_root_migrated);
+        let migrated = settings.ailog_mirror_full_text_root;
         let persisted: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         update(path.as_path(), |disk| disk.settings.ailog_mirror_full_text_root = Some(LEGACY.into())).unwrap();
         let restored = load(path.as_path()).unwrap().settings.ailog_mirror_full_text_root;
 
         let other_path = temp.path().join("other").join("data.json");
         fs::create_dir(other_path.parent().unwrap()).unwrap();
-        let different = LEGACY.replacen('G', "g", 1);
+        let different = LEGACY.replacen('Q', "q", 1);
+        for similar in [different.clone(), LEGACY.replace('\\', "/"), format!("{LEGACY} ")] {
+            let mut settings = AppSettings {
+                ailog_mirror_full_text_root: Some(similar.clone()),
+                ailog_mirror_full_text_root_migrated: false,
+                ..AppSettings::default()
+            };
+            assert_eq!(migrate_pending_ailog_mirror_full_text_root(&mut settings, &digest), Some(false));
+            assert_eq!(settings.ailog_mirror_full_text_root.as_deref(), Some(similar.as_str()));
+            assert!(settings.ailog_mirror_full_text_root_migrated);
+        }
         wire["settings"]["ailog_mirror_full_text_root"] = serde_json::json!(&different);
         fs::write(&other_path, serde_json::to_vec(&wire).unwrap()).unwrap();
         let preserved = load(other_path.as_path()).unwrap().settings.ailog_mirror_full_text_root;
@@ -2737,6 +3196,532 @@ mod tests {
         assert_eq!(restored.as_deref(), Some(LEGACY));
         assert_eq!(preserved.as_deref(), Some(different.as_str()));
         assert_eq!(other_persisted["settings"][MARKER], true);
+    }
+
+    #[test]
+    fn lane_a_0917_mirror_keeps_the_legacy_root_when_explicitly_resaved() {
+        let serial = persistence_test_lock();
+        reset_quarantined_schema_for_test();
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("data.json");
+        let mut expected = serde_json::to_value(PersistentData::default()).unwrap();
+        expected["settings"].as_object_mut().unwrap().remove("ailog_mirror_full_text_root_migrated");
+        expected["settings"]["fixture_future_setting"] = serde_json::json!({"enabled": true});
+        fs::write(&path, serde_json::to_vec(&expected).unwrap()).unwrap();
+
+        // Exercise the Windows-shaped destination through the storage entry point on every OS.
+        let root = SAMPLE_AILOG_MIRROR_ROOT;
+        let _digest = MirrorDigestFixture::install(root);
+        save_ailog_mirror_full_text_root(path.as_path(), Some(root)).unwrap();
+        expected["settings"]["ailog_mirror_full_text_root"] = serde_json::json!(root);
+        expected["settings"]["ailog_mirror_full_text_root_migrated"] = serde_json::json!(true);
+        let saved = fs::read(&path).unwrap();
+        let reloaded = load(path.as_path()).unwrap();
+        let after_reload = fs::read(&path).unwrap();
+        drop(serial);
+
+        assert!(reloaded.settings.ailog_mirror_full_text_root_migrated);
+        assert_eq!(reloaded.settings.ailog_mirror_full_text_root.as_deref(), Some(root));
+        assert_eq!(after_reload, saved, "startup must leave the restored root alone");
+        let saved: serde_json::Value = serde_json::from_slice(&saved).unwrap();
+        assert_eq!(saved["settings"]["fixture_future_setting"], expected["settings"]["fixture_future_setting"]);
+        assert_eq!(saved, expected);
+    }
+
+    #[test]
+    fn lane_fa_mirror_save_preserves_layout_bytes() {
+        let original = lane_fa_raw_layout(
+            r#""ailog_mirror_full_text_root" : "previous", "ailog_mirror_full_text_root_migrated" : false,"#,
+            "null",
+            "null",
+        );
+        let (result, saved) =
+            lane_fa_edit_layout(&original, |path| save_ailog_mirror_full_text_root(path, Some("fixture-root")));
+        result.unwrap();
+        assert_eq!(saved, original.replace(r#""previous""#, r#""fixture-root""#).replace("false", "true"));
+    }
+
+    #[test]
+    fn lane_fa_mirror_disable_preserves_layout_bytes() {
+        let original = lane_fa_raw_layout(r#""ailog_mirror_full_text_root" : "previous","#, "null", "null");
+        let (result, saved) = lane_fa_edit_layout(&original, |path| save_ailog_mirror_full_text_root(path, None));
+        result.unwrap();
+        let expected = original.replace(r#""previous""#, "null").replace(
+            r#""settings" : {"#,
+            r#""settings" : {"ailog_mirror_full_text_root_migrated":true,"#,
+        );
+        assert_eq!(saved, expected);
+    }
+
+    #[test]
+    fn lane_fa_mirror_startup_migration_preserves_layout_bytes() {
+        let _digest = MirrorDigestFixture::install(SAMPLE_AILOG_MIRROR_ROOT);
+        let legacy = serde_json::to_string(SAMPLE_AILOG_MIRROR_ROOT).unwrap();
+        for (root, expected_root) in [
+            (legacy.as_str(), "null"),
+            (r#""fixture-\u0072oot""#, r#""fixture-\u0072oot""#),
+        ] {
+            let original = lane_fa_raw_layout(
+                &format!(r#""ailog_mirror_full_text_root" : {root}, "ailog_mirror_full_text_root_migrated" : false,"#),
+                "null",
+                "null",
+            );
+            let (result, saved) = lane_fa_edit_layout(&original, |path| load(path));
+            assert_eq!(
+                result.unwrap().settings.ailog_mirror_full_text_root,
+                serde_json::from_str::<Option<String>>(expected_root).unwrap()
+            );
+            assert_eq!(saved, original.replace(root, expected_root).replace("false", "true"));
+        }
+    }
+
+    #[test]
+    fn lane_fa_mirror_startup_migration_inserts_missing_settings() {
+        let original = lane_fa_raw_layout("", "null", "null");
+        let (result, saved) = lane_fa_edit_layout(&original, |path| load(path));
+        assert!(result.unwrap().settings.ailog_mirror_full_text_root_migrated);
+        let expected = original.replace(
+            r#""settings" : {"#,
+            r#""settings" : {"ailog_mirror_full_text_root_migrated":true,"ailog_mirror_full_text_root":null,"#,
+        );
+        assert_eq!(saved, expected);
+    }
+
+    #[test]
+    fn lane_fa_mirror_save_removes_only_blocked_launch_env_members() {
+        let pane_env = r#"{"CLAUDE_CODE_OAUTH_TOKEN":"fixture-blocked-a","SAMPLE_OPTION":"keep","gRoK_hOmE":"fixture-blocked-b"}"#;
+        let tab_env = r#"{"claude_code_oauth_token_backup":"fixture-option","cl\u0061ude_code_oauth_token":"fixture-blocked-c","MYCMUX_LAUNCH_ACCOUNT":"fixture-blocked-d"}"#;
+        let original = lane_fa_raw_layout(
+            r#""ailog_mirror_full_text_root" : "previous", "ailog_mirror_full_text_root_migrated" : false,"#,
+            pane_env,
+            tab_env,
+        );
+        let (result, saved) =
+            lane_fa_edit_layout(&original, |path| save_ailog_mirror_full_text_root(path, Some("fixture-root")));
+        result.unwrap();
+        assert!(!saved.contains("fixture-blocked-"));
+        let expected = original
+            .replace(pane_env, r#"{"SAMPLE_OPTION":"keep"}"#)
+            .replace(tab_env, r#"{"claude_code_oauth_token_backup":"fixture-option"}"#)
+            .replace(r#""previous""#, r#""fixture-root""#)
+            .replace("false", "true");
+        assert_eq!(saved, expected);
+    }
+
+    #[test]
+    fn lane_fa_mirror_save_rejects_ambiguous_settings_without_writing() {
+        let cases = [
+            lane_fa_raw_layout("", "null", "null").replace(
+                r#""settings" : {"#,
+                r#""setting\u0073":{"font_size":13,"theme_id":"system"}, "settings" : {"#,
+            ),
+            lane_fa_raw_layout(
+                r#""ailog_mirror_full_text_root":null, "ailog_mirror_full_text_\u0072oot":"fixture-root","#,
+                "null",
+                "null",
+            ),
+            lane_fa_raw_layout(
+                r#""ailog_mirror_full_text_root_migrated":false, "ailog_mirror_full_text_root_migrated":true,"#,
+                "null",
+                "null",
+            ),
+            lane_fa_raw_layout(r#""fixture":1,"fixture":2,"#, "null", "null"),
+            r#"{"schema_version":1,"workspaces":[],"settings":null}"#.into(),
+            r#"{"schema_version":1,"workspaces":[],"settings":{"font_size":13"#.into(),
+        ];
+        for original in cases {
+            let (result, saved) = lane_fa_edit_layout(&original, |path| save_ailog_mirror_full_text_root(path, None));
+            assert!(result.is_err(), "accepted ambiguous settings in {original}");
+            assert_eq!(saved, original);
+        }
+    }
+
+    #[test]
+    fn lane_fa2_missing_layout_rejects_ambiguous_backup_without_installing_it() {
+        let serial = persistence_test_lock();
+        reset_quarantined_schema_for_test();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("data.json");
+        let backup = dir.path().join("data.json.pre-replace-100-1-1.bak");
+        let original = lane_fa_raw_layout(
+            r#""future":1,"future":2,"#,
+            r#"{"CLAUDE_CODE_OAUTH_TOKEN":"fixture-blocked-backup"}"#,
+            "null",
+        );
+        fs::write(&backup, &original).unwrap();
+        let result = save_ailog_mirror_full_text_root(path.as_path(), None);
+        let live_exists = path.exists();
+        let backup_bytes = fs::read_to_string(backup);
+        drop(serial);
+
+        assert!(result.is_err());
+        assert_eq!(backup_bytes.unwrap(), original);
+        assert!(!live_exists, "a refused backup must never become data.json");
+    }
+
+    #[test]
+    fn lane_fa2_unsupported_schema_latches_before_unrelated_duplicate() {
+        let serial = persistence_test_lock();
+        reset_quarantined_schema_for_test();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("data.json");
+        let original = r#"{"schema_version":2,"future":1,"future":2}"#;
+        fs::write(&path, original).unwrap();
+        let first = save_ailog_mirror_full_text_root(path.as_path(), None);
+        let existing = fs::read_to_string(&path);
+        fs::rename(&path, dir.path().join("external-move.fixture")).unwrap();
+        let second = save_ailog_mirror_full_text_root(path.as_path(), None);
+        let recreated = path.exists();
+        reset_quarantined_schema_for_test();
+        drop(serial);
+
+        assert_eq!(existing.unwrap(), original);
+        assert_eq!(
+            (first, second, recreated),
+            (Err(PersistentStorageError::unsupported_schema(2)), Err(PersistentStorageError::unsupported_schema(2)), false)
+        );
+    }
+
+    #[test]
+    fn lane_fa2_mirror_recovers_unrelated_type_error_then_saves_edited_backup() {
+        let serial = persistence_test_lock();
+        reset_quarantined_schema_for_test();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("data.json");
+        let backup = dir.path().join("data.json.pre-replace-100-1-1.bak");
+        let blocked = r#"{"CoDeX_HoMe":"fixture-blocked-recovery"}"#;
+        let candidate = lane_fa_raw_layout(
+            r#""ailog_mirror_full_text_root":"previous","ailog_mirror_full_text_root_migrated":false,"#,
+            blocked,
+            "null",
+        );
+        let corrupt = candidate.replace(r#""created_at": 0"#, r#""created_at": "fixture-invalid""#);
+        fs::write(&backup, &candidate).unwrap();
+        fs::write(&path, &corrupt).unwrap();
+
+        let result = save_ailog_mirror_full_text_root(path.as_path(), None);
+        let saved = fs::read_to_string(&path);
+        let original_backup = fs::read_to_string(backup);
+        let preserved_original = fs::read_dir(dir.path()).unwrap().flatten().any(|entry| {
+            entry.file_name().to_string_lossy().contains(".corrupt-")
+                && fs::read_to_string(entry.path()).is_ok_and(|contents| contents == corrupt)
+        });
+        drop(serial);
+
+        result.unwrap();
+        assert!(preserved_original, "the malformed layout must remain available for recovery");
+        assert_eq!(original_backup.unwrap(), candidate);
+        assert_eq!(
+            saved.unwrap(),
+            candidate.replace(r#""previous""#, "null").replace("false", "true").replace(blocked, "{}")
+        );
+    }
+
+    #[test]
+    fn lane_fa2_mirror_saves_positional_panes_and_tabs_without_blocked_values() {
+        use serde_json::{json, Value};
+
+        let mut pane = vec![Value::Null; 13];
+        pane[1] = json!("shell");
+        pane[9] = json!({"CLAUDE_CODE_OAUTH_TOKEN": "fixture-blocked-pane", "SAMPLE_OPTION": "keep"});
+        let mut tab = vec![Value::Null; 30];
+        tab[2] = json!("fixture-session");
+        tab[3] = json!("shell");
+        tab[20] = json!({"gRoK_hOmE": "fixture-blocked-tab", "SAMPLE_OPTION": "keep"});
+        for pane in [json!(pane), json!({"agent_id": "shell", "tabs": [tab]})] {
+            let mut wire: Value = serde_json::from_str(
+                lane_fa_raw_layout("", "null", "null").trim_start_matches('\u{feff}')
+            ).unwrap();
+            wire["workspaces"][0]["panes"] = json!([{"agent_id": "shell", "session_id": "retain-old"}, pane]);
+            lane_fa3_assert_positional_layout_unchanged(&wire.to_string());
+        }
+    }
+
+    #[test]
+    fn lane_fa3_mirror_refuses_positional_workspace_without_writing() {
+        use serde_json::{json, Value};
+
+        let mut wire: Value = serde_json::from_str(
+            lane_fa_raw_layout("", "null", "null").trim_start_matches('\u{feff}')
+        ).unwrap();
+        let mut workspace = vec![Value::Null; 20];
+        workspace[4] = json!("fixture-workspace");
+        workspace[5] = json!("Fixture");
+        workspace[7] = json!("1x1");
+        workspace[8] = json!([{"agent_id": "shell", "session_id": "retain-old"}]);
+        workspace[9] = json!(0);
+        wire["workspaces"] = json!([workspace]);
+        lane_fa3_assert_positional_layout_unchanged(&wire.to_string());
+    }
+
+    fn lane_fa3_layout_files(dir: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+        let mut files = std::collections::BTreeMap::new();
+        for entry in fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            if entry.file_type().unwrap().is_dir() {
+                files.extend(lane_fa3_layout_files(&path));
+            } else {
+                files.insert(path.clone(), fs::read(path).unwrap());
+            }
+        }
+        files
+    }
+
+    fn lane_fa3_assert_positional_layout_unchanged(original: &str) {
+        assert!(parse_layout_bytes(original.as_bytes()).unwrap().supported);
+        for root in [None, Some("fixture-mirror-root")] {
+            let serial = persistence_test_lock();
+            reset_quarantined_schema_for_test();
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("data.json");
+            let backup_dir = dir.path().join("data-backups");
+            fs::create_dir(&backup_dir).unwrap();
+            fs::write(backup_dir.join("data-100-1-5.json"), original).unwrap();
+            fs::write(&path, original).unwrap();
+            let before = lane_fa3_layout_files(dir.path());
+            let result = save_ailog_mirror_full_text_root(path.as_path(), root);
+            let after_explicit = lane_fa3_layout_files(dir.path());
+            let load_result = load(path.as_path());
+            let after_startup = lane_fa3_layout_files(dir.path());
+            drop(serial);
+
+            let live = &after_explicit[&path];
+            assert!(
+                live.windows(b"retain-old".len()).any(|part| part == b"retain-old"),
+                "mirror save succeeded ({}) and removed the named sibling's history reference",
+                result.is_ok()
+            );
+            assert!(result.is_err(), "the positional layout must be refused");
+            assert_eq!(after_explicit, before);
+            assert!(load_result.is_ok(), "startup should still load the layout");
+            assert_eq!(after_startup, before);
+        }
+    }
+
+    fn lane_fa3_recovery_layout() -> String {
+        lane_fa_raw_layout(
+            r#""ailog_mirror_full_text_root":"fixture-old-destination","ailog_mirror_full_text_root_migrated":false,"#,
+            r#"{"CoDeX_HoMe":"fixture-blocked-recovery"}"#,
+            "null",
+        )
+    }
+
+    fn lane_fa3_expected_recovery(original: &str) -> String {
+        original.replace(r#""fixture-old-destination""#, "null").replace(
+            r#""ailog_mirror_full_text_root_migrated":false"#,
+            r#""ailog_mirror_full_text_root_migrated":true"#,
+        ).replace(r#"{"CoDeX_HoMe":"fixture-blocked-recovery"}"#, "{}")
+    }
+
+    #[test]
+    fn lane_fa3_mirror_retains_the_expiring_recovery_generation() {
+        let serial = persistence_test_lock();
+        reset_quarantined_schema_for_test();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("data.json");
+        let backup_dir = dir.path().join("data-backups");
+        fs::create_dir(&backup_dir).unwrap();
+        let now = layout_write_time();
+        let stamp = timestamp_nanos(now - Duration::from_secs(30 * 86_400 + 3_600));
+        let original = lane_fa3_recovery_layout();
+        let backup = backup_dir.join(format!("shrink-{stamp}-1-5.json"));
+        fs::write(&backup, &original).unwrap();
+        let clock = BackupClock {
+            previous_save: timestamp_nanos(now - Duration::from_secs(7_200)),
+            protected_through: 0,
+            protect_legacy: false,
+        };
+        fs::write(path.with_file_name("layout-backup-clock.json"), serde_json::to_vec(&clock).unwrap()).unwrap();
+        let result = save_ailog_mirror_full_text_root(path.as_path(), None);
+        let live = fs::read_to_string(&path);
+        let retained = fs::read_to_string(backup);
+        drop(serial);
+
+        result.unwrap();
+        assert_eq!(live.unwrap(), lane_fa3_expected_recovery(&original));
+        assert_eq!(retained.expect("the selected shrink generation was pruned"), original);
+    }
+
+    #[tokio::test]
+    async fn lane_fa3_mirror_logs_recovery_only_after_success_without_values() {
+        const RECOVERY_LOG: &str = "restored layout from recovery backup for mirror settings";
+        for (label, reason) in [("missing", "missing"), ("invalid", "invalid layout type")] {
+            let serial = persistence_test_lock();
+            reset_quarantined_schema_for_test();
+            let dir = tempfile::tempdir().unwrap();
+            let candidate = lane_fa3_recovery_layout();
+            let corrupt = candidate.replace(r#""created_at": 0"#, r#""created_at": "invalid-created-at""#);
+            // Each attempt starts with the same recovery reason.
+            let setup = |case: &str| {
+                let folder = dir.path().join(case);
+                fs::create_dir(&folder).unwrap();
+                let path = folder.join("data.json");
+                fs::write(folder.join("data.json.pre-replace-100-1-1.bak"), &candidate).unwrap();
+                if label == "invalid" {
+                    fs::write(&path, &corrupt).unwrap();
+                }
+                path
+            };
+            let conflict_path = setup("conflict");
+            let failure_path = setup("replace-failure");
+            let success_path = setup("success");
+            let diagnostics = dir.path().join("diagnostics");
+            let log_path = diagnostics.join("diag.log");
+            let read_diagnostic = || match fs::read_to_string(&log_path) {
+                Ok(text) => text,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+                Err(error) => panic!("Could not read diagnostic fixture: {error}"),
+            };
+            let ((conflicted, conflict_log), (failed, failure_log), (succeeded, success_log)) =
+                crate::diag::with_test_dir(diagnostics, async {
+                    let mut writes = 0;
+                    AFTER_MIRROR_LAYOUT_READ.with(|slot| {
+                        slot.replace(Some(Box::new(move |path| {
+                            writes += 1;
+                            fs::write(path, format!("{corrupt}{}", " ".repeat(writes))).unwrap();
+                        })));
+                    });
+                    let conflicted = save_ailog_mirror_full_text_root(conflict_path.as_path(), None);
+                    AFTER_MIRROR_LAYOUT_READ.with(|slot| { slot.replace(None); });
+                    let conflict_log = read_diagnostic();
+
+                    FAIL_MIRROR_REPLACE.with(|slot| slot.set(true));
+                    let failed = save_ailog_mirror_full_text_root(failure_path.as_path(), None);
+                    FAIL_MIRROR_REPLACE.with(|slot| slot.set(false));
+                    let failure_log = read_diagnostic();
+
+                    let succeeded = save_ailog_mirror_full_text_root(success_path.as_path(), None);
+                    ((conflicted, conflict_log), (failed, failure_log), (succeeded, read_diagnostic()))
+                }).await;
+            drop(serial);
+
+            assert!(conflicted.unwrap_err().to_string().contains("changed during mirror settings save"));
+            assert_eq!(conflict_log.matches(RECOVERY_LOG).count(), 0, "{label}: conflict logged a recovery");
+            assert!(failed.unwrap_err().to_string().contains("injected mirror Replace failure"));
+            assert_eq!(failure_log.matches(RECOVERY_LOG).count(), 0, "{label}: failed replace logged a recovery");
+            succeeded.unwrap();
+            assert_eq!(success_log.matches(RECOVERY_LOG).count(), 1, "{label}: expected one recovery record");
+            assert!(success_log.contains(&format!("{RECOVERY_LOG} ({reason})")));
+            for value in ["fixture-old-destination", "fixture-blocked-recovery", "fixture-workspace", "invalid-created-at"] {
+                assert!(!success_log.contains(value));
+            }
+        }
+    }
+
+    #[test]
+    fn lane_fa2_mirror_scrubs_many_tabs_with_one_output_copy() {
+        let blocked = r#"{"MYCMUX_LAUNCH_ACCOUNT":"fixture-blocked-many","SAMPLE_OPTION":"keep"}"#;
+        let tab = format!(r#"{{"agent_id":"shell","launch_env":{blocked}}}"#);
+        let tabs = vec![tab; 1024].join(",");
+        let tail = "x".repeat(8 * 1024 * 1024);
+        let original = format!(
+            "\u{feff}{}",
+            format_args!(
+                r#"{{"workspaces":[{{"id":"fixture","name":"Fixture","grid_template_id":"1x1","created_at":0,"panes":[{{"agent_id":"shell","tabs":[{tabs}]}}]}}],"settings":{{"font_size":13,"theme_id":"system","ailog_mirror_full_text_root":"previous","ailog_mirror_full_text_root_migrated":false}},"fixture_tail":"{tail}"}}"#
+            )
+        );
+        let expected = original.replace(blocked, r#"{"SAMPLE_OPTION":"keep"}"#)
+            .replace(r#""previous""#, "null").replace("false", "true");
+        MIRROR_SPLICE_BYTES.with(|bytes| bytes.set(0));
+        let (result, saved) = lane_fa_edit_layout(&original, |path| save_ailog_mirror_full_text_root(path, None));
+        let copied = MIRROR_SPLICE_BYTES.with(|bytes| bytes.replace(0));
+
+        result.unwrap();
+        assert!(saved == expected, "the large layout's output bytes differ");
+        assert!(copied > 0 && copied <= saved.len(), "copied {copied} bytes for an output of {}", saved.len());
+    }
+
+    #[test]
+    fn lane_fa2_mirror_retries_after_external_workspace_save() {
+        let original = lane_fa_raw_layout(
+            r#""ailog_mirror_full_text_root":"previous","ailog_mirror_full_text_root_migrated":false,"#,
+            "null",
+            "null",
+        );
+        let external = original.replace(
+            "  }],\n  \"settings\"",
+            "  }, {\"id\":\"added\",\"name\":\"Added\",\"grid_template_id\":\"1x1\",\"created_at\":0,\"panes\":[]}],\n  \"settings\"",
+        );
+        let replacement = external.clone();
+        let mut written = false;
+        let (result, saved) = lane_fa2_edit_with_external_writer(&original, move |path| {
+            if !written {
+                fs::write(path, &replacement).unwrap();
+                written = true;
+            }
+        });
+
+        result.unwrap();
+        assert_eq!(saved, external.replace(r#""previous""#, "null").replace("false", "true"));
+    }
+
+    #[test]
+    fn lane_fa2_mirror_stops_after_three_rereads_if_layout_keeps_changing() {
+        let original = lane_fa_raw_layout(
+            r#""ailog_mirror_full_text_root":"previous","ailog_mirror_full_text_root_migrated":false,"#,
+            "null",
+            "null",
+        );
+        let document = original.clone();
+        let mut writes = 0;
+        let (result, saved) = lane_fa2_edit_with_external_writer(&original, move |path| {
+            writes += 1;
+            fs::write(path, format!("{document}{}", " ".repeat(writes))).unwrap();
+        });
+
+        let error = result.expect_err("persistent external writes must stop the save");
+        assert!(error.to_string().contains("changed during mirror settings save"));
+        assert_eq!(saved, format!("{original}    "));
+    }
+
+    fn lane_fa2_edit_with_external_writer(
+        original: &str,
+        writer: impl FnMut(&Path) + 'static,
+    ) -> (Result<(), PersistentStorageError>, String) {
+        lane_fa_edit_layout(original, |path| {
+            AFTER_MIRROR_LAYOUT_READ.with(|slot| { slot.replace(Some(Box::new(writer))); });
+            let result = save_ailog_mirror_full_text_root(path, None);
+            AFTER_MIRROR_LAYOUT_READ.with(|slot| { slot.replace(None); });
+            result
+        })
+    }
+
+    fn lane_fa_raw_layout(settings: &str, pane_env: &str, tab_env: &str) -> String {
+        let fixture = r#"{
+  "workspaces": [{
+    "id": "fixture-workspace", "name": "Fixture", "grid_template_id": "1x1", "created_at": 0,
+    "panes": [
+      { "agent_id": "shell", "session_id": "fixture-old-pane-session", "launch_env": PANE_ENV },
+      { "agent_id": "shell", "tabs": [{ "agent_id": "shell", "session_id": "fixture-tab", "launch_env": TAB_ENV }] }
+    ]
+  }],
+  "settings" : { SETTING_MEMBERS
+    "font_size": 13, "theme_id": "system", "future_setting": {"z":1,"a":2}
+  },
+  "schema_version": 1,
+  "future_layout": [{ "integer" : 18446744073709551617, "decimal": 0.123456789012345678901 }]
+}
+"#;
+        format!(
+            "\u{feff}{}",
+            fixture
+                .replace("PANE_ENV", pane_env)
+                .replace("TAB_ENV", tab_env)
+                .replace("SETTING_MEMBERS", settings)
+        )
+    }
+
+    fn lane_fa_edit_layout<T>(original: &str, edit: impl FnOnce(&Path) -> T) -> (T, String) {
+        let serial = persistence_test_lock();
+        reset_quarantined_schema_for_test();
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("data.json");
+        fs::write(&path, original).unwrap();
+        let result = edit(&path);
+        let saved = fs::read_to_string(path);
+        drop(serial);
+        (result, saved.unwrap())
     }
 
     #[test]

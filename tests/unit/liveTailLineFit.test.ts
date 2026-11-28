@@ -5,7 +5,7 @@ const width = (text: string) => Array.from(text).reduce((sum, char) => sum + (/[
 
 describe("live-tail measured middle fitting", () => {
   it.each([
-    ["* Thinking about a long sample draft… (1h 52m 49s · ↓ 62.3k tokens)", "(1h 52m 49s · ↓ 62.3k tokens)"],
+    ["* Thinking about a long sample draft… (1h 56m 33s · ↓ 55.6k tokens)", "(1h 56m 33s · ↓ 55.6k tokens)"],
     ["● Wait for a long sample report · 2m 4s", "· 2m 4s"],
     ["● 架空の日本語の資料を確認する長い見出し · 2m 4s", "· 2m 4s"],
     ["✽ 架空の日本語の確認を続けています… (3m 12s · ↓ 12.4k tokens)", "(3m 12s · ↓ 12.4k tokens)"],
@@ -31,8 +31,8 @@ describe("live-tail measured middle fitting", () => {
     }
   });
   it("keeps a complete numeric suffix when the whole parenthetical tail cannot fit", () => {
-    const result = fitLiveTailLine("long sample title (1h 52m 49s · ↓ 62.3k tokens)", 95, width);
-    expect(result.endsWith("62.3k tokens)")).toBe(true);
+    const result = fitLiveTailLine("long sample title (1h 56m 33s · ↓ 55.6k tokens)", 95, width);
+    expect(result.endsWith("55.6k tokens)")).toBe(true);
     expect(width(result)).toBeLessThanOrEqual(95);
   });
   it("does not split a surrogate pair", () => {

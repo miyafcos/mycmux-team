@@ -24,9 +24,10 @@ from mycmux_e2e import App, E2eError
 from scenarios import fresh_start, stop as scenario_stop, new_workspace, SCENARIOS
 from mac_observe import processes, sample, run
 from mac_load import LoadRecorder
+from perf3_output import perf3_output_dir
 
-ROOT = Path.home() / "Developer/macq-e2e/perf3"
 REPO = Path(__file__).resolve().parents[2]
+ROOT = perf3_output_dir(REPO)
 J = json.dumps
 
 

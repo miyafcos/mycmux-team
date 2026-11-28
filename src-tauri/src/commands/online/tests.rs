@@ -148,17 +148,17 @@
     }
 
     fn copy_fixture_bundle(target: &Path) {
-        let source = fixture_online_dir().join("yamada_85d1dd8d");
+        let source = fixture_online_dir().join("sample_editor_24680000");
         fs::create_dir_all(target.join("transcript")).unwrap();
         fs::copy(source.join("manifest.json"), target.join("manifest.json")).unwrap();
         fs::copy(source.join("handoff.md"), target.join("handoff.md")).unwrap();
         fs::copy(
             source
                 .join("transcript")
-                .join("85d1dd8d-0f32-410e-91da-008f1cfb82a3.jsonl"),
+                .join("24680000-0000-4000-8000-000000000001.jsonl"),
             target
                 .join("transcript")
-                .join("85d1dd8d-0f32-410e-91da-008f1cfb82a3.jsonl"),
+                .join("24680000-0000-4000-8000-000000000001.jsonl"),
         )
         .unwrap();
     }
@@ -204,8 +204,8 @@
         let entries = list_online_savepoints_from_config(&config_path, temp.path()).unwrap();
         assert_eq!(entries.len(), 1);
         let entry = &entries[0];
-        assert_eq!(entry.author, "yamada");
-        assert_eq!(entry.machine, "home-windows");
+        assert_eq!(entry.author, "sample_editor");
+        assert_eq!(entry.machine, "sample-windows");
         assert_eq!(entry.warnings_count, 2);
         assert_eq!(entry.files_written_count, 2);
         assert_eq!(entry.record_kind, SavepointRecordKind::Current);
@@ -213,7 +213,7 @@
             entry.lifecycle_status,
             SavepointLifecycleStatus::Interrupted
         );
-        assert!(entry.bundle_dir.ends_with("yamada_85d1dd8d"));
+        assert!(entry.bundle_dir.ends_with("sample_editor_24680000"));
         assert!(entry.handoff_path.ends_with("handoff.md"));
     }
 
@@ -271,7 +271,7 @@
     fn invalid_lifecycle_defaults_without_rejecting_manifest() {
         let temp = tempdir().unwrap();
         let online_dir = temp.path().join("online");
-        let bundle = online_dir.join("yamada_85d1dd8d");
+        let bundle = online_dir.join("sample_editor_24680000");
         copy_fixture_bundle(&bundle);
         let manifest_path = bundle.join("manifest.json");
         let mut manifest: serde_json::Value = read_json(&manifest_path).unwrap();
@@ -305,7 +305,7 @@
     fn list_prefers_immutable_final_record_over_closed_head() {
         let temp = tempdir().unwrap();
         let online_dir = temp.path().join("online");
-        let head = online_dir.join("yamada_85d1dd8d");
+        let head = online_dir.join("sample_editor_24680000");
         let checkpoint_id = "11111111-2222-4333-8444-555555555555";
         copy_fixture_bundle(&head);
         let mut head_manifest: serde_json::Value = read_json(&head.join("manifest.json")).unwrap();
@@ -390,7 +390,7 @@
         fs::create_dir_all(&bundle).unwrap();
         fs::copy(
             fixture_online_dir()
-                .join("yamada_85d1dd8d")
+                .join("sample_editor_24680000")
                 .join("manifest.json"),
             bundle.join("manifest.json"),
         )
@@ -536,7 +536,7 @@
             fs::read_to_string(
                 bundle
                     .join("transcript")
-                    .join("85d1dd8d-0f32-410e-91da-008f1cfb82a3.jsonl")
+                    .join("24680000-0000-4000-8000-000000000001.jsonl")
             )
             .unwrap()
         );

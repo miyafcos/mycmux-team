@@ -37,7 +37,7 @@ const SWITCH_ERRORS = new Set([
   "snapshot_provider_mismatch", "backup_failed", "restore_failed", "registry_save_failed",
   "claude_identity_unreadable", "claude_identity_invalid", "codex_identity_unreadable",
   "codex_identity_invalid", "codex_credentials_store_unsupported", "codex_config_unreadable",
-  "grok_identity_unreadable", "grok_identity_invalid", "grok_auth_lock_timeout",
+  "grok_identity_unreadable", "grok_identity_invalid", "grok_auth_lock_timeout", "grok_auth_lock_unavailable",
   "snapshot_foreign", "live_token_foreign", "live_token_unverified", "switch_busy", "switch_expired",
 ].map((code) => `cli_account.error.${code}`));
 

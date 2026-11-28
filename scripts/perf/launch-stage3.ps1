@@ -1,17 +1,30 @@
 [CmdletBinding()]
 param([Parameter(Mandatory=$true)][string]$ExePath,
-      [ValidateSet('L0','L24')][string]$Load='L24', [string]$FixtureDirectory=(Join-Path $env:USERPROFILE '_work\mycmux-perf3-260924\base'), [switch]$Keep, [switch]$Cold,
-      [ValidatePattern('^[A-Za-z0-9_-]{1,64}$')][string]$Name='perf3')
+      [ValidateSet('L0','L24')][string]$Load='L24', [string]$FixtureDirectory, [switch]$Keep, [switch]$Cold,
+      [ValidatePattern('^[A-Za-z0-9_-]{1,64}$')][string]$Name='perf3',
+      [string]$WorkDirectory=$env:MYCMUX_PERF_STAGE3_ROOT)
 $ErrorActionPreference = 'Stop'
-$stage3IsolationStop = Join-Path $env:USERPROFILE '_work\mycmux-perf3-260924\base\ISOLATION_BLOCKED.json'
-if (Test-Path -LiteralPath $stage3IsolationStop) { throw 'Isolated launch blocked: window-state plugin writes production app-data. Resolve the recorded isolation boundary before resuming.' }
+if ([string]::IsNullOrWhiteSpace($WorkDirectory)) { throw 'Specify -WorkDirectory or MYCMUX_PERF_STAGE3_ROOT.' }
+$WorkDirectory = [IO.Path]::GetFullPath($WorkDirectory)
+$canonicalFixture = Join-Path $WorkDirectory 'base'
+if ([string]::IsNullOrWhiteSpace($FixtureDirectory)) { $FixtureDirectory = $canonicalFixture }
+foreach ($directory in @($canonicalFixture, $FixtureDirectory)) {
+  if (Test-Path -LiteralPath (Join-Path $directory 'ISOLATION_BLOCKED.json')) {
+    throw 'Isolated launch blocked: window-state plugin writes production app-data. Resolve the recorded isolation boundary before resuming.'
+  }
+}
 [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
 $OutputEncoding = [Console]::OutputEncoding
 if (Test-Path -LiteralPath (Join-Path $FixtureDirectory 'PAUSE_BEFORE_LAUNCH.json')) { throw 'Driver maintenance pause before launch; no test process was started' }
 $env:PYTHONIOENCODING = 'utf-8'
 $repo = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
-$expectedRoot = [IO.Path]::GetFullPath((Join-Path $env:USERPROFILE '_work\mycmux-perf3-260924')) + '\'
+$expectedRoot = $WorkDirectory.TrimEnd('\', '/') + '\'
 if (-not [IO.Path]::GetFullPath($ExePath).StartsWith($expectedRoot, [StringComparison]::OrdinalIgnoreCase)) { throw 'Use a preserved executable under the stage3 work folder' }
+$sha = (Get-FileHash -Algorithm SHA256 -LiteralPath $ExePath).Hash.ToLowerInvariant()
+$commonStop = Join-Path $env:LOCALAPPDATA ("mycmux-perf-stage3\isolation-blocked\$sha.json")
+if (Test-Path -LiteralPath $commonStop) {
+  throw 'Isolated launch blocked for this executable. Review its recorded isolation failure.'
+}
 # Interpose only at the launch boundary. The original script still clones and
 # strips its resume handles. Normalize shell agents before it starts any PTY.
 function Start-Process {

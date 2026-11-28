@@ -81,6 +81,13 @@ describe("spawn launch environment ownership", () => {
     expect(inherited.MYCMUX_HANDOFF).toBe("parent");
   });
 
+  it("removes Grok keepalive's startup switch from inherited and explicit launch env", () => {
+    expect(buildSpawnLaunchEnv(
+      { MYCMUX_GROK_KEEPALIVE: "off", KEEP_SETTING: "inherited" },
+      { myCmux_Grok_keepalive: "off", MYCMUX_LAUNCH_TARGET: "shell" },
+    )).toEqual({ KEEP_SETTING: "inherited", MYCMUX_LAUNCH_TARGET: "shell" });
+  });
+
   it.each(["pane.spawn", "pane.spawn_tab"])("keeps the explicit child prompt path for %s", async (command) => {
     const result = await handleSocketCommand(command, {
       workspaceId: "background", anchorSessionId: "background-session",

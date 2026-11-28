@@ -23,7 +23,7 @@ export const PROVIDER_TITLE: Record<SwitchableCliProvider, string> = {
 export { listCliAccountHomes, getCliAccountHomeLogin, unregisterCliAccountHome } from "./ipc";
 export type { CliAccountHomeStatus, CliAccountHomeLoginStatus, CliLoginPurpose } from "./ipc";
 
-const CLI_ACCOUNT_MESSAGES: Record<string, string> = {
+const CLI_ACCOUNT_MESSAGES: Record<string, string | { readonly ja: string; readonly en: string }> = {
   "cli_account.error.home_session_unsupported":
     "このアカウント用のタブの会話は、複製と共有にまだ対応していません。元のタブで続けてください。",
   "cli_account.error.home_login_timeout":
@@ -117,6 +117,7 @@ const CLI_ACCOUNT_MESSAGES: Record<string, string> = {
   "cli_account.error.grok_identity_unreadable": grokAccountStrings.identityUnreadable,
   "cli_account.error.grok_identity_invalid": grokAccountStrings.identityInvalid,
   "cli_account.error.grok_auth_lock_timeout": grokAccountStrings.authLockTimeout,
+  "cli_account.error.grok_auth_lock_unavailable": grokAccountStrings.authLockUnavailable,
   "cli_account.error.login_staging_failed":
     "原因: ログイン用の一時フォルダーを作成できませんでした。次にすること: 保存先の空き容量とアクセス権を確認して、もう一度お試しください。",
   "cli_account.error.login_identity_mismatch":
@@ -149,10 +150,13 @@ export function cliAccountHomeLoginMessage(value: unknown): string {
 
 export function cliAccountMessage(value: unknown): string {
   const raw = value instanceof Error ? value.message : typeof value === "string" ? value : "";
-  return (
-    CLI_ACCOUNT_MESSAGES[raw] ??
-    "原因: CLIアカウント情報を処理できませんでした。次にすること: ログイン状態を確認して、もう一度お試しください。"
-  );
+  const message = CLI_ACCOUNT_MESSAGES[raw];
+  if (typeof message === "string") return message;
+  if (message) {
+    const english = typeof document !== "undefined" && /^en(?:-|$)/i.test(document.documentElement.lang);
+    return english ? message.en : message.ja;
+  }
+  return "原因: CLIアカウント情報を処理できませんでした。次にすること: ログイン状態を確認して、もう一度お試しください。";
 }
 
 /** Translate only account launch keys. Other terminal errors keep their existing presentation. */

@@ -1,35 +1,59 @@
 import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync, readdirSync } from "node:fs";
-import { homedir } from "node:os";
 import { join } from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { tabGroupingStrings } from "../../src/components/dashboard/dashboardStrings";
 
-// scripts/build_grouping_live_mock.ps1 writes the generated mock outside the
-// repository, into the author's local report folder. That artifact exists on
-// one machine only, so the checks that need it run only where it is present
-// (MYCMUX_LIVE_MOCK_DIR overrides the folder). A hand-written fixture would
-// only test itself and say nothing about what the build produces, so none is
-// shipped; the repository is mirrored publicly and must not carry the real
-// report either.
-const outputParent = process.env.MYCMUX_LIVE_MOCK_DIR ?? join(homedir(), "reports", "_quick", "2026-08");
+// Set MYCMUX_LIVE_MOCK_DIR to the directory where
+// scripts/build_grouping_live_mock.ps1 wrote the generated mock.
+// The source checks run by default. HTML checks use the selected artifact.
 const GUIDE_HEADINGS = ["① 案を比較する", "② 内容を編集する", "③ 適用前に確認する", "④ 適用して元に戻す"];
 
-function latestGeneratedHtml(): string | null {
-  if (!existsSync(outputParent)) return null;
-  const directory = readdirSync(outputParent, { withFileTypes: true })
-    .filter((entry) => entry.isDirectory() && entry.name.startsWith("タブ再配置_動くモック_"))
-    .sort((left, right) => right.name.localeCompare(left.name, "ja"))[0];
+const files = {
+  exists: (path: string) => existsSync(path),
+  directories: (path: string) => readdirSync(path, { withFileTypes: true })
+    .filter((entry) => entry.isDirectory())
+    .map((entry) => entry.name),
+  readHtml: (path: string) => readFileSync(path, "utf8"),
+};
+
+function latestGeneratedHtml(fs = files, env = process.env): string | null {
+  const outputParent = env.MYCMUX_LIVE_MOCK_DIR;
+  if (!outputParent || !fs.exists(outputParent)) return null;
+  const directory = fs.directories(outputParent)
+    .filter((name) => name.startsWith("タブ再配置_動くモック_"))
+    .sort((left, right) => right.localeCompare(left, "ja"))[0];
   if (!directory) return null;
-  const indexPath = join(outputParent, directory.name, "index.html");
-  return existsSync(indexPath) ? readFileSync(indexPath, "utf8") : null;
+  const indexPath = join(outputParent, directory, "index.html");
+  return fs.exists(indexPath) ? fs.readHtml(indexPath) : null;
 }
 
 const generatedHtml = latestGeneratedHtml();
 
 describe("Tab grouping live mock artifact", () => {
+  it("requires an explicit directory for the generated artifact", () => {
+    const parent = join("sample", "selected-artifact");
+    const older = "タブ再配置_動くモック_20340910";
+    const newer = "タブ再配置_動くモック_20340911";
+    const index = join(parent, newer, "index.html");
+    const fs = {
+      exists: vi.fn((path: string) => path === parent || path === index),
+      directories: vi.fn((_path: string) => [older, "unrelated", newer]),
+      readHtml: vi.fn((_path: string) => "<html>sample</html>"),
+    };
+    expect(latestGeneratedHtml(fs, {})).toBeNull();
+    expect(latestGeneratedHtml(fs, { MYCMUX_LIVE_MOCK_DIR: "" })).toBeNull();
+    expect(fs.exists).not.toHaveBeenCalled();
+    expect(fs.directories).not.toHaveBeenCalled();
+    expect(fs.readHtml).not.toHaveBeenCalled();
+    expect(latestGeneratedHtml(fs, { MYCMUX_LIVE_MOCK_DIR: parent })).toBe("<html>sample</html>");
+    expect(fs.exists.mock.calls).toEqual([[parent], [index]]);
+    expect(fs.directories.mock.calls).toEqual([[parent]]);
+    expect(fs.readHtml.mock.calls).toEqual([[index]]);
+  });
+
   it.skipIf(generatedHtml === null)(
-    "is a self-contained HTML file with the real Panel bundle (skipped unless the generated mock is present locally)",
+    "is a self-contained HTML file with the real Panel bundle (requires an explicitly selected generated mock)",
     () => {
       const html = generatedHtml ?? "";
       expect(html).not.toMatch(/<script\b[^>]*\bsrc=/i);

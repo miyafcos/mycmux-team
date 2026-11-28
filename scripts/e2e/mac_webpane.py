@@ -11,6 +11,8 @@ import hashlib
 import json
 import math
 from pathlib import Path
+
+from mac_home import local_mac_home
 import statistics
 import struct
 import subprocess
@@ -59,7 +61,7 @@ def main():
     parser.add_argument('--runs',type=int,default=5)
     args=parser.parse_args()
     assert sys.platform=='darwin' and args.runs>=5
-    assert ROOT.parent == Path('/Users/edu/Developer')
+    assert ROOT.parent == (local_mac_home() / 'Developer')
     assert args.bundle.resolve().is_relative_to(OUT.resolve())
     stamp=datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S%fZ')
     profile=f'{SEAT}-web-'+stamp.lower()

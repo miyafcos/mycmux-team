@@ -62,6 +62,8 @@ pub const ERR_CODEX_CONFIG_UNREADABLE: &str = "cli_account.error.codex_config_un
 pub const ERR_GROK_IDENTITY_UNREADABLE: &str = "cli_account.error.grok_identity_unreadable";
 pub const ERR_GROK_IDENTITY_INVALID: &str = "cli_account.error.grok_identity_invalid";
 pub const ERR_GROK_AUTH_LOCK_TIMEOUT: &str = "cli_account.error.grok_auth_lock_timeout";
+#[cfg(any(windows, test))]
+pub const ERR_GROK_AUTH_LOCK_UNAVAILABLE: &str = "cli_account.error.grok_auth_lock_unavailable";
 pub const ERR_LOGIN_STAGING_FAILED: &str = "cli_account.error.login_staging_failed";
 pub const ERR_LOGIN_IDENTITY_MISMATCH: &str = "cli_account.error.login_identity_mismatch";
 pub const ERR_LOGIN_TIMEOUT: &str = "cli_account.error.login_timeout";
@@ -157,8 +159,29 @@ pub struct CliOrphanSnapshot {
     pub error: Option<String>,
 }
 
+#[cfg(any(windows, test))]
+pub(crate) use crate::usage::grok_keepalive::HistoryObservation as GrokHistory;
+
+#[cfg(not(any(windows, test)))]
+#[derive(Default)]
+struct GrokHistory;
+
+#[cfg(not(any(windows, test)))]
+impl GrokHistory {
+    fn read(_: &Path) -> Self {
+        Self
+    }
+
+    fn snapshot_was_rejected(&self, _: &str, _: &str) -> bool {
+        false
+    }
+}
+
 #[derive(Serialize)]
 pub struct CliAccountsSnapshot {
+    #[cfg(any(windows, test))]
+    #[serde(skip)]
+    pub(crate) grok_history: GrokHistory,
     pub profiles: Vec<CliAccountProfile>,
     pub live: Vec<CliLiveLogin>,
     pub active: registry::ActivePointers,
@@ -208,11 +231,32 @@ fn match_live(mut live: CliLiveLogin, profiles: &[CliAccountProfile]) -> CliLive
     live
 }
 
-fn refreshed_profiles(base: &Path, profiles: &[CliAccountProfile]) -> Vec<CliAccountProfile> {
+fn apply_grok_snapshot_status(
+    profile: &mut CliAccountProfile, stored: Option<&snapshot::GrokSnapshot>, history: &GrokHistory,
+) {
+    // Only a rejected issuance in the actual saved document blocks Grok.
+    // Registry timestamps and Claude ownership flags are legacy metadata here.
+    profile.needs_relogin = stored.is_some_and(|stored| {
+        stored.provider == CliProvider::Grok
+            && history.snapshot_was_rejected(&stored.grok_auth_text, &profile.identity_key)
+    });
+    profile.refresh_rejected_at = None;
+    profile.foreign_token_owner = None;
+}
+
+fn refreshed_profiles(base: &Path, profiles: &[CliAccountProfile], grok_history: &GrokHistory) -> Vec<CliAccountProfile> {
     profiles
         .iter()
         .cloned()
         .map(|mut profile| {
+            if profile.provider == CliProvider::Grok {
+                let stored = match snapshot::load(base, &profile.id) {
+                    Ok(snapshot::StoredSnapshot::Grok(stored)) => Some(stored),
+                    _ => None,
+                };
+                apply_grok_snapshot_status(&mut profile, stored.as_ref(), grok_history);
+                return profile;
+            }
             if profile.provider == CliProvider::Claude {
                 profile.needs_relogin = match snapshot::load(base, &profile.id) {
                     Ok(snapshot::StoredSnapshot::Claude(stored))
@@ -236,7 +280,12 @@ pub fn list(
     codex_paths: &codex::CodexPaths,
 ) -> Result<CliAccountsSnapshot, String> {
     let file = registry::load(base).map_err(|_| ERR_ACCOUNTS_UNAVAILABLE.to_string())?;
-    let profiles = refreshed_profiles(base, &file.profiles);
+    let grok_history = if file.profiles.iter().any(|profile| profile.provider == CliProvider::Grok) {
+        GrokHistory::read(base)
+    } else {
+        GrokHistory::default()
+    };
+    let profiles = refreshed_profiles(base, &file.profiles, &grok_history);
     let live = vec![
         match_live(claude::read_live_identity(claude_paths), &profiles),
         match_live(codex::read_live_identity(codex_paths), &profiles),
@@ -244,6 +293,8 @@ pub fn list(
     let orphans = snapshot::list_orphans(base, &file.profiles)
         .map_err(|_| ERR_ACCOUNTS_UNAVAILABLE.to_string())?;
     Ok(CliAccountsSnapshot {
+        #[cfg(any(windows, test))]
+        grok_history,
         profiles,
         live,
         active: file.active,
@@ -253,14 +304,15 @@ pub fn list(
     })
 }
 
-fn list_with_grok(
+pub(crate) fn list_with_grok(
     base: &Path,
     claude_paths: &claude::ClaudePaths,
     codex_paths: &codex::CodexPaths,
     grok_paths: &grok::GrokPaths,
 ) -> Result<CliAccountsSnapshot, String> {
     let file = registry::load(base).map_err(|_| ERR_ACCOUNTS_UNAVAILABLE.to_string())?;
-    let profiles = refreshed_profiles(base, &file.profiles);
+    let grok_history = GrokHistory::read(base);
+    let profiles = refreshed_profiles(base, &file.profiles, &grok_history);
     let live = vec![
         match_live(claude::read_live_identity(claude_paths), &profiles),
         match_live(codex::read_live_identity(codex_paths), &profiles),
@@ -269,6 +321,8 @@ fn list_with_grok(
     let orphans = snapshot::list_orphans(base, &file.profiles)
         .map_err(|_| ERR_ACCOUNTS_UNAVAILABLE.to_string())?;
     Ok(CliAccountsSnapshot {
+        #[cfg(any(windows, test))]
+        grok_history,
         profiles,
         live,
         active: file.active,
@@ -492,6 +546,31 @@ pub(crate) fn switch_account_with_grok(
     profile_id: &str,
     lookup: OwnerLookup,
 ) -> Result<CliSwitchResult, String> {
+    let grok_switch = acquire_grok_switch(provider, grok_paths)?;
+    let _guard = mutation_guard()?;
+    switch_account_locked(base, claude_paths, codex_paths, grok_paths, grok_switch.as_ref(), provider, profile_id, lookup)
+}
+
+fn acquire_grok_switch(
+    provider: CliProvider,
+    paths: Option<&grok::GrokPaths>,
+) -> Result<Option<grok::LockedSwitch<'_>>, String> {
+    if provider == CliProvider::Grok {
+        return grok::LockedSwitch::acquire(paths.expect("grok path required")).map(Some);
+    }
+    Ok(None)
+}
+
+fn switch_account_locked(
+    base: &Path,
+    claude_paths: &claude::ClaudePaths,
+    codex_paths: &codex::CodexPaths,
+    grok_paths: Option<&grok::GrokPaths>,
+    grok_switch: Option<&grok::LockedSwitch<'_>>,
+    provider: CliProvider,
+    profile_id: &str,
+    lookup: OwnerLookup,
+) -> Result<CliSwitchResult, String> {
     // Refuse before write-back, backup or registry changes: a keyring-backed
     // CLI would ignore the auth.json we are about to restore.
     if provider == CliProvider::Codex {
@@ -630,6 +709,12 @@ pub(crate) fn switch_account_with_grok(
         (snapshot::StoredSnapshot::Grok(stored), CliProvider::Grok)
             if stored.provider == CliProvider::Grok =>
         {
+            let saved_profile = file.profiles.iter_mut().find(|profile| profile.id == target.id)
+                .expect("the target belongs to the loaded registry");
+            apply_grok_snapshot_status(saved_profile, Some(stored), &GrokHistory::read(base));
+            if saved_profile.needs_relogin {
+                return Err(ERR_NEEDS_RELOGIN.to_string());
+            }
             serde_json::from_str::<serde_json::Value>(&stored.grok_auth_text)
                 .map_err(|_| ERR_SNAPSHOT_INVALID.to_string())?;
         }
@@ -641,7 +726,7 @@ pub(crate) fn switch_account_with_grok(
     match stored {
         snapshot::StoredSnapshot::Claude(stored) => claude::restore(claude_paths, &stored)?,
         snapshot::StoredSnapshot::Codex(stored) => codex::restore(codex_paths, &stored)?,
-        snapshot::StoredSnapshot::Grok(stored) => grok::restore(grok_paths.expect("grok path required"), &stored)?,
+        snapshot::StoredSnapshot::Grok(stored) => grok_switch.expect("grok lock required").restore(&stored)?,
     }
     let verified = match provider {
         CliProvider::Claude => claude::read_live_identity(claude_paths),
@@ -808,11 +893,22 @@ pub fn switch_resolved(
     provider: CliProvider,
     profile_id: &str,
 ) -> Result<CliSwitchResult, String> {
-    let _guard = mutation_guard()?;
     let claude_paths = claude::ClaudePaths::resolve()?;
     let codex_paths = codex::CodexPaths::resolve()?;
     let grok_paths = grok::GrokPaths::resolve()?;
-    switch_account_with_grok(base, &claude_paths, &codex_paths, Some(&grok_paths), provider, profile_id, &token_owner::cached_owner)
+    switch_pc_with_paths(base, &claude_paths, &codex_paths, &grok_paths, provider, profile_id, &token_owner::cached_owner)
+}
+
+fn switch_pc_with_paths(
+    base: &Path,
+    claude_paths: &claude::ClaudePaths,
+    codex_paths: &codex::CodexPaths,
+    grok_paths: &grok::GrokPaths,
+    provider: CliProvider,
+    profile_id: &str,
+    lookup: OwnerLookup,
+) -> Result<CliSwitchResult, String> {
+    switch_account_with_grok(base, claude_paths, codex_paths, Some(grok_paths), provider, profile_id, lookup)
 }
 
 pub fn registered_profile_provider(base: &Path, profile_id: &str) -> Result<CliProvider, String> {

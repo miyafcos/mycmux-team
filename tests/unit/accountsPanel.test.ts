@@ -248,7 +248,7 @@ function renderPanel(row: ProfileUsage): string {
 
 describe("reset ticket chip (render)", () => {
   const tickets: ResetTickets = {
-    available: 2, expires_at: "2026-10-22T16:00:00+00:00", usable_now: true,
+    available: 2, expires_at: "2027-11-14T20:44:58+00:00", usable_now: true,
     blocked_reason: null, clears: ["five_hour", "seven_day"], moves_weekly_reset: false,
     requires_limit: false, title: null,
   };

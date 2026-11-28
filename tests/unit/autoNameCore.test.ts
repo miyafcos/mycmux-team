@@ -237,7 +237,7 @@ it("K1 G3 replay: every write and workspace topic obey the reader's own observat
   const inputs = readers.flatMap(reader => [60_000, 90_000, 150_000].flatMap(change => [0, 1_000, 5_000, 9_000, 15_000, 60_000].flatMap(gap => [false, true].map(observed => ({ reader, change, gap, observed })))));
   await cases("G3-reader-writes", inputs, async ({ reader, change, gap, observed }, checks) => {
     const frames = [structuredClone(seed.frames[0]), ...(observed && gap ? [{ ...structuredClone(seed.frames[1]), at: change }] : []), { ...structuredClone(seed.frames[2]), at: change + gap }];
-    // Synthetic wire proof over the untouched raw seed; real Rust proof has its own 507-case check below.
+    // The bundled seed covers the wire shape. The optional 507-case check below covers native evidence.
     for (const frame of frames) { frame.material = fixtureMaterial({...frame.material, events: frame.cache_events}); frame.brief.namingPlan = frame.material.naming_plan; }
     const schedule = [...new Set([0, 30_000, change, change + gap, change + 10_000, change + gap + 10_000,
       ...[60_000, 120_000, 180_000, 240_000, 300_000, 360_000, 420_000, 480_000].flatMap(at => [at, at + 10_000]), 330_000])].sort((a, b) => a - b);

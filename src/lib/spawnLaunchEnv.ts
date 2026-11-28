@@ -12,6 +12,7 @@ export const EPHEMERAL_LAUNCH_ENV_KEYS = new Set([
   "GROK_HOME",
   "CODEX_SQLITE_HOME",
   "GROK_AUTH_PATH",
+  "MYCMUX_GROK_KEEPALIVE",
   "GROK_LEADER_SOCKET",
   "MYCMUX_ACCOUNT_HOME_KIND",
   "MYCMUX_CLI_LOGIN_ID",
@@ -44,6 +45,9 @@ export function buildSpawnLaunchEnv(
   const env = Object.fromEntries(
     Object.entries(inherited ?? {}).filter(([key]) => !EPHEMERAL_LAUNCH_ENV_KEYS.has(key.toUpperCase())),
   );
+  const explicitEnv = Object.fromEntries(
+    Object.entries(explicit ?? {}).filter(([key]) => key.toUpperCase() !== "MYCMUX_GROK_KEEPALIVE"),
+  );
   // An explicit empty map also prevents the UI from falling back to pane env.
-  return { ...env, ...explicit };
+  return { ...env, ...explicitEnv };
 }

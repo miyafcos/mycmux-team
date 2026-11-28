@@ -251,7 +251,7 @@ fn reply_and_event_limits_preserve_utf8_and_visible_truncation() {
 }
 
 #[test]
-fn replay_the_recorded_windows_roundtrip_using_its_real_ids_and_timestamps() {
+fn replay_the_synthetic_windows_roundtrip_using_consistent_ids_and_timestamps() {
     let evidence: Value = serde_json::from_str(include_str!(
         "../../../tests/fixtures/codex-app-server/0.160.0-roundtrip.json"
     ))
@@ -261,6 +261,13 @@ fn replay_the_recorded_windows_roundtrip_using_its_real_ids_and_timestamps() {
     let thread = evidence["threadId"].as_str().unwrap();
     let turn = evidence["turnId"].as_str().unwrap();
     let operation = evidence["operationId"].as_str().unwrap();
+    let operation_uuid = uuid::Uuid::parse_str(operation).unwrap();
+    let thread_uuid = uuid::Uuid::parse_str(thread).unwrap();
+    let turn_uuid = uuid::Uuid::parse_str(turn).unwrap();
+    assert_eq!(operation_uuid.get_version_num(), 4);
+    assert_eq!(thread_uuid.get_version_num(), 7);
+    assert_eq!(turn_uuid.get_version_num(), 7);
+    assert_ne!(thread_uuid, turn_uuid);
     let mut core = ProtocolState::default();
     core.opened_thread(
         evidence["configuration"]["requested"].clone(),

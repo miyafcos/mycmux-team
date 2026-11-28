@@ -9,13 +9,15 @@ import re
 from datetime import datetime, timezone
 from pathlib import Path
 
+from mac_home import local_mac_home
+
 ROOT = Path(__file__).resolve().parents[2]
 match = re.fullmatch(r'mycmux-wt-mac-([a-z0-9]+)-261003', ROOT.name)
 assert match, ROOT
 SEAT = match.group(1)
 OUT = ROOT / f'tmp/robust-{SEAT}'
 assert sys.platform == 'darwin'
-assert ROOT.parent == Path('/Users/edu/Developer')
+assert ROOT.parent == (local_mac_home() / 'Developer')
 assert not subprocess.check_output(['git', 'status', '--porcelain', '--untracked-files=no'], cwd=ROOT)
 head = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip()
 OUT.mkdir(parents=True, exist_ok=True)
@@ -25,7 +27,7 @@ config = {'identifier': f'com.miyazaki.mycmux.e2e.{SEAT}', 'bundle': {'createUpd
 env = {key: value for key, value in os.environ.items() if not key.startswith(('MYCMUX_', 'CLAUDE'))}
 env['PATH'] = '/opt/homebrew/opt/node@24/bin:/opt/homebrew/opt/rustup/bin:' + str(Path.home() / '.cargo/bin') + ':/opt/homebrew/bin:' + env.get('PATH', '')
 env.update(VITE_E2E='1', CARGO_BUILD_JOBS='2', CARGO_NET_OFFLINE='true',
-           NODE_PATH='/Users/edu/Developer/mycmux/node_modules')
+           NODE_PATH=str(local_mac_home() / 'Developer/mycmux/node_modules'))
 command = ['nice', '-n', '10', 'npm', 'run', 'tauri', '--', 'build', '--target', 'aarch64-apple-darwin',
            '--bundles', 'app', '--no-sign', '--features', 'e2e', '--config', json.dumps(config)]
 log = OUT / f'build-{head[:8]}-{stamp}.log'

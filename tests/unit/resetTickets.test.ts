@@ -17,12 +17,11 @@ import {
 
 const TOKYO = { timeZone: "Asia/Tokyo" };
 
-// The grant every Pro/Max account got at the Opus 5.5 launch (read from the
-// API on 2026-09-28): usable before a limit, refills the session and weekly
-// windows, ends 2026-10-23 01:00 JST.
+// A synthetic Pro/Max grant usable before a limit, covering both windows
+// with an expiry date for the display assertions.
 const claudeTickets: ResetTickets = {
   available: 1,
-  expires_at: "2026-10-22T16:00:00+00:00",
+  expires_at: "2027-11-14T20:44:58+00:00",
   usable_now: true,
   blocked_reason: null,
   clears: ["five_hour", "seven_day", "seven_day_overage_included"],
@@ -33,7 +32,7 @@ const claudeTickets: ResetTickets = {
 
 const codexTickets: ResetTickets = {
   available: 1,
-  expires_at: "2026-10-22T20:46:05.210547Z",
+  expires_at: "2027-11-24T06:07:38.401442Z",
   usable_now: true,
   blocked_reason: null,
   clears: ["five_hour", "seven_day"],
@@ -90,21 +89,21 @@ describe("which tickets a row shows", () => {
 
 describe("the chip", () => {
   it("reads as the count and the soonest expiry day", () => {
-    expect(resetTicketChipLabel(claudeTickets, TOKYO)).toBe("券1 10/23");
+    expect(resetTicketChipLabel(claudeTickets, TOKYO)).toBe("券1 11/15");
     expect(resetTicketChipLabel({ ...claudeTickets, expires_at: null }, TOKYO)).toBe("券1");
     expect(resetTicketChipLabel({ ...claudeTickets, expires_at: "not a date" }, TOKYO)).toBe("券1");
   });
 
   it("spells out the expiry and what pressing it does", () => {
     expect(resetTicketChipTitle(claudeTickets, TOKYO)).toBe(
-      "リセット券 1 枚 · 10/23 01:00 まで · 押すと、使う前に確認します",
+      "リセット券 1 枚 · 11/15 05:44 まで · 押すと、使う前に確認します",
     );
     expect(
       resetTicketChipTitle(
         { ...claudeTickets, usable_now: false, blocked_reason: "requires_limit" },
         TOKYO,
       ),
-    ).toBe("リセット券 1 枚 · 10/23 01:00 まで · いまは使えません (上限に達したときだけ使える券)");
+    ).toBe("リセット券 1 枚 · 11/15 05:44 まで · いまは使えません (上限に達したときだけ使える券)");
   });
 
   it("explains a blocked ticket instead of offering it", () => {
@@ -135,7 +134,7 @@ describe("the confirm dialog", () => {
       "週のリセット日時 (10/3 08:00) は変わりません。",
       "まだ上限に達していません。いま使うと、枠に残っている分は無駄になります。",
       "",
-      "残り 1 枚 → 0 枚 (10/23 01:00 まで)",
+      "残り 1 枚 → 0 枚 (11/15 05:44 まで)",
     ]);
   });
 
@@ -155,7 +154,7 @@ describe("the confirm dialog", () => {
       "まだ上限に達していません。いま使うと、枠に残っている分は無駄になります。",
       "戻す使用量がないときは、券は使われずに残ります。",
       "",
-      "残り 1 枚 → 0 枚 (10/23 05:46 まで)",
+      "残り 1 枚 → 0 枚 (11/24 15:07 まで)",
     ]);
   });
 

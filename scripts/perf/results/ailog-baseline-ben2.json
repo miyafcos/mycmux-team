@@ -1,17 +1,9 @@
 ﻿{
     "schema_version":  1,
     "generated_at":  "2026-08-17T00:40:55.5958029+09:00",
-    "repo_root":  "C:\\Users\\example\\cmux-for-linux-dev-master",
-    "repo_git":  {
-                     "branch":  "master",
-                     "commit":  "60fb073d8f17dab9fb88897bc13cf77fc13e5958",
-                     "status_short":  [
-
-                                      ],
-                     "error":  "warning: could not open directory \u0027pytest-cache-files-ueu0ljs1/\u0027: Permission denied"
-                 },
+    "repo_root":  "C:/Examples/sample-repo",
     "ailog":  {
-                  "db_path":  "C:\\Users\\example\\.mycmux\\ailog.db",
+                  "db_path":  "C:/Examples/profile/.mycmux/ailog.db",
                   "query_only":  1,
                   "scenarios":  [
                                     {

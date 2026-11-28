@@ -2,7 +2,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+from pathlib import Path
 import re
+from tempfile import NamedTemporaryFile
 import time
 import unicodedata
 from typing import Any, Callable, Sequence
@@ -44,35 +47,142 @@ class BridgeBase:
         self.observations = max(1, observations)
         self.poll_seconds = max(0.0, poll_seconds)
         self._ask_input_revisions: dict[str, int] = {}
+        self.review_directory: Path | None = None
+        self._review_choices: dict[str, dict[str, Any]] = {}
+
+    def _review_record_path(self, session_id: str) -> Path | None:
+        if self.review_directory is None:
+            return None
+        name = hashlib.sha256(session_id.encode("utf-8")).hexdigest()
+        return self.review_directory / (name + ".json")
+
+    @staticmethod
+    def _question_identity(state: dict[str, Any]) -> tuple[int, str | None]:
+        view = state.get("view") or {}
+        epoch = view.get("session_epoch")
+        attention = view.get("attention") or {}
+        question_id = attention.get("attention_id")
+        if (type(epoch) is not int or epoch < 0 or "attention_id" not in attention
+                or (question_id is not None and (type(question_id) is not str or not question_id))
+                or (question_id is None and attention.get("kind") != "none")):
+            raise BridgeError("prompt_changed", "AskUserQuestion identity is unavailable")
+        return epoch, question_id
+
+    def _ensure_ask_evidence(self, session_id, state, identity):
+        if self._question_identity(state) != identity:
+            raise BridgeError("prompt_changed", "AskUserQuestion identity changed before review")
+        self._ensure_input_revision(state, self._ask_input_revision(session_id))
+
+    def _review_anchor(self, state: dict[str, Any], ask: dict[str, Any]) -> list[Any] | None:
+        epoch, question_id = self._question_identity(state)
+        if question_id is None:
+            return None
+        return [epoch, self._input_revision(state), question_id, ask_fingerprint(ask)]
+
+    def _resume_review_choices(self, session_id, tab_id, state, ask):
+        anchor = self._review_anchor(state, ask)
+        if anchor is None:
+            return {}
+        record = self._review_choices.get(session_id)
+        path = self._review_record_path(session_id)
+        if path is not None:
+            try:
+                with path.open("rb") as stream:
+                    raw = stream.read(32_769)
+                record = json.loads(raw) if len(raw) <= 32_768 else None
+            except FileNotFoundError:
+                pass
+            except (OSError, ValueError, RecursionError):
+                return {}
+        if (not isinstance(record, dict) or record.get("tab_id") != tab_id
+                or record.get("session_id") != session_id):
+            return {}
+        stored_anchor = record.get("anchor")
+        if (type(stored_anchor) is not list or len(stored_anchor) != len(anchor)
+                or any(type(saved) is not type(current) or saved != current
+                       for saved, current in zip(stored_anchor, anchor))):
+            return {}
+        choices = record.get("choices")
+        if type(choices) is not dict or not all(
+            type(question) is str and question and review_choice_fields(entry) is not None
+            for question, entry in choices.items()
+        ):
+            return {}
+        return dict(choices)
+
+    def _remember_review_choices(self, session_id, tab_id, state, ask, choices):
+        anchor = self._review_anchor(state, ask)
+        if anchor is None:
+            return
+        record = {
+            "tab_id": tab_id,
+            "session_id": session_id,
+            "anchor": anchor,
+            "choices": dict(choices),
+        }
+        self._review_choices[session_id] = record
+        path = self._review_record_path(session_id)
+        if path is None:
+            return
+        data = json.dumps(record, ensure_ascii=True).encode("utf-8")
+        if len(data) > 32_768:
+            return
+        try:
+            path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            with NamedTemporaryFile(dir=path.parent, delete=False) as stream:
+                stream.write(data)
+            os.replace(stream.name, path)
+        except OSError:
+            # A later call without matching evidence cannot submit arrays.
+            pass
+
     def answer_ask(self, session_id: str, answers: dict[str, Any]) -> dict[str, Any]:
         try:
             return self._answer_ask(session_id, answers)
         finally:
             self._ask_input_revisions.pop(session_id, None)
     def _answer_ask(self, session_id: str, answers: dict[str, Any]) -> dict[str, Any]:
-        self._exact_registry_entry(session_id)
+        tab_id = self._exact_registry_entry(session_id)["tab_id"]
         if not isinstance(answers, dict) or not answers:
             raise BridgeError("prompt_changed", "answers must be a non-empty JSON object")
-        answered: dict[str, list[str]] = {}
+        answered: dict[str, Any] = {}
         state, _, ask = self._observe_ask(session_id)
         self._ask_input_revisions[session_id] = self._input_revision(state)
+        observed_choices = (
+            self._resume_review_choices(session_id, tab_id, state, ask) if ask["kind"] == "review" else {}
+        )
+        typed_answers: dict[str, str] = {}
+        evidence_identity = None
         steps = 0
         max_steps = max(8, len(answers) * 12)
         while steps < max_steps:
+            if evidence_identity is not None:
+                self._ensure_ask_evidence(session_id, state, evidence_identity)
             prompt_hash = ask_fingerprint(ask)
             if ask["kind"] == "review":
-                expected = answered
-                # A call that starts on the review screen (the phone answers one tab
-                # per request) has answered nothing itself. It may name the answers
-                # it expects the screen to show; they must match it exactly.
-                if not expected and steps == 0 and all(isinstance(value, str) for value in answers.values()):
-                    expected = {
-                        question: [part.strip() for part in value.split(",") if part.strip()]
-                        for question, value in answers.items()
-                    }
-                if not review_matches_answers(ask, expected, answers):
+                # A call that starts on the review screen supplies its expected
+                # labels or free text directly, using the same answer types.
+                expected = answers if steps == 0 else answered
+                if not review_matches_answers(
+                    ask, expected, answers, observed_choices, typed_answers=typed_answers,
+                ):
                     raise BridgeError("prompt_changed", "review answers do not match the requested answers")
-                self._send_ask_digit(session_id, "1", state, prompt_hash)
+                if (any(option.get("role") == "cancel" for option in ask["options"])
+                        and len(ask["review_answers"]) != len(ask.get("tabs") or [])):
+                    # The newer review lists every question; a short list means a
+                    # line was not read, and Submit would send what was not checked.
+                    raise BridgeError("prompt_changed", "the review shows fewer answers than questions")
+                submit_rows = [
+                    option["index"] for option in ask["options"]
+                    if option.get("role") == "submit" and type(option.get("index")) is int
+                    and 1 <= option["index"] <= 9
+                ]
+                if len(submit_rows) != 1:
+                    raise BridgeError("prompt_changed", "review screen has no single Submit row")
+                self._send_ask_digit(
+                    session_id, str(submit_rows[0]), state, prompt_hash,
+                    expected_tab_id=tab_id if steps == 0 else None,
+                )
                 _, _, after_submit = self._await_ask_change(
                     session_id,
                     state,
@@ -83,11 +193,33 @@ class BridgeBase:
                 if after_submit is not None:
                     raise BridgeError("verification_unavailable", "review submission did not close")
                 return self._result("observed_delivered", session_id, "AskUserQuestion submitted")
-            question = ask["question"]
-            if question not in answers:
-                raise BridgeError("prompt_changed", f"no answer supplied for on-screen question: {question}")
+            screen_question = ask["question"]
+            question = match_question(list(answers), screen_question)
+            if question is None:
+                raise BridgeError(
+                    "prompt_changed", f"no answer supplied for on-screen question: {screen_question}")
+            if question in answered:
+                # The same wording on a later tab: the answer given belongs to the
+                # first one, so nothing is typed or pressed for this one.
+                raise BridgeError(
+                    "prompt_changed", f"no answer supplied for on-screen question: {screen_question}")
             answer = answers[question]
+            if isinstance(answer, dict):
+                text = self._free_text_of(ask, answer)
+                evidence_identity = self._question_identity(state)
+                state, ask = self._answer_free_text(session_id, ask, state, text, evidence_identity)
+                answered[question] = {"text": text}
+                if evidence_identity[1] is not None:
+                    typed_answers[question] = text
+                steps += 1
+                if ask is None:
+                    return self._result("observed_delivered", session_id, "single AskUserQuestion resolved")
+                continue
             if ask["multi_select"]:
+                evidence_identity = self._question_identity(state)
+                if evidence_identity[1] is None:
+                    raise BridgeError("prompt_changed", "AskUserQuestion ID is required to verify multiple selections")
+                self._ensure_ask_evidence(session_id, state, evidence_identity)
                 choices = answer if isinstance(answer, list) else [answer]
                 selected = self._validate_choices(ask, choices)
                 desired = set(selected)
@@ -104,14 +236,14 @@ class BridgeBase:
                     expected_checked = index in desired
                     if bool(option_by_index(current, index).get("checked")) == expected_checked:
                         continue
-                    current_state = self._status_entry(session_id)
                     current_hash = ask_fingerprint(current)
-                    self._send_ask_digit(session_id, str(index), current_state, current_hash)
+                    self._send_ask_digit(session_id, str(index), state, current_hash)
                     state, _, current = self._await_ask_change(
                         session_id,
-                        current_state,
+                        state,
                         current_hash,
                         "multiSelect toggle",
+                        evidence_identity=evidence_identity,
                     )
                     if option_by_index(current, index).get("checked") != expected_checked:
                         raise BridgeError("verification_unavailable", "multiSelect toggle was not observed")
@@ -123,12 +255,16 @@ class BridgeBase:
                 }
                 if checked != desired:
                     raise BridgeError("prompt_changed", "multiSelect choices do not match the request")
-                answered[question] = [option_by_index(current, index)["label"] for index in selected]
-                state, ask = self._move_to_submit_and_enter(session_id, current)
+                labels = [option_by_index(current, index)["label"] for index in selected]
+                answered[question] = labels
+                options = [option["label"] for option in current["options"] if option["role"] == "option"]
+                state, ask = self._move_to_submit_and_enter(session_id, current, state, evidence_identity)
+                observed_choices[compact(question)] = {"options": options, "selected": labels}
+                self._remember_review_choices(session_id, tab_id, state, ask, observed_choices)
                 steps += 1
                 continue
             choice = self._validate_choices(ask, [answer])[0]
-            answered[question] = [option_by_index(ask, choice)["label"]]
+            answered[question] = option_by_index(ask, choice)["label"]
             if ask.get("layout") == "preview":
                 # A digit only moves the cursor here; Enter selects. The move is
                 # skipped when the cursor already sits on the choice, and it is
@@ -138,7 +274,7 @@ class BridgeBase:
                     self._send_ask_digit(session_id, str(choice), state, prompt_hash)
                     steps += 1
                     state, _, current = self._await_ask_change(
-                        session_id, state, prompt_hash, "preview cursor movement")
+                        session_id, state, prompt_hash, "preview cursor movement", evidence_identity=evidence_identity)
                     if current is None or option_by_index(current, choice).get("current") is not True:
                         raise BridgeError("verification_unavailable", "preview cursor movement was not observed")
                 current_hash = ask_fingerprint(current)
@@ -150,6 +286,7 @@ class BridgeBase:
                     current_hash,
                     "preview selection",
                     allow_close=current["kind"] == "single",
+                    evidence_identity=evidence_identity,
                 )
                 if ask is None:
                     return self._result("observed_delivered", session_id, "single AskUserQuestion resolved")
@@ -162,14 +299,149 @@ class BridgeBase:
                 prompt_hash,
                 "single-choice response",
                 allow_close=ask["kind"] == "single",
+                evidence_identity=evidence_identity,
             )
             if ask is None:
                 return self._result("observed_delivered", session_id, "single AskUserQuestion resolved")
         raise BridgeError("verification_unavailable", "AskUserQuestion sequence exceeded the safety bound")
+    @staticmethod
+    def _free_text_of(ask: dict[str, Any], answer: dict[str, Any]) -> str:
+        """The text of a ``{"text": ...}`` answer, once the question can take it."""
+        if set(answer) != {"text"}:
+            raise BridgeError("prompt_changed", 'a free-text answer must be {"text": ...}')
+        problem = free_text_problem(answer["text"])
+        if problem is not None:
+            raise BridgeError("prompt_changed", problem)
+        if free_text_row(ask) is None:
+            raise BridgeError("prompt_changed", "this question does not take free text")
+        return answer["text"].strip()
+
+    def _answer_free_text(
+        self,
+        session_id: str,
+        ask: dict[str, Any],
+        state: dict[str, Any],
+        text: str,
+        evidence_identity: tuple[int, str | None],
+    ) -> tuple[dict[str, Any], dict[str, Any] | None]:
+        """Type ``text`` into the free-input row and press Enter; the screen after it.
+
+        Nothing is typed unless the cursor is on that row with no draft in it,
+        and Enter goes only after the row is seen to hold exactly the text.
+        """
+        row = free_text_row(ask)
+        if row is None:
+            raise BridgeError("prompt_changed", "this question does not take free text")
+        index = row["index"]
+        kind = ask["kind"]
+        question_key = compact(ask["question"])
+        prompt_hash = ask_fingerprint(ask)
+        # Before any key: a text that pushes the question off the top of the
+        # screen cannot be read back, so it would be typed and left in the field.
+        _, seen, checked = self._observe_ask(session_id)
+        if ask_fingerprint(checked) != prompt_hash:
+            raise BridgeError("prompt_changed", "the question changed before the text was typed")
+        if not free_text_fits(seen, index, text):
+            raise BridgeError("prompt_changed", FREE_TEXT_TOO_LONG)
+        if row.get("current") is not True:
+            self._send_ask_digit(session_id, str(index), state, prompt_hash)
+            state, _, ask = self._await_ask_change(
+                session_id, state, prompt_hash, "free-text row focus",
+                seconds=FREE_TEXT_FOCUS_SECONDS, evidence_identity=evidence_identity)
+            focused = free_text_row(ask) if ask is not None else None
+            if (ask is None or ask["kind"] != kind or compact(ask["question"]) != question_key
+                    or focused is None or focused["index"] != index):
+                raise BridgeError("prompt_changed", "the question changed while the free-text row was focused")
+            if focused.get("current") is not True:
+                raise BridgeError("verification_unavailable", "free-text row focus was not observed")
+            prompt_hash = ask_fingerprint(ask)
+        state, screen, observed = self._observe_ask(session_id)
+        if ask_fingerprint(observed) != prompt_hash:
+            raise BridgeError("prompt_changed", "the question changed before the text was typed")
+        mode = ask_vim_mode(screen)
+        if mode not in (None, "INSERT"):
+            raise BridgeError("prompt_changed", FREE_TEXT_VIM)
+        self._ensure_ask_evidence(session_id, state, evidence_identity)
+        self._send_ask_text(session_id, text, state, prompt_hash)
+        # From here the text is in the field: whatever stops us before Enter
+        # leaves it there, and is reported as such.
+        # Enter goes only on a match, so waiting longer costs time and nothing else: by the
+        # clock (a loaded PC shows the text late), longer for a longer text, and by a count
+        # as well so that a no-op sleep ends.
+        deadline = time.monotonic() + free_text_wait_seconds(text)
+        for _ in range(FREE_TEXT_MAX_PASSES):
+            if time.monotonic() > deadline:
+                break
+            try:
+                observed_state, _, observed = self._observe_ask(session_id)
+            except BridgeError:
+                self.sleep(self.poll_seconds)
+                continue
+            rows = [option for option in observed["options"]
+                    if option.get("role") == "typeSomething" and option.get("index") == index]
+            if (observed["kind"] != kind or compact(observed["question"]) != question_key
+                    or len(rows) != 1):
+                raise BridgeError(
+                    "residue_remains", "the question changed after the text was typed; Enter was not sent")
+            try:
+                self._ensure_ask_evidence(session_id, observed_state, evidence_identity)
+            except BridgeError as exc:
+                raise BridgeError("residue_remains", f"{exc}; Enter was not sent") from exc
+            draft_rows = rows[0].get("draft_rows")
+            if draft_rows and wrapped_text_matches(draft_rows, text, verified_input=evidence_identity[1] is not None):
+                if rows[0].get("current") is not True:
+                    raise BridgeError(
+                        "residue_remains", "the cursor left the free-input row; Enter was not sent")
+                typed_hash = ask_fingerprint(observed)
+                try:
+                    self._send_ask_key(session_id, "enter", observed_state, typed_hash)
+                except BridgeError as exc:
+                    if exc.kind in {"prompt_changed", "stale_target"}:
+                        raise BridgeError("residue_remains", f"{exc}; Enter was not sent") from exc
+                    raise
+                after_state, _, after = self._await_ask_change(
+                    session_id, observed_state, typed_hash, "free-text submission",
+                    allow_close=kind == "single", evidence_identity=evidence_identity)
+                return after_state, after
+            self.sleep(self.poll_seconds)
+        raise BridgeError(
+            "residue_remains", "the typed text was not seen in the free-input row; Enter was not sent")
+
+    def _send_ask_text(
+        self,
+        session_id: str,
+        text: str,
+        state: dict[str, Any],
+        expected_prompt_hash: str,
+    ) -> None:
+        """Type into the free-input row the cursor is on (the digit sender refuses that row)."""
+        latest_state, _, latest_ask = self._observe_ask(session_id)
+        self._ensure_same_target(state, latest_state)
+        if ask_fingerprint(latest_ask) != expected_prompt_hash:
+            raise BridgeError("prompt_changed", "AskUserQuestion prompt changed before text response")
+        row = free_text_row(latest_ask)
+        if row is None or row.get("current") is not True:
+            raise BridgeError("prompt_changed", "cursor is not on the free-text row")
+        expected_input_revision = self._ask_input_revision(session_id)
+        result = self.request(
+            "pane.send_text",
+            self._send_args(
+                session_id,
+                text=text,
+                state=latest_state,
+                require_attention=not screen_evidence_only(latest_state),
+                expected_input_revision=expected_input_revision,
+            ),
+        )
+        if not accepted_write(result):
+            raise BridgeError("write_failed", "AskUserQuestion text write was rejected")
+        self._ask_input_revisions[session_id] = expected_input_revision + 1
     def _move_to_submit_and_enter(
         self,
         session_id: str,
         ask: dict[str, Any],
+        state: dict[str, Any],
+        evidence_identity: tuple[int, str | None],
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         options = ask["options"]
         current_positions = [index for index, option in enumerate(options) if option["current"]]
@@ -180,7 +452,6 @@ class BridgeBase:
         if moves < 0:
             raise BridgeError("prompt_changed", "multiSelect Submit row is above the cursor")
         current = ask
-        state = self._status_entry(session_id)
         for _ in range(moves):
             current_hash = ask_fingerprint(current)
             self._send_ask_key(session_id, "down", state, current_hash)
@@ -189,6 +460,7 @@ class BridgeBase:
                 state,
                 current_hash,
                 "multiSelect cursor movement",
+                evidence_identity=evidence_identity,
             )
             if advanced is None or cursor_position(advanced) != cursor_position(current) + 1:
                 raise BridgeError("verification_unavailable", "multiSelect cursor movement was not observed")
@@ -200,9 +472,13 @@ class BridgeBase:
             state,
             current_hash,
             "multiSelect review",
+            evidence_identity=evidence_identity,
         )
         if review is None or review["kind"] != "review":
             raise BridgeError("verification_unavailable", "multiSelect review screen was not observed")
+        # The screen read and canonical state are separate observations.
+        state = self._status_entry(session_id)
+        self._ensure_ask_evidence(session_id, state, evidence_identity)
         return state, review
     def _await_ask_change(
         self,
@@ -212,12 +488,22 @@ class BridgeBase:
         action: str,
         *,
         allow_close: bool = False,
+        seconds: float | None = None,
+        evidence_identity: tuple[int, str | None] | None = None,
     ) -> tuple[dict[str, Any], list[str], dict[str, Any] | None]:
         closed_state: dict[str, Any] | None = None
-        for _ in range(self.observations):
+        # By count, unless a time is given: then by that time (a loaded PC answers late),
+        # with a count as the other bound so a no-op sleep still ends.
+        passes = FREE_TEXT_MAX_PASSES if seconds is not None else self.observations
+        deadline = time.monotonic() + seconds if seconds is not None else None
+        for _ in range(passes):
+            if deadline is not None and time.monotonic() > deadline:
+                break
             try:
                 observed = self._observe_ask(session_id)
             except BridgeError:
+                if evidence_identity is not None and not allow_close:
+                    self._ensure_ask_evidence(session_id, self._status_entry(session_id), evidence_identity)
                 if allow_close:
                     try:
                         state = self._status_entry(session_id)
@@ -232,6 +518,8 @@ class BridgeBase:
                         closed_state = state
                 self.sleep(self.poll_seconds)
                 continue
+            if evidence_identity is not None:
+                self._ensure_ask_evidence(session_id, observed[0], evidence_identity)
             if ask_fingerprint(observed[2]) != previous_hash:
                 return observed
             self.sleep(self.poll_seconds)
@@ -244,15 +532,23 @@ class BridgeBase:
         digit: str,
         state: dict[str, Any],
         expected_prompt_hash: str,
+        *,
+        expected_tab_id: str | None = None,
     ) -> None:
         if len(digit.encode("ascii", errors="ignore")) != 1 or digit not in "123456789":
             raise BridgeError("prompt_changed", "AskUserQuestion choice must be one digit")
-        latest_state, _, latest_ask = self._observe_ask(session_id)
+        latest_state, latest_screen, latest_ask = self._observe_ask(session_id)
         self._ensure_same_target(state, latest_state)
         if any(option["current"] and option["role"] == "typeSomething" for option in latest_ask["options"]):
             raise BridgeError("verification_unavailable", "cursor is on the free-text row")
+        if ask_input_active(latest_screen):
+            # A row that holds typed text can look like a plain choice (no rule above
+            # Chat about this to tell it by); the footer still says a field is open.
+            raise BridgeError("verification_unavailable", "an input field is open; a digit would be typed into it")
         if ask_fingerprint(latest_ask) != expected_prompt_hash:
             raise BridgeError("prompt_changed", "AskUserQuestion prompt changed before response")
+        if expected_tab_id is not None and self._exact_registry_entry(session_id)["tab_id"] != expected_tab_id:
+            raise BridgeError("stale_target", "AskUserQuestion tab changed before review submission")
         expected_input_revision = self._ask_input_revision(session_id)
         result = self.request(
             "pane.send_text",
@@ -303,7 +599,7 @@ class BridgeBase:
             # seat stays at "none". Then the parsed question on screen is the
             # evidence, and every send is locked to "no attention" instead.
             screen = self.read(session_id)["lines"]
-            ask = scan_ask_question(screen)
+            ask = scan_ask_question(screen, keep_answer_rows=True)
             if ask is None:
                 raise BridgeError("stale_target", "target attention is not an AskUserQuestion")
             self._ensure_sendable(state, expected_attention)
@@ -312,7 +608,7 @@ class BridgeBase:
             raise BridgeError("stale_target", "target attention is not an AskUserQuestion")
         self._ensure_sendable(state, expected_attention)
         screen = self.read(session_id)["lines"]
-        ask = scan_ask_question(screen)
+        ask = scan_ask_question(screen, keep_answer_rows=True)
         if ask is None:
             raise BridgeError("verification_unavailable", "AskUserQuestion screen could not be parsed")
         return state, screen, ask
@@ -608,20 +904,81 @@ def normalized_answer(value: str) -> str:
     return re.sub(r"\s+", " ", value).strip().rstrip(".")
 def review_matches_answers(
     ask: dict[str, Any],
-    answered: dict[str, list[str]],
+    answered: dict[str, Any],
     requested: dict[str, Any],
+    observed_choices: dict[str, Any] | None = None,
+    *,
+    typed_answers: dict[str, str] | None = None,
 ) -> bool:
+    """Compare whole answers. Only observed checkbox choices can form a set."""
     review = ask.get("review_answers")
-    if not isinstance(review, dict) or set(review) != set(requested) or set(answered) != set(requested):
+    if not isinstance(review, dict) or set(answered) != set(requested):
         return False
-    for question, expected_labels in answered.items():
-        actual = review.get(question)
-        if not isinstance(actual, str):
-            return False
-        actual_labels = [normalized_answer(part) for part in actual.split(",") if part.strip()]
-        if set(actual_labels) != {normalized_answer(label) for label in expected_labels}:
+    screen_keys = {question: match_question(list(review), question) for question in requested}
+    matched = set(screen_keys.values())
+    if None in matched or not len(matched) == len(review) == len(requested):
+        return False
+    answer_rows = ask.get("review_answer_rows", {})
+    for question, expected in answered.items():
+        key = screen_keys[question]
+        actual = review[key]
+        rows = answer_rows.get(key, [actual])
+        if isinstance(expected, dict):
+            if set(expected) != {"text"} or free_text_problem(expected["text"]) is not None:
+                return False
+            text = expected["text"].strip()
+            verified_input = typed_answers is not None and typed_answers.get(question) == text
+            if not wrapped_text_matches(rows, text, verified_input=verified_input):
+                return False
+        elif isinstance(expected, str):
+            if not wrapped_text_matches(review_choice_rows(rows), expected):
+                return False
+        elif isinstance(expected, list) and expected and all(isinstance(label, str) for label in expected):
+            evidence = (observed_choices or {}).get(compact(question))
+            if not confirmed_review_choices(actual, expected, evidence):
+                return False
+        else:
             return False
     return True
+
+
+def review_choice_fields(evidence: Any) -> tuple[list[str], list[str]] | None:
+    if type(evidence) is not dict or set(evidence) != {"options", "selected"}:
+        return None
+    options, selected = evidence["options"], evidence["selected"]
+    if not all(type(labels) is list and 1 <= len(labels) <= 9
+               and all(type(label) is str and label for label in labels) for labels in (options, selected)):
+        return None
+    return options, selected
+
+
+def confirmed_review_choices(actual: str, expected: list[str], evidence: Any) -> bool:
+    fields = review_choice_fields(evidence)
+    if fields is None:
+        return False
+    options, selected = fields
+    allowed = {normalized_answer(label) for label in options}
+    wanted = frozenset(normalized_answer(label) for label in expected)
+    if "" in allowed or len(allowed) != len(options) or not wanted <= allowed:
+        return False
+    if wanted != frozenset(normalized_answer(label) for label in selected):
+        return False
+
+    # A label can contain commas. Only an unambiguous partition into observed
+    # option labels establishes what the review screen is showing.
+    parses = set()
+
+    def parse(tail, used):
+        for label in allowed - used:
+            if tail == label:
+                parses.add(used | {label})
+            elif tail.startswith(label + ","):
+                parse(tail[len(label) + 1:].lstrip(), used | {label})
+
+    parse(normalized_answer(actual), frozenset())
+    return parses == {wanted}
+
+
 def cursor_position(ask: dict[str, Any]) -> int:
     positions = [index for index, option in enumerate(ask["options"]) if option["current"]]
     if len(positions) != 1:
@@ -635,6 +992,9 @@ SIMPLE_HEADER = re.compile(r"^\s*☐\s+(.+)$")
 NUMBERED = re.compile(r"^(\d+)\.\s+(?:\[([ ✔])\]\s+)?(.+)$")
 FOOTER = re.compile(r"Enter to select")
 VIM_FOOTER_START = re.compile(r"^\s*--\s[A-Z]+(?:\s[A-Z]+)*\s--\s*·")
+VIM_MODE = re.compile(r"^\s*--\s([A-Z]+(?:\s[A-Z]+)*)\s--\s*·")
+REVIEW_HEADING = re.compile(r"^\s*Review your answers\s*$")
+FREE_PLACEHOLDER = "Type something."
 READY = re.compile(r"^Ready to submit your answers\?\s*$")
 # The preview layout (an option carries a `preview`, Claude Code 2.1.272): the
 # options sit in a 30-cell column with the highlighted option's preview framed
@@ -664,6 +1024,168 @@ def join_wrapped(left: str, right: str) -> str:
     return f"{left} {right}".strip()
 
 
+def fold_wrapped(parts: Sequence[str]) -> str:
+    """Rows of one wrapped text, folded with join_wrapped."""
+    folded = ""
+    for part in parts:
+        folded = join_wrapped(folded, part) if folded else part
+    return folded
+
+
+def wrapped_text_matches(rows: Sequence[str], expected: str, *, verified_input: bool = False) -> bool:
+    """Compare whole rows, using the verified write to account for trimmed wraps."""
+    if len(rows) > 1 and not verified_input:
+        return False
+    offset = 0
+    for index, row in enumerate(rows):
+        if index:
+            while offset < len(expected) and expected[offset].isspace():
+                offset += 1
+        if not expected.startswith(row, offset):
+            return False
+        offset += len(row)
+    return offset == len(expected)
+
+
+def compact(value: str) -> str:
+    """A question with every space removed, for matching across wraps."""
+    return re.sub(r"\s+", "", value)
+
+
+def match_question(candidates: Sequence[str], question: str) -> str | None:
+    """The one candidate equal to ``question`` once all spaces are removed."""
+    wanted = compact(question)
+    matches = [candidate for candidate in candidates if compact(candidate) == wanted]
+    return matches[0] if len(matches) == 1 else None
+
+
+MAX_FREE_TEXT = 1000
+
+
+def free_text_problem(text: Any) -> str | None:
+    """Why ``text`` cannot be typed into the free-input row, or None when it can."""
+    if not isinstance(text, str):
+        return "free text must be a string"
+    stripped = text.strip()
+    if not 1 <= len(stripped) <= MAX_FREE_TEXT:
+        return "free text must be 1 to 1000 characters"
+    if "\n" in stripped or "\r" in stripped:
+        return "free text must be one line"
+    if any(unicodedata.category(character).startswith("C") and character != "\u200d"
+           for character in stripped):
+        return "free text contains a control character"
+    if stripped.rstrip(".").strip().lower() in RESERVED_ANSWERS:
+        return "free text is the name of a row of the question"
+    return None
+
+
+FREE_TEXT_TOO_LONG = "free text does not fit the screen"
+FREE_TEXT_VIM = "the free-text input is not in insert mode"
+# Waits of one free-text answer. Worst case on the clock: the focus 3 s + the text 12 s +
+# the check after Enter (DEFAULT_OBSERVATIONS x DEFAULT_POLL_SECONDS = 1 s), plus the reads.
+FREE_TEXT_FOCUS_SECONDS = 3.0
+FREE_TEXT_WAIT_BASE_SECONDS = 6.0
+FREE_TEXT_WAIT_MAX_SECONDS = 12.0
+FREE_TEXT_MAX_PASSES = 60
+
+
+def free_text_wait_seconds(text: str) -> float:
+    """How long to wait for the typed text to show: 6 s, a second more per 200 characters, at most 12 s."""
+    return min(FREE_TEXT_WAIT_MAX_SECONDS, FREE_TEXT_WAIT_BASE_SECONDS + len(text) // 200)
+
+# Words that name a row of the question screen: typed as an answer they could
+# be read back as that row, so they are not typed.
+RESERVED_ANSWERS = {"type something", "submit", "submit answers", "cancel", "chat about this"}
+
+
+def display_width(text: str) -> int:
+    """Cells the text takes on a terminal row: East Asian wide and full width are 2, the rest 1."""
+    return sum(2 if _wide(character) else 1 for character in text)
+
+
+def free_text_rows(text: str, index: int, screen_width: int) -> int:
+    """Rows the typed row will take, with room for words that wrap early.
+
+    The row starts with "❯ N. " and wraps at the screen width. A wrap that
+    leaves a row short (a word kept whole) costs more rows than the plain
+    division, so a tenth of the rows, at least one, is added: too many is
+    refused, too few leaves the text in the field.
+    """
+    used = -(-(display_width(f"❯ {index}. ") + display_width(text)) // max(1, screen_width))
+    return used + max(1, -(-used // 10))
+
+
+# ponytail: empty rows are not counted and no screen height is returned (pane.read drops empty rows), so a roomy screen is judged tight; mycmux returning the height would lift it.
+def free_text_fits(lines: Sequence[str], index: int, text: str) -> bool:
+    """Whether the question frame keeps its top row on screen after ``text`` is typed.
+
+    Typing grows the free-input row downward, so the rows above the frame (the
+    conversation) scroll off first; the frame's own rows stay while the extra
+    rows do not exceed the rows above its top rule. The width is that of the
+    rules. No rule to measure, or no frame top, and the answer is no.
+    """
+    normalized = [line.rstrip("\r ") for line in lines]
+    widths = [display_width(line) for line in normalized if SEPARATOR.match(line)]
+    firsts = [position for position, line in enumerate(normalized)
+              if (parsed := parse_ask_option(line)) is not None and parsed.get("index") == 1]
+    if not widths or not firsts:
+        return False
+    tops = [position for position in range(firsts[-1]) if SEPARATOR.match(normalized[position])]
+    if not tops:
+        return False
+    return free_text_rows(text, index, max(widths)) - 1 <= tops[-1]
+
+
+def free_text_row(ask: dict[str, Any]) -> dict[str, Any] | None:
+    """The free-input row of a single or tabbed question that can be typed into."""
+    if (ask.get("kind") not in {"single", "tabbed"} or ask.get("multi_select")
+            or ask.get("layout") == "preview"):
+        return None
+    rows = [option for option in ask.get("options") or [] if option.get("role") == "typeSomething"]
+    if len(rows) != 1:
+        return None
+    row = rows[0]
+    index = row.get("index")
+    if type(index) is not int or not 1 <= index <= 9 or "draft" in row:
+        return None
+    return row
+
+
+def ask_input_active(lines: Sequence[str]) -> bool:
+    """The footer says a text field has the keyboard (vim INSERT, or its editor chord)."""
+    normalized = [line.rstrip("\r ") for line in lines]
+    footer_index = max(
+        (i for i, line in enumerate(normalized) if FOOTER.search(line) or VIM_FOOTER_START.match(line)),
+        default=-1,
+    )
+    if footer_index < 0:
+        return False
+    text = " ".join(line.strip() for line in normalized[max(0, footer_index - 1):])
+    return ask_vim_mode(lines) == "INSERT" or "ctrl+g to edit in" in text
+
+
+def ask_vim_mode(lines: Sequence[str]) -> str | None:
+    """The vim mode marker of the footer ("INSERT", "NORMAL"), or None when there is none."""
+    normalized = [line.rstrip("\r ") for line in lines]
+    footer_index = max(
+        (i for i, line in enumerate(normalized) if FOOTER.search(line) or VIM_FOOTER_START.match(line)),
+        default=-1,
+    )
+    if footer_index < 0:
+        return None
+    candidates = [footer_index]
+    previous = footer_index - 1
+    while previous >= 0 and not normalized[previous].strip():
+        previous -= 1
+    if previous >= 0:
+        candidates.append(previous)
+    for index in candidates:
+        match = VIM_MODE.match(normalized[index])
+        if match:
+            return match.group(1)
+    return None
+
+
 def preview_column(line: str) -> str:
     """The options column of one row of the preview layout, or "" for a preview row."""
     if PREVIEW_ROW.match(line):
@@ -671,7 +1193,7 @@ def preview_column(line: str) -> str:
     return COLUMN_GAP.split(line, 1)[0].rstrip()
 
 
-def scan_ask_question(lines: Sequence[str]) -> dict[str, Any] | None:
+def scan_ask_question(lines: Sequence[str], *, keep_answer_rows: bool = False) -> dict[str, Any] | None:
     normalized = [line.rstrip("\r ") for line in lines]
     footer_index = max(
         (i for i, line in enumerate(normalized) if FOOTER.search(line) or VIM_FOOTER_START.match(line)),
@@ -776,15 +1298,37 @@ def scan_ask_question(lines: Sequence[str]) -> dict[str, Any] | None:
     while ready_index >= 0 and not normalized[ready_index].strip():
         ready_index -= 1
     is_review = ready_index >= 0 and READY.match(normalized[ready_index]) is not None
+    # Newer Claude Code: a "Review your answers" heading, then Submit answers /
+    # Cancel, and no "Ready to submit" row.
+    heading_index = -1
+    if not is_review:
+        first_content = max(tab_offset, header_offset) + 1
+        heading_index = next(
+            (offset for offset in range(first_content, len(prefix))
+             if prefix[offset].strip()),
+            -1,
+        )
+        if heading_index >= 0 and REVIEW_HEADING.match(prefix[heading_index]) is None:
+            heading_index = -1
+        if heading_index >= 0:
+            labels = [parsed["label"] for _, parsed in cluster]
+            if labels != ["Submit answers", "Cancel"]:
+                return None
     if is_review:
         question = normalized[ready_index]
+        kind = "review"
+    elif heading_index >= 0:
+        question = prefix[heading_index].strip()
         kind = "review"
     else:
         content_start = max(tab_offset, header_offset) + 1
         question_lines = [line.strip() for line in prefix[content_start:] if line.strip()]
         if not question_lines:
             return None
-        question = " ".join(question_lines)
+        if all(line.startswith("│") for line in question_lines):
+            # Claude Code draws a bar at the head of every row of a question that wraps.
+            question_lines = [line[1:].strip() for line in question_lines]
+        question = fold_wrapped(question_lines)
         if tabs:
             kind = "tabbed"
         else:
@@ -819,15 +1363,39 @@ def scan_ask_question(lines: Sequence[str]) -> dict[str, Any] | None:
             parsed["role"] = ask_role(parsed["label"])
             options.append(parsed)
             continue
-        description = " ".join(
+        description = fold_wrapped([
             line.strip()
             for line in normalized[line_index + 1 : end]
             if line.strip() and not SEPARATOR.match(line)
-        )
+        ])
         parsed["role"] = ask_role(parsed["label"])
+        if heading_index >= 0 and parsed["role"] == "option" and parsed["label"] == "Cancel":
+            parsed["role"] = "cancel"
         if description:
             parsed["description"] = description
         options.append(parsed)
+    if (kind != "review" and not preview and len(cluster) >= 2
+            and not any("checked" in option for option in options)
+            and options[-1]["role"] == "chatAbout"):
+        # A free-input row that holds typed text no longer says "Type something.",
+        # but it is still the row right above the rule that sets Chat about this
+        # apart. Told apart by that position, the typed text is its draft.
+        free_line = cluster[-2][0]
+        free = options[-2]
+        rule = any(SEPARATOR.match(line) for line in normalized[free_line + 1 : cluster[-1][0]])
+        if rule and type(free.get("index")) is int and free["role"] in {"option", "chatAbout"}:
+            rows = []
+            for line in normalized[free_line + 1 : cluster[-1][0]]:
+                if SEPARATOR.match(line):
+                    break
+                if line.strip():
+                    rows.append(line.strip())
+            free["role"] = "typeSomething"
+            free.pop("description", None)
+            draft_rows = [free["label"], *rows]
+            free["draft"] = fold_wrapped(draft_rows)
+            if keep_answer_rows:
+                free["draft_rows"] = draft_rows
     result: dict[str, Any] = {
         "kind": kind,
         "multi_select": any("checked" in option for option in options),
@@ -838,10 +1406,15 @@ def scan_ask_question(lines: Sequence[str]) -> dict[str, Any] | None:
     if preview and kind != "review":
         result["layout"] = "preview"
     if kind == "review":
-        review_answers = parse_review_answers(normalized[open_separator + 1 : ready_index])
-        if not review_answers:
+        rows = parse_review_answer_rows(
+            normalized[open_separator + 1 : ready_index] if is_review
+            else prefix[heading_index + 1 :])
+        if not rows:
             return None
-        result["review_answers"] = review_answers
+        result["review_answers"] = {question: fold_wrapped(review_choice_rows(answer))
+                                    for question, answer in rows.items()}
+        if keep_answer_rows:
+            result["review_answer_rows"] = rows
     elif tabs:
         result["header"] = next((tab["label"] for tab in tabs if tab["active"]), None)
     else:
@@ -850,24 +1423,51 @@ def scan_ask_question(lines: Sequence[str]) -> dict[str, Any] | None:
             result["header"] = header_match.group(1).strip()
     return result
 
+def review_choice_rows(rows: Sequence[str]) -> list[str]:
+    return [re.sub(r"^☑\s*", "", rows[0]), *rows[1:]]
+
+
 def parse_review_answers(lines: Sequence[str]) -> dict[str, str]:
-    answers: dict[str, str] = {}
-    pending: str | None = None
+    return {question: fold_wrapped(review_choice_rows(answer))
+            for question, answer in parse_review_answer_rows(lines).items()}
+
+
+def parse_review_answer_rows(lines: Sequence[str]) -> dict[str, list[str]]:
+    rows: list[str] = []
     for line in lines:
         stripped = line.strip()
-        inline = re.match(r"^[▪●]\s*(.+?)\s*→\s*(?:☑\s*)?(.+)$", stripped)
-        if inline:
-            answers[inline.group(1).strip()] = inline.group(2).strip()
-            pending = None
-            continue
-        question = re.match(r"^[▪●]\s*(.+)$", stripped)
-        if question:
-            pending = question.group(1).strip()
-            continue
-        value = re.match(r"^→\s*(?:☑\s*)?(.+)$", stripped)
-        if pending and value:
-            answers[pending] = value.group(1).strip()
-            pending = None
+        if stripped.startswith("│"):
+            # A wrapped question is framed by a bar, its rows indented under the bullet.
+            stripped = stripped[1:].strip()
+        if stripped:
+            rows.append(stripped)
+    # Answers on rows of their own ("● question" then "→ answer") never carry the
+    # one-row "▪ question → answer" form, so a question may contain an arrow.
+    inline_form = not any(row.startswith("→") for row in rows)
+    answers: dict[str, list[str]] = {}
+    question: str | None = None
+    answer: list[str] | None = None
+    for row in rows:
+        if row[0] in "▪●":
+            if question is not None and answer is not None:
+                answers[question] = answer
+            question, answer = None, None
+            inline = re.match(r"^[▪●]\s*(.+?)\s*→\s*(.+)$", row) if inline_form else None
+            if inline:
+                answers[inline.group(1).strip()] = [inline.group(2).strip()]
+                continue
+            text = row[1:].strip()
+            question = text or None
+        elif row[0] == "→":
+            value = re.match(r"^→\s*(.+)$", row)
+            if question is not None and answer is None and value:
+                answer = [value.group(1).strip()]
+        elif answer is not None:
+            answer.append(row)
+        elif question is not None:
+            question = join_wrapped(question, row)
+    if question is not None and answer is not None:
+        answers[question] = answer
     return answers
 def parse_ask_option(line: str) -> dict[str, Any] | None:
     stripped = line.lstrip()

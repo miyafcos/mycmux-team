@@ -167,8 +167,8 @@ _PUBLIC_HOME_FIXTURES = {
         r'''        '"spec":"C:\\Users\\example\\.claude\\dispatch\\260810-newbook\\spec.md",''' + "'",
     ),
     "session-dispatch/scripts/tests/fixtures/screens/normal_working.txt": (
-        r'''"C:\Users\example\AppData\Local\Temp\claude\C--Users-example\d5233577-2d63-481e-a
-609-55687129a0cd\scratchpad\canary_spec.md" and continue from where it left''',
+        r'''"C:\Users\example\Samples\planetarium\north-gallery\edition-one\sample-star-map
+\display\preview\labels.md" and compare the first two sample guides for the''',
     ),
 }
 
@@ -204,6 +204,17 @@ def portable(name: str, rel: str, data: bytes, source_user: str | None = None) -
             if key == "AGENT_CLI":
                 text = re.sub(r'^BRIDGE_SCRIPT = Path\(.*\)$',
                               'BRIDGE_SCRIPT = Path(__file__).resolve().parents[2] / "mycmux-bridge" / "scripts" / "mycmux_bridge.py"', text, flags=re.M)
+        elif name == "session-dispatch" and rel == "scripts/dispatch_ledger.py":
+            header = (
+                "def _mycmux_tabs() -> tuple[list[dict[str, Any]], str]:\n"
+                '    fixture = os.environ.get("DISPATCH_BIND_PANES_JSON")\n'
+                '    cli = Path.home() / "cmux-for-linux-dev-master" / "scripts" / "mycmux_agent_cli.py"'
+            )
+            portable_header = header.rsplit("\n", 1)[0] + "\n    cli = None if fixture else resolve_agent_cli()"
+            # Bind reports discovery failure in its JSON and can still record a goal.
+            resolver = RESOLVER.split('    print("mycmux agent CLI not found.', 1)[0]
+            resolver += '    raise ValueError("mycmux agent CLI not found. Install the bundled CLI first.")'
+            text = replace_once(text, header, resolver.strip() + "\n\n\n" + portable_header)
         elif name == "mycmux-bridge" and rel == "scripts/mycmux_bridge.py":
             text = re.sub(r'^KNOWN_REPO = .*\nREPO_ENV_VARS = .*\n', "", text, flags=re.M)
             start = text.find("def resolve_repo(")

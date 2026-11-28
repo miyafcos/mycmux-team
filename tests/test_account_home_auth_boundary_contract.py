@@ -23,9 +23,13 @@ def test_home_module_has_no_global_capture_refresh_cleanup_or_usage_dependency()
     assert not re.search(r"(?:remove_dir|remove_dir_all)\s*\(", code)
     assert 'staging::login_command(pending.key.provider)' in source
     owner = function(source, "check_owner")
-    for provider in ("codex", "grok"):
-        assert f"{provider}::read_live_identity" in owner
-    assert 'home.join("auth.json")' in owner
+    assert 'codex::read_live_identity(&codex::CodexPaths { auth: home.join("auth.json") })' in owner
+    assert 'read_optional(&home.join("auth.json"))' in owner
+    grok_owner = owner.split("CliProvider::Grok => {", 1)[1].split("_ =>", 1)[0]
+    assert "std::str::from_utf8(&bytes)" in grok_owner
+    assert "grok::parse_document(text)" in grok_owner
+    assert "grok::live_identity_from_value(&auth)" in grok_owner
+    assert "grok::read_live_identity" not in grok_owner
     assert "resolve()" not in owner
     assert not re.search(r'write_private\([^;]*auth\.json', source, re.S)
 

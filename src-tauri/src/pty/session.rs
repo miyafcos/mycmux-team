@@ -686,7 +686,8 @@ pub(crate) fn scrub_account_home_parent_env(cmd: &mut CommandBuilder, extra: Opt
         .or_else(|| env.contains_key("GROK_HOME").then_some("grok")));
     let aliases: Vec<String> = cmd.iter_full_env_as_str().filter(|(name, _)| {
         crate::cli_accounts::account_homes::HOME_ENV_KEYS.iter().any(|key| name.eq_ignore_ascii_case(key))
-            || ["CLAUDE_CODE_OAUTH_TOKEN", "MYCMUX_LAUNCH_ACCOUNT"].iter().any(|key| name.eq_ignore_ascii_case(key))
+            || ["CLAUDE_CODE_OAUTH_TOKEN", "MYCMUX_LAUNCH_ACCOUNT", "MYCMUX_GROK_KEEPALIVE"]
+                .iter().any(|key| name.eq_ignore_ascii_case(key))
             || (private_kind == Some("codex") && ["CODEX_ACCESS_TOKEN", "OPENAI_API_KEY", "OPENAI_AUTH_TOKEN"].iter().any(|key| name.eq_ignore_ascii_case(key)))
             || (private_kind == Some("grok") && ["XAI_API_KEY", "GROK_API_KEY", "GROK_ACCESS_TOKEN"].iter().any(|key| name.eq_ignore_ascii_case(key)))
     }).map(|(name, _)| name.to_string()).collect();
@@ -1506,6 +1507,17 @@ impl Drop for PtySession {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn lane_fb_pty_base_does_not_reintroduce_the_grok_startup_switch() {
+        let mut cmd = portable_pty::CommandBuilder::new("synthetic");
+        cmd.env_clear();
+        cmd.env("myCmux_Grok_keepalive", "off");
+        cmd.env("SYNTHETIC_KEEP", "keep");
+        super::scrub_account_home_parent_env(&mut cmd, None);
+        assert!(!cmd.iter_full_env_as_str().any(|(name, _)| name.eq_ignore_ascii_case("MYCMUX_GROK_KEEPALIVE")));
+        assert!(cmd.iter_full_env_as_str().any(|(name, value)| name == "SYNTHETIC_KEEP" && value == "keep"));
+    }
+
     use super::*;
 
     #[test]

@@ -14,4 +14,4 @@ No schema initialization, migration, backfill, or database write path was used.
 | 90d overview + breakdown + sessions | sessions | 942 | 4118 | 0 | raw |
 | 30d efficiency | efficiency | 937 | 251664 | 782 | raw |
 
-The machine-readable record is `~\cmux-for-linux-dev-master\scripts\perf\results\ailog-baseline-ben2.json`.
+The machine-readable record is [ailog-baseline-ben2.json](ailog-baseline-ben2.json).

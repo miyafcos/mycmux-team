@@ -26,7 +26,7 @@ from evidence_io import DEFAULT_DATA, dump
 
 ROOT = Path(__file__).resolve().parents[3]
 APP_IDENTIFIER = json.loads((ROOT / "src-tauri/tauri.conf.json").read_text(encoding="utf-8"))["identifier"]
-SOURCE_EXE = Path.home() / "_work/mycmux-release-0830c-261004/windows/mycmux.exe"
+SOURCE_EXE = ROOT / os.environ.get("MYCMUX_PANE_CLOSE_TEST_EXE", "tmp/pane-close-research/mycmux.exe")
 HEAVY_STATE = Path.home() / ".claude/dispatch/261005-shared/heavy_lock.json"
 SEAT = "s5"
 SHA256 = "54b3448eacf47989ed1740128b3eb33f547d91814a0106b14d28a6524dfa3f2b"

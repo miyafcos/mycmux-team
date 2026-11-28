@@ -322,7 +322,11 @@ async fn fetch_row(source: &impl Source, now: DateTime<Utc>) -> (ProfileUsage, O
 }
 
 async fn advance_cache(cache: &UsageCache, elapsed: Duration) {
-    if let Some(at) = cache.schedule.lock().await.next_request_at.as_mut() { *at -= elapsed; }
+    let mut schedule = cache.schedule.lock().await;
+    if let Some(at) = schedule.next_request_at.as_mut() { *at -= elapsed; }
+    if let Some(at) = schedule.denial.as_mut().and_then(|denial| denial.next_probe_at.as_mut()) {
+        *at -= elapsed;
+    }
     if let Some(entry) = cache.latest.lock().unwrap().as_mut() { entry.fresh_until -= elapsed; }
 }
 
@@ -330,6 +334,7 @@ async fn advance_cache(cache: &UsageCache, elapsed: Duration) {
 async fn default_request_falls_back_when_project_is_unavailable() {
     for loaded in [
         Err(UsageError::Fetch),
+        Err(http_error(reqwest::StatusCode::FORBIDDEN)),
         Ok(json!({"cloudaicompanionProject": {"id": ""}})),
     ] {
         let source = Fixture::new(vec![
@@ -418,7 +423,7 @@ async fn authentication_status_and_other_failures_are_distinct() {
                     Err(http_error(reqwest::StatusCode::FORBIDDEN)),
                 ),
             ]),
-            "usage.error.gemini_expired",
+            "usage.error.gemini_denied",
         ),
         (
             Fixture::new(vec![
@@ -679,5 +684,309 @@ async fn gemini_rejects_a_second_unauthorized_response_without_running_agy_again
         assert_eq!(row.error_code.as_deref(), Some(EXPIRED_CODE));
         assert_eq!(source.refreshes.load(Ordering::Relaxed), 1);
     }
+    source.assert_finished();
+}
+
+const DENIAL_CODE: &str = "usage.error.gemini_denied";
+
+fn rejected_models() -> [Exchange; 2] {
+    [
+        load(Ok(json!({}))),
+        (FETCH_MODELS, json!({}), Err(http_error(reqwest::StatusCode::FORBIDDEN))),
+    ]
+}
+
+fn denied_source(further: impl IntoIterator<Item = Exchange>) -> Fixture {
+    let exchanges = rejected_models().into_iter().chain(rejected_models()).chain(further);
+    Fixture {
+        refresh_result: Some(RefreshOutcome::Success),
+        refreshed_credentials: Some(REFRESHED_CREDENTIAL),
+        ..Fixture::new(exchanges.collect())
+    }
+}
+
+async fn advance_denial_clock(cache: &UsageCache, seconds: u64) {
+    let elapsed = Duration::from_secs(seconds);
+    advance_cache(cache, elapsed).await;
+    if let Some(at) = cache.schedule.lock().await.last_refresh_attempt.as_mut() {
+        *at -= elapsed;
+    }
+}
+
+#[tokio::test]
+async fn lane_a_0917_gemini_repeated_forbidden_reports_denied() {
+    let source = denied_source([]);
+    let row = UsageCache::default().fetch_with(&source, before_expiry, false).await;
+    assert_eq!(source.refreshes.load(Ordering::Relaxed), 1);
+    assert_eq!(source.posts.load(Ordering::Relaxed), 4);
+    assert_ne!(row.state, UsageRowState::WaitForCli);
+    assert_eq!(row.error_code.as_deref(), Some(DENIAL_CODE));
+    assert!(!row.needs_relogin);
+    source.assert_finished();
+}
+
+#[tokio::test]
+async fn lane_a_0917_gemini_limits_background_probes_even_after_token_renewal() {
+    let source = denied_source([]);
+    let renewed = Fixture {
+        credentials: Ok(br#"{"token":{"access_token":"fixture-access","expiry":"2026-11-18T18:00:00Z"},"id_token_email":"agy@example.test"}"#),
+        refresh_result: Some(RefreshOutcome::Success),
+        ..Fixture::new(rejected_models().into())
+    };
+    let cache = UsageCache::default();
+    let started = utc("2026-11-18T15:00:00Z");
+    cache.fetch_with(&source, || started, false).await;
+    source.assert_finished();
+
+    let mut previous = 0;
+    for seconds in [155, 720, 1200, 1795, 1805] {
+        advance_denial_clock(&cache, seconds - previous).await;
+        previous = seconds;
+        let now = || started + chrono::TimeDelta::seconds(seconds as i64);
+        let row = cache.fetch_with(&renewed, now, false).await;
+        let expected_posts = if seconds < 1800 { 0 } else { 2 };
+        assert_eq!(renewed.posts.load(Ordering::Relaxed), expected_posts, "{seconds}s");
+        assert_eq!(row.error_code.as_deref(), Some(DENIAL_CODE));
+        assert_eq!(renewed.refreshes.load(Ordering::Relaxed), 0, "{seconds}s");
+    }
+    assert_eq!(source.refreshes.load(Ordering::Relaxed), 1);
+    renewed.assert_finished();
+}
+
+#[tokio::test]
+async fn lane_a_0917_gemini_keeps_denial_at_local_expiry_without_running_agy() {
+    let source = denied_source([]);
+    let cache = UsageCache::default();
+    cache.fetch_with(&source, before_expiry, false).await;
+    advance_denial_clock(&cache, 7200).await;
+    let after_expiry = || utc("2026-11-18T17:01:50Z");
+    let snapshot = cache.snapshot().unwrap();
+    let row = cache.fetch_with(&source, after_expiry, false).await;
+    assert_eq!(source.refreshes.load(Ordering::Relaxed), 1);
+    assert_eq!(source.posts.load(Ordering::Relaxed), 4);
+    assert_eq!(row.error_code.as_deref(), Some(DENIAL_CODE));
+    assert!(!snapshot.expired_since_fetch(after_expiry()));
+    assert_eq!(snapshot.report_at(after_expiry()).1.error_code.as_deref(), Some(DENIAL_CODE));
+    source.assert_finished();
+}
+
+#[tokio::test]
+async fn lane_a_0917_gemini_explicit_probe_obeys_the_request_interval_and_429() {
+    let limited = http_error(reqwest::StatusCode::TOO_MANY_REQUESTS);
+    let source = denied_source(
+        [load(Err(limited))].into_iter().chain(rejected_models())
+    );
+    let cache = UsageCache::default();
+    let started = utc("2026-11-18T15:00:00Z");
+    cache.fetch_with(&source, || started, false).await;
+    cache.fetch_with(&source, || started, true).await;
+    assert_eq!(source.posts.load(Ordering::Relaxed), 4);
+
+    advance_denial_clock(&cache, 155).await;
+    let limited_at = started + chrono::TimeDelta::seconds(155);
+    let paused = cache.fetch_with(&source, || limited_at, true).await;
+    assert_eq!(source.posts.load(Ordering::Relaxed), 5);
+    assert_eq!(paused.error_code.as_deref(), Some("usage.error.rate_limited"));
+    assert_eq!(paused.retry_at, Some((limited_at + chrono::TimeDelta::seconds(300)).to_rfc3339()));
+
+    advance_denial_clock(&cache, 155).await;
+    let before_resume = || limited_at + chrono::TimeDelta::seconds(155);
+    for explicit in [false, true] {
+        let row = cache.fetch_with(&source, before_resume, explicit).await;
+        assert_eq!(row.retry_at, paused.retry_at);
+        assert_eq!(source.posts.load(Ordering::Relaxed), 5);
+    }
+    advance_denial_clock(&cache, 150).await;
+    let resumed = cache.fetch_with(&source, || limited_at + chrono::TimeDelta::seconds(305), true).await;
+    assert_eq!(source.posts.load(Ordering::Relaxed), 7);
+    assert_eq!(resumed.error_code.as_deref(), Some(DENIAL_CODE));
+    assert_eq!(source.refreshes.load(Ordering::Relaxed), 1);
+    source.assert_finished();
+}
+
+#[tokio::test]
+async fn lane_a_0917_gemini_429_after_recovery_keeps_the_normal_resume_time() {
+    let limited = http_error(reqwest::StatusCode::TOO_MANY_REQUESTS);
+    let source = Fixture {
+        refreshed_credentials: Some(REFRESHED_CREDENTIAL),
+        refresh_result: Some(RefreshOutcome::Success),
+        ..Fixture::new(rejected_models().into_iter().chain([
+            load(Err(limited)),
+            load(Ok(json!({}))),
+            (FETCH_MODELS, json!({}), Err(http_error(reqwest::StatusCode::FORBIDDEN))),
+        ]).collect())
+    };
+    let cache = UsageCache::default();
+    let started = utc("2026-11-18T15:00:00Z");
+    let paused = cache.fetch_with(&source, || started, false).await;
+    assert_eq!(paused.error_code.as_deref(), Some("usage.error.rate_limited"));
+    assert_eq!(paused.retry_at, Some((started + chrono::TimeDelta::seconds(300)).to_rfc3339()));
+
+    advance_denial_clock(&cache, 605).await;
+    let resumed = cache.fetch_with(&source, || started + chrono::TimeDelta::seconds(605), false).await;
+    assert_eq!(source.posts.load(Ordering::Relaxed), 5);
+    assert_eq!(source.refreshes.load(Ordering::Relaxed), 1);
+    assert_eq!(resumed.error_code.as_deref(), Some(DENIAL_CODE));
+    source.assert_finished();
+}
+
+#[tokio::test]
+async fn lane_a_0917_gemini_changed_email_is_probed_without_waiting_for_denial() {
+    let other = br#"{"token":{"access_token":"fixture-access","expiry":"2026-11-18T16:01:50Z"},"id_token_email":"other@example.test"}"#;
+    for explicit in [false, true] {
+        let source = denied_source([]);
+        let cache = UsageCache::default();
+        cache.fetch_with(&source, before_expiry, false).await;
+        let changed = Fixture {
+            credentials: Ok(other),
+            ..Fixture::new(vec![load(Ok(json!({}))), (FETCH_MODELS, json!({}), Ok(default_models()))])
+        };
+        let row = cache.fetch_with(&changed, before_expiry, explicit).await;
+        assert_eq!(changed.posts.load(Ordering::Relaxed), 2, "explicit={explicit}");
+        assert_eq!(row.email.as_deref(), Some("other@example.test"));
+        assert_eq!(row.state, UsageRowState::Ok);
+        changed.assert_finished();
+        source.assert_finished();
+    }
+}
+
+#[tokio::test]
+async fn lane_fa_gemini_retries_cooldown_skipped_recovery_for_changed_email() {
+    let other = br#"{"token":{"access_token":"fixture-access","expiry":"2026-11-18T18:00:00Z"},"id_token_email":"other@example.test"}"#;
+    let renewed = br#"{"token":{"access_token":"fixture-access","expiry":"2026-11-18T19:00:00Z"},"id_token_email":"other@example.test"}"#;
+    let started = utc("2026-11-18T15:00:00Z");
+    for (explicit, retry_at) in [(true, 605), (false, 1815)] {
+        let cache = UsageCache::default();
+        let original = denied_source([]);
+        cache.fetch_with(&original, || started, false).await;
+        assert_eq!(original.refreshes.load(Ordering::Relaxed), 1);
+        original.assert_finished();
+
+        let changed = Fixture {
+            credentials: Ok(other),
+            refreshed_credentials: Some(renewed),
+            refresh_result: Some(RefreshOutcome::Success),
+            ..Fixture::new((0..3).flat_map(|_| rejected_models()).collect())
+        };
+        advance_denial_clock(&cache, 10).await;
+        let first = cache.fetch_with(&changed, || started + chrono::TimeDelta::seconds(10), false).await;
+        assert_eq!(first.email.as_deref(), Some("other@example.test"));
+        assert_eq!(first.error_code.as_deref(), Some(DENIAL_CODE));
+        assert_eq!(changed.posts.load(Ordering::Relaxed), 2);
+        assert_eq!(changed.refreshes.load(Ordering::Relaxed), 0);
+
+        advance_denial_clock(&cache, retry_at - 10).await;
+        let retry = started + chrono::TimeDelta::seconds(retry_at as i64);
+        let row = cache.fetch_with(&changed, || retry, explicit).await;
+        assert_eq!(row.error_code.as_deref(), Some(DENIAL_CODE));
+        assert_eq!(changed.posts.load(Ordering::Relaxed), 4);
+        assert_eq!(changed.refreshes.load(Ordering::Relaxed), 1, "explicit={explicit}");
+
+        advance_denial_clock(&cache, 1795).await;
+        cache.fetch_with(&changed, || retry + chrono::TimeDelta::seconds(1795), false).await;
+        assert_eq!(changed.posts.load(Ordering::Relaxed), 4);
+        advance_denial_clock(&cache, 10).await;
+        cache.fetch_with(&changed, || retry + chrono::TimeDelta::seconds(1805), false).await;
+        assert_eq!(changed.posts.load(Ordering::Relaxed), 6);
+        assert_eq!(changed.refreshes.load(Ordering::Relaxed), 1);
+        changed.assert_finished();
+    }
+}
+
+#[tokio::test]
+async fn lane_fa2_gemini_same_login_expiry_recovery_counts_before_first_denial() {
+    let source = Fixture {
+        refresh_result: Some(RefreshOutcome::Success),
+        refreshed_credentials: Some(REFRESHED_CREDENTIAL),
+        ..Fixture::new(rejected_models().into_iter().chain(rejected_models()).collect())
+    };
+    let cache = UsageCache::default();
+    let first = cache.fetch_with(&source, at_expiry, false).await;
+    assert_eq!(first.email.as_deref(), Some("agy@example.test"));
+    assert_eq!(first.error_code.as_deref(), Some(DENIAL_CODE));
+    assert_eq!(source.refreshes.load(Ordering::Relaxed), 1);
+    assert_eq!(source.posts.load(Ordering::Relaxed), 2);
+
+    advance_denial_clock(&cache, 1805).await;
+    let next = cache.fetch_with(&source, || at_expiry() + chrono::TimeDelta::seconds(1805), false).await;
+    assert_eq!(next.error_code.as_deref(), Some(DENIAL_CODE));
+    assert_eq!(source.posts.load(Ordering::Relaxed), 4);
+    assert_eq!(source.refreshes.load(Ordering::Relaxed), 1);
+    source.assert_finished();
+}
+
+#[tokio::test]
+async fn lane_fa_gemini_empty_denied_probe_keeps_manual_request_interval() {
+    let empty_probe = || [load(Ok(json!({}))), (FETCH_MODELS, json!({}), Ok(json!({"models": {}})))];
+    let source = denied_source(empty_probe().into_iter().chain(empty_probe()));
+    let cache = UsageCache::default();
+    let started = utc("2026-11-18T15:00:00Z");
+    cache.fetch_with(&source, || started, false).await;
+
+    advance_denial_clock(&cache, 155).await;
+    let probe_time = started + chrono::TimeDelta::seconds(155);
+    let row = cache.fetch_with(&source, || probe_time, true).await;
+    assert_eq!(row.error_code.as_deref(), Some("usage.error.gemini_no_usage"));
+    assert_eq!(source.posts.load(Ordering::Relaxed), 6);
+
+    cache.fetch_with(&source, || probe_time, true).await;
+    assert_eq!(source.posts.load(Ordering::Relaxed), 6);
+    advance_denial_clock(&cache, 145).await;
+    cache.fetch_with(&source, || probe_time + chrono::TimeDelta::seconds(145), true).await;
+    assert_eq!(source.posts.load(Ordering::Relaxed), 6);
+    advance_denial_clock(&cache, 10).await;
+    cache.fetch_with(&source, || probe_time + chrono::TimeDelta::seconds(155), true).await;
+    assert_eq!(source.posts.load(Ordering::Relaxed), 8);
+    assert_eq!(source.refreshes.load(Ordering::Relaxed), 1);
+    source.assert_finished();
+}
+
+#[tokio::test]
+async fn lane_a_0917_gemini_manual_refresh_can_run_agy_for_expiry_but_keeps_the_gate() {
+    let source = Fixture::new(rejected_models().into());
+    let cache = UsageCache::default();
+    cache.fetch_with(&source, before_expiry, false).await;
+    let refresh = Fixture {
+        refresh_result: Some(RefreshOutcome::Success),
+        refreshed_credentials: Some(REFRESHED_CREDENTIAL),
+        ..Fixture::new(vec![load(Ok(json!({}))), (FETCH_MODELS, json!({}), Ok(default_models()))])
+    };
+    cache.fetch_with(&refresh, at_expiry, true).await;
+    assert_eq!(refresh.refreshes.load(Ordering::Relaxed), 1);
+    assert_eq!(refresh.posts.load(Ordering::Relaxed), 0);
+
+    advance_denial_clock(&cache, 155).await;
+    let row = cache.fetch_with(&refresh, || at_expiry() + chrono::TimeDelta::seconds(155), true).await;
+    assert_eq!(row.state, UsageRowState::Ok);
+    assert_eq!(refresh.refreshes.load(Ordering::Relaxed), 1);
+    assert_eq!(refresh.posts.load(Ordering::Relaxed), 2);
+    refresh.assert_finished();
+}
+
+#[tokio::test]
+async fn lane_a_0917_gemini_success_clears_the_denial_for_the_same_email() {
+    let source = denied_source([]);
+    let cache = UsageCache::default();
+    let started = utc("2026-11-18T15:00:00Z");
+    cache.fetch_with(&source, || started, false).await;
+    advance_denial_clock(&cache, 1805).await;
+    let recovered = Fixture {
+        credentials: Ok(REFRESHED_CREDENTIAL),
+        ..Fixture::new(vec![load(Ok(json!({}))), (FETCH_MODELS, json!({}), Ok(default_models()))])
+    };
+    let row = cache.fetch_with(&recovered, || started + chrono::TimeDelta::seconds(1805), false).await;
+    assert_eq!(row.state, UsageRowState::Ok);
+    recovered.assert_finished();
+
+    advance_denial_clock(&cache, 155).await;
+    let denied_again = Fixture {
+        credentials: Ok(REFRESHED_CREDENTIAL),
+        ..denied_source([])
+    };
+    let row = cache.fetch_with(&denied_again, || started + chrono::TimeDelta::seconds(1960), false).await;
+    assert_eq!(denied_again.posts.load(Ordering::Relaxed), 4);
+    assert_eq!(denied_again.refreshes.load(Ordering::Relaxed), 1);
+    assert_eq!(row.error_code.as_deref(), Some(DENIAL_CODE));
+    denied_again.assert_finished();
     source.assert_finished();
 }

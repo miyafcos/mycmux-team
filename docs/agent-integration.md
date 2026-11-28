@@ -429,7 +429,7 @@ spawn した子 (と手動の agent タブ) が「起動ダイアログ・入力
 - 起動: ランチャー (`launcher.ps1` / `launcher.sh`) が agent TUI を立てるたびに `dispatch_guard.py ensure` を detached で呼ぶ (idempotent・`MYCMUX_DISPATCH_GUARD=off` で無効)。母艦側は 10 分ごとの Scheduled Task でも `ensure` する
 - 状態: `python -X utf8 ~/.claude/skills/session-dispatch/scripts/dispatch_guard.py doctor` (生存・最終周期・タブごとの分類・通報数)。記録は `~/.claude/dispatch/guard/` (guard.log / state.json / pending_sends.jsonl / escalations.jsonl)
 - 実機試験: `dispatch_canary.py --scenario startup,askuser,draft` (新規 cwd に子を立て、spec 消費 ≤ 60 秒・AskUserQuestion deny・機械本文の配送を assert し、子タブを閉じる)
-- 既知の穴: Codex 子の idle 検知 (rollout に応答終了の印が無く attention も none のまま)。mycmux 側で Codex の待機を attention に載せるのが次の一手。詳細設計と証拠は母艦の `~/.claude/_work/dispatch_guard_260908/`
+- 既知の穴: Codex 子の idle 検知 (rollout に応答終了の印が無く attention も none のまま)。mycmux 側で Codex の待機を attention に載せるのが次の一手。詳細設計と証拠は<調べの作業先>
 
 ## 配布物: Claude Code スキルパック
 

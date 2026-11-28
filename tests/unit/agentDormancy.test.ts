@@ -457,12 +457,12 @@ describe("dormancy screen semantics", () => {
     const changedTail = ["history", ...Array.from({ length: 24 }, (_, index) => `changed-${index}`)];
     const changedHistory = ["other-history", ...lines.slice(1)];
     const statusA = [
-      "Opus 5 (high) │ ~\\ime-dev │ main* │ CTX ▓▓▓▓░░░░░░░░ 36% │ $12.18 │ 3h39m │ API 7.8m │ PC",
+      "Opus 5 (high) │ ~\\sample-plan │ main* │ CTX ▓▓▓▓░░░░░░░░ 36% │ $12.18 │ 3h39m │ API 7.8m │ PC",
       "5h ▓░░░░░░░ 12% │ 7d ▓▓▓▓▓▓░░ 69%!",
       "CC 2.1.220 │ sid 293817cf │ SK 50 · HK 8 · WF 0",
     ];
     const statusB = [
-      "Opus 5 (high) │ ~\\ime-dev │ main* │ CTX ▓▓▓▓▓░░░░░░░ 40% │ $13.01 │ 3h40m │ API 8.1m │ PC",
+      "Opus 5 (high) │ ~\\sample-plan │ main* │ CTX ▓▓▓▓▓░░░░░░░ 40% │ $13.01 │ 3h40m │ API 8.1m │ PC",
       "5h ▓░░░░░░░ 11% │ 7d ▓▓▓▓▓▓░░ 70%!",
       "CC 2.1.221 │ sid deadbeef │ SK 51 · HK 9 · WF 1",
     ];
@@ -541,11 +541,11 @@ describe("rendered terminal tab", () => {
   });
 });
 
-// The footer follows the NOTE.md fixture; the project path is a public-safe stand-in.
+// Synthetic three-line footer with the clock, context, cost, and input-mode markers.
 const CLAUDE_INPUT_RULE = "\u2500".repeat(120);
 const MODERN_CLAUDE_FOOTER = [
-  "Opus 5.5 (1M context) (max) \u2502 ~\\_work\\sample_spec_v13_261002 \u2502 CTX 84%!! \u2502 $77.80 \u2502 \u00ab\u30d0\u30a4\u30c8\u30b7\u30d5\u30c8\u7ba1\u7406\u306e\u79fb\u884c\u00bb",
-  "5h 61%! (2h35m) \u2502 sess 3d20h (16:11\u301c) \u2502 sid 6603b909",
+  "Opus 5.5 (1M context) (max) \u2502 ~\\samples\\lantern_inventory \u2502 CTX 73%!! \u2502 $12.36 \u2502 \u00abLantern inventory\u00bb",
+  "5h 29%! (1h48m) \u2502 sess 2d14h (09:26\u301c) \u2502 sid 7e420baf",
   "-- INSERT -- \u23f5\u23f5 auto mode on (shift+tab to cycle) \u00b7 \u2190 4 agents \u00b7 1 feedback draft",
 ];
 
@@ -558,10 +558,10 @@ function claudeInputScreen(
 }
 
 describe("Claude input footer dormancy", () => {
-  it("D-T1a ignores the real three-line footer's clocks, context and cost", async () => {
+  it("D-T1a ignores the three-line footer's clocks, context and cost", async () => {
     const changed = [
-      MODERN_CLAUDE_FOOTER[0].replace("84%", "85%").replace("$77.80", "$78.01"),
-      MODERN_CLAUDE_FOOTER[1].replace("2h35m", "2h34m").replace("3d20h", "3d21h"),
+      MODERN_CLAUDE_FOOTER[0].replace("73%", "74%").replace("$12.36", "$12.57"),
+      MODERN_CLAUDE_FOOTER[1].replace("1h48m", "1h47m").replace("2d14h", "2d15h"),
       MODERN_CLAUDE_FOOTER[2],
     ];
     expect(await fingerprintDormancySemanticState(claudeInputScreen(changed)))
@@ -643,7 +643,7 @@ describe("Claude input footer dormancy", () => {
   it("D-T1e reaches dormancy after 61 minutes of minute-by-minute clock-only redraws", async () => {
     let observation: ReturnType<typeof observeDormancyActivity> | undefined;
     for (let minute = 0; minute <= 61; minute += 1) {
-      const footer = [MODERN_CLAUDE_FOOTER[0], `5h 61%! (${155 - minute}m) | sess ${minute}m | sid 6603b909`, MODERN_CLAUDE_FOOTER[2]];
+      const footer = [MODERN_CLAUDE_FOOTER[0], `5h 29%! (${108 - minute}m) | sess ${minute}m | sid 7e420baf`, MODERN_CLAUDE_FOOTER[2]];
       const fingerprint = await fingerprintDormancySemanticState(claudeInputScreen(footer));
       observation = observeDormancyActivity(observation, minute * 1_000, 100, fingerprint,
         undefined, NOW + minute * 60_000);

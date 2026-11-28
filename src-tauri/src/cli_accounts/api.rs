@@ -52,7 +52,8 @@ pub(crate) fn preflight_target(base: &Path, provider: CliProvider, profile_id: &
     let target = file.profiles.iter()
         .find(|profile| profile.provider == provider && profile.id == profile_id)
         .ok_or_else(|| ERR_PROFILE_NOT_FOUND.to_string())?;
-    let target = refreshed_profiles(base, std::slice::from_ref(target)).remove(0);
+    let grok_history = if provider == CliProvider::Grok { GrokHistory::read(base) } else { GrokHistory::default() };
+    let target = refreshed_profiles(base, std::slice::from_ref(target), &grok_history).remove(0);
     if target.needs_relogin {
         return Err(ERR_NEEDS_RELOGIN.into());
     }
@@ -84,13 +85,12 @@ fn live_credentials_healthy(
         })().is_some(),
         CliProvider::Grok => (|| {
             let text = fs::read_to_string(&grok_paths.auth).ok()?;
-            let tokens = credentials::grok_tokens(&text).ok()?;
-            let value: serde_json::Value = serde_json::from_str(&text).ok()?;
-            let entry = value.as_object()?.values().find_map(serde_json::Value::as_object)?;
+            let value = grok::parse_document(&text).ok()?;
+            let (_, entry) = grok::select_entry(&value, grok::EntryPurpose::Refresh).ok()?;
             if entry.get("user_id").and_then(serde_json::Value::as_str) != Some(identity) { return None; }
-            let jwt_expiry = codex::decode_id_token_claims(&tokens.access_token).ok()
+            let jwt_expiry = codex::decode_id_token_claims(grok::auth_string(entry, "key")?).ok()
                 .and_then(|claims| claims.expires_at_ms);
-            // The refresh writer replaces the key while retaining expires_at.
+            // Older refresh writers replaced the key while retaining expires_at.
             // A JWT's expiry belongs to this key; file metadata is a fallback
             // only when the current key supplies no expiry of its own.
             let expiry = match jwt_expiry {
@@ -114,8 +114,10 @@ pub(crate) fn switch_with_paths(
     profile_id: &str,
     lookup: OwnerLookup,
 ) -> Result<CliSwitchResult, String> {
-    // The resolved caller holds the same mutation lock as the PC path. Recheck
-    // membership and health here: they may have changed during prewarming.
+    // Acquire the Grok sidecar before blocking other account mutations.
+    let grok_switch = acquire_grok_switch(provider, Some(grok_paths))
+        .map_err(|error| format!("cli_account.api.core_error:{error}"))?;
+    let _guard = mutation_guard()?;
     let target = preflight_target(base, provider, profile_id)?;
     if provider == CliProvider::Codex {
         codex::ensure_file_credentials_store(codex_paths)?;
@@ -138,12 +140,11 @@ pub(crate) fn switch_with_paths(
     }
     // Exactly the PC implementation: write-back, owner filing, backup,
     // provider restore, identity check and registry update stay in one place.
-    switch_account_with_grok(base, claude_paths, codex_paths, Some(grok_paths), provider, profile_id, lookup)
+    switch_account_locked(base, claude_paths, codex_paths, Some(grok_paths), grok_switch.as_ref(), provider, profile_id, lookup)
         .map_err(|error| format!("cli_account.api.core_error:{error}"))
 }
 
 pub(crate) fn switch_resolved(base: &Path, provider: CliProvider, profile_id: &str) -> Result<CliSwitchResult, String> {
-    let _guard = mutation_guard()?;
     let claude_paths = claude::ClaudePaths::resolve()?;
     let codex_paths = codex::CodexPaths::resolve()?;
     let grok_paths = grok::GrokPaths::resolve()?;

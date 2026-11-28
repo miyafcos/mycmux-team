@@ -471,7 +471,7 @@ mod tests {
         );
     }
 
-    /// The shape the endpoint returned on 2026-09-14: one weekly window
+    /// A weekly-only response has one weekly window
     /// (`limit_window_seconds` 604800) and no secondary window. `used_percent`
     /// is a whole percent, so 1 is one percent, not a fraction to scale.
     #[test]
@@ -484,8 +484,8 @@ mod tests {
                 "primary_window": {
                     "used_percent": 1,
                     "limit_window_seconds": 604800,
-                    "reset_after_seconds": 559240,
-                    "reset_at": 1789949732
+                    "reset_after_seconds": 553829,
+                    "reset_at": 1790260811
                 },
                 "secondary_window": null
             }
@@ -494,7 +494,7 @@ mod tests {
         assert!(usage.five_hour.is_none());
         let seven_day = usage.seven_day.unwrap();
         assert_eq!(seven_day.pct, 1.0);
-        assert_eq!(seven_day.resets_at, "2026-09-21T00:15:32+00:00");
+        assert_eq!(seven_day.resets_at, "2026-09-24T14:40:11+00:00");
     }
 
     #[test]
