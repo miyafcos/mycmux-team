@@ -10,6 +10,7 @@ import {
   formatPct,
   formatResetShort,
   formatUpdatedAt,
+  geminiNeedsLogin,
   orderAccountRows,
   rowHasWindows,
   rowMessage,
@@ -19,6 +20,7 @@ import {
   staleWindowsNote,
   usageBarColor,
   usageColor,
+  usageErrorMessage,
   worstPct,
 } from "../../src/lib/accountRows";
 
@@ -341,15 +343,34 @@ describe("usage colours", () => {
 });
 
 describe("row messaging", () => {
+  const deniedMessage = "このログインでは Gemini の使用量を読み取れません (Google が使用量の問い合わせを断りました)。agy はそのまま使えます";
+
+  it.each([
+    ["grok_relogin_required", "Grok にログインし直してください"],
+    ["grok_relogin_after_sleep", "Grok にログインし直してください。PC の停止中はログインを更新できません。"],
+  ] as const)("shows the Grok %s message once", (code, message) => {
+    const rejected = row({ provider: "grok", state: "needs_relogin", error_code: `usage.error.${code}` });
+    expect(rowMessage(rejected)).toBe(message);
+    expect(rowMessage({ ...rejected, state: "ok", error_code: null })).toBe("");
+  });
+
   it.each([
     ["gemini_expired", "wait_for_cli", "Gemini のログインを更新できませんでした。「ログイン」から agy を開いてください"],
     ["gemini_not_signed_in", "needs_relogin", "agy にログインしていません"],
+    ["gemini_denied", "error", deniedMessage],
     ["gemini_credentials", "error", "Gemini の認証情報を読み取れませんでした"],
     ["gemini_unsupported", "unsupported", "この環境では Gemini の使用量を取得できません"],
     ["gemini_fetch", "error", "Gemini の使用量を取得できませんでした"],
     ["gemini_no_usage", "error", "表示できる使用量がありません"],
   ] as const)("shows Gemini's %s message", (code, state, message) => {
     expect(rowMessage(row({ provider: "gemini", state, error_code: `usage.error.${code}` }))).toBe(message);
+  });
+
+  it("explains a denied Gemini usage request without prompting for login", () => {
+    const code = "usage.error.gemini_denied";
+    const denied = row({ provider: "gemini", state: "error", error_code: code });
+    expect(geminiNeedsLogin(denied)).toBe(false);
+    expect(usageErrorMessage(code)).toBe(deniedMessage);
   });
 
   it("covers every row state", () => {

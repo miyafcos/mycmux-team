@@ -1198,6 +1198,7 @@ pub(crate) fn sanitize_launch_env(env: &mut HashMap<String, String>) {
         "GROK_HOME",
         "CODEX_SQLITE_HOME",
         "GROK_AUTH_PATH",
+        "MYCMUX_GROK_KEEPALIVE",
         "GROK_LEADER_SOCKET",
         "MYCMUX_ACCOUNT_HOME_KIND",
         "MYCMUX_CLI_LOGIN_ID",

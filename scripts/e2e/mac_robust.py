@@ -1,6 +1,6 @@
 """M2 real WKWebView termination, heartbeat and retained-PTY acceptance.
 
-Run only under COMMON.md's lockf in the edu GUI session. Each invocation
+Run only under COMMON.md's lockf in the Mac test GUI session. Each invocation
 owns one fresh m2 profile and releases the GUI lock after stopping its app.
 No physical input, production app, dependency installation or deletion.
 """
@@ -18,6 +18,8 @@ import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path
+
+from mac_home import local_mac_home
 
 from mycmux_e2e import App, E2eError
 
@@ -269,7 +271,7 @@ def main():
     parser.add_argument('--sample',type=int,default=1)
     parser.add_argument('--tearout',choices=['off','on'],default='off')
     args=parser.parse_args()
-    assert sys.platform=='darwin' and ROOT.parent == Path('/Users/edu/Developer')
+    assert sys.platform=='darwin' and ROOT.parent == (local_mac_home() / 'Developer')
     stamp=datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')
     profile=f'{SEAT}-{args.mode}-{args.case}-{args.sample}-{stamp}'
     directory=OUT/profile

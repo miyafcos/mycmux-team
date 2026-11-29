@@ -35,33 +35,77 @@ function Resolve-RepoRoot {
     return (Resolve-Path -LiteralPath $InputPath).Path
 }
 
-function ConvertTo-SlashPath {
+function ConvertTo-ReportPath {
     param([string]$PathValue)
 
     if ([string]::IsNullOrWhiteSpace($PathValue)) {
         return $null
     }
-    return $PathValue -replace "\\", "/"
+    try {
+        $normalized = [IO.Path]::GetFullPath($PathValue).Replace('\', '/')
+    } catch {
+        return '<external>'
+    }
+    $script:ReportPaths.Add($PathValue) | Out-Null
+    $roots = @(
+        @('<repo>', $script:root),
+        @('<localappdata>', $env:LOCALAPPDATA),
+        @('<appdata>', $env:APPDATA),
+        @('<home>', $env:USERPROFILE)
+    )
+    foreach ($entry in $roots) {
+        if ([string]::IsNullOrWhiteSpace($entry[1])) {
+            continue
+        }
+        $prefix = $entry[1].Replace('\', '/').TrimEnd('/')
+        $comparison = [StringComparison]::OrdinalIgnoreCase
+        if ($normalized.TrimEnd('/').Equals($prefix, $comparison)) {
+            return $entry[0]
+        }
+        if ($normalized.StartsWith($prefix + '/', $comparison)) {
+            return $entry[0] + $normalized.Substring($prefix.Length)
+        }
+    }
+    return '<external>'
 }
 
-function Get-GitInfo {
-    param([string]$Root)
+function ConvertTo-ReportError {
+    param([string]$Message)
 
-    $info = [ordered]@{
-        branch = $null
-        commit = $null
-        status_short = @()
+    # Resolve exact known paths first, including unquoted paths with spaces.
+    $known = @($script:ReportPaths) + @($script:root, $env:APPDATA, $env:LOCALAPPDATA, $env:USERPROFILE)
+    $known = $known | Where-Object { $_ -and [IO.Path]::IsPathRooted($_) } |
+        Sort-Object -Property Length -Descending
+    foreach ($path in $known) {
+        $portable = ConvertTo-ReportPath $path
+        $literal = [regex]::Escape($path.Replace('\', '/')).Replace('/', '[/\\]')
+        $Message = [regex]::Replace($Message, '(?i)' + $literal + '(?![\w./\\-])', { $portable })
     }
 
-    try {
-        $info.branch = (& git -C $Root rev-parse --abbrev-ref HEAD 2>$null)
-        $info.commit = (& git -C $Root rev-parse HEAD 2>$null)
-        $info.status_short = @(& git -C $Root status --short 2>$null)
-    } catch {
-        $info["error"] = $_.Exception.Message
-    }
+    # The same root grammar is used for both forms. Quotes delimit even paths
+    # containing spaces. A bare path stops before the following diagnostic.
+    $rootPattern = '(?:\\\\\?\\(?:UNC\\|[a-z]:[/\\])|\\\\\?\\|[a-z]:[/\\]|[/\\]{2}|/)'
+    $quoted = '(?i)(?<quote>[''"])(?<path>' + $rootPattern + '[^''"\r\n]+)\k<quote>'
+    $Message = [regex]::Replace($Message, $quoted, {
+        param($match)
+        $quote = $match.Groups['quote'].Value
+        $quote + (ConvertTo-ReportPath $match.Groups['path'].Value) + $quote
+    })
+    $unquoted = '(?i)(?:(?<![\w:/\\>])' + $rootPattern + '|(?<=\d:)/)' + '[^\s''"<>|:;,)]*'
+    return [regex]::Replace($Message, $unquoted, {
+        param($match)
+        ConvertTo-ReportPath $match.Value
+    })
+}
 
-    return $info
+function ConvertTo-PublicReportJson {
+    param($Report)
+    $json = $Report | ConvertTo-Json -Depth 12
+    $validator = Join-Path $PSScriptRoot 'perf_report_contract.py'
+    $encoded = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($json))
+    $encoded | & python -B -X utf8 $validator | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw 'Generated performance report failed its public schema.' }
+    return $json
 }
 
 function Get-AppConfig {
@@ -72,7 +116,7 @@ function Get-AppConfig {
     return [ordered]@{
         product_name = [string]$config.productName
         identifier = [string]$config.identifier
-        config_path = $configPath
+        config_path = (ConvertTo-ReportPath $configPath)
     }
 }
 
@@ -89,7 +133,7 @@ function Get-DataJsonCandidates {
         }
         $path = Join-Path (Join-Path $env:APPDATA $name) "data.json"
         $candidates.Add([ordered]@{
-            path = $path
+            path = (ConvertTo-ReportPath $path)
             exists = (Test-Path -LiteralPath $path)
         })
     }
@@ -139,7 +183,7 @@ function Resolve-TargetProcess {
         if ($matchedProcesses) {
             return $matchedProcesses[0]
         }
-        throw "No running process found for executable path: $resolvedPath"
+        throw "No running process found for executable path: $(ConvertTo-ReportPath $resolvedPath)"
     }
 
     $name = $RequestedProcessName
@@ -170,7 +214,7 @@ function Get-ProcessSnapshot {
         timestamp = (Get-Date).ToString("o")
         pid = $Process.Id
         process_name = $Process.ProcessName
-        path = $path
+        path = (ConvertTo-ReportPath $path)
         sha256 = (Get-FileSha256 -PathValue $path)
         total_processor_seconds = $Process.TotalProcessorTime.TotalSeconds
         working_set_bytes = $Process.WorkingSet64
@@ -219,7 +263,7 @@ function Ensure-SendKeys {
     try {
         Add-Type -AssemblyName System.Windows.Forms
     } catch {
-        throw "System.Windows.Forms.SendKeys is unavailable: $($_.Exception.Message)"
+        throw "System.Windows.Forms.SendKeys is unavailable: $(ConvertTo-ReportError $_.Exception.Message)"
     }
 }
 
@@ -275,7 +319,7 @@ function Measure-KeyProbe {
             kind = "ui_key_probe"
             status = "skipped"
             keys = $Keys
-            reason = $_.Exception.Message
+            reason = (ConvertTo-ReportError $_.Exception.Message)
             before = $before
         }
     }
@@ -322,7 +366,7 @@ function Measure-ScrollProbe {
             label = "scroll_cpu"
             kind = "scroll_probe"
             status = "skipped"
-            reason = $_.Exception.Message
+            reason = (ConvertTo-ReportError $_.Exception.Message)
             before = $before
         }
     }
@@ -337,16 +381,18 @@ function Invoke-AilogMeasurement {
     if ([string]::IsNullOrWhiteSpace($DatabasePath)) {
         $DatabasePath = Join-Path $env:USERPROFILE ".mycmux\ailog.db"
     }
+    $script:ReportPaths.Add($DatabasePath) | Out-Null
     $resolvedDatabase = (Resolve-Path -LiteralPath $DatabasePath -ErrorAction Stop).Path
+    $script:ReportPaths.Add($resolvedDatabase) | Out-Null
     if (-not (Test-Path -LiteralPath $resolvedDatabase -PathType Leaf)) {
-        throw "AILog database is not a file: $resolvedDatabase"
+        throw "AILog database is not a file: $(ConvertTo-ReportPath $resolvedDatabase)"
     }
 
     $wrapper = Join-Path $Root "scripts\run_windows_tests.py"
     $env:AILOG_PERF_DB = $resolvedDatabase
     $wrapperOutput = @(& python $wrapper)
     if ($LASTEXITCODE -ne 0) {
-        throw "Windows Rust test wrapper failed with exit code ${LASTEXITCODE}: $($wrapperOutput -join [Environment]::NewLine)"
+        throw "Windows Rust test wrapper failed with exit code ${LASTEXITCODE}: $(ConvertTo-ReportError ($wrapperOutput -join [Environment]::NewLine))"
     }
     $testExe = Get-ChildItem -LiteralPath (Join-Path $Root "src-tauri\target\release\deps") -Filter "mycmux_lib-*.exe" -File |
         Sort-Object LastWriteTimeUtc -Descending |
@@ -361,15 +407,25 @@ function Invoke-AilogMeasurement {
     $testCommand = '"{0}" --exact ailog::tests::perf_tests::measure_live_database_reports_read_only --ignored --nocapture 2>&1' -f $testExe.FullName
     $testOutput = @(& $env:COMSPEC /d /s /c $testCommand)
     if ($LASTEXITCODE -ne 0) {
-        throw "AILog measurement test failed with exit code ${LASTEXITCODE}: $($testOutput -join [Environment]::NewLine)"
+        throw "AILog measurement test failed with exit code ${LASTEXITCODE}: $(ConvertTo-ReportError ($testOutput -join [Environment]::NewLine))"
     }
     $resultLine = $testOutput | Where-Object { $_ -like "AILOG_PERF_JSON=*" } | Select-Object -Last 1
     if ([string]::IsNullOrWhiteSpace($resultLine)) {
         throw "AILog measurement returned no AILOG_PERF_JSON line."
     }
-    return ($resultLine.Substring("AILOG_PERF_JSON=".Length) | ConvertFrom-Json)
+    $result = $resultLine.Substring("AILOG_PERF_JSON=".Length) | ConvertFrom-Json
+    $result.db_path = ConvertTo-ReportPath $result.db_path
+    return $result
 }
 
+trap {
+    throw (ConvertTo-ReportError $_.Exception.Message)
+}
+$script:ReportPaths = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+foreach ($path in @($RepoRoot, $ExecutablePath, $OutputPath, $AilogDbPath)) {
+    if ($path) { $script:ReportPaths.Add($path) | Out-Null }
+}
+$root = $null
 $root = Resolve-RepoRoot -InputPath $RepoRoot
 
 if ($Ailog) {
@@ -377,15 +433,14 @@ if ($Ailog) {
     $report = [ordered]@{
         schema_version = 1
         generated_at = (Get-Date).ToString("o")
-        repo_root = $root
-        repo_git = (Get-GitInfo -Root $root)
+        repo_root = (ConvertTo-ReportPath $root)
         ailog = $ailogMeasurement
         notes = @(
             "AILog measurements use SQLITE_OPEN_READ_ONLY and PRAGMA query_only=ON.",
             "This scenario does not activate a UI window or send input."
         )
     }
-    $json = $report | ConvertTo-Json -Depth 12
+    $json = ConvertTo-PublicReportJson $report
     if ($NoOutputFile) {
         Write-Output $json
         return
@@ -400,7 +455,7 @@ if ($Ailog) {
     }
     Set-Content -LiteralPath $OutputPath -Value $json -Encoding UTF8
     Write-Output $json
-    Write-Host "Wrote AILog performance report: $OutputPath"
+    Write-Host "Wrote AILog performance report: $(ConvertTo-ReportPath $OutputPath)"
     return
 }
 
@@ -429,8 +484,7 @@ if ($ScrollProbe) {
 $report = [ordered]@{
     schema_version = 1
     generated_at = (Get-Date).ToString("o")
-    repo_root = $root
-    repo_git = (Get-GitInfo -Root $root)
+    repo_root = (ConvertTo-ReportPath $root)
     app = $app
     data_json_candidates = @(Get-DataJsonCandidates -Identifier $app.identifier -ProductName $app.product_name)
     target_process = (Get-ProcessSnapshot -Process $process)
@@ -442,7 +496,7 @@ $report = [ordered]@{
     )
 }
 
-$json = $report | ConvertTo-Json -Depth 12
+$json = ConvertTo-PublicReportJson $report
 
 if ($NoOutputFile) {
     Write-Output $json
@@ -462,4 +516,4 @@ if (-not [string]::IsNullOrWhiteSpace($outputDir)) {
 
 Set-Content -LiteralPath $OutputPath -Value $json -Encoding UTF8
 Write-Output $json
-Write-Host "Wrote performance report: $OutputPath"
+Write-Host "Wrote performance report: $(ConvertTo-ReportPath $OutputPath)"

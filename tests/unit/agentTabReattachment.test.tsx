@@ -171,7 +171,7 @@ vi.mock("../../src/stores/liveBriefStore", async original => ({
 vi.mock("../../src/components/layout/socketCommands", () => ({ handleSocketCommand: vi.fn() }));
 
 let host: HTMLDivElement, root: Root, sequence = 0, sessionId: string, tabId: string;
-const epoch = 42, agentSessionId = "401caf0d-c8d1-4c12-b0d4-ed291d41d356";
+const epoch = 42, agentSessionId = "24680000-0000-4000-8000-000000000002";
 const stops: Array<() => void> = [];
 const page: TranscriptPage = {
   readerId: "reattach-reader", sourceGeneration: "generation", snapshotEnd: "20",

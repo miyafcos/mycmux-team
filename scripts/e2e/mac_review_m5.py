@@ -1,5 +1,7 @@
 """M4 before/after probes, one invocation per GUI lock. No OS input injection."""
 from pathlib import Path
+
+from mac_home import local_mac_home
 from datetime import datetime, timezone
 from http.server import ThreadingHTTPServer
 import argparse
@@ -13,7 +15,7 @@ import threading
 import time
 
 ROOT=Path(__file__).resolve().parents[2]
-assert ROOT == Path('/Users/edu/Developer/mycmux-wt-mac-m5-261003')
+assert ROOT == (local_mac_home() / 'Developer/mycmux-wt-mac-m5-261003')
 sys.path.insert(0,str(ROOT/'scripts/e2e'))
 from mycmux_e2e import App
 from mac_webpane import Handler

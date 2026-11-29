@@ -603,9 +603,9 @@ mod tests {
         // Junk written by the pre-fix handoff branches: the source pane id, not
         // an agent session id. Adopting it downgraded restore to `--continue`.
         for line in [
-            "claude-handoff:pty-0d0aaee6-6932d3e6-561f2273\n",
-            "codex-handoff:pty-0d0aaee6-6932d3e6-561f2273\n",
-            "claude-codex-handoff:pty-0d0aaee6-6932d3e6-561f2273\n",
+            "claude-handoff:pty-0d0aaee6-6932d3e6-2eeb40f0\n",
+            "codex-handoff:pty-0d0aaee6-6932d3e6-2eeb40f0\n",
+            "claude-codex-handoff:pty-0d0aaee6-6932d3e6-2eeb40f0\n",
         ] {
             assert!(parse_agent_session_mapping(line).is_none(), "{line}");
         }

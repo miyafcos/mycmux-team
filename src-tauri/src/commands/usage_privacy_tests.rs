@@ -3,7 +3,7 @@
 use super::*;
 use crate::usage::logging::ApiUsageCommand;
 use chrono::DateTime;
-use std::{fs, path::Path, process::Command};
+use std::{fs, path::Path, process::Command, sync::atomic::Ordering};
 
 const NO_GEMINI: Option<GeminiRequest<'static, oauth_gemini::Antigravity>> = None;
 
@@ -43,6 +43,7 @@ fn fixture(base: &Path, endpoint: String, tag: &str) -> (UsageApp, String) {
             credentials: base.join("absent-live-credentials.json"), claude_json: base.join("absent-live-claude.json") },
         codex: CodexPaths { auth: base.join("absent-codex-auth.json") },
         grok: GrokPaths { auth: base.join("absent-grok-auth.json"), lock: base.join("grok-auth.lock") },
+        grok_notice: None,
     });
     (app, profile_id)
 }

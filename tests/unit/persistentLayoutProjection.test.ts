@@ -179,3 +179,19 @@ describe("persistent layout projection signature", () => {
     expect(withoutUndefined.ticket.outputSignature).toBe(withUndefined.ticket.outputSignature);
   });
 });
+
+it("drops a stale Grok keepalive switch when old panes and tabs are saved again", () => {
+  const oldWorkspace = workspace("old", "Layout", "pane", ["tab"]);
+  const oldPane = oldWorkspace.panes[0];
+  oldPane.launchEnv = { MyCmux_Grok_keepALIVE: "off", KEEP: "pane" };
+  oldPane.tabs[0].launchEnv = { mycmux_grok_keepalive: "off", KEEP: "tab" };
+
+  const loaded = JSON.parse(JSON.stringify([oldWorkspace])) as Workspace[];
+  loaded[0].name = "Renamed";
+  const saved = JSON.stringify(persistentLayoutProjection(loaded));
+  const reread = JSON.parse(saved) as ReturnType<typeof persistentLayoutProjection>;
+
+  expect(reread.workspaces[0].name).toBe("Renamed");
+  expect(reread.workspaces[0].panes[0].launchEnv).toEqual({ KEEP: "pane" });
+  expect(reread.workspaces[0].panes[0].tabs[0].launchEnv).toEqual({ KEEP: "tab" });
+});

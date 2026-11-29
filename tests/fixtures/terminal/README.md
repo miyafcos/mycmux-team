@@ -12,7 +12,7 @@ SHA-256: `848cb12aa608f9224e33fb7d3e0adbed295f6c08ea00243f76a6ef27e29e3f2b`.
 ## Windows ConPTY capture
 
 `claude-2.1.319-effort-conpty-42x40.bin` contains the 5,775-byte
-`real-261107-win/claude-42x40/raw.bin` supplied with the second review, with one
+source terminal stream supplied with the second review, with one
 change for publication: the working-folder text in the start-up header (bytes
 458-483, 26 ASCII bytes) is replaced by the neutral text `~\work\example\sample-proj`
 of the same length. Every other byte, and every offset below, is unchanged.

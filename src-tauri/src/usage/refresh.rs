@@ -10,6 +10,7 @@ pub const CLAUDE_CLIENT_ID: &str = "9d1c250a-e61b-44d9-88ed-5944d1962f5e";
 pub const REFRESH_UA: &str = concat!("mycmux/", env!("CARGO_PKG_VERSION"));
 pub const CODEX_TOKEN_URL: &str = "https://auth.openai.com/oauth/token";
 pub const CODEX_CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
+#[cfg(any(windows, test))]
 pub const GROK_TOKEN_URL: &str = "https://auth.x.ai/oauth2/token";
 
 static CODEX_REFRESH_DISABLED: AtomicBool = AtomicBool::new(false);
@@ -48,9 +49,13 @@ pub struct RefreshedCodex {
     pub id_token: Option<String>,
 }
 
+#[cfg(any(windows, test))]
 pub struct RefreshedGrok {
     pub access_token: String,
     pub refresh_token: Option<String>,
+    pub expires_in: Option<u64>,
+    pub invalid_expiry_hint: bool,
+    pub server_date: Option<i64>,
 }
 
 impl fmt::Debug for RefreshedClaude {
@@ -82,6 +87,7 @@ impl fmt::Debug for RefreshedCodex {
     }
 }
 
+#[cfg(any(windows, test))]
 impl fmt::Debug for RefreshedGrok {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
@@ -111,11 +117,14 @@ struct CodexRefreshResponse {
     id_token: Option<String>,
 }
 
+#[cfg(any(windows, test))]
 #[derive(Deserialize)]
 struct GrokRefreshResponse {
     access_token: String,
     #[serde(default)]
     refresh_token: Option<String>,
+    #[serde(default)]
+    expires_in: Option<serde_json::Value>,
 }
 
 pub fn codex_refresh_disabled() -> bool {
@@ -198,30 +207,92 @@ pub async fn refresh_codex(
     })
 }
 
-pub async fn refresh_grok(
-    client: &Client,
-    refresh_token: &str,
-    client_id: &str,
-) -> Result<RefreshedGrok, RefreshError> {
-    let (status, body, retry_after) =
-        post_refresh(grok_refresh_request(client, refresh_token, client_id)).await?;
+#[cfg(any(windows, test))]
+pub(crate) enum GrokFailure {
+    InvalidGrant,
+    Unsupported,
+    RateLimited(Option<i64>),
+    Connection,
+    Unconfirmed,
+}
+
+#[cfg(any(windows, test))]
+pub(crate) async fn refresh_grok_at(
+    request: reqwest::RequestBuilder,
+    lock_deadline: tokio::time::Instant,
+    now: i64,
+) -> Result<RefreshedGrok, GrokFailure> {
+    // Grok's one-use refresh grant must not be replayed. The caller's client
+    // disables redirects and transport retries, and no response body is logged.
+    #[cfg(test)]
+    let request = {
+        let (client, built) = request.build_split();
+        let built = built.expect("Grok token test request");
+        let url = built.url();
+        assert!(url.scheme() == "http" && url.host_str() == Some("127.0.0.1")
+            && url.port().is_some() && url.path() == "/token", "Grok token tests require a loopback fixture");
+        reqwest::RequestBuilder::from_parts(client, built)
+    };
+    // Tokio polls the transport before its deadline. Preserve a ready
+    // connector error even when both timers have fired by the next poll.
+    let Some(deadline) = super::grok_keepalive::post_deadline(super::grok_keepalive::send_clock(lock_deadline), lock_deadline) else {
+        return Err(GrokFailure::Connection);
+    };
+    let response = tokio::time::timeout_at(deadline, request.send())
+        .await
+        .map_err(|_| GrokFailure::Unconfirmed)?
+        .map_err(|error| {
+            if error.is_connect() {
+                GrokFailure::Connection
+            } else {
+                GrokFailure::Unconfirmed
+            }
+        })?;
+    let status = response.status();
+    if status == StatusCode::TOO_MANY_REQUESTS {
+        let retry_after = response.headers().get(reqwest::header::RETRY_AFTER)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| {
+                value.parse::<u64>().ok().map(|delay| delay.min(i64::MAX as u64) as i64)
+                    .or_else(|| chrono::DateTime::parse_from_rfc2822(value).ok()
+                        .map(|when| when.timestamp().saturating_sub(now).max(0)))
+            });
+        return Err(GrokFailure::RateLimited(retry_after));
+    }
+    let server_date = response.headers().get(reqwest::header::DATE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| chrono::DateTime::parse_from_rfc2822(value).ok())
+        .map(|date| date.timestamp());
+    let Ok(Ok(body)) = tokio::time::timeout_at(deadline, response.text()).await else {
+        return Err(GrokFailure::Unconfirmed);
+    };
     if !status.is_success() {
-        return Err(classify_with_retry(status, &body, retry_after));
+        return Err(match classify_with_retry(status, &body, None) {
+            RefreshError::Rejected { code, .. } if code.as_deref() == Some("invalid_grant") => GrokFailure::InvalidGrant,
+            RefreshError::Unsupported { .. } => GrokFailure::Unsupported,
+            _ => GrokFailure::Unconfirmed,
+        });
     }
     let response: GrokRefreshResponse =
-        serde_json::from_str(&body).map_err(|_| RefreshError::Transient(status.as_u16()))?;
+        serde_json::from_str(&body).map_err(|_| GrokFailure::Unconfirmed)?;
+    let expires_in = response.expires_in.as_ref().and_then(serde_json::Value::as_u64);
     Ok(RefreshedGrok {
         access_token: response.access_token,
         refresh_token: response.refresh_token,
+        expires_in,
+        invalid_expiry_hint: response.expires_in.is_some() && expires_in.is_none(),
+        server_date,
     })
 }
 
-fn grok_refresh_request(
+#[cfg(any(windows, test))]
+pub(super) fn grok_refresh_request(
     client: &Client,
+    endpoint: &str,
     refresh_token: &str,
     client_id: &str,
 ) -> reqwest::RequestBuilder {
-    client.post(GROK_TOKEN_URL).form(&[
+    client.post(endpoint).header(reqwest::header::USER_AGENT, REFRESH_UA).form(&[
         ("grant_type", "refresh_token"),
         ("refresh_token", refresh_token),
         ("client_id", client_id),
@@ -379,11 +450,12 @@ mod tests {
 
     #[test]
     fn grok_refresh_uses_form_encoding_and_escapes_token_fields() {
-        let request = grok_refresh_request(&Client::new(), "a+b&c=d %", "client +&")
+        let endpoint = "http://127.0.0.1:45535/token";
+        let request = grok_refresh_request(&Client::new(), endpoint, "a+b&c=d %", "client +&")
             .build()
             .unwrap();
         assert_eq!(request.method(), reqwest::Method::POST);
-        assert_eq!(request.url().as_str(), GROK_TOKEN_URL);
+        assert_eq!(request.url().as_str(), endpoint);
         assert_eq!(
             request.headers()[reqwest::header::CONTENT_TYPE],
             "application/x-www-form-urlencoded",

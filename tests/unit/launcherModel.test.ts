@@ -210,7 +210,7 @@ describe("launcher search", () => {
 
   const dirs = dirSections(view([
     entry("master", "dev", "mycmux (master)", "C:/Users/example/cmux-for-linux-dev-master"),
-    entry("ime", "dev", "ime-dev (\u81ea\u4f5cIME)", "C:/Users/example/ime-dev"),
+    entry("ime", "dev", "sample-plan (\u30b5\u30f3\u30d7\u30eb\u4f01\u753b)", "C:/Users/example/sample-plan"),
     entry("math", "anken", "\u5317\u6597\u5b66\u9662/\u3072\u304b\u308a\u30b9\u30bf/\u6570\u5b66", "C:/Users/example/anken/math", { source: "auto", signal: "mention", seen_at: "2026-09-03" }),
     entry("kaku", "anken", "\u67b6\u7a7a\u98df\u54c1\u5de5\u696d\u77ed\u671f\u5927\u5b66/2027\u5e74\u5ea6\u5165\u8a66", "C:/Users/example/anken/kaku"),
   ])).flatMap((section) => section.items);
@@ -222,7 +222,8 @@ describe("launcher search", () => {
 
   it("finds a directory by its label and by its path", () => {
     expect(searchItems(dirs, "mycmux").map((i) => i.label)).toContain("mycmux (master)");
-    expect(searchItems(dirs, "ime-dev").map((i) => i.path)).toContain("C:/Users/example/ime-dev");
+    expect(searchItems(dirs, "サンプル企画").map((i) => i.label)).toContain("sample-plan (サンプル企画)");
+    expect(searchItems(dirs, "/example/sample-plan").map((i) => i.path)).toContain("C:/Users/example/sample-plan");
   });
 
   // Fuse matches fuzzily, not phonetically. Recorded so the limit is a decision

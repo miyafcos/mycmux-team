@@ -275,9 +275,8 @@ pub(crate) fn set_full_text_root<T: crate::db::storage::PersistentDataTarget + ?
     // An OFF result means that a run using the previous root has already
     // finished. A later run reads the new setting while holding this lock.
     let mut revision = run_lock().lock().unwrap_or_else(|error| error.into_inner());
-    crate::db::storage::update(target, |data| {
-        data.settings.ailog_mirror_full_text_root = root.clone();
-    }).map_err(String::from)?;
+    crate::db::storage::save_ailog_mirror_full_text_root(target, root.as_deref())
+        .map_err(String::from)?;
     *revision += 1;
     set_warning(None);
     Ok(FullTextRootSave { root, revision: *revision })

@@ -472,22 +472,47 @@ mod tests {
     /// on 2026-09-14 because 1.0 was taken for a 0-1 fraction.
     #[test]
     fn one_percent_stays_one_percent() {
-        let usage = parse_usage(&json!({
-            "five_hour": { "utilization": 1.0, "resets_at": "2026-09-14T16:00:00.103333+00:00" },
-            "seven_day": { "utilization": 1.0, "resets_at": "2026-09-19T20:00:00.089908+00:00" },
+        let response = json!({
+            "five_hour": { "utilization": 1.0, "resets_at": "2026-09-16T09:29:07.173046+00:00" },
+            "seven_day": { "utilization": 1.0, "resets_at": "2026-09-21T11:24:25.487172+00:00" },
             "seven_day_opus": null,
             "seven_day_sonnet": null,
             "limits": [
-                { "kind": "session", "group": "session", "percent": 1, "resets_at": "2026-09-14T16:00:00.103333+00:00", "scope": null },
-                { "kind": "weekly_all", "group": "weekly", "percent": 1, "resets_at": "2026-09-19T20:00:00.089908+00:00", "scope": null },
+                { "kind": "session", "group": "session", "percent": 1, "resets_at": "2026-09-16T09:29:07.173046+00:00", "scope": null },
+                { "kind": "weekly_all", "group": "weekly", "percent": 1, "resets_at": "2026-09-21T11:24:25.487172+00:00", "scope": null },
                 { "kind": "weekly_scoped", "group": "weekly", "percent": 1, "resets_at": "2026-09-19T20:00:00+00:00", "scope": { "model": { "id": null, "display_name": "Fable" } } }
             ]
-        }));
+        });
+        fs2_claude_reset_windows_share_an_observation(&response);
+        let usage = parse_usage(&response);
         assert_eq!(usage.five_hour.as_ref().map(|stat| stat.pct), Some(1.0));
         assert_eq!(usage.seven_day.as_ref().map(|stat| stat.pct), Some(1.0));
         assert_eq!(usage.model_windows.len(), 1);
         assert_eq!(usage.model_windows[0].key, "Fable");
         assert_eq!(usage.model_windows[0].window.pct, 1.0);
+    }
+
+    fn fs2_claude_reset_windows_share_an_observation(response: &serde_json::Value) {
+        use chrono::{DateTime, TimeDelta};
+
+        let parse = |value: &serde_json::Value| {
+            DateTime::parse_from_rfc3339(value.as_str().unwrap()).unwrap()
+        };
+        let short = parse(&response["five_hour"]["resets_at"]);
+        let weekly = parse(&response["seven_day"]["resets_at"]);
+        let scoped = parse(&response["limits"][2]["resets_at"]);
+        let latest_start = (short - TimeDelta::hours(5))
+            .max(weekly - TimeDelta::days(7))
+            .max(scoped - TimeDelta::days(7));
+        assert!(
+            latest_start < short.min(weekly).min(scoped),
+            "short, weekly and scoped reset windows must overlap"
+        );
+        let observed = DateTime::parse_from_rfc3339("2026-09-16T08:30:57.931650+00:00").unwrap();
+        assert!(latest_start <= observed && observed < short.min(weekly).min(scoped));
+        assert!(short < scoped && scoped < weekly);
+        assert_eq!(response["five_hour"]["resets_at"], response["limits"][0]["resets_at"]);
+        assert_eq!(response["seven_day"]["resets_at"], response["limits"][1]["resets_at"]);
     }
 
     #[test]

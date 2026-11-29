@@ -202,7 +202,7 @@ mod tests {
             "サンプル出版/数学"
         );
         assert_eq!(
-            derive_project(r"C:\work\案件A\19_スライド制作前準備", &[]).label,
+            derive_project(r"C:\作業ツリー\案件A\27_サンプル資料の確認", &[]).label,
             "案件A"
         );
         assert_eq!(

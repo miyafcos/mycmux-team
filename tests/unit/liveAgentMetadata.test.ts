@@ -24,7 +24,7 @@ vi.mock("../../src/lib/ipc", async importOriginal => ({
   getPtyMetadataSnapshot: mocks.snapshot,
   onPtyExit: async (id: string, callback: () => void) => { mocks.exits.set(id, callback); return mocks.unlisten; },
 }));
-const A = "401caf0d-c8d1-4c12-b0d4-ed291d41d356";
+const A = "24680000-0000-4000-8000-000000000002";
 const B = "e78c5e20-7286-4008-8c19-145dcc08211e";
 const stops: Array<() => void> = [];
 

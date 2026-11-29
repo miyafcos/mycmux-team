@@ -45,6 +45,93 @@ def test_manifest_covers_exact_files_and_cli():
     assert sync.check_manifest() == []
 
 
+@pytest.mark.parametrize("explicit", [False, True])
+def test_bundled_ledger_uses_the_installed_cli_without_a_checkout(tmp_path, monkeypatch, explicit):
+    import runpy
+    from types import SimpleNamespace
+
+    installed = tmp_path / ".mycmux/bin/mycmux_agent_cli.py"
+    installed.parent.mkdir(parents=True)
+    installed.touch()
+    alternate = tmp_path / "alternate.py"
+    alternate.touch()
+    location = tmp_path / ".claude/skills/session-dispatch/scripts/dispatch_ledger.py"
+    location.parent.mkdir(parents=True)
+    shutil.copyfile(PACK / "session-dispatch/scripts/dispatch_ledger.py", location)
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+    monkeypatch.delenv("DISPATCH_BIND_PANES_JSON", raising=False)
+    monkeypatch.delenv("MYCMUX_AGENT_CLI", raising=False)
+    if explicit:
+        monkeypatch.setenv("MYCMUX_AGENT_CLI", str(alternate))
+
+    def list_panes(argv, **kwargs):
+        assert Path(argv[3]) == (alternate if explicit else installed)
+        assert argv[4:] == ["panes", "--all"]
+        return SimpleNamespace(stdout='{"panes": [{"tabs": [{"sessionId": "sample"}]}]}')
+
+    monkeypatch.setattr(subprocess, "run", list_panes)
+    ledger = runpy.run_path(str(location))
+    tabs, _ = ledger["_mycmux_tabs"]()
+    assert tabs == [{"sessionId": "sample"}]
+
+
+@pytest.mark.parametrize("goal", [False, True])
+def test_bundled_ledger_missing_cli_returns_a_json_discovery_failure(tmp_path, monkeypatch, capsys, goal):
+    import runpy
+    from types import SimpleNamespace
+
+    location = tmp_path / ".claude/skills/session-dispatch/scripts/dispatch_ledger.py"
+    location.parent.mkdir(parents=True)
+    shutil.copyfile(PACK / "session-dispatch/scripts/dispatch_ledger.py", location)
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+    monkeypatch.delenv("DISPATCH_BIND_PANES_JSON", raising=False)
+    monkeypatch.delenv("MYCMUX_AGENT_CLI", raising=False)
+    real_is_file = Path.is_file
+
+    def no_cli(path):
+        return path.name != "mycmux_agent_cli.py" and real_is_file(path)
+
+    monkeypatch.setattr(Path, "is_file", no_cli)
+    def no_process(*args, **kwargs):
+        pytest.fail("missing CLI must not spawn a process")
+    monkeypatch.setattr(subprocess, "run", no_process)
+    script = runpy.run_path(str(location))
+    ledger = tmp_path / "ledger.jsonl"
+    script["append_record"](ledger, {"slug": "200221-probe", "tab_session_id": "sample-tab",
+                                      "kind": "claude"}, ledger_ts="2020-02-21T01:20:30")
+    original = ledger.read_bytes()
+    args = ["--ledger", str(ledger), "bind", "--slug", "200221-probe",
+            "--tab-session-id", "sample-tab", "--find-session"]
+    if goal:
+        args += ["--goal-id", "g:sample"]
+    code = script["main"](args)
+    output = capsys.readouterr()
+    assert code == (3 if goal else 2)
+    assert output.err == ""
+    reply = json.loads(output.out)
+    assert reply["agent_session_id"] is None and "not found" in reply["reason"]
+    assert reply["wrote_fields"] == (["goal_id"] if goal else [])
+    assert (ledger.read_bytes() != original) is goal
+
+
+def test_bundled_bind_instructions_use_a_portable_python_launcher():
+    instructions = (PACK / "session-dispatch/SKILL.md").read_text(encoding="utf-8")
+    commands = re.findall(r"`([^`]*dispatch_ledger\.py\x22? bind [^`]*)`", instructions)
+    assert len(commands) == 2
+    assert all(command.startswith("python3 -X utf8 ") for command in commands)
+    assert "py -3" in instructions
+    assert "python.exe" not in instructions
+
+
+def test_bundled_deliverable_instructions_state_the_ledger_limits():
+    instructions = (PACK / "session-dispatch/SKILL.md").read_text(encoding="utf-8")
+    ledger = (PACK / "session-dispatch/scripts/dispatch_ledger.py").read_text(encoding="utf-8")
+    per_bind = re.search(r"^_MAX_DELIVERABLES_PER_BIND = (\d+)$", ledger, re.M)[1]
+    per_dispatch = re.search(r"^_MAX_DELIVERABLES_PER_DISPATCH = (\d+)$", ledger, re.M)[1]
+    assert f"1 回 {per_bind} 本・累計 {per_dispatch} 本" in instructions
+    assert "何本でも" not in instructions
+
+
 def test_cli_history_covers_current_and_september_install():
     cli = json.loads((PACK / "manifest.json").read_text(encoding="utf-8"))["cli"]
     known = cli["known_sha256"]

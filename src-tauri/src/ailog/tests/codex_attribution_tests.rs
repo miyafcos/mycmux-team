@@ -5,23 +5,23 @@ use rusqlite::params;
 use super::fixtures::Fixture;
 use crate::ailog::{parse_codex, KIND_CLAUDE, KIND_CODEX, KIND_GROK};
 
-const SOL_UUID: &str = "01a031ef-e449-74a0-b12c-d69ae559cc9e";
-const SOL_FILE: &str = "rollout-2026-08-24T13-03-20-01a031ef-e449-74a0-b12c-d69ae559cc9e.jsonl";
-const TERRA_UUID: &str = "01a03180-c8a8-7392-81a8-1f4314d8bf74";
-const TERRA_FILE: &str = "rollout-2026-08-24T11-02-00-01a03180-c8a8-7392-81a8-1f4314d8bf74.jsonl";
-const PARENT_UUID: &str = "01a031ee-64b1-7b50-a51a-cd56a2abc586";
-const CHILD_B: &str = "01a031ef-aaaa-74a0-b12c-d69ae559cc9e";
-const CHILD_B_FILE: &str = "rollout-2026-08-24T13-04-00-01a031ef-aaaa-74a0-b12c-d69ae559cc9e.jsonl";
+const SOL_UUID: &str = "01d7b84c-37d3-7d30-b0bc-1f4cad629c4d";
+const SOL_FILE: &str = "rollout-2034-03-15T16-46-39-01d7b84c-37d3-7d30-b0bc-1f4cad629c4d.jsonl";
+const TERRA_UUID: &str = "01d7b7dd-1910-7370-8b90-a6a5e80a4e47";
+const TERRA_FILE: &str = "rollout-2034-03-15T14-45-19-01d7b7dd-1910-7370-8b90-a6a5e80a4e47.jsonl";
+const PARENT_UUID: &str = "01d7b84a-7b5e-7f51-9e98-a4af38977f5a";
+const CHILD_B: &str = "01d7b84c-53b9-7bb0-9cb8-e1725ab986bd";
+const CHILD_B_FILE: &str = "rollout-2034-03-15T16-47-19-01d7b84c-53b9-7bb0-9cb8-e1725ab986bd.jsonl";
 
 fn session_meta(id: &str) -> String {
     format!(
-        r#"{{"timestamp":"2026-08-24T13:03:20.000Z","type":"session_meta","payload":{{"id":"{id}","cwd":"C:\\proj\\codex","originator":"codex-tui","source":"cli"}}}}"#
+        r#"{{"timestamp":"2034-03-15T16:46:39.000Z","type":"session_meta","payload":{{"id":"{id}","cwd":"C:\\proj\\codex","originator":"codex-tui","source":"cli"}}}}"#
     )
 }
 
 fn turn_context(model: &str, effort: &str) -> String {
     format!(
-        r#"{{"timestamp":"2026-08-24T13:03:20.100Z","type":"turn_context","payload":{{"turn_id":"t1","model":"{model}","effort":"{effort}","cwd":"C:\\proj\\codex"}}}}"#
+        r#"{{"timestamp":"2034-03-15T16:46:39.100Z","type":"turn_context","payload":{{"turn_id":"t1","model":"{model}","effort":"{effort}","cwd":"C:\\proj\\codex"}}}}"#
     )
 }
 
@@ -40,7 +40,7 @@ fn turn_context_fields(model: Option<&str>, effort: Option<&str>, padding: usize
         payload["padding"] = serde_json::Value::String("z".repeat(padding));
     }
     serde_json::json!({
-        "timestamp": "2026-08-24T13:03:20.100Z",
+        "timestamp": "2034-03-15T16:46:39.100Z",
         "type": "turn_context",
         "payload": payload,
     })
@@ -49,7 +49,7 @@ fn turn_context_fields(model: Option<&str>, effort: Option<&str>, padding: usize
 
 fn thread_settings(model: &str, effort: &str) -> String {
     serde_json::json!({
-        "timestamp": "2026-08-24T13:03:20.100Z",
+        "timestamp": "2034-03-15T16:46:39.100Z",
         "type": "event_msg",
         "payload": {
             "type": "thread_settings_applied",
@@ -255,7 +255,7 @@ fn index_model_case(file_name: &str, uuid: &str, model: &str, effort: &str) {
     let first = [
         session_meta(uuid),
         turn_context(model, effort),
-        token_count(1, "2026-08-24T13:03:21.000Z", 10),
+        token_count(1, "2034-03-15T16:46:40.000Z", 10),
     ];
     let first_refs: Vec<&str> = first.iter().map(String::as_str).collect();
     fixture.write(file_name, &first_refs);
@@ -268,7 +268,7 @@ fn index_model_case(file_name: &str, uuid: &str, model: &str, effort: &str) {
     assert_eq!(session_count(&fixture), 1);
     assert_eq!(source_session(&fixture, file_name), uuid);
 
-    let appended = token_count(2, "2026-08-24T13:03:22.000Z", 20);
+    let appended = token_count(2, "2034-03-15T16:46:41.000Z", 20);
     fixture.append(file_name, &[appended.as_str()]);
     fixture.index(KIND_CODEX, false);
 
@@ -305,7 +305,7 @@ fn terra_full_chunk_then_token_only_append_keeps_model_and_uuid() {
 fn filename_uuid_is_authoritative_for_a_new_standard_rollout() {
     assert_eq!(
         parse_codex::session_id_from_filename(
-            "rollout-2026-08-24T13-03-20-01a031ef-e449-74a0-b12c-d69ae559cc9e"
+            "rollout-2034-03-15T16-46-39-01d7b84c-37d3-7d30-b0bc-1f4cad629c4d"
         ),
         SOL_UUID
     );
@@ -314,7 +314,7 @@ fn filename_uuid_is_authoritative_for_a_new_standard_rollout() {
         SOL_FILE,
         &[
             turn_context("gpt-5.6-sol", "high").as_str(),
-            token_count(1, "2026-08-24T13:03:21.000Z", 10).as_str(),
+            token_count(1, "2034-03-15T16:46:40.000Z", 10).as_str(),
         ],
     );
     fixture.index(KIND_CODEX, false);
@@ -329,11 +329,11 @@ fn aba_handoff_is_attributed_from_raw_turn_context() {
         &[
             session_meta(SOL_UUID).as_str(),
             turn_context("gpt-5.6-sol", "high").as_str(),
-            token_count(1, "2026-08-24T13:03:21.000Z", 10).as_str(),
+            token_count(1, "2034-03-15T16:46:40.000Z", 10).as_str(),
             turn_context("gpt-5.6-terra", "xhigh").as_str(),
-            token_count(2, "2026-08-24T13:03:22.000Z", 20).as_str(),
+            token_count(2, "2034-03-15T16:46:41.000Z", 20).as_str(),
             turn_context("gpt-5.6-sol", "high").as_str(),
-            token_count(3, "2026-08-24T13:03:23.000Z", 30).as_str(),
+            token_count(3, "2034-03-15T16:46:42.000Z", 30).as_str(),
         ],
     );
     fixture.index(KIND_CODEX, false);
@@ -355,7 +355,7 @@ fn parent_only_suffix_does_not_replace_filename_uuid() {
         &[
             session_meta(SOL_UUID).as_str(),
             turn_context("gpt-5.6-sol", "high").as_str(),
-            token_count(1, "2026-08-24T13:03:21.000Z", 10).as_str(),
+            token_count(1, "2034-03-15T16:46:40.000Z", 10).as_str(),
         ],
     );
     fixture.index(KIND_CODEX, false);
@@ -363,7 +363,7 @@ fn parent_only_suffix_does_not_replace_filename_uuid() {
         SOL_FILE,
         &[
             session_meta(PARENT_UUID).as_str(),
-            token_count(2, "2026-08-24T13:03:22.000Z", 20).as_str(),
+            token_count(2, "2034-03-15T16:46:41.000Z", 20).as_str(),
         ],
     );
     fixture.index(KIND_CODEX, false);
@@ -379,7 +379,7 @@ fn legacy_mismatched_source_appends_to_stored_id() {
         &[
             session_meta(SOL_UUID).as_str(),
             turn_context("gpt-5.6-sol", "high").as_str(),
-            token_count(1, "2026-08-24T13:03:21.000Z", 10).as_str(),
+            token_count(1, "2034-03-15T16:46:40.000Z", 10).as_str(),
         ],
     );
     fixture.index(KIND_CODEX, false);
@@ -405,7 +405,7 @@ fn legacy_mismatched_source_appends_to_stored_id() {
 
     fixture.append(
         SOL_FILE,
-        &[token_count(2, "2026-08-24T13:03:22.000Z", 20).as_str()],
+        &[token_count(2, "2034-03-15T16:46:41.000Z", 20).as_str()],
     );
     fixture.index(KIND_CODEX, false);
 
@@ -429,7 +429,7 @@ fn incomplete_legacy_append_does_not_persist_unrecovered_state() {
         &[
             session_meta(SOL_UUID).as_str(),
             turn_context("gpt-5.6-sol", "high").as_str(),
-            token_count(1, "2026-08-24T13:03:21.000Z", 10).as_str(),
+            token_count(1, "2034-03-15T16:46:40.000Z", 10).as_str(),
         ],
     );
     fixture.index(KIND_CODEX, false);
@@ -455,7 +455,7 @@ fn incomplete_legacy_append_does_not_persist_unrecovered_state() {
             .unwrap();
     }
 
-    let token = token_count(2, "2026-08-24T13:03:22.000Z", 20);
+    let token = token_count(2, "2034-03-15T16:46:41.000Z", 20);
     let split = token.len() / 2;
     let path = fixture.logs.join(SOL_FILE);
     {
@@ -493,8 +493,8 @@ fn shared_legacy_truncate_does_not_mutate_and_records_repair_pending() {
         &[
             session_meta(SOL_UUID).as_str(),
             turn_context("gpt-5.6-sol", "high").as_str(),
-            token_count(1, "2026-08-24T13:03:21.000Z", 10).as_str(),
-            token_count(2, "2026-08-24T13:03:22.000Z", 20).as_str(),
+            token_count(1, "2034-03-15T16:46:40.000Z", 10).as_str(),
+            token_count(2, "2034-03-15T16:46:41.000Z", 20).as_str(),
         ],
     );
     fixture.write(
@@ -502,7 +502,7 @@ fn shared_legacy_truncate_does_not_mutate_and_records_repair_pending() {
         &[
             session_meta(CHILD_B).as_str(),
             turn_context("gpt-5.6-terra", "high").as_str(),
-            token_count(1, "2026-08-24T13:04:21.000Z", 11).as_str(),
+            token_count(1, "2034-03-15T16:47:40.000Z", 11).as_str(),
         ],
     );
     fixture.index(KIND_CODEX, false);
@@ -516,7 +516,7 @@ fn shared_legacy_truncate_does_not_mutate_and_records_repair_pending() {
         &[
             session_meta(SOL_UUID).as_str(),
             turn_context("gpt-5.6-sol", "high").as_str(),
-            token_count(1, "2026-08-24T13:03:21.000Z", 10).as_str(),
+            token_count(1, "2034-03-15T16:46:40.000Z", 10).as_str(),
         ],
     );
     let report = fixture.index(KIND_CODEX, false);
@@ -541,7 +541,7 @@ fn shared_legacy_replacement_does_not_mutate_and_records_repair_pending() {
         &[
             session_meta(SOL_UUID).as_str(),
             turn_context("gpt-5.6-sol", "high").as_str(),
-            token_count(1, "2026-08-24T13:03:21.000Z", 10).as_str(),
+            token_count(1, "2034-03-15T16:46:40.000Z", 10).as_str(),
         ],
     );
     fixture.write(
@@ -549,7 +549,7 @@ fn shared_legacy_replacement_does_not_mutate_and_records_repair_pending() {
         &[
             session_meta(CHILD_B).as_str(),
             turn_context("gpt-5.6-terra", "high").as_str(),
-            token_count(1, "2026-08-24T13:04:21.000Z", 11).as_str(),
+            token_count(1, "2034-03-15T16:47:40.000Z", 11).as_str(),
         ],
     );
     fixture.index(KIND_CODEX, false);
@@ -563,8 +563,8 @@ fn shared_legacy_replacement_does_not_mutate_and_records_repair_pending() {
         &[
             session_meta(SOL_UUID).as_str(),
             turn_context("gpt-5.6-max", "high").as_str(),
-            token_count(1, "2026-08-24T13:03:21.000Z", 10).as_str(),
-            token_count(2, "2026-08-24T13:03:22.000Z", 20).as_str(),
+            token_count(1, "2034-03-15T16:46:40.000Z", 10).as_str(),
+            token_count(2, "2034-03-15T16:46:41.000Z", 20).as_str(),
         ],
     );
     let report = fixture.index(KIND_CODEX, false);
@@ -590,8 +590,8 @@ fn unshared_truncate_does_not_duplicate_rows() {
         &[
             session_meta(SOL_UUID).as_str(),
             turn_context("gpt-5.6-sol", "high").as_str(),
-            token_count(1, "2026-08-24T13:03:21.000Z", 10).as_str(),
-            token_count(2, "2026-08-24T13:03:22.000Z", 20).as_str(),
+            token_count(1, "2034-03-15T16:46:40.000Z", 10).as_str(),
+            token_count(2, "2034-03-15T16:46:41.000Z", 20).as_str(),
         ],
     );
     fixture.index(KIND_CODEX, false);
@@ -600,7 +600,7 @@ fn unshared_truncate_does_not_duplicate_rows() {
         &[
             session_meta(SOL_UUID).as_str(),
             turn_context("gpt-5.6-sol", "high").as_str(),
-            token_count(1, "2026-08-24T13:03:21.000Z", 10).as_str(),
+            token_count(1, "2034-03-15T16:46:40.000Z", 10).as_str(),
         ],
     );
     fixture.index(KIND_CODEX, false);
@@ -616,7 +616,7 @@ fn same_length_replacement_is_not_skipped() {
     let first = [
         session_meta(SOL_UUID),
         turn_context("gpt-5.6-sol", "high"),
-        token_count(1, "2026-08-24T13:03:21.000Z", 10),
+        token_count(1, "2034-03-15T16:46:40.000Z", 10),
     ];
     let first_refs: Vec<&str> = first.iter().map(String::as_str).collect();
     fixture.write(SOL_FILE, &first_refs);
@@ -624,7 +624,7 @@ fn same_length_replacement_is_not_skipped() {
     let second = [
         session_meta(SOL_UUID),
         turn_context("gpt-5.6-max", "high"),
-        token_count(1, "2026-08-24T13:03:21.000Z", 10),
+        token_count(1, "2034-03-15T16:46:40.000Z", 10),
     ];
     let second_refs: Vec<&str> = second.iter().map(String::as_str).collect();
     fixture.write(SOL_FILE, &second_refs);
@@ -644,7 +644,7 @@ fn same_session_id_in_another_kind_does_not_block_codex_reset() {
         &[
             session_meta(SOL_UUID).as_str(),
             turn_context("gpt-5.6-sol", "high").as_str(),
-            token_count(1, "2026-08-24T13:03:21.000Z", 10).as_str(),
+            token_count(1, "2034-03-15T16:46:40.000Z", 10).as_str(),
         ],
     );
     fixture.index(KIND_CODEX, false);
@@ -663,7 +663,7 @@ fn same_session_id_in_another_kind_does_not_block_codex_reset() {
         &[
             session_meta(SOL_UUID).as_str(),
             turn_context("gpt-5.6-max", "high").as_str(),
-            token_count(1, "2026-08-24T13:03:21.000Z", 10).as_str(),
+            token_count(1, "2034-03-15T16:46:40.000Z", 10).as_str(),
         ],
     );
     let report = fixture.index(KIND_CODEX, false);
@@ -678,11 +678,11 @@ fn same_session_id_in_another_kind_does_not_block_codex_reset() {
 fn same_length_middle_only_replacement_is_not_skipped() {
     let fixture = Fixture::new();
     let before = format!(
-        r#"{{"timestamp":"2026-08-24T13:03:20.050Z","type":"response_item","payload":{{"padding":"{}"}}}}"#,
+        r#"{{"timestamp":"2034-03-15T16:46:39.050Z","type":"response_item","payload":{{"padding":"{}"}}}}"#,
         "a".repeat(6000)
     );
     let after = format!(
-        r#"{{"timestamp":"2026-08-24T13:03:21.500Z","type":"response_item","payload":{{"padding":"{}"}}}}"#,
+        r#"{{"timestamp":"2034-03-15T16:46:40.500Z","type":"response_item","payload":{{"padding":"{}"}}}}"#,
         "b".repeat(6000)
     );
     fixture.write(
@@ -691,7 +691,7 @@ fn same_length_middle_only_replacement_is_not_skipped() {
             session_meta(SOL_UUID).as_str(),
             before.as_str(),
             turn_context("gpt-5.6-sol", "high").as_str(),
-            token_count(1, "2026-08-24T13:03:21.000Z", 10).as_str(),
+            token_count(1, "2034-03-15T16:46:40.000Z", 10).as_str(),
             after.as_str(),
         ],
     );
@@ -703,7 +703,7 @@ fn same_length_middle_only_replacement_is_not_skipped() {
             session_meta(SOL_UUID).as_str(),
             before.as_str(),
             turn_context("gpt-5.6-max", "high").as_str(),
-            token_count(1, "2026-08-24T13:03:21.000Z", 10).as_str(),
+            token_count(1, "2034-03-15T16:46:40.000Z", 10).as_str(),
             after.as_str(),
         ],
     );
@@ -721,7 +721,7 @@ fn same_content_mtime_refresh_is_not_rehashed_on_next_index() {
     let lines = [
         session_meta(SOL_UUID),
         turn_context("gpt-5.6-sol", "high"),
-        token_count(1, "2026-08-24T13:03:21.000Z", 10),
+        token_count(1, "2034-03-15T16:46:40.000Z", 10),
     ];
     let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
     fixture.write(SOL_FILE, &refs);
@@ -764,7 +764,7 @@ fn larger_replacement_does_not_reuse_stale_state() {
         &[
             session_meta(SOL_UUID).as_str(),
             turn_context("gpt-5.6-terra", "high").as_str(),
-            token_count(1, "2026-08-24T13:03:21.000Z", 10).as_str(),
+            token_count(1, "2034-03-15T16:46:40.000Z", 10).as_str(),
         ],
     );
     fixture.index(KIND_CODEX, false);
@@ -773,8 +773,8 @@ fn larger_replacement_does_not_reuse_stale_state() {
         &[
             session_meta(SOL_UUID).as_str(),
             turn_context("gpt-5.6-sol", "xhigh").as_str(),
-            token_count(1, "2026-08-24T13:03:21.000Z", 10).as_str(),
-            token_count(2, "2026-08-24T13:03:22.000Z", 20).as_str(),
+            token_count(1, "2034-03-15T16:46:40.000Z", 10).as_str(),
+            token_count(2, "2034-03-15T16:46:41.000Z", 20).as_str(),
         ],
     );
     fixture.index(KIND_CODEX, false);
@@ -795,7 +795,7 @@ fn state_line_spanning_one_mib_window_keeps_latest() {
         1024 * 1024 + 80,
     );
     let trailing_padding = serde_json::json!({
-        "timestamp": "2026-08-24T13:03:21.500Z",
+        "timestamp": "2034-03-15T16:46:40.500Z",
         "type": "response_item",
         "payload": { "padding": "p".repeat(1024 * 1024 + 160) }
     })
@@ -805,7 +805,7 @@ fn state_line_spanning_one_mib_window_keeps_latest() {
         &[
             session_meta(SOL_UUID).as_str(),
             turn_context("gpt-5.6-terra", "high").as_str(),
-            token_count(1, "2026-08-24T13:03:21.000Z", 10).as_str(),
+            token_count(1, "2034-03-15T16:46:40.000Z", 10).as_str(),
             spanning_state.as_str(),
             trailing_padding.as_str(),
         ],
@@ -817,7 +817,7 @@ fn state_line_spanning_one_mib_window_keeps_latest() {
         .unwrap();
     fixture.append(
         SOL_FILE,
-        &[token_count(2, "2026-08-24T13:03:22.000Z", 20).as_str()],
+        &[token_count(2, "2034-03-15T16:46:41.000Z", 20).as_str()],
     );
     fixture.index(KIND_CODEX, false);
     let rows = models_and_efforts(&fixture, SOL_UUID);
@@ -835,7 +835,7 @@ fn crlf_lf_partial_utf8_and_mid_line_offset() {
         "{}\r\n{}\r\n{}\n",
         session_meta(SOL_UUID),
         turn_context("gpt-5.6-sol", "high"),
-        token_count(1, "2026-08-24T13:03:21.000Z", 10)
+        token_count(1, "2034-03-15T16:46:40.000Z", 10)
     );
     std::fs::write(fixture.logs.join(SOL_FILE), body).unwrap();
     fixture.index(KIND_CODEX, false);
@@ -845,7 +845,7 @@ fn crlf_lf_partial_utf8_and_mid_line_offset() {
         .conn()
         .query_row("SELECT parsed_bytes FROM source_file", [], |row| row.get(0))
         .unwrap();
-    let partial = token_count(2, "2026-08-24T13:03:22.000Z", 20);
+    let partial = token_count(2, "2034-03-15T16:46:41.000Z", 20);
     let cut = partial.len() / 2;
     {
         use std::io::Write;
@@ -870,7 +870,7 @@ fn crlf_lf_partial_utf8_and_mid_line_offset() {
             .append(true)
             .open(fixture.logs.join(SOL_FILE))
             .unwrap();
-        let rest = format!("\n{}\n", token_count(3, "2026-08-24T13:03:23.000Z", 30));
+        let rest = format!("\n{}\n", token_count(3, "2034-03-15T16:46:42.000Z", 30));
         file.write_all(rest.as_bytes()).unwrap();
         file.flush().unwrap();
     }
@@ -900,7 +900,7 @@ fn crlf_lf_partial_utf8_and_mid_line_offset() {
         .unwrap();
     fixture.append(
         SOL_FILE,
-        &[token_count(4, "2026-08-24T13:03:24.000Z", 40).as_str()],
+        &[token_count(4, "2034-03-15T16:46:43.000Z", 40).as_str()],
     );
     fixture.index(KIND_CODEX, false);
     assert!(fixture.count("turn") >= 2);
@@ -915,8 +915,8 @@ fn invalid_complete_json_does_not_reset_existing_session() {
         &[
             session_meta(SOL_UUID).as_str(),
             turn_context("gpt-5.6-sol", "high").as_str(),
-            token_count(1, "2026-08-24T13:03:21.000Z", 10).as_str(),
-            token_count(2, "2026-08-24T13:03:22.000Z", 20).as_str(),
+            token_count(1, "2034-03-15T16:46:40.000Z", 10).as_str(),
+            token_count(2, "2034-03-15T16:46:41.000Z", 20).as_str(),
         ],
     );
     fixture.index(KIND_CODEX, false);
@@ -935,7 +935,7 @@ fn non_standard_filename_is_not_authoritative_uuid() {
         &[
             session_meta("CX-fallback").as_str(),
             turn_context("gpt-5.6-sol", "high").as_str(),
-            token_count(1, "2026-08-24T13:03:21.000Z", 10).as_str(),
+            token_count(1, "2034-03-15T16:46:40.000Z", 10).as_str(),
         ],
     );
     fixture.index(KIND_CODEX, false);
@@ -956,7 +956,7 @@ fn bare_uuid_filename_is_not_authoritative() {
         &[
             session_meta("CX-bare").as_str(),
             turn_context("gpt-5.6-sol", "high").as_str(),
-            token_count(1, "2026-08-24T13:03:21.000Z", 10).as_str(),
+            token_count(1, "2034-03-15T16:46:40.000Z", 10).as_str(),
         ],
     );
     fixture.index(KIND_CODEX, false);
@@ -971,9 +971,9 @@ fn mixed_nulls_stay_null_on_unchanged_index() {
         &[
             session_meta(SOL_UUID).as_str(),
             turn_context("gpt-5.6-terra", "high").as_str(),
-            token_count(1, "2026-08-24T13:03:21.000Z", 10).as_str(),
+            token_count(1, "2034-03-15T16:46:40.000Z", 10).as_str(),
             turn_context("gpt-5.6-sol", "xhigh").as_str(),
-            token_count(2, "2026-08-24T13:03:22.000Z", 20).as_str(),
+            token_count(2, "2034-03-15T16:46:41.000Z", 20).as_str(),
         ],
     );
     fixture.index(KIND_CODEX, false);
@@ -1003,7 +1003,7 @@ fn unchanged_second_index_schedules_no_work_and_preserves_nulls() {
         &[
             session_meta(SOL_UUID).as_str(),
             turn_context("gpt-5.6-sol", "high").as_str(),
-            token_count(1, "2026-08-24T13:03:21.000Z", 10).as_str(),
+            token_count(1, "2034-03-15T16:46:40.000Z", 10).as_str(),
         ],
     );
     fixture.index(KIND_CODEX, false);
@@ -1080,7 +1080,7 @@ fn genuine_model_less_transcript_stays_unknown() {
     let fixture = Fixture::new();
     fixture.write(
         SOL_FILE,
-        &[token_count(1, "2026-08-24T13:03:21.000Z", 10).as_str()],
+        &[token_count(1, "2034-03-15T16:46:40.000Z", 10).as_str()],
     );
     fixture.index(KIND_CODEX, false);
     assert_eq!(models_and_efforts(&fixture, SOL_UUID), vec![(None, None)]);
@@ -1094,7 +1094,7 @@ fn append_invalid_json_keeps_prior_rows_and_indexes_later_valid_record() {
         &[
             session_meta(SOL_UUID).as_str(),
             turn_context("gpt-5.6-sol", "high").as_str(),
-            token_count(1, "2026-08-24T13:03:21.000Z", 10).as_str(),
+            token_count(1, "2034-03-15T16:46:40.000Z", 10).as_str(),
         ],
     );
     fixture.index(KIND_CODEX, false);
@@ -1102,7 +1102,7 @@ fn append_invalid_json_keeps_prior_rows_and_indexes_later_valid_record() {
         SOL_FILE,
         &[
             "{not-json}",
-            token_count(2, "2026-08-24T13:03:22.000Z", 20).as_str(),
+            token_count(2, "2034-03-15T16:46:41.000Z", 20).as_str(),
         ],
     );
     let report = fixture.index(KIND_CODEX, false);
@@ -1118,7 +1118,7 @@ fn append_invalid_json_keeps_prior_rows_and_indexes_later_valid_record() {
     );
     fixture.append(
         SOL_FILE,
-        &[token_count(3, "2026-08-24T13:03:23.000Z", 30).as_str()],
+        &[token_count(3, "2034-03-15T16:46:42.000Z", 30).as_str()],
     );
     fixture.index(KIND_CODEX, false);
     assert!(
@@ -1135,7 +1135,7 @@ fn mid_line_offset_rewinds_to_record_start() {
         &[
             session_meta(SOL_UUID).as_str(),
             turn_context("gpt-5.6-sol", "high").as_str(),
-            token_count(1, "2026-08-24T13:03:21.000Z", 10).as_str(),
+            token_count(1, "2034-03-15T16:46:40.000Z", 10).as_str(),
         ],
     );
     fixture.index(KIND_CODEX, false);
@@ -1156,7 +1156,7 @@ fn mid_line_offset_rewinds_to_record_start() {
         .unwrap();
     fixture.append(
         SOL_FILE,
-        &[token_count(2, "2026-08-24T13:03:22.000Z", 20).as_str()],
+        &[token_count(2, "2034-03-15T16:46:41.000Z", 20).as_str()],
     );
     fixture.index(KIND_CODEX, false);
     assert_eq!(fixture.count("turn"), 2);
@@ -1171,7 +1171,7 @@ fn rollout_cx1_uses_in_file_identity() {
         &[
             session_meta("CX-fallback").as_str(),
             turn_context("gpt-5.6-sol", "high").as_str(),
-            token_count(1, "2026-08-24T13:03:21.000Z", 10).as_str(),
+            token_count(1, "2034-03-15T16:46:40.000Z", 10).as_str(),
         ],
     );
     fixture.index(KIND_CODEX, false);
@@ -1190,14 +1190,14 @@ fn nonstandard_in_file_identity_survives_token_only_append() {
             &[
                 session_meta("CX-fallback").as_str(),
                 turn_context("gpt-5.6-sol", "high").as_str(),
-                token_count(1, "2026-08-24T13:03:21.000Z", 10).as_str(),
+                token_count(1, "2034-03-15T16:46:40.000Z", 10).as_str(),
             ],
         );
         fixture.index(KIND_CODEX, false);
         let stored = source_session(&fixture, &file_name);
         fixture.append(
             &file_name,
-            &[token_count(2, "2026-08-24T13:03:22.000Z", 20).as_str()],
+            &[token_count(2, "2034-03-15T16:46:41.000Z", 20).as_str()],
         );
         fixture.index(KIND_CODEX, false);
 
@@ -1221,7 +1221,7 @@ fn nonstandard_identity_can_be_established_after_initial_meta_less_chunk() {
     let name = "rollout-CX-delayed.jsonl";
     fixture.write(
         name,
-        &[token_count(1, "2026-08-24T13:03:21.000Z", 10).as_str()],
+        &[token_count(1, "2034-03-15T16:46:40.000Z", 10).as_str()],
     );
     fixture.index(KIND_CODEX, false);
     assert_eq!(session_ids(&fixture), vec!["rollout-CX-delayed".to_string()]);
@@ -1231,7 +1231,7 @@ fn nonstandard_identity_can_be_established_after_initial_meta_less_chunk() {
         &[
             session_meta("CX-delayed").as_str(),
             turn_context("gpt-5.6-sol", "high").as_str(),
-            token_count(2, "2026-08-24T13:03:22.000Z", 20).as_str(),
+            token_count(2, "2034-03-15T16:46:41.000Z", 20).as_str(),
         ],
     );
     fixture.index(KIND_CODEX, false);
@@ -1249,7 +1249,7 @@ fn assert_partial_reverse_recovery(latest_model: Option<&str>, latest_effort: Op
         &[
             session_meta(SOL_UUID).as_str(),
             turn_context("gpt-5.6-terra", "high").as_str(),
-            token_count(1, "2026-08-24T13:03:21.000Z", 10).as_str(),
+            token_count(1, "2034-03-15T16:46:40.000Z", 10).as_str(),
             partial.as_str(),
         ],
     );
@@ -1260,7 +1260,7 @@ fn assert_partial_reverse_recovery(latest_model: Option<&str>, latest_effort: Op
         .unwrap();
     fixture.append(
         SOL_FILE,
-        &[token_count(2, "2026-08-24T13:03:22.000Z", 20).as_str()],
+        &[token_count(2, "2034-03-15T16:46:41.000Z", 20).as_str()],
     );
     fixture.index(KIND_CODEX, false);
     assert_eq!(
@@ -1290,7 +1290,7 @@ fn thread_settings_applied_attributes_token_without_turn_context() {
         &[
             session_meta(SOL_UUID).as_str(),
             thread_settings("gpt-5.6-sol", "xhigh").as_str(),
-            token_count(1, "2026-08-24T13:03:21.000Z", 10).as_str(),
+            token_count(1, "2034-03-15T16:46:40.000Z", 10).as_str(),
         ],
     );
     fixture.index(KIND_CODEX, false);

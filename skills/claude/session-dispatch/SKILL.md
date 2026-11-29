@@ -30,7 +30,7 @@ metadata:
 | 母艦が重い (compact 接近・長大化) ときに来た新規の重依頼 | 新ペインへ。母艦は司令塔に徹する |
 | 「どこまでやったっけ」系で、この先に重作業が続く | 母艦で現状整理 → 作業本体を spec 化して新ペイン |
 | 軽い読み調査・その場の検証 | 母艦直 (サブエージェント・ペインにしない) |
-| 素材大量の走査・分類・抽出 (MCP 不要) | codex ペイン (`gpt-6.1-sol` max を明示起動 `spawn-tab --no-activate -- powershell -NoLogo -NoExit -Command "codex --model gpt-6.1-sol -c model_reasoning_effort=max -c features.fast_mode=false"`。素の `spawn --target codex` は config.toml の既定で立ち、gpt-6.1-sol / max になるとは限らないので、委譲では使わない) |
+| 素材大量の走査・分類・抽出 (MCP 不要) | codex ペイン (`gpt-6.2-sol` max を明示起動 `spawn-tab --no-activate -- powershell -NoLogo -NoExit -Command "codex --model gpt-6.2-sol -c model_reasoning_effort=max -c features.fast_mode=false"`。素の `spawn --target codex` は config.toml の既定で立ち、gpt-6.2-sol / max になるとは限らないので、委譲では使わない) |
 | MCP 必須素材・日本語プロースの fan-out | Agent tool で model を明示 (実装・下書き = `'sonnet'` / レビュー・判断 = `'opus'` / 軽い検索・抽出 = `'haiku'`・2026-10-09〜。無指定は agent-model-guard hook が遮断) |
 
 非 mycmux セッション (cron 等) では spawn 不可 → Agent tool / Workflow で代替する。
@@ -62,6 +62,12 @@ metadata:
    応答 JSON を台帳に記録
 3. **台帳記録**: `scripts/dispatch_ledger.py append --slug <YYMMDD-名前> --status open --json '<spawn応答+dir/cwd>'`
    (手書き `>>` 追記は禁止 — パス中の `\` で行が壊れる。slug は日付必須・キーは snake)
+3a. **ゴールと会話 ID の記録**: 下記の2つのコマンドは macOS/Linux では `python3`、Windows PowerShell では `py -3` で実行する。spawn の台帳記録直後、ゴールが分かっていれば `python3 -X utf8 "$HOME/.claude/skills/session-dispatch/scripts/dispatch_ledger.py" bind --slug <slug> --tab-session-id <tab_session_id> --goal-id <ゴールの ID>` を1回実行する。
+   3b の watcher を起動してから、子の起動を画面か `status` で確かめ、spawn から60秒以上たってから `python3 -X utf8 "$HOME/.claude/skills/session-dispatch/scripts/dispatch_ledger.py" bind --slug <slug> --tab-session-id <tab_session_id> --find-session` を実行する。
+   2回目で会話 ID が決まらなければ、回収した子の DONE に記載された会話の番号だけを `--agent-session-id <会話の番号>` で記録する。DONE が「不明」または番号が無い場合は記録を見送る。
+   2回目で推して書いた番号 (`bound_by` が `codex-rollout`・`claude-transcript`) が DONE の番号と同じなら、同じ番号を `--agent-session-id` で渡して `given` の行を書く (ボードで確かになる)。
+   終了値は `0` が記録または同値、`2` が記録なし、`3` が `goal_id` のみ追記。
+   回収で確かめた成果物の正本 (ファイルの絶対パスか https の URL) を `--deliverable` で渡す (1 回 20 本・累計 200 本。同じ物は重ねて記録しない)。
 3b. **watcher 起動 (自律完遂型は必須)**: spawn 直後に
    `python ~/.claude/skills/session-dispatch/scripts/dispatch_watch.py --slug <slug>` を
    **バックグラウンド実行** (Bash run_in_background)。DONE 検知→spec の機械検収→PASS なら

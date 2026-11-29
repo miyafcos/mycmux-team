@@ -9,7 +9,8 @@ import sys
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "e2e"))
-from measure_mac import Measure, ROOT, stop, J
+from measure_mac import Measure, stop, J
+from perf3_output import perf3_supervisor_lock
 from mac_observe import processes, run
 
 
@@ -28,7 +29,7 @@ def main():
                                    stdin=subprocess.DEVNULL,stdout=log,stderr=log,start_new_session=True)
         print(json.dumps({"pid":child.pid,"out":str(args.out)}))
         return 0
-    lock = (ROOT / "supervisor.lock").open("a")
+    lock = perf3_supervisor_lock().open("a")
     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     measurement = Measure(args.out)
     measurement.report["controlDefinition"] = "L0, same process, 60s off/on/off; active toggles continuous rAF and timer accounting together; timer wrappers remain installed in all conditions"

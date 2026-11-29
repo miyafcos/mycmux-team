@@ -95,6 +95,10 @@ fn grok_identity_reads_fixture_and_tier() {
     assert_eq!(live.email.as_deref(), Some("grok@example.test"));
     assert_eq!(live.identity_key.as_deref(), Some("grok-user-a"));
     assert_eq!(live.plan.as_deref(), Some("supergrok"));
+    fs::write(&paths.auth, "{}").unwrap();
+    let logged_out = grok::read_live_identity(&paths);
+    assert!(!logged_out.present);
+    assert!(logged_out.error.is_none());
 }
 #[test]
 fn claude_identity_and_relogin() {
@@ -679,14 +683,14 @@ fn refresh_rejection_forces_relogin_with_future_expiry() {
     });
     snapshot::save(d.path(), &profile.id, &stored).unwrap();
 
-    let profiles = refreshed_profiles(d.path(), &[profile]);
+    let profiles = refreshed_profiles(d.path(), &[profile], &GrokHistory::default());
     assert!(profiles[0].needs_relogin);
 
     let mut codex = test_profile("codex-12345678");
     codex.provider = CliProvider::Codex;
     codex.needs_relogin = false;
     codex.refresh_rejected_at = Some("2026-08-09T00:00:00Z".into());
-    assert!(refreshed_profiles(d.path(), &[codex])[0].needs_relogin);
+    assert!(refreshed_profiles(d.path(), &[codex], &GrokHistory::default())[0].needs_relogin);
 }
 
 #[test]
@@ -724,7 +728,7 @@ fn no_refresh_rejection_uses_stored_expiry_only() {
         oauth_account_text: CLAUDE_JSON.into(),
     });
     snapshot::save(d.path(), &profile.id, &future).unwrap();
-    assert!(!refreshed_profiles(d.path(), &[profile.clone()])[0].needs_relogin);
+    assert!(!refreshed_profiles(d.path(), &[profile.clone()], &GrokHistory::default())[0].needs_relogin);
 
     let expired = snapshot::StoredSnapshot::Claude(snapshot::ClaudeSnapshot {
         credentials_text: r#"{"claudeAiOauth":{"refreshTokenExpiresAt":1}}"#.into(),
@@ -734,7 +738,7 @@ fn no_refresh_rejection_uses_stored_expiry_only() {
         }
     });
     snapshot::save(d.path(), &profile.id, &expired).unwrap();
-    assert!(refreshed_profiles(d.path(), &[profile])[0].needs_relogin);
+    assert!(refreshed_profiles(d.path(), &[profile], &GrokHistory::default())[0].needs_relogin);
 }
 
 #[test]
@@ -1087,11 +1091,11 @@ fn api_switch_identity_only_or_empty_tokens_are_not_healthy_noops() {
     for (provider, broken) in [
         (CliProvider::Codex, r#"{"tokens":{"account_id":"codex-account-a"}}"#),
         (CliProvider::Codex, r#"{"tokens":{"account_id":"codex-account-a","access_token":"","refresh_token":""}}"#),
-        (CliProvider::Grok, r#"{"entry":{"user_id":"grok-user-a"}}"#),
-        (CliProvider::Grok, r#"{"entry":{"user_id":"grok-user-a","key":"eyJhbGciOiJub25lIn0.eyJzdWIiOiJncm9rLXVzZXItYSJ9.","refresh_token":"","oidc_client_id":""}}"#),
-        (CliProvider::Grok, r#"{"entry":{"user_id":"grok-user-a","key":"","refresh_token":"","oidc_client_id":""}}"#),
+        (CliProvider::Grok, r#"{"https://auth.x.ai::fixture":{"oidc_issuer":"https://auth.x.ai","user_id":"grok-user-a"}}"#),
+        (CliProvider::Grok, r#"{"https://auth.x.ai::fixture":{"oidc_issuer":"https://auth.x.ai","user_id":"grok-user-a","key":"eyJhbGciOiJub25lIn0.eyJzdWIiOiJncm9rLXVzZXItYSJ9.","refresh_token":"","oidc_client_id":""}}"#),
+        (CliProvider::Grok, r#"{"https://auth.x.ai::fixture":{"oidc_issuer":"https://auth.x.ai","user_id":"grok-user-a","key":"","refresh_token":"","oidc_client_id":""}}"#),
         (CliProvider::Codex, r#"{"tokens":{"account_id":"codex-account-a","access_token":"eyJhbGciOiJub25lIn0.eyJleHAiOjF9."}}"#),
-        (CliProvider::Grok, r#"{"entry":{"user_id":"grok-user-a","key":"eyJhbGciOiJub25lIn0.eyJzdWIiOiJncm9rLXVzZXItYSJ9.","refresh_token":"synthetic","oidc_client_id":"synthetic","expires_at":"1970-01-01T00:00:00Z"}}"#),
+        (CliProvider::Grok, r#"{"https://auth.x.ai::fixture":{"oidc_issuer":"https://auth.x.ai","user_id":"grok-user-a","key":"eyJhbGciOiJub25lIn0.eyJzdWIiOiJncm9rLXVzZXItYSJ9.","refresh_token":"synthetic","oidc_client_id":"synthetic","expires_at":"1970-01-01T00:00:00Z"}}"#),
     ] {
         let c = OwnerCase::new();
         let gp = grok::GrokPaths { auth: c.dir.path().join("grok-auth.json"), lock: c.dir.path().join("grok-auth.lock") };
@@ -1118,16 +1122,19 @@ fn grok_test_jwt(exp: Option<i64>) -> String {
 fn api_switch_fresh_grok_jwt_ignores_refresh_preserved_old_expiry() {
     let c = OwnerCase::new();
     let gp = grok::GrokPaths { auth: c.dir.path().join("grok-auth.json"), lock: c.dir.path().join("grok-auth.lock") };
-    let old = serde_json::json!({"entry": {"user_id": "grok-user-a", "key": grok_test_jwt(Some(1)),
+    let old = serde_json::json!({"https://auth.x.ai::fixture": {"oidc_issuer":"https://auth.x.ai","user_id": "grok-user-a", "key": grok_test_jwt(Some(1)),
         "refresh_token": "old-refresh", "oidc_client_id": "synthetic", "expires_at": "1970-01-01T00:00:00Z"}});
     fs::write(&gp.auth, old.to_string()).unwrap();
     let p = capture_account_with_grok(c.dir.path(), &c.cp, &c.xp, Some(&gp), CliProvider::Grok, None,
         &owner_lookup, UnverifiedPolicy::Refuse).unwrap();
     let fresh = grok_test_jwt(Some(4102444800));
-    assert_eq!(grok::update_live_tokens(&gp, "old-refresh", &fresh, Some("next-refresh")).unwrap(),
-        grok::LiveTokenWrite::Applied);
+    // Reproduce the on-disk pair left by the older access-only expiry writer.
+    let mut previous_writer = old.clone();
+    previous_writer["https://auth.x.ai::fixture"]["key"] = fresh.into();
+    previous_writer["https://auth.x.ai::fixture"]["refresh_token"] = "next-refresh".into();
+    fs::write(&gp.auth, previous_writer.to_string()).unwrap();
     let refreshed: serde_json::Value = serde_json::from_slice(&fs::read(&gp.auth).unwrap()).unwrap();
-    assert_eq!(refreshed["entry"]["expires_at"], old["entry"]["expires_at"]);
+    assert_eq!(refreshed["https://auth.x.ai::fixture"]["expires_at"], old["https://auth.x.ai::fixture"]["expires_at"]);
     let live = fs::read(&gp.auth).unwrap();
     let saved = fs::read(c.path(&p.id)).unwrap();
     let registry = fs::read(registry::path(c.dir.path())).unwrap();
@@ -1155,9 +1162,9 @@ fn api_switch_grok_expired_and_unknown_key_expiry_keep_the_fallback() {
     ] {
         let c = OwnerCase::new();
         let gp = grok::GrokPaths { auth: c.dir.path().join("grok-auth.json"), lock: c.dir.path().join("grok-auth.lock") };
-        let mut auth = serde_json::json!({"entry": {"user_id":"grok-user-a", "key": grok_test_jwt(key_expiry),
+        let mut auth = serde_json::json!({"https://auth.x.ai::fixture": {"oidc_issuer":"https://auth.x.ai","user_id":"grok-user-a", "key": grok_test_jwt(key_expiry),
             "refresh_token":"synthetic", "oidc_client_id":"synthetic"}});
-        if let Some(expiry) = stored_expiry { auth["entry"]["expires_at"] = expiry.into(); }
+        if let Some(expiry) = stored_expiry { auth["https://auth.x.ai::fixture"]["expires_at"] = expiry.into(); }
         fs::write(&gp.auth, auth.to_string()).unwrap();
         let p = capture_account_with_grok(c.dir.path(), &c.cp, &c.xp, Some(&gp), CliProvider::Grok, None,
             &owner_lookup, UnverifiedPolicy::Refuse).unwrap();
@@ -1397,4 +1404,129 @@ fn codex_fixture_for_identity(identity: &str) -> String {
     value["tokens"]["id_token"] = serde_json::json!(format!("eyJhbGciOiJub25lIn0.{payload}."));
     value["tokens"]["account_id"] = serde_json::json!(identity);
     serde_json::to_string(&value).unwrap()
+}
+
+#[test]
+fn lane_fb2_legacy_rejection_date_cannot_block_a_replaced_grok_snapshot() {
+    let case = OwnerCase::new();
+    let base = case.dir.path();
+    let gp = grok::GrokPaths { auth: base.join("grok-auth.json"), lock: base.join("grok-auth.lock") };
+    fs::write(&gp.auth, GROK).unwrap();
+    let target = capture_account_with_grok(base, &case.cp, &case.xp, Some(&gp),
+        CliProvider::Grok, None, &owner_lookup, UnverifiedPolicy::Refuse).unwrap();
+    let mut registry = registry::load(base).unwrap();
+    let row = registry.profiles.iter_mut().find(|row| row.id == target.id).unwrap();
+    row.refresh_rejected_at = Some("2026-08-20T00:00:00Z".into());
+    row.needs_relogin = true;
+    registry::save(base, &registry).unwrap();
+
+    let snapshot = snapshot::StoredSnapshot::Grok(snapshot::GrokSnapshot {
+        version: 1, provider: CliProvider::Grok, captured_at: "2099-08-20T00:00:00Z".into(),
+        grok_auth_text: GROK.replace("2026-08-20", "2099-08-20"),
+    });
+    snapshot::save(base, &target.id, &snapshot).unwrap();
+    fs::write(&gp.auth, "{}").unwrap();
+
+    let settings = list_with_grok(base, &case.cp, &case.xp, &gp).unwrap();
+    let saved = settings.profiles.iter().find(|row| row.id == target.id).unwrap();
+    assert!(!saved.needs_relogin);
+    let result = switch_pc_with_paths(base, &case.cp, &case.xp, &gp,
+        CliProvider::Grok, &target.id, &owner_lookup).unwrap();
+    assert_eq!(result.profile.id, target.id);
+    assert_eq!(fs::read_to_string(&gp.auth).unwrap(), GROK.replace("2026-08-20", "2099-08-20"));
+}
+
+#[test]
+fn lane_fb2_grok_lock_wait_leaves_other_provider_switches_available() {
+    use std::{sync::mpsc, thread, time::Duration};
+
+    let case = OwnerCase::new();
+    case.live("P", "p-access");
+    let base = case.dir.path();
+    let gp = grok::GrokPaths { auth: base.join("grok-auth.json"), lock: base.join("grok-auth.lock") };
+    fs::write(&gp.auth, GROK).unwrap();
+    fs::write(&case.xp.auth, CODEX).unwrap();
+    let capture = |provider| capture_account_with_grok(base, &case.cp, &case.xp, Some(&gp),
+        provider, None, &owner_lookup, UnverifiedPolicy::Refuse).unwrap().id;
+    let grok_id = capture(CliProvider::Grok);
+    let codex_id = capture(CliProvider::Codex);
+    fs::write(&gp.auth, "{}").unwrap();
+    fs::write(&case.xp.auth, codex_fixture_for_identity("codex-account-b")).unwrap();
+
+    let lock = grok::try_auth_lock(&gp).unwrap();
+    let (waiting_tx, waiting_rx) = mpsc::channel();
+    let (done_tx, done_rx) = mpsc::channel();
+    let cp = &case.cp;
+    let xp = &case.xp;
+    let claude_id = &case.x.id;
+    thread::scope(|scope| {
+        let waiting = scope.spawn(move || {
+            grok::observe_switch_contention(&gp, move || waiting_tx.send(()).unwrap());
+            switch_pc_with_paths(base, cp, xp, &gp, CliProvider::Grok, &grok_id, &owner_lookup)
+        });
+        waiting_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let others = scope.spawn(move || {
+            let dummy = grok::GrokPaths { auth: base.join("unused-auth.json"), lock: base.join("unused.lock") };
+            for (provider, id) in [(CliProvider::Claude, claude_id.as_str()), (CliProvider::Codex, codex_id.as_str())] {
+                let result = switch_pc_with_paths(base, cp, xp, &dummy, provider, id, &owner_lookup);
+                done_tx.send((provider, result.map(|outcome| outcome.profile.id))).unwrap();
+            }
+        });
+        let claude_early = done_rx.recv_timeout(Duration::from_millis(900)).ok();
+        let codex_early = claude_early.as_ref().and_then(|_| done_rx.recv_timeout(Duration::from_millis(900)).ok());
+        drop(lock);
+        let grok = waiting.join().unwrap();
+        others.join().unwrap();
+        assert!(grok.is_ok());
+        assert!(matches!(claude_early, Some((CliProvider::Claude, Ok(_)))));
+        assert!(matches!(codex_early, Some((CliProvider::Codex, Ok(_)))));
+    });
+}
+
+#[test]
+fn lane_fb3_grok_credential_shaped_identity_is_never_listed_or_registered() {
+    const SECRET: &str = "synthetic-registration-secret";
+    const SCOPE: &str = "https://auth.x.ai::fixture";
+    let fixture = tempdir().unwrap();
+    let base = fixture.path();
+    let claude_paths = ClaudePaths {
+        store: claude::CredentialStore::File,
+        credentials: base.join("claude-credentials.json"),
+        claude_json: base.join("claude.json"),
+    };
+    let codex_paths = CodexPaths { auth: base.join("codex-auth.json") };
+    let paths = grok::GrokPaths { auth: base.join("auth.json"), lock: base.join("auth.json.lock") };
+    let document = serde_json::json!({
+        "aaa": {"oidc_client_id": "auxiliary-client", "refresh_token": "synthetic-auxiliary"},
+        (SCOPE): {
+            "oidc_issuer": "https://auth.x.ai",
+            "oidc_client_id": "primary-client",
+            "user_id": SECRET,
+            "key": grok_test_jwt(Some(4_102_444_800)),
+            "refresh_token": SECRET,
+        }
+    });
+    fs::write(&paths.auth, document.to_string()).unwrap();
+    registry::save(base, &registry::CliAccountsFile::default()).unwrap();
+    let registry_before = fs::read(registry::path(base)).unwrap();
+
+    // The settings command serializes this same result from list_resolved.
+    let accounts = list_with_grok(base, &claude_paths, &codex_paths, &paths).unwrap();
+    let ipc = serde_json::to_string(&accounts).unwrap();
+    let registration = capture_account_with_grok(
+        base, &claude_paths, &codex_paths, Some(&paths), CliProvider::Grok,
+        None, &fixture_owner, UnverifiedPolicy::Refuse,
+    );
+    let registry_after = fs::read(registry::path(base)).unwrap();
+    assert_eq!(
+        (ipc.contains(SECRET), std::str::from_utf8(&registry_after).unwrap().contains(SECRET)),
+        (false, false),
+        "the selected identity reaches the settings IPC or the registry",
+    );
+    let login = accounts.live.iter().find(|login| login.provider == CliProvider::Grok).unwrap();
+    assert!(login.identity_key.is_none() && login.email.is_none());
+    assert_eq!(login.error.as_deref(), Some(ERR_GROK_IDENTITY_INVALID));
+    assert_eq!(registration.err().as_deref(), Some(ERR_GROK_IDENTITY_INVALID));
+    assert_eq!(registry_after, registry_before);
+    assert!(!snapshot::snapshot_dir(base).exists());
 }

@@ -35,7 +35,7 @@ vi.mock("@tauri-apps/api/core", async original => ({
   },
   Channel: class { id = 1; onmessage = (_data: unknown) => {}; },
 }));
-const start = 1_800_000_000_000, working = "* Thinking… (3m 12s · ↓ 62.3k tokens)";
+const start = 1_800_000_000_000, working = "* Thinking… (3m 12s · ↓ 55.6k tokens)";
 const errorScreen = "API Error: 500 sample\r\n* Cooked for 3s · done 01:00\r\n";
 const encoder = new TextEncoder();
 function deferred<T>() {

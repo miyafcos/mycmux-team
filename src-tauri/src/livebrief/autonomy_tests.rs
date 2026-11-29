@@ -1109,9 +1109,18 @@ fn t13_real_codex_sleep_call_remains_open_after_thirty_minutes() {
 #[test]
 fn t14_real_codex_task_complete_is_a_completion_boundary() {
     let mut d = Driver::new("codex");
-    for line in
-        include_str!("../../../tests/fixtures/livebrief_autonomy/codex-complete.jsonl").lines()
-    {
+    let records = include_str!("../../../tests/fixtures/livebrief_autonomy/codex-complete.jsonl");
+    let events: Vec<Value> = records.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+    assert_eq!(events.len(), 2);
+    let start = adapter::parse_timestamp(events[0]["timestamp"].as_str().unwrap()).unwrap();
+    let end = adapter::parse_timestamp(events[1]["timestamp"].as_str().unwrap()).unwrap();
+    let completed = &events[1]["payload"];
+    assert!(start < end);
+    assert_eq!(events[0]["payload"]["started_at"].as_i64(), Some(start / 1000));
+    assert_eq!(completed["started_at"].as_i64(), Some(start / 1000));
+    assert_eq!(completed["completed_at"].as_i64(), Some(end / 1000));
+    assert_eq!(completed["duration_ms"].as_i64(), Some(end - start));
+    for line in records.lines() {
         d.raw(line);
     }
     assert_eq!(d.autonomy(0).turn_state, TurnState::Complete);
@@ -1178,7 +1187,7 @@ fn expiry_changes_the_cached_brief_without_a_transcript_reread() {
     let before = refresh_autonomy(
         Some(snapshot),
         None,
-        adapter::parse_timestamp("2026-10-08T05:21:08.855Z").unwrap(),
+        adapter::parse_timestamp("2026-10-08T05:18:09.520Z").unwrap(),
         None,
     )
     .unwrap();

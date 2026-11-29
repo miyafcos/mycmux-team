@@ -594,7 +594,7 @@ mod tests {
             .join("commands")
             .join("fixtures")
             .join("online_savepoint")
-            .join("yamada_85d1dd8d");
+            .join("sample_editor_24680000");
         fs::create_dir_all(target.join("transcript")).unwrap();
         fs::copy(source.join("manifest.json"), target.join("manifest.json")).unwrap();
         fs::copy(source.join("handoff.md"), target.join("handoff.md")).unwrap();

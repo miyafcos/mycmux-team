@@ -670,7 +670,7 @@
 
     #[test]
     fn session_id_from_args_ignores_resume_source_when_forking() {
-        let source = "85d1dd8d-0f32-410e-91da-008f1cfb82a3";
+        let source = "24680000-0000-4000-8000-000000000001";
         let args = vec![
             "claude".to_string(),
             "--resume".to_string(),
@@ -683,7 +683,7 @@
 
     #[test]
     fn session_id_from_args_keeps_exact_non_fork_ids() {
-        let session = "401caf0d-c8d1-4c12-b0d4-ed291d41d356";
+        let session = "24680000-0000-4000-8000-000000000002";
         let args = vec![
             "claude".to_string(),
             "--session-id".to_string(),
@@ -1168,21 +1168,21 @@
         assert!(claude_family_transcript_path(
             "codex",
             r"C:\work",
-            "401caf0d-c8d1-4c12-b0d4-ed291d41d356"
+            "24680000-0000-4000-8000-000000000002"
         )
         .is_none());
         let claude = claude_family_transcript_path(
             "claude",
             r"C:\work",
-            "401caf0d-c8d1-4c12-b0d4-ed291d41d356",
+            "24680000-0000-4000-8000-000000000002",
         )
         .unwrap();
-        assert!(claude.ends_with("401caf0d-c8d1-4c12-b0d4-ed291d41d356.jsonl"));
+        assert!(claude.ends_with("24680000-0000-4000-8000-000000000002.jsonl"));
         assert!(claude.to_string_lossy().contains("C--work"));
         let claude_codex = claude_family_transcript_path(
             "claude-codex",
             r"C:\work",
-            "401caf0d-c8d1-4c12-b0d4-ed291d41d356",
+            "24680000-0000-4000-8000-000000000002",
         )
         .unwrap();
         assert!(claude_codex.to_string_lossy().contains("claude-codex"));
@@ -1302,9 +1302,9 @@
     #[test]
     fn si_t2_d_and_g_recorded_unhooked_neighbors_cannot_be_adopted_after_exit() {
         let directory = tempfile::tempdir().unwrap();
-        let a = "9353eaa0-805a-48a8-a744-80736c066a55";
-        let b = "0b6471b2-f73f-4a8f-a7c4-ab928ae26078";
-        let x = "8cf9e45f-e105-44d0-b2d2-80f42f23c6a2";
+        let a = "182bd150-9bfa-4ef8-beff-ed63fa24b143";
+        let b = "3af0998c-dd4d-4e21-a304-4160a6c8f715";
+        let x = "0e6370c8-8839-431b-a3ca-8bf05d343e87";
         let mut history = ConversationOwnershipHistory::default();
         history.remember(b, "pane-b");
         history.remember(b, "process:outside-mycmux");

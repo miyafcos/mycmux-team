@@ -1,5 +1,5 @@
 // One-command CDP benchmark for the isolated Windows release build.
-// Run: node scripts/perf/run-baseline.mjs
+// Run: node scripts/perf/run-baseline.mjs --output-dir <benchmark-output>
 import { execFileSync, spawn } from 'node:child_process';
 import { createConnection, createServer } from 'node:net';
 import { existsSync, mkdirSync, writeFileSync, appendFileSync, readFileSync, copyFileSync } from 'node:fs';
@@ -15,7 +15,7 @@ const option = (name, fallback) => {
 };
 const exe = option('--exe', join(repo, 'src-tauri', 'target', 'release', 'mycmux.exe'));
 const fixtures = join(repo, 'scripts', 'perf', 'fixtures');
-const resultsDir = option('--output-dir', join(process.env.USERPROFILE ?? repo, '_work', 'mycmux-perf-260924'));
+const resultsDir = option('--output-dir', resolve(process.env.MYCMUX_PERF_BASELINE_DIR || join(repo, 'tmp', 'perf-baseline')));
 const outputPath = join(resultsDir, 'baseline-260924.json');
 const quote = (value) => JSON.stringify(value);
 const now = () => Date.now();

@@ -319,7 +319,7 @@ describe("FIX1 attributes, sparse projects, complete names and folder instructio
   it("F5 includes Romanized folder instructions but does not turn an ambiguous folder into fixed evidence",()=>{
     const registry=[{section:"anken",label:"ひかりスタ/数学",path:"/clients/math"},{section:"anken",label:"ひかりスタ/理科",path:"/clients/science"},
       ...Array.from({length:20},(_,i)=>({section:"dev",label:`無関係${i}`,path:`/other/${i}`}))];
-    const input=scenario([{project:"",title:"講師の手配",cwd:"/work/hikarista_math_instructor"}],[],registry);
+    const input=scenario([{project:"",title:"講師の手配",cwd:"/work/hikarista_math_material_check"}],[],registry);
     const tabs=collectAttributeTabs(input.scan,registry);
     expect(tabs[0].fixedProject).toBe("");
     const prompt=buildAttributeGroupingPrompt(tabs,registry);
@@ -555,6 +555,14 @@ describe("recorded fictional replays",()=>{
   it.each(["today","d1006"])("replays every %s tab with product identities and records every prototype difference",label=>{
     const fixture=JSON.parse(readFileSync(new URL(`../fixtures/attribute-grouping/${label}.json`,import.meta.url),"utf8"));
     const result=buildAttributeGrouping(fixture.scan,fixture.registry,fixture.raw);
+    const longShortNames = label === "today"
+      ? ["青い投影機の動作点検", "Claude codex 星図プローブ", "Demoviewer-ailog", "demo2notes",
+        "Claude と試す Claude Code", "Cursorお試し版の CLI 利用"]
+      : ["Claude Codeの星図展示…"];
+    const shortNameCorrections = result.issues
+      .filter(issue => issue.kind === "呼び名が長すぎる" || issue.kind === "呼び名が名前の一部でない")
+      .map(({ id, kind }) => ({ id, kind }));
+    expect(shortNameCorrections).toEqual(longShortNames.map(id => ({ id, kind: "呼び名が長すぎる" })));
     assertValid(fixture.scan,result);
     expect(result.tabs).toHaveLength(label==="today"?35:31);
     expect(result.tabs.filter(t=>t.fixedProject)).toHaveLength(label==="today"?20:14);

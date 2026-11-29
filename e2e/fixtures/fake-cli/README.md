@@ -18,10 +18,15 @@ only the root string controlled by this driver; arbitrary product TOML parsing
 has separate regression coverage. Non-file values write nothing and never use
 a real keyring. The file override must supersede both keyring and auto configs.
 
-Run outside the sandbox, from this checkout:
+The remote E2E drivers use `MYCMUX_E2E_MAC_SSH_HOST` for the SSH destination.
+`MYCMUX_E2E_MAC_HOME` optionally selects a worktree home. Both drivers use the
+Mac account home for the shared GUI lock.
+
+Run outside the sandbox, from this checkout. Use your Mac home (for example, /Users/qux):
 
 ```sh
-MYCMUX_E2E_FAKE_CLI=1 CARGO_TARGET_DIR=/Users/edu/Developer/_win-checks/target RUSTC=/Users/edu/.rustup/toolchains/stable-aarch64-apple-darwin/bin/rustc /Users/edu/.rustup/toolchains/stable-aarch64-apple-darwin/bin/cargo test --offline --manifest-path src-tauri/Cargo.toml --lib cli_accounts::fake_cli_tests:: -- --ignored --test-threads=1 --nocapture
+mac_home=$(PYTHONPATH=./scripts/e2e python3 -B -c 'from mac_home import local_mac_home; print(local_mac_home())') || exit 1
+MYCMUX_E2E_FAKE_CLI=1 CARGO_TARGET_DIR="$mac_home/Developer/_win-checks/target" RUSTC="$mac_home/.rustup/toolchains/stable-aarch64-apple-darwin/bin/rustc" "$mac_home/.rustup/toolchains/stable-aarch64-apple-darwin/bin/cargo" test --offline --manifest-path src-tauri/Cargo.toml --lib cli_accounts::fake_cli_tests:: -- --ignored --test-threads=1 --nocapture
 ```
 
 Both `#[ignore]` and the env opt-in are required. Without the env variable,

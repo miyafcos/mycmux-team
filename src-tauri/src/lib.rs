@@ -676,6 +676,11 @@ pub fn run() {
     #[cfg(target_os = "windows")]
     open_with_windows::register_in_background(test_profile::name());
 
+    #[cfg(all(windows, not(test)))]
+    let grok_keepalive_enabled = usage::grok_keepalive::enabled_for_environment(
+        &std::env::vars_os().collect::<Vec<_>>(),
+    );
+
     // Strip ephemeral env vars inherited from the parent shell so they do not
     // leak into spawned PTY child processes (would auto-resume sessions).
     for key in [
@@ -690,6 +695,7 @@ pub fn run() {
         "GROK_HOME",
         "CODEX_SQLITE_HOME",
         "GROK_AUTH_PATH",
+        "MYCMUX_GROK_KEEPALIVE",
         "GROK_LEADER_SOCKET",
         "MYCMUX_ACCOUNT_HOME_KIND",
         "MYCMUX_CLI_LOGIN_ID",
@@ -909,6 +915,10 @@ pub fn run() {
                     std::time::Duration::from_secs(86_400),
                 );
                 let accounts_app = app_handle.clone();
+                #[cfg(all(windows, not(test)))]
+                if grok_keepalive_enabled {
+                    usage::grok_keepalive::start(accounts_base.clone());
+                }
                 cli_accounts::live_sync::start_live_sync(accounts_base, move |profile_id| {
                     use tauri::Emitter;
                     let _ = accounts_app.emit("tab-account-evidence-updated", serde_json::json!({ "profile_id": profile_id }));

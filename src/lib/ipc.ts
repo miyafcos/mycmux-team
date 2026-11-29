@@ -1835,6 +1835,7 @@ export interface ProfileUsage {
   plan: string | null;
   registered: boolean;
   is_active: boolean;
+  /** For Grok, this describes the saved login. Live notices use state and error_code. */
   needs_relogin: boolean;
   state: UsageRowState;
   five_hour: WindowStat | null;

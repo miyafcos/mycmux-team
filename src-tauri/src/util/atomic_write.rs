@@ -19,6 +19,63 @@ use std::fs::{self, File};
 use std::io::Write;
 use std::path::Path;
 
+#[cfg(windows)]
+mod windows;
+#[cfg(all(windows, test))]
+pub(crate) use windows::simulate_partial_replace;
+
+/// Physical file version carried from the checked original to rollback.
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DiskStamp {
+    volume: u64,
+    file_id: u64,
+    modified_ns: u128,
+    size: u64,
+}
+
+#[cfg(any(windows, test))]
+impl DiskStamp {
+    pub(crate) fn read(file: &File) -> std::io::Result<Self> {
+        use std::{io, time::UNIX_EPOCH};
+
+        let meta = file.metadata()?;
+        #[cfg(windows)]
+        let (volume, file_id) = {
+            use std::os::windows::io::AsRawHandle;
+            use crate::util::windows_file_information::{FileInformation, GetFileInformationByHandle};
+            let mut info = FileInformation::default();
+            if unsafe { GetFileInformationByHandle(file.as_raw_handle(), info.as_mut_ptr()) } == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if info.links != 1 {
+                return Err(io::ErrorKind::InvalidInput.into());
+            }
+            (u64::from(info.volume), (u64::from(info.index_high) << 32) | u64::from(info.index_low))
+        };
+        #[cfg(unix)]
+        let (volume, file_id) = {
+            use std::os::unix::fs::MetadataExt;
+            if meta.nlink() != 1 {
+                return Err(io::ErrorKind::InvalidInput.into());
+            }
+            (meta.dev(), meta.ino())
+        };
+        let modified_ns = meta.modified()?.duration_since(UNIX_EPOCH)
+            .map_err(io::Error::other)?.as_nanos();
+        Ok(Self { volume, file_id, modified_ns, size: meta.len() })
+    }
+}
+
+#[derive(PartialEq, Eq)]
+enum InstallMode {
+    Standard,
+    #[cfg(windows)]
+    PreserveDacl(std::path::PathBuf, DiskStamp),
+    #[cfg(any(windows, test))]
+    WriteThrough,
+}
+
 /// Private to file I/O: never return these paths to WebView/Chromium callers.
 /// Resolve relative components before adding a verbatim prefix, without
 /// requiring the destination (or its parents) to exist. Preserve OS strings.
@@ -62,6 +119,7 @@ pub struct AtomicWrite {
     parent_missing: String,
     create_parents: bool,
     temp_prefix: Option<String>,
+    install_mode: InstallMode,
 }
 
 impl AtomicWrite {
@@ -75,6 +133,7 @@ impl AtomicWrite {
             parent_missing: "Atomic write path has no parent".to_string(),
             create_parents: false,
             temp_prefix: None,
+            install_mode: InstallMode::Standard,
         }
     }
 
@@ -96,6 +155,21 @@ impl AtomicWrite {
         self
     }
 
+    /// Replace an existing Windows file, including its DACL, without ever
+    /// staging its new bytes under the parent directory's default permissions.
+    #[cfg(windows)]
+    pub(crate) fn preserve_dacl(mut self, backup: &Path, original: DiskStamp) -> Self {
+        self.install_mode = InstallMode::PreserveDacl(backup.to_path_buf(), original);
+        self
+    }
+
+    /// Wait for installation of the new filename as well as the file contents.
+    #[cfg(any(windows, test))]
+    pub(crate) fn write_through(mut self) -> Self {
+        self.install_mode = InstallMode::WriteThrough;
+        self
+    }
+
     /// Replace `path` with `bytes`.
     pub fn write_bytes(&self, path: &Path, bytes: &[u8]) -> Result<(), String> {
         self.write_with(path, |file| {
@@ -113,6 +187,14 @@ impl AtomicWrite {
     where
         F: FnOnce(&mut File) -> Result<(), String>,
     {
+        self.write_before_install(path, fill, || Ok(()))
+    }
+
+    pub(crate) fn write_before_install(
+        &self, path: &Path,
+        fill: impl FnOnce(&mut File) -> Result<(), String>,
+        before_install: impl FnOnce() -> Result<(), String>,
+    ) -> Result<(), String> {
         path.parent().ok_or_else(|| self.parent_missing.clone())?;
         let path = filesystem_write_path(path)
             .map_err(|error| format!("Failed to resolve write path: {error}"))?;
@@ -125,18 +207,137 @@ impl AtomicWrite {
         if let Some(prefix) = &self.temp_prefix {
             builder.prefix(prefix);
         }
-        // tempfile attaches the absolute parent to this error.
-        let mut temp = builder.tempfile_in(parent)
+        // Do not include the temporary path in the creation error.
+        #[cfg(windows)]
+        let temp = if matches!(self.install_mode, InstallMode::PreserveDacl(..)) {
+            windows::tempfile_with_dacl(&builder, parent, path.as_ref())
+        } else {
+            builder.tempfile_in(parent)
+        };
+        #[cfg(not(windows))]
+        let temp = builder.tempfile_in(parent);
+        let mut temp = temp
             .map_err(|error| format!("Failed to create {}: {:?}", self.temp_label, error.kind()))?;
+        #[cfg(all(windows, test))]
+        fixture_io::inspect_temp(path.as_ref(), temp.as_file());
         fill(temp.as_file_mut())?;
         temp.flush()
             .map_err(|error| format!("Failed to flush {}: {error}", self.temp_label))?;
         temp.as_file()
             .sync_all()
             .map_err(|error| format!("Failed to sync {}: {error}", self.temp_label))?;
-        temp.persist(path.as_ref())
-            .map(|_| ())
-            .map_err(|error| format!("{}: {}", self.replace_prefix, error.error))
+        #[cfg(test)]
+        if self.install_mode == InstallMode::WriteThrough {
+            fixture_io::record(path.as_ref(), fixture_io::Event::ContentsSynced);
+        }
+        before_install()?;
+        let installed = match &self.install_mode {
+            #[cfg(windows)]
+            InstallMode::PreserveDacl(backup, original) => {
+                windows::replace_preserving_dacl(temp, path.as_ref(), backup, *original)
+            }
+            #[cfg(any(windows, test))]
+            InstallMode::WriteThrough => install_durable(temp, path.as_ref()),
+            _ => temp.persist(path.as_ref()).map(|_| ()).map_err(|error| error.error),
+        };
+        installed.map_err(|error| format!("{}: {error}", self.replace_prefix))
+    }
+}
+
+#[cfg(any(windows, test))]
+const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
+#[cfg(any(windows, test))]
+const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
+
+#[cfg(windows)]
+pub(crate) fn prepare_dacl_rollback(path: &Path) -> std::io::Result<tempfile::TempDir> {
+    let path = filesystem_write_path(path)?;
+    let parent = path.parent().ok_or(std::io::ErrorKind::InvalidInput)?;
+    tempfile::Builder::new().prefix(".grok-auth-rollback-").tempdir_in(parent)
+}
+
+#[cfg(any(windows, test))]
+fn install_durable(temp: tempfile::NamedTempFile, path: &Path) -> std::io::Result<()> {
+    let flags = MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH;
+    #[cfg(test)]
+    let replaced = path.exists();
+    #[cfg(windows)]
+    windows::replace_write_through(temp, path, flags)?;
+    #[cfg(unix)]
+    {
+        temp.persist(path).map_err(|error| error.error)?;
+        File::open(path.parent().ok_or(std::io::ErrorKind::InvalidInput)?)?.sync_all()?;
+    }
+    #[cfg(test)]
+    fixture_io::record(path, fixture_io::Event::NameInstalled { flags, replaced });
+    Ok(())
+}
+
+/// Keep the source intact if the destination already exists.
+#[cfg(any(windows, test))]
+pub(crate) fn move_durable_noclobber(source: &Path, destination: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    return windows::move_file(
+        &filesystem_write_path(source)?, &filesystem_write_path(destination)?, MOVEFILE_WRITE_THROUGH,
+    );
+    #[cfg(unix)]
+    {
+        fs::hard_link(source, destination)?;
+        fs::remove_file(source)?;
+        File::open(destination.parent().ok_or(std::io::ErrorKind::InvalidInput)?)?.sync_all()?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod fixture_io {
+    use super::*;
+    use std::{cell::RefCell, path::PathBuf};
+
+    #[derive(Debug, PartialEq, Eq)]
+    pub(crate) enum Event {
+        ContentsSynced,
+        NameInstalled { flags: u32, replaced: bool },
+        BeforePost,
+    }
+
+    thread_local! {
+        static WRITES: RefCell<Option<(PathBuf, Vec<Event>)>> = const { RefCell::new(None) };
+        #[cfg(windows)]
+        static TEMP: RefCell<Option<(PathBuf, Box<dyn FnOnce(&File)>)>> = const { RefCell::new(None) };
+    }
+
+    pub(crate) fn watch(path: &Path) {
+        WRITES.with(|writes| writes.replace(Some((filesystem_write_path(path).unwrap().into_owned(), Vec::new()))));
+    }
+
+    pub(crate) fn record(path: &Path, event: Event) {
+        WRITES.with(|writes| {
+            if let Some((target, events)) = writes.borrow_mut().as_mut() {
+                if target.as_path() == filesystem_write_path(path).unwrap().as_ref() {
+                    events.push(event);
+                }
+            }
+        });
+    }
+
+    pub(crate) fn take() -> Vec<Event> {
+        WRITES.with(|writes| writes.take().unwrap().1)
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn watch_temp(path: &Path, inspect: impl FnOnce(&File) + 'static) {
+        TEMP.with(|hook| hook.replace(Some((filesystem_write_path(path).unwrap().into_owned(), Box::new(inspect)))));
+    }
+
+    #[cfg(windows)]
+    pub(super) fn inspect_temp(path: &Path, file: &File) {
+        TEMP.with(|hook| {
+            if hook.borrow().as_ref().is_some_and(|(target, _)| target == path) {
+                let (_, inspect) = hook.take().unwrap();
+                inspect(file);
+            }
+        });
     }
 }
 

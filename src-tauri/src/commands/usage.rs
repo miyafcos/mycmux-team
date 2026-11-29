@@ -1,5 +1,5 @@
 use chrono::{DateTime, Utc};
-use std::sync::{atomic::{AtomicBool, Ordering}, Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock};
 
 use crate::cli_accounts::{
     claude::{self, ClaudePaths},
@@ -41,11 +41,9 @@ const ERROR_LIVE_TOKEN_FOREIGN: &str = "usage.error.live_token_foreign";
 const ERROR_NEEDS_RELOGIN: &str = "usage.error.needs_relogin";
 const ERROR_TOKEN_EXPIRED_ACTIVE: &str = "usage.error.token_expired_active";
 const ERROR_CODEX_UNSUPPORTED: &str = "usage.error.codex_unsupported";
-const ERROR_GROK_UNSUPPORTED: &str = "usage.error.grok_unsupported";
-// Like Codex, an unsupported endpoint stays disabled until the app restarts.
-// Serialize refresh attempts so concurrent polls cannot send after the stop.
-static GROK_REFRESH_DISABLED: AtomicBool = AtomicBool::new(false);
-static GROK_REFRESH_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+const ERROR_GROK_RELOGIN: &str = "usage.error.grok_relogin_required";
+#[cfg(any(windows, test))]
+const ERROR_GROK_RELOGIN_AFTER_SLEEP: &str = "usage.error.grok_relogin_after_sleep";
 const ERROR_NETWORK: &str = "usage.error.network";
 const ERROR_UPSTREAM: &str = "usage.error.upstream";
 const ERROR_SNAPSHOT_UNAVAILABLE: &str = "usage.error.snapshot_unavailable";
@@ -292,11 +290,17 @@ enum UsageApp {
 }
 
 #[cfg(test)]
+type GrokNoticeLookup = fn(
+    &crate::cli_accounts::GrokHistory, &GrokPaths, &str, i64,
+) -> Option<crate::usage::grok_keepalive::LoginNotice>;
+
+#[cfg(test)]
 struct TestUsageApp {
     base: std::path::PathBuf,
     claude: ClaudePaths,
     codex: CodexPaths,
     grok: GrokPaths,
+    grok_notice: Option<GrokNoticeLookup>,
     endpoint: String,
 }
 
@@ -322,7 +326,21 @@ impl UsageApp {
         match self {
             Self::Native(_) => crate::cli_accounts::list_resolved(base),
             #[cfg(test)]
-            Self::Test(test) => crate::cli_accounts::list(base, &test.claude, &test.codex),
+            Self::Test(test) => crate::cli_accounts::list_with_grok(base, &test.claude, &test.codex, &test.grok),
+        }
+    }
+
+    #[cfg(any(windows, test))]
+    fn grok_live_notice(
+        &self, base: &std::path::Path, history: &crate::cli_accounts::GrokHistory, identity: &str,
+    ) -> Option<crate::usage::grok_keepalive::LoginNotice> {
+        match self {
+            #[cfg(all(windows, not(test)))]
+            Self::Native(_) => crate::usage::grok_keepalive::live_notice(base, history, identity, Utc::now().timestamp()),
+            #[cfg(test)]
+            Self::Native(_) => { let _ = (base, history, identity); None },
+            #[cfg(test)]
+            Self::Test(test) => (test.grok_notice?)(history, &test.grok, identity, Utc::now().timestamp()),
         }
     }
 
@@ -380,6 +398,14 @@ impl UsageApp {
     fn usage_url(&self) -> &str {
         match self {
             Self::Native(_) => oauth_claude::USAGE_URL,
+            #[cfg(test)]
+            Self::Test(test) => &test.endpoint,
+        }
+    }
+
+    fn grok_usage_url(&self) -> &str {
+        match self {
+            Self::Native(_) => oauth_grok::GROK_BILLING_URL,
             #[cfg(test)]
             Self::Test(test) => &test.endpoint,
         }
@@ -1085,6 +1111,36 @@ fn append_gemini_report(
     report.generated_at = now.to_rfc3339();
 }
 
+fn logged_out_grok_row<'a>(rows: &'a [PlannedRow], intended: Option<&str>) -> Option<&'a str> {
+    rows.iter().filter(|row| row.provider == CliProvider::Grok && row.registered)
+        .min_by_key(|row| Some(row.profile_id.as_str()) != intended)
+        .map(|row| row.profile_id.as_str())
+}
+
+fn grok_row_notice<'a>(
+    rows: &'a [PlannedRow], accounts: &crate::cli_accounts::CliAccountsSnapshot, app: &UsageApp, base: &std::path::Path,
+) -> Option<(&'a str, &'static str)> {
+    let live = accounts.live.iter().find(|entry| entry.provider == CliProvider::Grok)?;
+    if !live.present && live.error.is_none() {
+        return logged_out_grok_row(rows, accounts.active.grok.as_deref())
+            .map(|id| (id, ERROR_GROK_RELOGIN));
+    }
+    #[cfg(any(windows, test))]
+    if live.present {
+        use crate::usage::grok_keepalive::LoginNotice;
+        let row = rows.iter().find(|row| row.provider == CliProvider::Grok && row.is_active && row.registered)?;
+        let notice = app.grok_live_notice(base, &accounts.grok_history, row.identity_key.as_deref()?)?;
+        let code = match notice {
+            LoginNotice::Relogin => ERROR_GROK_RELOGIN,
+            LoginNotice::ReloginAfterSleep => ERROR_GROK_RELOGIN_AFTER_SLEEP,
+        };
+        return Some((&row.profile_id, code));
+    }
+    #[cfg(not(any(windows, test)))]
+    let _ = (app, base);
+    None
+}
+
 async fn get_account_usage_inner(
     app: UsageApp,
     state: &UsageState,
@@ -1098,6 +1154,7 @@ async fn get_account_usage_inner(
     let base = app.data_dir()?;
     let accounts = app.accounts(&base)?;
     let rows = planned_rows(&accounts.profiles, &accounts.live);
+    let grok_notice = grok_row_notice(&rows, &accounts, &app, &base);
     prepare_subscription_cache(&state, &rows).await;
     let priority = std::mem::take(&mut *state.deferred_priority.lock().await);
     let mut output = Vec::with_capacity(rows.len());
@@ -1112,6 +1169,13 @@ async fn get_account_usage_inner(
             state.profile_usage_cache.lock().await.remove(&row.profile_id);
             state.account_subscriptions.lock().await.remove(&row.profile_id);
             output.push((index, foreign_token_usage(&row, owner.email.clone(), true)));
+            continue;
+        }
+        if let Some((id, code)) = grok_notice.filter(|(id, _)| *id == row.profile_id.as_str()) {
+            state.profile_usage_cache.lock().await.remove(id);
+            // The row's needs_relogin flag describes the saved snapshot. A
+            // notice about live auth must leave that snapshot switchable.
+            output.push((index, profile_usage(&row, UsageRowState::NeedsRelogin, Some(code), None)));
             continue;
         }
         let now_ms = Utc::now().timestamp_millis();
@@ -1149,11 +1213,7 @@ async fn get_account_usage_inner(
             ));
             continue;
         }
-        if row.provider == CliProvider::Grok && GROK_REFRESH_DISABLED.load(Ordering::Relaxed) {
-            output.push((index, grok_refresh_stopped(&row).usage));
-            continue;
-        }
-        if row.needs_relogin {
+        if row.needs_relogin && (row.provider != CliProvider::Grok || !row.is_active) {
             output.push((
                 index,
                 profile_usage(
@@ -1222,7 +1282,6 @@ async fn get_account_usage_inner(
                 fetch_grok_profile(
                     &app,
                     &state,
-                    &base,
                     &row,
                     &source,
                     &cooldown_key,
@@ -1952,176 +2011,23 @@ fn should_retry_codex_after_unauthorized(
 async fn fetch_grok_profile(
     app: &UsageApp,
     state: &UsageState,
-    base: &std::path::Path,
     row: &PlannedRow,
     source: &str,
     cooldown_key: &str,
     fetch_count: &mut usize,
 ) -> FetchResult {
-    let tokens = match credentials::grok_tokens(source) {
-        Ok(tokens) => tokens,
-        Err(_) => return FetchResult { usage: profile_usage(row, UsageRowState::Error, Some(ERROR_SNAPSHOT_UNAVAILABLE), None) },
+    let Some(access_key) = row.identity_key.as_deref().and_then(|identity| credentials::grok_access_token(source, identity)) else {
+        return FetchResult { usage: profile_usage(row, UsageRowState::Error, Some(ERROR_SNAPSHOT_UNAVAILABLE), None) };
     };
-    let mut refreshed_once = false;
-    let mut access_token = tokens.access_token.clone();
-    loop {
-        stagger_before_fetch(fetch_count).await;
-        match oauth_grok::fetch_with_token(&state.http, &access_token).await {
-            Ok(usage) => return successful_fetch(
-                state,
-                row,
-                None,
-                usage.seven_day,
-                None,
-                None,
-                usage.model_windows,
-                None,
-                cooldown_key,
-            ).await,
-            Err((status, detail)) => {
-                let refresh_disabled = GROK_REFRESH_DISABLED.load(Ordering::Relaxed);
-                if !should_retry_grok_after_unauthorized(status, refreshed_once, refresh_disabled) {
-                    if refresh_disabled {
-                        return grok_refresh_stopped(row);
-                    }
-                    return usage_fetch_failure(app, state, row, cooldown_key, status, &detail).await;
-                }
-                refreshed_once = true;
-                access_token = match refresh_grok_snapshot(
-                    app, state, base, row, &tokens, cooldown_key, fetch_count,
-                ).await {
-                    Ok(token) => token,
-                    Err(result) => return result,
-                };
-            }
-        }
-    }
-}
-
-/// Unlike claude and codex -- whose CLIs are used daily and rotate their own
-/// tokens -- grok's access token expires after a fixed six hours and its single
-/// registered profile always matches the live login. Gating the retry on
-/// `is_active`, as those two do, would mean grok never refreshed at all, so the
-/// flag is deliberately not consulted here.
-fn should_retry_grok_after_unauthorized(
-    status: Option<u16>,
-    already_refreshed: bool,
-    refresh_disabled: bool,
-) -> bool {
-    matches!(status, Some(401) | Some(403)) && !already_refreshed && !refresh_disabled
-}
-
-fn grok_refresh_stopped(row: &PlannedRow) -> FetchResult {
-    FetchResult {
-        usage: profile_usage(row, UsageRowState::Unsupported, Some(ERROR_GROK_UNSUPPORTED), None),
-    }
-}
-
-fn should_log_refresh_failure(
-    provider: CliProvider,
-    error: &refresh::RefreshError,
-    grok_disabled: &AtomicBool,
-) -> bool {
-    if provider == CliProvider::Grok && matches!(error, refresh::RefreshError::Unsupported { .. }) {
-        return !grok_disabled.swap(true, Ordering::Relaxed);
-    }
-    true
-}
-
-fn should_persist_grok_snapshot(new_refresh_token: Option<&str>) -> bool {
-    new_refresh_token.is_some()
-}
-
-/// Where a refreshed grok token pair has to land to be read back.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum GrokTokenDestination {
-    /// The live `auth.json`: an active row's tokens are read from there, and
-    /// the CLI shares the file.
-    LiveAuth,
-    /// The account snapshot, which is what an inactive registered row reads.
-    Snapshot,
-}
-
-/// Mirrors how `get_account_usage` picks the text it reads the tokens *from*,
-/// so a refreshed pair always lands in the file the next round will read.
-fn grok_token_destination(is_active: bool, registered: bool) -> GrokTokenDestination {
-    if is_active || !registered {
-        GrokTokenDestination::LiveAuth
-    } else {
-        GrokTokenDestination::Snapshot
-    }
-}
-
-async fn refresh_grok_snapshot(
-    app: &UsageApp,
-    state: &UsageState,
-    base: &std::path::Path,
-    row: &PlannedRow,
-    tokens: &credentials::GrokTokens,
-    cooldown_key: &str,
-    fetch_count: &mut usize,
-) -> Result<String, FetchResult> {
-    let _refresh_guard = GROK_REFRESH_LOCK.lock().await;
-    if GROK_REFRESH_DISABLED.load(Ordering::Relaxed) {
-        return Err(grok_refresh_stopped(row));
-    }
-    match app.live_check(row) {
-        LiveIdentityCheck::Active | LiveIdentityCheck::Inactive => {}
-        LiveIdentityCheck::Unknown => return Err(FetchResult { usage: profile_usage(row, UsageRowState::Error, Some(ERROR_SNAPSHOT_UNAVAILABLE), None) }),
-    }
     stagger_before_fetch(fetch_count).await;
-    let refreshed = match refresh::refresh_grok(&state.http, &tokens.refresh_token, &tokens.client_id).await {
-        Ok(value) => value,
-        Err(error) => return Err(refresh_failure(app, state, row, cooldown_key, error).await),
-    };
-    // Nothing rotated: the token on disk is still the one to refresh from next
-    // time, so there is nothing to write and the fresh access token answers
-    // this round from memory.
-    if !should_persist_grok_snapshot(refreshed.refresh_token.as_deref()) {
-        return Ok(refreshed.access_token);
-    }
-    match grok_token_destination(row.is_active, row.registered) {
-        GrokTokenDestination::LiveAuth => {
-            write_grok_live_tokens(&tokens.refresh_token, &refreshed).await;
-            Ok(refreshed.access_token)
-        }
-        GrokTokenDestination::Snapshot => {
-            let next_access = refreshed.access_token.clone();
-            let next_refresh = refreshed.refresh_token.clone();
-            match write_snapshot(base, row, &tokens.refresh_token, move |text| {
-                credentials::grok_auth_with(text, &next_access, next_refresh.as_deref())
-            }).await {
-                SnapshotWrite::Applied | SnapshotWrite::Conflict => Ok(refreshed.access_token),
-                SnapshotWrite::Unavailable => Err(FetchResult { usage: profile_usage(row, UsageRowState::Error, Some(ERROR_SNAPSHOT_UNAVAILABLE), None) }),
-            }
-        }
-    }
-}
-
-/// Best-effort write of a rotated pair into the CLI's own `auth.json`.
-///
-/// Failure here is not failure of the fetch: the access token is already in
-/// hand and answers this round either way. Losing the write only means the next
-/// round refreshes again, which is what happened before this path existed.
-async fn write_grok_live_tokens(
-    expected_refresh_token: &str,
-    refreshed: &refresh::RefreshedGrok,
-) {
-    let expected = expected_refresh_token.to_string();
-    let access = refreshed.access_token.clone();
-    let next_refresh = refreshed.refresh_token.clone();
-    let outcome = tokio::task::spawn_blocking(move || {
-        let paths = GrokPaths::resolve()?;
-        grok::update_live_tokens(&paths, &expected, &access, next_refresh.as_deref())
-    })
-    .await;
-    match outcome {
-        Ok(Ok(grok::LiveTokenWrite::Applied)) => {}
-        Ok(Ok(grok::LiveTokenWrite::Conflict)) => {
-            crate::usage::logging::stderr(format_args!("[usage] grok auth.json rotated by the CLI first; keeping its tokens"));
-        }
-        Ok(Err(error)) => crate::usage::logging::stderr(format_args!("[usage] grok auth.json update skipped: {error}")),
-        Err(error) => crate::usage::logging::stderr(format_args!("[usage] grok auth.json update panicked: {error}")),
+    match oauth_grok::fetch_with_token_at(&state.http, &access_key, app.grok_usage_url()).await {
+        Ok(usage) => successful_fetch(
+            state, row, None, usage.seven_day, None, None, usage.model_windows, None, cooldown_key,
+        ).await,
+        Err((Some(401 | 403), _)) => FetchResult {
+            usage: profile_usage(row, UsageRowState::WaitForCli, Some(ERROR_TOKEN_EXPIRED_ACTIVE), None),
+        },
+        Err((status, detail)) => usage_fetch_failure(app, state, row, cooldown_key, status, &detail).await,
     }
 }
 
@@ -2436,21 +2342,9 @@ async fn refresh_failure(
     // Name the row: without it the log says only that "a refresh was refused",
     // which is true of a stale snapshot, a token the CLI rotated, and a wrong
     // client id alike. profile_id is an internal handle, never an address.
-    if should_log_refresh_failure(row.provider, &error, &GROK_REFRESH_DISABLED) {
-        let stopped = if row.provider == CliProvider::Grok
-            && matches!(error, refresh::RefreshError::Unsupported { .. })
-        {
-            " automatic_refresh_disabled_until_restart=true"
-        } else {
-            ""
-        };
-        app.log("get_account_usage_refresh",
-            &format!(
-                "provider={:?} profile={} active={} {error:?}{stopped}",
-                row.provider, row.profile_id, row.is_active
-            ),
-        );
-    }
+    app.log("get_account_usage_refresh", &format!(
+        "provider={:?} profile={} active={} {error:?}", row.provider, row.profile_id, row.is_active,
+    ));
     match error {
         refresh::RefreshError::Rejected { .. } => {
             // A rejected refresh usually means the provider rotated this token
@@ -2498,11 +2392,7 @@ async fn refresh_failure(
             usage: profile_usage(
                 row,
                 UsageRowState::Unsupported,
-                Some(if row.provider == CliProvider::Grok {
-                    ERROR_GROK_UNSUPPORTED
-                } else {
-                    ERROR_CODEX_UNSUPPORTED
-                }),
+                Some(ERROR_CODEX_UNSUPPORTED),
                 None,
             ),
         },
@@ -2928,6 +2818,7 @@ mod tests {
                     credentials: base.join("absent-claude-credentials.json"), claude_json: base.join("absent-claude.json") },
                 codex: CodexPaths { auth: base.join("absent-codex-auth.json") },
                 grok: GrokPaths { auth: base.join("absent-grok-auth.json"), lock: base.join("grok.lock") },
+                grok_notice: None,
             });
             let state = UsageState::new();
             // Traverse actual file-backed command row and snapshot-source resolution.
@@ -3964,79 +3855,365 @@ mod tests {
         }
     }
 
-    // grok's single profile is always the live one, so a retry gated on
-    // is_active -- the rule claude and codex use -- would never fire and the
-    // windows would stay empty until the next manual `grok login`.
     #[test]
-    fn grok_retries_where_claude_and_codex_wait_for_the_cli() {
-        assert!(should_retry_grok_after_unauthorized(Some(401), false, false));
-        assert!(should_retry_grok_after_unauthorized(Some(403), false, false));
-        assert!(!should_retry_grok_after_unauthorized(Some(401), true, false));
-        for status in [None, Some(400), Some(429), Some(500)] {
-            assert!(!should_retry_grok_after_unauthorized(status, false, false));
+    fn active_claude_and_codex_wait_for_the_cli() {
+        assert!(!should_retry_claude_after_unauthorized(Some(401), true, false));
+        assert!(!should_retry_codex_after_unauthorized(Some(401), true, false, true, false));
+    }
+
+    #[tokio::test]
+    async fn grok_billing_401_or_403_waits_for_cli_without_posting() {
+        let (server, received) = reset_tickets::fake_http_sequence(vec![
+            (401, "{}".into()), (403, "{}".into()),
+        ]).await;
+        let fixture = tempfile::tempdir().unwrap();
+        let base = fixture.path().canonicalize().unwrap();
+        let app = UsageApp::Test(TestUsageApp {
+            base: base.clone(),
+            endpoint: format!("{server}/billing"),
+            claude: ClaudePaths { store: claude::CredentialStore::File,
+                credentials: base.join("claude-credentials.json"), claude_json: base.join("claude.json") },
+            codex: CodexPaths { auth: base.join("codex-auth.json") },
+            grok: GrokPaths { auth: base.join("auth.json"), lock: base.join("auth.json.lock") },
+            grok_notice: None,
+        });
+        let mut state = UsageState::new();
+        state.http = reqwest::Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none())
+            .timeout(std::time::Duration::from_secs(2)).build().unwrap();
+        let source = r#"{"https://auth.x.ai::acct-a":{"oidc_issuer":"https://auth.x.ai","user_id":"acct-a","key":"synthetic-grok-access","refresh_token":"synthetic-grok-refresh","oidc_client_id":"fixture-client"}}"#;
+        let mut count = 0;
+        for is_active in [true, false] {
+            let row = PlannedRow { is_active, ..reset_row(CliProvider::Grok) };
+            let result = fetch_grok_profile(&app, &state, &row, source, "grok-fixture", &mut count).await;
+            assert_eq!(result.usage.state, UsageRowState::WaitForCli);
+            assert_eq!(result.usage.error_code.as_deref(), Some(ERROR_TOKEN_EXPIRED_ACTIVE));
+        }
+        let calls = received.await.unwrap();
+        assert_eq!(calls.len(), 2);
+        assert!(calls.iter().all(|call| call.starts_with("GET /billing ")));
+        assert!(!base.join("auth.json").exists());
+        assert!(!base.join("grok-keepalive.json").exists());
+    }
+
+    const GROK_FIXTURE_ISSUED: i64 = 1_797_000_000;
+    const GROK_FIXTURE_DUE: i64 = GROK_FIXTURE_ISSUED + 19_800;
+    const GROK_BILLING_FIXTURE: &str = r#"{"config":{"creditUsagePercent":42,"currentPeriod":{"end":"2030-01-01T00:00:00Z"}}}"#;
+
+    struct GrokListingFixture {
+        _dir: tempfile::TempDir,
+        base: std::path::PathBuf,
+        paths: GrokPaths,
+        endpoint: String,
+    }
+
+    impl GrokListingFixture {
+        fn new(origin: &str) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().canonicalize().unwrap();
+            let base = root.join("app-data");
+            std::fs::create_dir_all(base.join("cli_account_snapshots")).unwrap();
+            std::fs::create_dir(root.join("cli")).unwrap();
+            let paths = GrokPaths { auth: root.join("cli/auth.json"), lock: root.join("cli/auth.json.lock") };
+            Self { _dir: dir, base, paths, endpoint: format!("{origin}/billing") }
         }
 
-        assert!(!should_retry_claude_after_unauthorized(
-            Some(401),
-            true,
-            false
-        ));
-        assert!(!should_retry_codex_after_unauthorized(
-            Some(401),
-            true,
-            false,
-            true,
-            false
-        ));
-    }
-
-    // An active row reads its tokens from auth.json, so a rotated token written
-    // to the snapshot instead would never be read back -- by mycmux or the CLI.
-    #[test]
-    fn grok_rotated_tokens_follow_the_file_the_row_reads() {
-        // Active, and live-only rows that have no snapshot to read: both take
-        // their tokens from auth.json, so both must write back there.
-        assert_eq!(grok_token_destination(true, true), GrokTokenDestination::LiveAuth);
-        assert_eq!(grok_token_destination(true, false), GrokTokenDestination::LiveAuth);
-        assert_eq!(grok_token_destination(false, false), GrokTokenDestination::LiveAuth);
-        assert_eq!(grok_token_destination(false, true), GrokTokenDestination::Snapshot);
-    }
-
-    #[test]
-    fn grok_415_stops_future_polls_and_logs_only_once() {
-        let disabled = AtomicBool::new(false);
-        let error = refresh::classify_refresh_error(Some(415), None);
-        assert!(should_log_refresh_failure(CliProvider::Grok, &error, &disabled));
-        assert!(disabled.load(Ordering::Relaxed));
-        for _ in 0..3 {
-            assert!(!should_log_refresh_failure(CliProvider::Grok, &error, &disabled));
-            for status in [Some(401), Some(403)] {
-                assert!(!should_retry_grok_after_unauthorized(
-                    status, false, disabled.load(Ordering::Relaxed),
-                ));
+        fn register(&self, profiles: &[CliAccountProfile], intended: Option<&str>) {
+            std::fs::write(self.base.join("cli_accounts.json"), serde_json::json!({
+                "version":1,"profiles":profiles,"active":{"grok":intended},
+            }).to_string()).unwrap();
+            for profile in profiles {
+                self.save_snapshot(&profile.id, &Self::auth(&profile.identity_key));
             }
         }
+
+        fn save_snapshot(&self, id: &str, auth: &str) {
+            let path = self.base.join("cli_account_snapshots").join(format!("{id}.json"));
+            std::fs::write(path, serde_json::json!({
+                "version":1,"provider":"grok","captured_at":"2026-11-27T00:00:00Z",
+                "grok_auth_text":auth,
+            }).to_string()).unwrap();
+        }
+
+        fn auth(user: &str) -> String {
+            Self::auth_at(user, GROK_FIXTURE_ISSUED)
+        }
+
+        fn auth_at(user: &str, issued: i64) -> String {
+            use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+            let claims = serde_json::json!({"sub":user,"iat":issued,"exp":issued + 21_600});
+            let key = URL_SAFE_NO_PAD.encode(claims.to_string());
+            let scope = format!("https://auth.x.ai::{user}");
+            serde_json::json!({(scope): {
+                "key":format!("e30.{key}.fixture"),"user_id":user,"refresh_token":"synthetic-grok-refresh",
+                "oidc_client_id":"synthetic-grok-client","oidc_issuer":"https://auth.x.ai","auth_mode":"oauth",
+            }}).to_string()
+        }
+
+        fn state() -> UsageState {
+            let mut state = UsageState::new();
+            state.http = reqwest::Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none())
+                .timeout(std::time::Duration::from_secs(2)).build().unwrap();
+            state
+        }
+
+        fn app(&self, notice: Option<GrokNoticeLookup>) -> UsageApp {
+            UsageApp::Test(TestUsageApp {
+                base: self.base.clone(), endpoint: self.endpoint.clone(),
+                claude: ClaudePaths { store: claude::CredentialStore::File,
+                    credentials: self.base.join("absent-claude-credentials.json"),
+                    claude_json: self.base.join("absent-claude.json") },
+                codex: CodexPaths { auth: self.base.join("absent-codex-auth.json") },
+                grok: self.paths.clone(), grok_notice: notice,
+            })
+        }
+
+        async fn rows(&self, state: &UsageState, notice: Option<GrokNoticeLookup>) -> Vec<ProfileUsage> {
+            get_account_usage_inner(self.app(notice), state, None).await.unwrap().accounts
+        }
+
+        fn assert_same_switch_gates(&self, rows: &[ProfileUsage]) {
+            let settings = self.app(None).accounts(&self.base).unwrap();
+            for row in rows.iter().filter(|row| row.registered) {
+                let profile = settings.profiles.iter().find(|profile| profile.id == row.profile_id).unwrap();
+                assert_eq!(row.needs_relogin, profile.needs_relogin);
+                assert_eq!(row.is_active, settings.live.iter().any(|login| {
+                    login.matched_profile_id.as_deref() == Some(profile.id.as_str())
+                }));
+            }
+        }
+
+        async fn evaluate_keepalive(&self, origin: &str) -> crate::usage::grok_keepalive::FixtureOutcome {
+            crate::usage::grok_keepalive::evaluate_fixture(
+                self.base.parent().unwrap(), &self.base, &self.paths, origin, GROK_FIXTURE_DUE,
+            ).await
+        }
+    }
+
+    #[tokio::test]
+    async fn lane_fb_grok_usage_listing_keeps_valid_saved_login_switchable() {
+        let (origin, received) = reset_tickets::fake_http_sequence(vec![(200, GROK_BILLING_FIXTURE.into()); 2]).await;
+        let fixture = GrokListingFixture::new(&origin);
+        let state = GrokListingFixture::state();
+        std::fs::write(&fixture.paths.auth, "{}").unwrap();
+        assert!(fixture.rows(&state, None).await.is_empty());
+
+        let a = profile("grok-a", CliProvider::Grok, "A", "fixture-a");
+        let b = profile("grok-b", CliProvider::Grok, "B", "fixture-b");
+        fixture.register(std::slice::from_ref(&a), None);
+        let rows = fixture.rows(&state, None).await;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].error_code.as_deref(), Some(ERROR_GROK_RELOGIN));
+        assert!(!rows[0].is_active && !rows[0].needs_relogin);
+
+        fixture.register(&[a, b], Some("grok-b"));
+        let rows = fixture.rows(&state, None).await;
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].state, UsageRowState::Ok);
+        assert_eq!(rows[1].error_code.as_deref(), Some(ERROR_GROK_RELOGIN));
+        assert!(rows.iter().all(|row| !row.is_active && !row.needs_relogin));
+        fixture.assert_same_switch_gates(&rows);
+
+        std::fs::write(&fixture.paths.auth, GrokListingFixture::auth("fixture-b")).unwrap();
+        let rows = fixture.rows(&state, None).await;
+        assert_eq!(rows[1].profile_id, "grok-b");
+        assert!(rows[1].is_active);
+        assert!(rows.iter().all(|row| row.state == UsageRowState::Ok && row.error_code.is_none()));
+        let calls = tokio::time::timeout(std::time::Duration::from_secs(3), received).await.unwrap().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert!(calls.iter().all(|request| request.starts_with("GET /billing ")));
+    }
+
+    #[tokio::test]
+    async fn lane_fb_unsupported_refresh_does_not_affect_billing_or_cache() {
+        use crate::usage::grok_keepalive::{notice_for_paths, FixtureOutcome};
+        let (origin, received) = reset_tickets::fake_http_sequence(vec![(200, GROK_BILLING_FIXTURE.into()); 2]).await;
+        let fixture = GrokListingFixture::new(&origin);
+        fixture.register(&[profile("grok-a", CliProvider::Grok, "A", "fixture-a")], Some("grok-a"));
+        std::fs::write(&fixture.paths.auth, GrokListingFixture::auth("fixture-a")).unwrap();
+        let state = GrokListingFixture::state();
+        assert_eq!(fixture.rows(&state, None).await[0].seven_day.as_ref().unwrap().pct, 42.0);
+        let (token_origin, posted) = reset_tickets::fake_http_sequence(vec![(415, "{}".into())]).await;
+        assert_eq!(fixture.evaluate_keepalive(&token_origin).await, FixtureOutcome::Unsupported);
+        let posts = tokio::time::timeout(std::time::Duration::from_secs(3), posted).await.unwrap().unwrap();
+        assert_eq!(posts.len(), 1);
+        assert!(posts[0].starts_with("POST /token "));
+        for state in [&state, &GrokListingFixture::state()] {
+            let rows = fixture.rows(state, Some(notice_for_paths)).await;
+            assert_eq!(rows[0].state, UsageRowState::Ok);
+            assert_eq!(rows[0].seven_day.as_ref().unwrap().pct, 42.0);
+            assert!(state.profile_usage_cache.lock().await.contains_key("grok-a"));
+        }
+        let calls = tokio::time::timeout(std::time::Duration::from_secs(3), received).await.unwrap().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert!(calls.iter().all(|request| request.starts_with("GET /billing ")));
+    }
+
+    #[tokio::test]
+    async fn lane_fb_only_the_rejected_saved_issuance_disables_switching() {
+        use crate::usage::grok_keepalive::{notice_for_paths, FixtureOutcome};
+        let (origin, received) = reset_tickets::fake_http_sequence(vec![(200, GROK_BILLING_FIXTURE.into()); 2]).await;
+        let fixture = GrokListingFixture::new(&origin);
+        fixture.register(&[
+            profile("grok-a", CliProvider::Grok, "A", "fixture-a"),
+            profile("grok-b", CliProvider::Grok, "B", "fixture-b"),
+        ], Some("grok-a"));
+        std::fs::write(&fixture.paths.auth, GrokListingFixture::auth("fixture-a")).unwrap();
+        let (token_origin, posted) = reset_tickets::fake_http_sequence(vec![
+            (400, r#"{"error":"invalid_grant"}"#.into()),
+        ]).await;
+        assert_eq!(fixture.evaluate_keepalive(&token_origin).await, FixtureOutcome::Rejected);
+        let posts = tokio::time::timeout(std::time::Duration::from_secs(3), posted).await.unwrap().unwrap();
+        assert_eq!(posts.len(), 1);
+        let state = GrokListingFixture::state();
+        let rows = fixture.rows(&state, Some(notice_for_paths)).await;
+        assert_eq!(rows[0].error_code.as_deref(), Some(ERROR_GROK_RELOGIN));
+        assert!(rows[0].is_active && rows[0].needs_relogin);
+        assert!(!rows[1].needs_relogin);
+        fixture.assert_same_switch_gates(&rows);
+
+        std::fs::write(&fixture.paths.auth, "{}").unwrap();
+        let rows = fixture.rows(&state, Some(notice_for_paths)).await;
+        assert!(rows[0].needs_relogin && !rows[0].is_active);
+        assert!(!rows[1].needs_relogin);
+        fixture.assert_same_switch_gates(&rows);
+
+        let fresh = GrokListingFixture::auth_at("fixture-a", GROK_FIXTURE_DUE);
+        fixture.save_snapshot("grok-a", &fresh);
+        std::fs::write(&fixture.paths.auth, fresh).unwrap();
+        let rows = fixture.rows(&state, Some(notice_for_paths)).await;
+        assert!(rows[0].is_active && !rows[0].needs_relogin);
+        assert_eq!(rows[0].state, UsageRowState::Ok);
+        fixture.assert_same_switch_gates(&rows);
+        let gets = tokio::time::timeout(std::time::Duration::from_secs(3), received).await.unwrap().unwrap();
+        assert_eq!(gets.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn lane_fb2_unverified_and_ambiguous_billing_entries_never_send() {
+        use std::time::Duration;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let fixture = GrokListingFixture::new(&format!("http://{}", listener.local_addr().unwrap()));
+        let user = "fixture-a";
+        fixture.register(&[profile("grok-a", CliProvider::Grok, "A", user)], Some("grok-a"));
+        let scope = format!("https://auth.x.ai::{user}");
+        let original: serde_json::Value = serde_json::from_str(&GrokListingFixture::auth(user)).unwrap();
+        for entries in [
+            serde_json::json!({"aaa": {}, "https://other.example.test::fixture-a": {
+                "oidc_issuer":"https://other.example.test","key":"synthetic-access","user_id":user,
+                "refresh_token":"synthetic-refresh","oidc_client_id":"synthetic-client","auth_mode":"oauth"
+            }}),
+            serde_json::json!({ (scope.clone()): original[&scope], "https://auth.x.ai::duplicate": original[&scope] }),
+        ] {
+            let input = entries.to_string();
+            fixture.save_snapshot("grok-a", &input);
+            std::fs::write(&fixture.paths.auth, &input).unwrap();
+            let rows = fixture.rows(&GrokListingFixture::state(), None).await;
+            assert!(rows.iter().all(|row| row.seven_day.is_none()));
+            assert!(tokio::time::timeout(Duration::from_millis(80), listener.accept()).await.is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn lane_fb2_billing_uses_verified_access_without_the_optional_refresh_fields() {
+        let (origin, received) = reset_tickets::fake_http_sequence(vec![(200, GROK_BILLING_FIXTURE.into())]).await;
+        let fixture = GrokListingFixture::new(&origin);
+        let mut document: serde_json::Value = serde_json::from_str(&GrokListingFixture::auth("fixture-a")).unwrap();
+        let entry = document["https://auth.x.ai::fixture-a"].as_object_mut().unwrap();
+        entry.remove("refresh_token");
+        entry.remove("oidc_client_id");
+        document["aaa"] = serde_json::json!({"key":"synthetic-auxiliary", "user_id":"auxiliary-user"});
+        std::fs::write(&fixture.paths.auth, document.to_string()).unwrap();
+        let rows = fixture.rows(&GrokListingFixture::state(), None).await;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].seven_day.as_ref().unwrap().pct, 42.0);
+        let calls = tokio::time::timeout(std::time::Duration::from_secs(3), received).await.unwrap().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert!(calls[0].starts_with("GET /billing "));
+        assert!(!calls[0].contains("synthetic-auxiliary"));
+    }
+
+    #[tokio::test]
+    async fn lane_fb2_grok_legacy_owner_flag_does_not_split_the_switch_gates() {
+        let (origin, received) = reset_tickets::fake_http_sequence(vec![(200, GROK_BILLING_FIXTURE.into()); 2]).await;
+        let fixture = GrokListingFixture::new(&origin);
+        let active = profile("grok-a", CliProvider::Grok, "A", "fixture-a");
+        let mut saved = profile("grok-b", CliProvider::Grok, "B", "fixture-b");
+        saved.foreign_token_owner = Some(crate::cli_accounts::ForeignTokenOwner {
+            account_uuid: "fixture-other".into(), email: None, detected_at: "fixture".into(),
+        });
+        fixture.register(&[active, saved], Some("grok-a"));
+        let state = GrokListingFixture::state();
+        std::fs::write(&fixture.paths.auth, GrokListingFixture::auth("fixture-a")).unwrap();
+        let rows = fixture.rows(&state, None).await;
+        fixture.assert_same_switch_gates(&rows);
+        let saved = rows.iter().find(|row| row.profile_id == "grok-b").unwrap();
+        assert!(saved.error_code.as_deref() != Some("usage.error.foreign_token"));
+        assert!(!saved.needs_relogin);
+        let calls = tokio::time::timeout(std::time::Duration::from_secs(3), received).await.unwrap().unwrap();
+        assert_eq!(calls.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn lane_fb2_grok_listing_uses_one_history_observation_for_live_and_saved_rows() {
+        use crate::usage::grok_keepalive::{fixture_hooks, notice_for_paths};
+        let (origin, _) = reset_tickets::fake_http_sequence(vec![]).await;
+        let fixture = GrokListingFixture::new(&origin);
+        fixture.register(&[
+            profile("grok-a", CliProvider::Grok, "A", "fixture-a"),
+            profile("grok-b", CliProvider::Grok, "B", "fixture-b"),
+        ], Some("grok-a"));
+        std::fs::write(&fixture.paths.auth, GrokListingFixture::auth("fixture-a")).unwrap();
+        fixture_hooks::count_history_reads(&fixture.base);
+        let rows = fixture.rows(&GrokListingFixture::state(), Some(notice_for_paths)).await;
+        assert_eq!(rows.len(), 2);
+        assert!(rows[0].is_active);
+        assert_eq!(fixture_hooks::take_history_reads(), 1);
+
+        fixture_hooks::count_history_reads(&fixture.base);
+        assert_eq!(fixture.app(None).accounts(&fixture.base).unwrap().profiles.len(), 2);
+        assert_eq!(fixture_hooks::take_history_reads(), 1);
+    }
+
+    #[tokio::test]
+    async fn lane_fb2_unsupported_notice_survives_a_failed_final_save() {
+        use crate::usage::grok_keepalive::{fixture_hooks, notice_for_paths, FixtureOutcome, FixtureWorker};
+        let (origin, received) = reset_tickets::fake_http_sequence(vec![(200, GROK_BILLING_FIXTURE.into()); 2]).await;
+        let fixture = GrokListingFixture::new(&origin);
+        fixture.register(&[profile("grok-a", CliProvider::Grok, "A", "fixture-a")], Some("grok-a"));
+        let issued = Utc::now().timestamp() - 21_601;
+        let expired = GrokListingFixture::auth_at("fixture-a", issued);
+        std::fs::write(&fixture.paths.auth, &expired).unwrap();
+        let state = GrokListingFixture::state();
+        assert_eq!(fixture.rows(&state, None).await[0].seven_day.as_ref().unwrap().pct, 42.0);
+        let (origin, posted) = reset_tickets::fake_http_sequence(vec![(415, "{}".into())]).await;
+        let mut worker = FixtureWorker::new(fixture.base.parent().unwrap(), &fixture.base, &fixture.paths, &origin);
+        fixture_hooks::fail_next_unsupported_save(&fixture.base);
+        assert_eq!(worker.evaluate(issued + 21_601).await, FixtureOutcome::Unsupported);
+        let marker = fixture.base.join("grok-keepalive.json");
+        assert!(std::fs::read_to_string(&marker).unwrap().contains(r#""result":"pending""#));
+
+        for state in [&state, &GrokListingFixture::state()] {
+            let rows = fixture.rows(state, Some(notice_for_paths)).await;
+            assert_eq!(rows[0].seven_day.as_ref().map(|week| week.pct), Some(42.0));
+            assert!(state.profile_usage_cache.lock().await.contains_key("grok-a"));
+        }
+        assert_eq!(worker.evaluate(issued + 21_621).await, FixtureOutcome::Paused);
+        assert!(std::fs::read_to_string(marker).unwrap().contains(r#""result":"unsupported""#));
+        let posts = tokio::time::timeout(std::time::Duration::from_secs(3), posted).await.unwrap().unwrap();
+        let gets = tokio::time::timeout(std::time::Duration::from_secs(3), received).await.unwrap().unwrap();
+        assert_eq!(posts.len(), 1);
+        assert_eq!(gets.len(), 2);
     }
 
     #[test]
-    fn other_providers_and_retryable_failures_do_not_stop_grok() {
-        let disabled = AtomicBool::new(false);
-        let unsupported = refresh::classify_refresh_error(Some(415), None);
-        for provider in [CliProvider::Claude, CliProvider::Codex] {
-            assert!(should_log_refresh_failure(provider, &unsupported, &disabled));
-            assert!(!disabled.load(Ordering::Relaxed));
-        }
-        for status in [None, Some(401), Some(429), Some(500)] {
-            let error = refresh::classify_refresh_error(status, None);
-            assert!(should_log_refresh_failure(CliProvider::Grok, &error, &disabled));
-            assert!(!disabled.load(Ordering::Relaxed));
-        }
-    }
-
-    #[test]
-    fn grok_snapshot_persistence_requires_rotated_refresh_token() {
-        assert!(!should_persist_grok_snapshot(None));
-        assert!(should_persist_grok_snapshot(Some("rotated-refresh-token")));
+    fn missing_grok_login_selects_only_one_registered_row() {
+        let saved_a = PlannedRow { profile_id: "saved-a".into(), ..reset_row(CliProvider::Grok) };
+        let saved_b = PlannedRow { profile_id: "saved-b".into(), ..reset_row(CliProvider::Grok) };
+        let live = PlannedRow { registered: false, ..reset_row(CliProvider::Grok) };
+        assert_eq!(logged_out_grok_row(&[live.clone()], None), None);
+        let rows = [live, saved_a, saved_b];
+        assert_eq!(logged_out_grok_row(&rows, Some("saved-b")), Some("saved-b"));
+        assert_eq!(logged_out_grok_row(&rows, Some("absent")), Some("saved-a"));
     }
 
     #[test]

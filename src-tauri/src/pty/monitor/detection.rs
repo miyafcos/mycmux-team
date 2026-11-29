@@ -1295,7 +1295,7 @@ mod tests {
         assert_eq!(selected.kind, DetectedAgentKind::Codex);
     }
 
-    const CODEX_SESSION: &str = "401caf0d-c8d1-4c12-b0d4-ed291d41d356";
+    const CODEX_SESSION: &str = "24680000-0000-4000-8000-000000000002";
 
     struct FixtureProcess {
         pid: u32,

@@ -13,8 +13,9 @@ import subprocess
 import sys
 import time
 
+from perf3_output import perf3_output_dir, perf3_supervisor_lock, read_build_receipt
+
 REPO = Path(__file__).resolve().parents[2]
-ROOT = Path.home() / "Developer/macq-e2e/perf3"
 
 
 def read(path):
@@ -39,8 +40,11 @@ def main():
                                      stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True)
         print(json.dumps({"supervisorPid": child.pid, "runDir": str(args.run_dir), "nice": 0}))
         return 0
-    # A second reconnect command must not stop or compete with the first run.
-    lock = (ROOT / "supervisor.lock").open("a")
+    output = perf3_output_dir(REPO)
+    output.mkdir(parents=True, exist_ok=True)
+    child_env = dict(os.environ, MYCMUX_PERF3_OUTPUT_DIR=str(output))
+    # Every output directory uses the same perf3 profile for this account.
+    lock = perf3_supervisor_lock().open("a")
     try:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
@@ -89,9 +93,9 @@ def main():
                 return
 
     try:
-        build = read(ROOT / "build-result.json")
+        build = read_build_receipt(output / "build-result.json")
         state["prior_build"] = build
-        binary = ROOT / "mycmux-e2e.app/Contents/MacOS/mycmux"
+        binary = output / "mycmux-e2e.app/Contents/MacOS/mycmux"
         reusable = build.get("exit") == 0 and build.get("head") == head and binary.exists()
         if not reusable and build.get("exit") == 0 and binary.exists() and build.get("head"):
             # Driver-only commits do not change the measured bundle. Retain its
@@ -104,10 +108,12 @@ def main():
             load_gate("build")
             save(current="build")
             with (args.run_dir / "build-supervisor.log").open("a") as log:
-                code = subprocess.call(["/bin/zsh", str(REPO / "scripts/perf/build-perf3.sh")], stdout=log, stderr=log)
-            build = read(ROOT / "build-result.json")
-            if code or build.get("exit") != 0 or build.get("head") != head:
-                raise RuntimeError("build failed: " + json.dumps(build))
+                code = subprocess.call(["/bin/zsh", str(REPO / "scripts/perf/build-perf3.sh")],
+                                       env=child_env, stdout=log, stderr=log)
+            build = read_build_receipt(output / "build-result.json")
+            state["build"] = build
+            if code or build.get("exit") != 0 or build.get("head") != head or not binary.is_file():
+                raise RuntimeError(f"build exited {code}: " + json.dumps(build))
         state["build"] = build
         (args.run_dir / "build-result.json").write_text(json.dumps(build, indent=2) + "\n")
         save(current="measure")
@@ -138,7 +144,8 @@ def main():
             state["phases"][phase] = row
             save(current=phase)
             with log_path.open("w") as log:
-                process = subprocess.Popen([sys.executable, "-u", str(REPO / "scripts/e2e/measure_mac.py"), "--out", str(out), "--phases", phase], stdout=log, stderr=log)
+                process = subprocess.Popen([sys.executable, "-u", str(REPO / "scripts/e2e/measure_mac.py"), "--out", str(out), "--phases", phase],
+                                           env=child_env, stdout=log, stderr=log)
                 row["pid"] = process.pid
                 save()
                 row["exit"] = process.wait()

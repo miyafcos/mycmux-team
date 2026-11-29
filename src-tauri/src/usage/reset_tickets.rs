@@ -831,7 +831,7 @@ mod tests {
         assert!(tickets.usable_now);
         assert_eq!(
             tickets.expires_at.as_deref(),
-            Some("2026-10-22T16:00:00+00:00")
+            Some("2027-11-14T20:44:58+00:00")
         );
         assert_eq!(claude_next_grant(&status, now), Some("synthetic-grant-1"));
         let mut modified = sample;
@@ -852,7 +852,7 @@ mod tests {
             .unwrap()
             .with_timezone(&Utc);
         let grant = json!({"id":"valid-1","resets_left":2,"usable_now":true,"use_requires_limit":false,
-            "ends_at":"2026-10-22T16:00:00+00:00","clears":["five_hour","unknown"]});
+            "ends_at":"2027-11-14T20:44:58+00:00","clears":["five_hour","unknown"]});
         let make = |grants: Value, next: Value, more: Value| {
             let mut block =
                 json!({"eligible":true,"at_limit":false,"grants":grants,"next_grant_id":next});
@@ -936,7 +936,7 @@ mod tests {
         };
         assert_eq!(
             codex_tickets(1, Some(&details)).expires_at.as_deref(),
-            Some("2026-10-22T20:46:05.210547Z")
+            Some("2027-11-24T06:07:38.401442Z")
         );
         for status in [401, 403] {
             assert_eq!(

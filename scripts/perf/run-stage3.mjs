@@ -1,7 +1,7 @@
 // Windows stage-three measurements; product behavior is never changed here.
 import { execFileSync, spawn } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, writeFileSync, appendFileSync, copyFileSync, statSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { randomUUID, createHash } from 'node:crypto';
@@ -15,7 +15,10 @@ import { CDP, targets, freePort, socketCall, waitUntil, marks, markAfter, click,
 
 const repo = resolve(fileURLToPath(new URL('../..', import.meta.url)));
 const arg = (name, fallback) => process.argv.includes(name) ? process.argv[process.argv.indexOf(name)+1] : fallback;
-const out = resolve(arg('--output-dir', join(process.env.USERPROFILE, '_work/mycmux-perf3-260924/base')));
+const workDirOption = arg('--work-dir', process.env.MYCMUX_PERF_STAGE3_ROOT);
+if (!workDirOption) throw new Error('Specify --work-dir or MYCMUX_PERF_STAGE3_ROOT');
+const workDirectory = resolve(workDirOption);
+const out = resolve(arg('--output-dir', join(workDirectory, 'base')));
 const exe = resolve(arg('--exe', join(out, 'mycmux.exe')));
 const profile = arg('--profile-name', 'perf3');
 if (!/^[A-Za-z0-9_-]{1,64}$/.test(profile)) throw new Error('Invalid isolated profile name');
@@ -37,8 +40,8 @@ const resultPath = join(out, 'stage3.json');
 const q = JSON.stringify;
 const dataPath = join(process.env.APPDATA, `com.miyazaki.mycmux/profiles/${profile}/data.json`);
 const runtime = join(process.env.USERPROFILE, `.mycmux-${profile}`);
-const fixtureProject = join(process.env.USERPROFILE, '_work', 'mycmux-perf3-260924-fixtures').replace(/[^A-Za-z0-9]/g, '-');
-const fixtureTranscripts = join(process.env.USERPROFILE, '.claude', 'projects', fixtureProject);
+const fixtureRoot = resolve(process.env.PERF_STAGE3_FIXTURE_ROOT || join(process.env.USERPROFILE, 'mycmux-perf-stage3-fixtures'));
+const fixtureTranscripts = join(runtime, 'transcripts', 'claude', 'projects', 'perf-stage3');
 if(out.toLowerCase().startsWith(repo.toLowerCase()+'\\'))throw new Error('Results must remain outside the repository');
 mkdirSync(out, { recursive:true });
 const seedArgument=arg('--layout-seed',null);
@@ -63,7 +66,17 @@ function fileState(path) {
   const stat=statSync(path,{bigint:true});
   return {exists:true,sha256:createHash('sha256').update(readFileSync(path)).digest('hex'),mtimeNs:String(stat.mtimeNs),bytes:Number(stat.size)};
 }
+function binaryIsolationStop() {
+  return join(process.env.LOCALAPPDATA, 'mycmux-perf-stage3', 'isolation-blocked', exeHash + '.json');
+}
 function isolationStop(evidence) {
+  const stop = binaryIsolationStop();
+  mkdirSync(dirname(stop), { recursive: true });
+  try {
+    writeFileSync(stop, q(evidence), { flag: 'wx' });
+  } catch (error) {
+    if (error.code !== 'EEXIST') throw error;
+  }
   writeFileSync(join(out,'ISOLATION_BLOCKED.json'),q(evidence));
   throw new Error('Production window-state changed or isolated close failed; see ISOLATION_BLOCKED.json');
 }
@@ -170,14 +183,18 @@ const list=()=>call('pane.list_all');
 const tabsOf=state=>state.panes.flatMap(p=>p.tabs.map(t=>({...t,paneId:p.id,workspaceId:p.workspaceId})));
 
 async function launch(load='L24',keep=false,cold=false,observeNaturalInput=false) {
-  if(existsSync(join(out,'ISOLATION_BLOCKED.json'))||existsSync(join(process.env.USERPROFILE,'_work/mycmux-perf3-260924/base/ISOLATION_BLOCKED.json')))throw new Error('Isolated launch blocked: window-state plugin writes production app-data; see ISOLATION_BLOCKED.json');
+  const stops = [binaryIsolationStop(), join(out, 'ISOLATION_BLOCKED.json'),
+    join(workDirectory, 'base', 'ISOLATION_BLOCKED.json')];
+  if (stops.some(path => existsSync(path))) {
+    throw new Error('Isolated launch blocked: window-state plugin writes production app-data; see ISOLATION_BLOCKED.json');
+  }
   if(rows().some(row=>matchesProfile(row))) throw new Error(profile + ' is already running');
   const productionBefore=fileState(liveWindowPath);
   writeFileSync(join(out,`isolation-launch-${Date.now()}.json`),q({productionBefore,profile,exe,binarySha256:exeHash}));
   const port=await freePort();
   const env={...process.env,WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS:`--remote-debugging-port=${port} --remote-allow-origins=*`};
   for(const key of Object.keys(env)) if(/^(CLAUDE|MYCMUX_)/i.test(key)) delete env[key];
-  const args=['-NoProfile','-File',join(repo,'scripts/perf/launch-stage3.ps1'),'-ExePath',exe,'-Load',load==='L0'?'L0':'L24','-FixtureDirectory',out,'-Name',profile];
+  const args=['-NoProfile','-File',join(repo,'scripts/perf/launch-stage3.ps1'),'-ExePath',exe,'-WorkDirectory',workDirectory,'-Load',load==='L0'?'L0':'L24','-FixtureDirectory',out,'-Name',profile];
   if(keep) args.push('-Keep');
   if(cold) args.push('-Cold');
   const started=Date.now();
@@ -415,15 +432,20 @@ async function fakeLoad(test,{linked=false}={}) {
   test.fake=[];
   for(const tab of all.slice(1,7)) {
     const id=randomUUID();
-    const script=join(repo,'scripts/perf/fake-agent.ps1').replaceAll('\\','/');
-    const command=linked?`'${process.execPath.replaceAll('\\','/')}' '${join(repo,'scripts/perf/fake-claude-agent.mjs').replaceAll('\\','/')}' --session-id ${id} --profile-name ${profile}`
-      :`powershell.exe -NoProfile -File '${script}' -SessionId ${id} -Name ${profile}`;
+    const psPath = path => "'" + path.replaceAll('\\', '/').replaceAll("'", "''") + "'";
+    const script = psPath(join(repo, 'scripts/perf/fake-agent.ps1'));
+    const source = psPath(fixtureRoot);
+    const command = linked
+      ? `& ${psPath(process.execPath)} ${psPath(join(repo, 'scripts/perf/fake-claude-agent.mjs'))} --session-id ${id} --profile-name ${profile} --fixture-root ${source}`
+      : `powershell.exe -NoProfile -File ${script} -SessionId ${id} -Name ${profile} -FixtureRoot ${source}`;
     await test.cdp.invoke('write_to_session',{sessionId:tab.sessionId,data:`\u0015${command}\r`});
-    test.fake.push({...tab,transcriptId:id});
+    test.fake.push({
+      ...tab, transcriptId: id, transcriptPath: join(fixtureTranscripts, id + '.jsonl'),
+    });
   }
   writeFileSync(join(out,`fake-${test.pid}.json`),q(test.fake));
   for(const fake of test.fake){
-    const path=join(fixtureTranscripts, fake.transcriptId+'.jsonl');
+    const path = fake.transcriptPath;
     try{await waitUntil(()=>existsSync(path)&&readFileSync(path,'utf8').trim().split('\n').length>=3,20000,'three synthetic transcript lines');}
     catch(e){writeFileSync(join(out,`fake-failure-${test.pid}-${fake.id}.json`),q(await scrollback(test,fake.sessionId)));throw e;}
     await waitUntil(async()=>(await scrollback(test,fake.sessionId)).text.includes('Synthetic perf3 line 2'),10000,'synthetic PTY output');
@@ -570,7 +592,7 @@ async function livebriefProbe() {
     },45000,'six live synthetic transcript bindings');
     writeFileSync(join(out,'Ha-initial-briefs.json'),q({initial,matched,fake:test.fake}));
     const target=test.fake[0];
-    const path=join(fixtureTranscripts, target.transcriptId+'.jsonl');
+    const path = target.transcriptPath;
     const example=JSON.parse(readFileSync(path,'utf8').trim().split('\n').at(-1));
     const rows=[];
     for(let i=0;i<1280;i++){const row=structuredClone(example);row.uuid=randomUUID();row.message.content=[{type:'text',text:'Synthetic bulk '+'.'.repeat(8192)}];rows.push(q(row));}

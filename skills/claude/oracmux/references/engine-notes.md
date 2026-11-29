@@ -13,7 +13,7 @@ UI が変わったら **engines.json を直し、この表に日付と症状を 
 | 送信ボタンは本文を入れるまで DOM に無い | 入力後に `send` を待つ (最大 15 秒)。無ければ Enter | 2026-08-23 |
 | 開いたメニューの再クリックはオーバーレイに阻まれる | Radix 系 (ChatGPT/Grok)。モード切替は 1 段ずつ・失敗時は Escape | 2026-08-23 |
 | 完了判定 | baseline (送信前の最後の回答) と違う本文が出てから、停止ボタン無し + 長さ不変 20〜30 秒 + 最低待ち | 2026-08-25 |
-| 回答の先頭にキャプション行 | Gemini「Gemini の回答」/ Grok「Worked for 1s」→ `answer_strip_patterns` で除去 (transcript は生のまま) | 2026-09-07 |
+| 回答の先頭にキャプション行 | Gemini「Gemini の回答」/ Grok「Worked for <秒数>s」→ `answer_strip_patterns` で除去 (transcript は生のまま) | 2026-09-07 |
 | PING の所要 | Gemini 39 秒・Grok 39 秒 (appeared 5 秒 + 安定 20 秒 + 最低待ち)・ChatGPT 57 秒 (oracle 経路・evidence 行あり) | 2026-09-07 |
 
 ## ChatGPT
@@ -48,7 +48,7 @@ UI が変わったら **engines.json を直し、この表に日付と症状を 
 | モーダル | 「Be the first to try new features / Receive emails …」が composer を塞ぐ → `No, thank you` を押す (`dismiss`)。preflight が `composer absent` を誤報する (9/4) |
 | 履歴 | `a[href^='/c/']` (サイドバー・9/7 実測 30 件)。会話 URL = `/c/<uuid>?rid=…` |
 | 回答要素 | `[data-testid='assistant-message']`。user 側 `[data-testid='user-message']` (transcript 2 ターン取得済 9/7)。composer の testid = `chat-input` |
-| キャプション | 「Worked for 1s」が先頭行 → strip |
+| キャプション | 「Worked for <秒数>s」が先頭行 → strip |
 | 枠 | Chat / Imagine / Build の週次共有プール。残量は grok.com Settings→Usage |
 | mycmux ペイン | composer は 9/7 の feat/web-read で TipTap に修正済み。9/9 に `--upload` つきの実射が通った (44 秒) |
 

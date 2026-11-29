@@ -777,6 +777,219 @@ def test_answer_ask_rejects_mismatched_review_without_submission() -> None:
     assert [write["text"] for write in send_calls(transport)] == ["2", "2"]
 
 
+def test_resume_confirmed_multiselect_requires_its_observed_choices(tmp_path) -> None:
+    screens = []
+    for screen in (
+        MULTI_START, MULTI_TOGGLED_1, MULTI_TOGGLED_3, MULTI_DOWN_1, MULTI_DOWN_2,
+        MULTI_DOWN_3, MULTI_DOWN_4,
+    ):
+        screens.extend([screen] * 3)
+    screens.extend([REVIEW_MULTI] * 5 + [["done"]] * 2)
+    transport = AskTransport(
+        screens, states=[state_response(attention="input", attention_id="ask-a", revision=10)],
+        close_after_writes=8,
+    )
+    transport.auto_input_revision = True
+    first = make_bridge(transport)
+    first.review_directory = tmp_path
+    # The checked options have been observed, but the extra question prevents submission.
+    with pytest.raises(BridgeError, match="review answers do not match"):
+        first.answer_ask(SESSION_ID, {"Pick toppings": [1, 3], "Unseen question": 1})
+    assert len(send_calls(transport)) == 7
+    resumed = make_bridge(transport)
+    resumed.review_directory = tmp_path
+    with pytest.raises(BridgeError, match="review answers do not match"):
+        resumed.answer_ask(SESSION_ID, {"Pick toppings": ["Onion", "Bacon"]})
+    assert len(send_calls(transport)) == 7
+    assert resumed.answer_ask(SESSION_ID, {"Pick toppings": ["Onion", "Cheese"]})["result"] == "observed_delivered"
+    assert len(send_calls(transport)) == 8
+
+
+@pytest.mark.parametrize("change", [
+    "epoch-and-question", "question", "input-revision", "during-review-read",
+])
+def test_review_does_not_save_choices_across_prompt_transition(tmp_path, change):
+    screens = []
+    for screen in (
+        MULTI_START, MULTI_TOGGLED_1, MULTI_TOGGLED_3, MULTI_DOWN_1, MULTI_DOWN_2,
+        MULTI_DOWN_3, MULTI_DOWN_4,
+    ):
+        screens.extend([screen] * 3)
+    screens.extend([REVIEW_MULTI] * 5 + [["done"]] * 2)
+
+    class ReplacedQuestion(AskTransport):
+        review_read = False
+
+        def __call__(self, cmd, args):
+            reply = super().__call__(cmd, args)
+            if len(send_calls(self)) != 7:
+                return reply
+            if cmd == "pane.read" and reply["lines"] == REVIEW_MULTI:
+                self.review_read = True
+            if cmd == "session.state_view" and (change != "during-review-read" or self.review_read):
+                entry, = reply["sessions"]
+                if change in {"epoch-and-question", "during-review-read"}:
+                    entry["view"]["session_epoch"] = 8
+                    entry["input_revision"] = 0
+                if change != "input-revision":
+                    entry["view"]["attention"]["attention_id"] = "ask-b"
+                else:
+                    entry["input_revision"] += 1
+            return reply
+
+    transport = ReplacedQuestion(
+        screens, states=[state_response(epoch=7, input_revision=0, attention="input", attention_id="ask-a")],
+        close_after_writes=8,
+    )
+    transport.auto_input_revision = True
+    first = make_bridge(transport)
+    first.review_directory = tmp_path
+    with pytest.raises(BridgeError):
+        first.answer_ask(SESSION_ID, {"Pick toppings": [1, 3], "Unseen question": 1})
+    assert len(send_calls(transport)) == 7
+    saved = len(list(tmp_path.glob("*.json")))
+    resumed = make_bridge(transport)
+    resumed.review_directory = tmp_path
+    outcome = "delivered"
+    try:
+        resumed.answer_ask(SESSION_ID, {"Pick toppings": ["Onion", "Cheese"]})
+    except BridgeError as error:
+        outcome = error.kind
+
+    assert (saved, outcome, len(send_calls(transport)) - 7) == (0, "prompt_changed", 0)
+
+
+@pytest.mark.parametrize("damage", ["other-tab", "boolean-anchor", "question-type", "choice-type"])
+def test_review_rejects_evidence_from_another_tab_or_with_wrong_types(tmp_path, damage):
+    origin = AskTransport(
+        [MULTI_DOWN_4] * 2 + [REVIEW_MULTI] * 3,
+        states=[state_response(epoch=1, input_revision=0, attention="input", attention_id="ask-source")],
+    )
+    origin.auto_input_revision = True
+    first = make_bridge(origin)
+    first.review_directory = tmp_path
+    with pytest.raises(BridgeError, match="review answers do not match"):
+        first.answer_ask(SESSION_ID, {"Pick toppings": [1, 3], "Unseen question": 1})
+    assert [args.get("key") for args in send_calls(origin)] == ["enter"]
+    [source] = tmp_path.glob("*.json")
+    record = json.loads(source.read_bytes())
+    session = OTHER_SESSION_ID if damage == "other-tab" else SESSION_ID
+    if damage == "boolean-anchor":
+        assert record["anchor"][:2] == [1, 1]
+        record["anchor"][:2] = [True, True]
+    elif damage == "question-type":
+        record["anchor"][2] = 0
+    elif damage == "choice-type":
+        record["choices"]["Picktoppings"]["selected"] = "Cheese"
+
+    transport = ScriptedTransport(
+        screens=[REVIEW_MULTI] * 2 + [["done"]] * 2,
+        states=[state_response(session_id=session, epoch=1, input_revision=1,
+                               attention="input", attention_id="ask-source")],
+        duplicate_label=True,
+    )
+    resumed = make_bridge(transport)
+    # Use a different evidence directory to avoid replacing the control record.
+    resumed.review_directory = tmp_path / "resume"
+    resumed.review_directory.mkdir()
+    resumed._review_record_path(session).write_text(json.dumps(record), encoding="utf-8")
+    with pytest.raises(BridgeError, match="review answers do not match"):
+        resumed.answer_ask(session, {"Pick toppings": ["Onion", "Cheese"]})
+
+    assert not send_calls(transport)
+
+
+def record_preselected_toppings(directory, question_id):
+    transport = AskTransport(
+        [MULTI_DOWN_4] * 2 + [REVIEW_MULTI] * 3,
+        states=[state_response(input_revision=0, attention="input" if question_id else "none",
+                               attention_id=question_id)],
+    )
+    transport.auto_input_revision = True
+    bridge = make_bridge(transport)
+    bridge.review_directory = directory
+    # This answer supplies an extra question so the first call cannot submit.
+    with pytest.raises(BridgeError):
+        bridge.answer_ask(SESSION_ID, {"Pick toppings": [1, 3], "Unseen question": 1})
+    return len(send_calls(transport))
+
+
+@pytest.mark.parametrize("question_id", [None, ""], ids=["null-id", "empty-id"])
+def test_multiselect_without_question_id_never_saves_or_submits(tmp_path, question_id):
+    # A's selected toppings and B's free text have the same heading and display.
+    revision = record_preselected_toppings(tmp_path, question_id)
+    saved = len(list(tmp_path.glob("*.json")))
+    transport = AskTransport(
+        [REVIEW_MULTI] * 2 + [["done"]] * 2,
+        states=[state_response(input_revision=revision, attention_id=question_id)],
+        close_after_writes=1,
+    )
+    resumed = make_bridge(transport)
+    resumed.review_directory = tmp_path
+    try:
+        resumed.answer_ask(SESSION_ID, {"Pick toppings": ["Onion", "Cheese"]})
+    except BridgeError as exc:
+        outcome, reason = exc.kind, str(exc)
+    else:
+        outcome, reason = "observed_delivered", ""
+
+    assert (saved, len(send_calls(transport)), outcome) == (0, 0, "prompt_changed")
+    assert reason
+
+
+def test_existing_multiselect_record_without_question_id_is_not_reused(tmp_path):
+    transport = AskTransport(
+        [REVIEW_MULTI] * 2 + [["done"]] * 2,
+        states=[state_response(input_revision=1)],
+        close_after_writes=1,
+    )
+    resumed = make_bridge(transport)
+    resumed.review_directory = tmp_path
+    recorded_screen = scan_ask_question(REVIEW_MULTI, keep_answer_rows=True)
+    record = {
+        "tab_id": "tab-a", "session_id": SESSION_ID,
+        "anchor": [7, 1, None, ask_fingerprint(recorded_screen)],
+        "choices": {"Picktoppings": {"options": ["Cheese", "Bacon", "Onion"],
+                                    "selected": ["Cheese", "Onion"]}},
+    }
+    resumed._review_record_path(SESSION_ID).write_text(json.dumps(record), encoding="utf-8")
+    with pytest.raises(BridgeError, match="review answers do not match"):
+        resumed.answer_ask(SESSION_ID, {"Pick toppings": ["Onion", "Cheese"]})
+
+    assert not send_calls(transport)
+
+
+@pytest.mark.parametrize("switch_on_read", [0, 1, 2], ids=["same-tab", "first-read", "submit-read"])
+def test_resume_rechecks_tab_registration_after_reading_review(tmp_path, switch_on_read):
+    question_id = "ask-toppings"
+    revision = record_preselected_toppings(tmp_path, question_id)
+    assert revision == 1 and len(list(tmp_path.glob("*.json"))) == 1
+
+    class TabRegistration(AskTransport):
+        def __call__(self, cmd, args):
+            reply = super().__call__(cmd, args)
+            if cmd == "pane.list_all" and switch_on_read and self.screen_index >= switch_on_read:
+                # Only the renderer tab changes. The PTY, state and screen stay the same.
+                reply["panes"][0]["tabs"][0]["id"] = "tab-b"
+            return reply
+
+    transport = TabRegistration(
+        [REVIEW_MULTI] * 2 + [["done"]] * 2,
+        states=[state_response(input_revision=revision, attention="input", attention_id=question_id)],
+        close_after_writes=1,
+    )
+    resumed = make_bridge(transport)
+    resumed.review_directory = tmp_path
+    if switch_on_read:
+        with pytest.raises(BridgeError, match="tab changed"):
+            resumed.answer_ask(SESSION_ID, {"Pick toppings": ["Onion", "Cheese"]})
+        assert not send_calls(transport)
+    else:
+        result = resumed.answer_ask(SESSION_ID, {"Pick toppings": ["Onion", "Cheese"]})
+        assert result["result"] == "observed_delivered"
+        assert [args["text"] for args in send_calls(transport)] == ["1"]
+
+
 def test_answer_ask_multiselect_uses_toggle_down_enter_review_sequence() -> None:
     transport = AskTransport(
         [
@@ -813,6 +1026,7 @@ def test_answer_ask_multiselect_uses_toggle_down_enter_review_sequence() -> None
         close_after_writes=8,
     )
 
+    transport.auto_input_revision = True
     result = make_bridge(transport).answer_ask(
         SESSION_ID,
         {"Pick toppings": [1, 3]},
@@ -871,6 +1085,7 @@ def test_answer_ask_multiselect_unchecks_unrequested_preselected_options() -> No
         close_after_writes=9,
     )
 
+    transport.auto_input_revision = True
     result = make_bridge(transport).answer_ask(
         SESSION_ID,
         {"Pick toppings": [1, 3]},
@@ -1143,9 +1358,36 @@ def test_send_does_not_treat_output_below_empty_input_as_a_new_draft():
     assert [write.get("key") for write in send_calls(transport)] == [None]
 
 
-# Captured Claude Code long-draft fixture from the D2 dispatch (2026-09-25).
-LONG_DRAFT_TEXT = "CANARY (live test of the new answer-ask; not a real decision, the card is not shown to the owner). Please do exactly this: 1) Enqueue ONE ask card per ask-card-contract.md from this pane (your MYCMUX_PANE_SESSION_ID), question 'CANARY: which word should you echo back?', options A=alpha and B=beta, recommended A, decision class scope_change, blocking reason 'canary test of answer-ask delivery'. 2) End your turn and wait. 3) When an answer arrives, reply with exactly one line: CANARY-RECEIVED followed by the first 40 characters of the answer. Do nothing else: no files, no other commands."
-LONG_DRAFT_SCREEN = "\u306e\u30b3\u30fc\u30c9\u3092\u8aad\u3093\u3067\u3044\u305f\u306e\u3067\u3001\u4f5c\u696d\u30c4\u30ea\u30fc\u306e\u30b3\u30fc\u30c9\u3092\u8aad\u3080\u3088\u3046\u306b\u5909\u3048\u307e\u3057\u305f\u3002\nDONE.md:\nC:\\Users\\example\\.claude\\dispatch\\260925-mycmux-stage1-d4\\DONE.md\n\u5916\u306e\u30b9\u30af\u30ea\u30d7\u30c8 3 \u672c\u306e\u76f4\u3057\u6848\uff08\u76f4\u3057\u305f\u5199\u3057\u3068\u5dee\u5206\uff09:\nC:\\Users\\example\\AppData\\Local\\Temp\\claude\\C--Users-example--work-mycmux-stage1-26\n0925-claude-wt\\5b447efd-66bc-4d5c-a5bf-5e6b15a0fd3c\\scratchpad\\ext\\\n\u273b Saut\xe9ed for 27m 21s \xb7 done 6:24\n\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\n\u276f not shown to the owner). Please do exactly this: 1) Enqueue ONE ask card per\nask-card-contract.md from this pane (your MYCMUX_PANE_SESSION_ID), question\n'CANARY: which word should you echo back?', options A=alpha and B=beta,\nrecommended A, decision class scope_change, blocking reason 'canary test of\nanswer-ask delivery'. 2) End your turn and wait. 3) When an answer arrives,\nreply with exactly one line: CANARY-RECEIVED followed by the first 40\ncharacters of the answer. Do nothing else: no files, no other commands.\n\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\nOpus 5.5 (1M context) (high) \u2502 ~\\_work\\mycmux_stage1_260925\\claude_wt \u2502 CTX\u2026\n5h 50%! (4h5m) \u2502 sess 27m (05:57\u301c) \u2502 sid 5b447 fd".splitlines()
+# Fictional wrapped draft in a Claude Code input box. The beginning is above the visible rows.
+LONG_DRAFT_TEXT = (
+    "Sample request for the planetarium exhibition. Please check whether the printed star maps match "
+    "the table of constellations. On the first page, use the large map to locate the marked "
+    "observation point. On the second page, compare the labels with the sample guide and mark each "
+    "place where the two versions differ. Keep the order of the three maps and keep the captions "
+    "with their illustrations. In the summary, mention the date printed on the title page and the "
+    "names of the two sample routes. Leave the remaining diagrams in the same order. The last line "
+    "should identify the map that is easiest to read at a distance."
+)
+LONG_DRAFT_SCREEN = [
+    "\u5317\u6597\u5b66\u9662\u306e\u661f\u56f3\u5c55\u306e\u8ffd\u52a0\u307e\u3067\u78ba\u8a8d\u3057\u307e\u3057\u305f\u3002",
+    "Sample report:",
+    "C:/Examples/planetarium/report.md",
+    "Draft illustrations and labels:",
+    "C:/Examples/planetarium/illustrations/constellation-guide/",
+    "sample-sheet-a/",
+    "\u273b Finished for 12m 30s \xb7 done 8:20",
+    "\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500",
+    "\u276f use the large map to locate the marked observation point. On the second",
+    "page, compare the labels with the sample guide and mark each place where",
+    "the two versions differ. Keep the order of the three maps and keep the",
+    "captions with their illustrations. In the summary, mention the date",
+    "printed on the title page and the names of the two sample routes. Leave",
+    "the remaining diagrams in the same order. The last line should identify",
+    "the map that is easiest to read at a distance.",
+    "\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500",
+    "Claude Code \u2502 C:/Examples/planetarium \u2502 CTX\u2026",
+    "5h 24% (3h20m) \u2502 sess 12m (08:08\u301c) \u2502 sid example",
+]
 
 
 def long_draft_states():

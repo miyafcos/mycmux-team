@@ -558,9 +558,9 @@ describe("terminal local file path links", () => {
 
   it("recovers a path space omitted by a TUI at a hard-wrap boundary", async () => {
     const first = "C:\\Users\\example\\\u30b5\u30f3\u30d7\u30eb\u4f01\u753b\u5408\u540c\u4f1a\u793e";
-    const second = "Dropbox\\\u30b5\u30f3\u30d7\u30eb\u4f01\u753b\u5c71\u7530\u3000\u592a\u90ce\\\u4e8b\u52d9\u95a2\u4fc2\\\u5317\u6597\u5b66\u9662\\\u3072\u304b\u308a\u30b9\u30bf\\\u6570\u5b66\\19_";
-    const third = "\u30b9\u30e9\u30a4\u30c9\u5236\u4f5c\u524d\u6e96\u5099_260804\\13_\u6388\u696dIR\u8ee2\u63db_260804\\06_\u4f8b\u984c\u30d1\u30a4\u30ed\u30c3\u30c8_247";
-    const fourth = "-2\\12_\u30ec\u30d3\u30e5\u30fc\u63d0\u793a_247-2_v1.11_260805.html";
+    const second = "Dropbox\\\u30b5\u30f3\u30d7\u30eb\u4f01\u753b\u5c71\u7530\u3000\u592a\u90ce\\\u4e8b\u52d9\u95a2\u4fc2\\\u5317\u6597\u5b66\u9662\\\u3072\u304b\u308a\u30b9\u30bf\\\u6570\u5b66\\27_";
+    const third = "\u30b5\u30f3\u30d7\u30eb\u8cc7\u6599\u306e\u78ba\u8a8d_260804\\43_\u539f\u7a3fQA\u70b9\u691c_321003\\21_\u8868\u7d19\u8cc7\u6599\u6821\u6b63\u5de5_634";
+    const fourth = "-4\\30_\u77ed\u7de8\u6559\u6750\u8a66\u4f5c_354-4_v6.15_320312.html";
     const joinedWithoutSpace = `${first}${second}${third}${fourth}`;
     const existingPrefix = `${first} ${second}${third}${fourth}`;
     mockedResolveLocalPathLinks.mockImplementation(async (candidates) =>
@@ -612,8 +612,8 @@ describe("terminal local file path links", () => {
   });
 
   it("keeps a backticked Unicode path clickable from either wrapped row", async () => {
-    const head = "C:\\Users\\example\\reports\\_quick\\2026-08\\mycmux_0.21.6\u21920.21.10_";
-    const tail = "\u66F4\u65B0\u307E\u3068\u3081_0804-1836.html";
+    const head = "C:\\Users\\example\\samples\\render\\2031-05\\sample_0.37.2\u21920.37.42_";
+    const tail = "\u8a66\u4f5c\u7248\u306e\u6848_0416-0931.html";
     const existingPrefix = `${head}${tail}`;
     const first = `\u25CF \`${head}`;
     const second = `  ${tail}\``;

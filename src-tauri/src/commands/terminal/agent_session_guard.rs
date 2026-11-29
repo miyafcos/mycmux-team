@@ -492,10 +492,10 @@ mod tests {
     #[test]
     fn si_t1_recorded_four_false_owner_pairs_do_not_block_eight_resumes() {
         let cases = [
-            ("ac8117ab-bdf7-4552-8288-07c40306d265", "73dc5b4c-45fd-4754-9836-0da5111b3ea5"),
-            ("f833112d-380b-4eb6-be26-00bbe3af32ad", "0b6471b2-f73f-4a8f-a7c4-ab928ae26078"),
-            ("f833112d-380b-4eb6-be26-00bbe3af32ad", "b7dc1d0b-c0ee-4ebf-9aae-5400dba67d68"),
-            ("9353eaa0-805a-48a8-a744-80736c066a55", "8cf9e45f-e105-44d0-b2d2-80f42f23c6a2"),
+            ("62c4208f-8866-4a6f-bcd9-0c74f12299e8", "8c30f328-bdfb-4d28-adc0-a4cbb06fd9b4"),
+            ("2fd68859-592f-43ee-a2de-120355c251f2", "3af0998c-dd4d-4e21-a304-4160a6c8f715"),
+            ("2fd68859-592f-43ee-a2de-120355c251f2", "4efaaf8b-16f3-4d16-a565-6e4ba1c3eb81"),
+            ("182bd150-9bfa-4ef8-beff-ed63fa24b143", "0e6370c8-8839-431b-a3ca-8bf05d343e87"),
         ];
         for (actual, stolen) in cases {
             for _ in 0..2 {

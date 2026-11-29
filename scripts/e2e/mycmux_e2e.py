@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import socket
 import subprocess
 import sys
@@ -41,8 +42,10 @@ class App:
 
     def pids(self) -> list[int]:
         """Processes running this bundle's binary with this profile."""
+        command = f"{self.binary} --profile {self.profile}"
+        literal = re.sub(r"([\\.^$*+?{}\[\]()|])", r"\\\1", command)
         out = subprocess.run(
-            ["pgrep", "-f", f"{self.binary} --profile {self.profile}"],
+            ["pgrep", "-f", f"^{literal}( |$)"],
             capture_output=True,
             text=True,
         ).stdout

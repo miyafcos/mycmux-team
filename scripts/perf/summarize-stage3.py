@@ -4,6 +4,7 @@ from collections import defaultdict
 from datetime import datetime
 import json
 import math
+import os
 import re
 from pathlib import Path
 
@@ -47,7 +48,19 @@ COMPONENTS={
 }
 
 
-def derive(root):
+def transcript_path(record, fixture_root):
+    if "transcriptPath" in record:
+        path = Path(record["transcriptPath"])
+        if not path.is_absolute():
+            raise ValueError("Stage 3 transcriptPath must be absolute")
+        return path
+    if fixture_root is None:
+        raise ValueError("Legacy Stage 3 evidence needs --fixture-root (the original fixture directory).")
+    slug = re.sub(r"[^A-Za-z0-9]", "-", str(fixture_root))
+    return Path.home() / ".claude" / "projects" / slug / f"{record['transcriptId']}.jsonl"
+
+
+def derive(root, fixture_root=None):
     raw=json.loads((root/'stage3.json').read_bytes())
     result={'binarySha256':raw.get('binarySha256'),'groups':{},'startup':{},'idle':{},'slowKeys':{},'endurance':{}}
     for name,bucket in raw['measurements'].items():
@@ -93,9 +106,7 @@ def derive(root):
             f=Path(row['detailsFile']).parent/f"fake-{d['before']['app']['pid']}.json"
             if f.exists():
                 for fake in json.loads(f.read_bytes()):
-                    fixture_root = Path.home() / "_work" / "mycmux-perf3-260924-fixtures"
-                    project_slug = re.sub(r"[^A-Za-z0-9]", "-", str(fixture_root))
-                    transcript = Path.home() / ".claude" / "projects" / project_slug / f"{fake['transcriptId']}.jsonl"
+                    transcript = transcript_path(fake, fixture_root)
                     timestamps=[datetime.fromisoformat(re.sub(r'(\.\d{6})\d+', r'\1', json.loads(line)['timestamp']).replace('Z','+00:00')).timestamp()*1000 for line in transcript.read_text(encoding='utf-8').splitlines()]
                     inside=[t for t in timestamps if start<=t<=end]
                     coverage.append({'run':row['run'],'sessionId':fake['sessionId'],'linesDuringWindow':len(inside),'gapMs':stats([b-a for a,b in zip(inside,inside[1:])]),'firstAt':min(timestamps),'lastAt':max(timestamps),'windowStart':start,'windowEnd':end})
@@ -126,5 +137,12 @@ def derive(root):
 
 
 if __name__=='__main__':
-    parser=argparse.ArgumentParser();parser.add_argument('--output-dir',required=True)
-    derive(Path(parser.parse_args().output_dir))
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--output-dir", type=Path, required=True)
+    parser.add_argument("--fixture-root", type=Path, default=os.environ.get("PERF_STAGE3_FIXTURE_ROOT"),
+                        help="Original fixture directory for legacy runs without transcriptPath")
+    args = parser.parse_args()
+    try:
+        derive(args.output_dir, args.fixture_root.resolve() if args.fixture_root else None)
+    except (OSError, ValueError) as error:
+        parser.exit(1, f"{error}\n")

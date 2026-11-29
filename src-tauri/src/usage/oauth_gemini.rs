@@ -14,13 +14,16 @@ use tokio::sync::Mutex;
 const LOAD_PROJECT: &str = "loadCodeAssist";
 const FETCH_MODELS: &str = "fetchAvailableModels";
 const CACHE_TTL: Duration = Duration::from_millis(USAGE_CACHE_TTL_MS as u64);
+const DENIAL_PROBE_INTERVAL: Duration = Duration::from_secs(30 * 60);
 const AGY_REFRESH_INTERVAL: Duration = Duration::from_secs(10 * 60);
 const AGY_REFRESH_TIMEOUT: Duration = Duration::from_secs(60);
 const EXPIRED_CODE: &str = "usage.error.gemini_expired";
+const DENIED_CODE: &str = "usage.error.gemini_denied";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum UsageError {
     Expired,
+    Denied,
     NotSignedIn,
     ReadCredentials,
     Unsupported,
@@ -33,6 +36,7 @@ impl UsageError {
     fn row(self, email: Option<String>, now: DateTime<Utc>) -> ProfileUsage {
         let (state, code) = match self {
             Self::Expired => (UsageRowState::WaitForCli, EXPIRED_CODE),
+            Self::Denied => (UsageRowState::Error, DENIED_CODE),
             Self::NotSignedIn => (
                 UsageRowState::NeedsRelogin,
                 "usage.error.gemini_not_signed_in",
@@ -246,7 +250,8 @@ impl Source for Antigravity {
 
 fn http_error(status: reqwest::StatusCode) -> UsageError {
     match status {
-        reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN => UsageError::Expired,
+        reqwest::StatusCode::UNAUTHORIZED => UsageError::Expired,
+        reqwest::StatusCode::FORBIDDEN => UsageError::Denied,
         reqwest::StatusCode::TOO_MANY_REQUESTS => UsageError::RateLimited,
         _ => UsageError::Fetch,
     }
@@ -405,7 +410,9 @@ pub(crate) struct UsageSnapshot {
 
 impl UsageSnapshot {
     pub(crate) fn expired_since_fetch(&self, now: DateTime<Utc>) -> bool {
-        self.expiry.is_some_and(|expiry| expiry <= now)
+        // A denial describes the account's access, regardless of token expiry.
+        self.row.error_code.as_deref() != Some(DENIED_CODE)
+            && self.expiry.is_some_and(|expiry| expiry <= now)
     }
 
     pub(crate) fn report_at(self, now: DateTime<Utc>) -> (u64, ProfileUsage) {
@@ -420,6 +427,13 @@ impl UsageSnapshot {
     }
 }
 
+struct PermissionDenial {
+    email: Option<String>,
+    recovery_attempted: bool,
+    // None until the fetch reports a 403 after any first recovery.
+    next_probe_at: Option<Instant>,
+}
+
 #[derive(Default)]
 struct FetchSchedule {
     next_request_at: Option<Instant>,
@@ -427,9 +441,21 @@ struct FetchSchedule {
     // Only a current HTTP 429 wait has a resume time in the report.
     retry_at: Option<DateTime<Utc>>,
     last_refresh_attempt: Option<Instant>,
+    denial: Option<PermissionDenial>,
 }
 
 impl FetchSchedule {
+    fn observe_email(&mut self, email: Option<&str>) {
+        if self.denial.as_ref().is_some_and(|denial| denial.email.as_deref() != email) {
+            self.denial = None;
+            // The rejected account's request interval must not delay its
+            // replacement. Keep any wait requested by the server.
+            if self.retry_at.is_none() {
+                self.next_request_at = None;
+            }
+        }
+    }
+
     async fn refresh_credentials(&mut self, source: &impl Source) -> Option<Credentials> {
         if self.last_refresh_attempt.is_some_and(|last| last.elapsed() < AGY_REFRESH_INTERVAL) {
             return None;
@@ -438,6 +464,9 @@ impl FetchSchedule {
         // The schedule lock stays held across the attempt. Set the clock before
         // starting agy so a failed or cancelled attempt also uses the interval.
         self.last_refresh_attempt = Some(Instant::now());
+        if let Some(denial) = self.denial.as_mut() {
+            denial.recovery_attempted = true;
+        }
         if source.refresh(&program, AGY_REFRESH_TIMEOUT).await != RefreshOutcome::Success {
             return None;
         }
@@ -447,11 +476,12 @@ impl FetchSchedule {
     fn finish(&mut self, result: &Result<Vec<NamedWindow>, UsageError>, now: DateTime<Utc>) -> Instant {
         self.retry_at = None;
         if matches!(result, Err(UsageError::NoUsage)) {
-            // A successful response without displayable quotas can be tried
-            // again on the next poll or manual refresh.
             self.backoff_ms = None;
-            self.next_request_at = None;
-            return Instant::now();
+            // Empty quotas permit an immediate retry only outside a denial.
+            if self.denial.is_none() {
+                self.next_request_at = None;
+            }
+            return self.next_request_at.unwrap_or_else(Instant::now);
         }
         let delay = match result {
             Err(UsageError::RateLimited) => {
@@ -503,7 +533,9 @@ impl UsageCache {
     ) -> UsageSnapshot {
         let mut schedule = self.schedule.lock().await;
         let cached = self.snapshot();
-        if !explicit {
+        // Read credentials while a denial is remembered so a changed login
+        // is detected even when the denied row is still fresh.
+        if !explicit && schedule.denial.is_none() {
             let current = now();
             if let Some(entry) = cached.as_ref().filter(|entry| {
                 Instant::now() < entry.fresh_until && entry.expiry.is_none_or(|expiry| expiry > current)
@@ -517,37 +549,78 @@ impl UsageCache {
             Err(error) => return self.remember(error.row(None, now()), None, Instant::now() + CACHE_TTL),
         };
         let mut may_refresh = true;
+        let mut refreshed_login = None;
         loop {
             let current = now();
             let expiry = credentials.token.expiry;
             let email = credentials.email();
+            schedule.observe_email(email.as_deref());
+            let remembered_denial = schedule.denial.as_ref()
+                .is_some_and(|denial| denial.next_probe_at.is_some());
             let (result, fresh_until) = if check_expiry(expiry, current).is_err() {
+                if remembered_denial && !explicit {
+                    let row = UsageError::Denied.row(email, current);
+                    return self.remember(row, Some(expiry), Instant::now() + CACHE_TTL);
+                }
                 (Err(UsageError::Expired), Instant::now() + CACHE_TTL)
             } else {
-                if let Some(next_request_at) = schedule.next_request_at.filter(|next| Instant::now() < *next) {
+                let request_time = Instant::now();
+                if let Some(next_request_at) = schedule.next_request_at.filter(|next| request_time < *next) {
                     if let Some(entry) = cached.as_ref().filter(|entry| entry.expiry == Some(expiry) && entry.row.email == email) {
                         return entry.clone();
                     }
-                    // The new login has no quota yet and is waiting for its next request.
-                    return self.remember(waiting_row(email, current, schedule.retry_at), Some(expiry), next_request_at);
+                    let row = if remembered_denial && schedule.retry_at.is_none() {
+                        UsageError::Denied.row(email, current)
+                    } else {
+                        waiting_row(email, current, schedule.retry_at)
+                    };
+                    return self.remember(row, Some(expiry), next_request_at);
+                }
+                if let Some(next_probe_at) = schedule.denial.as_mut()
+                    .and_then(|denial| denial.next_probe_at.as_mut())
+                {
+                    if !explicit && request_time < *next_probe_at {
+                        let row = UsageError::Denied.row(email, current);
+                        return self.remember(row, Some(expiry), *next_probe_at);
+                    }
+                    *next_probe_at = request_time + DENIAL_PROBE_INTERVAL;
                 }
 
                 // Reserve the minimum interval even if the caller drops this future.
-                schedule.next_request_at = Some(Instant::now() + CACHE_TTL);
+                schedule.next_request_at = Some(request_time + CACHE_TTL);
                 schedule.retry_at = None;
                 let result = fetch_windows(source, &credentials.token, &now).await;
                 let current = now();
                 let fresh_until = schedule.finish(&result, current);
                 (check_expiry(expiry, current).and(result), fresh_until)
             };
-            if may_refresh && matches!(result, Err(UsageError::Expired)) {
+            let refresh_for_denial = if matches!(result, Err(UsageError::Denied)) {
+                let denial = schedule.denial.get_or_insert_with(|| PermissionDenial {
+                    email: email.clone(),
+                    recovery_attempted: refreshed_login.as_ref() == Some(&email),
+                    next_probe_at: None,
+                });
+                !denial.recovery_attempted
+            } else {
+                false
+            };
+            let refresh_for_expiry =
+                matches!(result, Err(UsageError::Expired)) && (!remembered_denial || explicit);
+            if may_refresh && (refresh_for_denial || refresh_for_expiry) {
                 may_refresh = false;
                 let refreshed = schedule.refresh_credentials(source).await;
-                if let Some(updated) = refreshed.filter(|updated| check_expiry(updated.token.expiry, now()).is_ok()) {
+                // A denied probe has used this interval's request. The next
+                // eligible probe reads the credentials agy just refreshed.
+                let retry_this_fetch = !remembered_denial || refresh_for_expiry;
+                if let Some(updated) = refreshed.filter(|updated| {
+                    retry_this_fetch && check_expiry(updated.token.expiry, now()).is_ok()
+                }) {
+                    // Keep the login that prompted agy across this fetch's retry.
+                    refreshed_login = Some(email);
                     credentials = updated;
-                    // Honor any active server backoff, including one that began
-                    // in the request during which the credential expired.
-                    if schedule.retry_at.is_none() {
+                    // Keep the request floor and probe timing once a denial is
+                    // recorded. Initial recovery can retry within this fetch.
+                    if schedule.retry_at.is_none() && !remembered_denial {
                         schedule.next_request_at = None;
                     }
                     continue;
@@ -556,9 +629,16 @@ impl UsageCache {
             let current = now();
             let row = match result {
                 Ok(windows) => {
+                    schedule.denial = None;
                     let mut row = usage_row(email, current);
                     row.model_windows = windows;
                     row
+                }
+                Err(UsageError::Denied) => {
+                    if let Some(denial) = schedule.denial.as_mut() {
+                        denial.next_probe_at = Some(Instant::now() + DENIAL_PROBE_INTERVAL);
+                    }
+                    UsageError::Denied.row(email, current)
                 }
                 Err(UsageError::RateLimited) => waiting_row(email, current, schedule.retry_at),
                 Err(error) => error.row(email, current),

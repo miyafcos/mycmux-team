@@ -63,7 +63,7 @@ impl Fixture {
     fn auth(&self, owner: &str) {
         let text = match self.provider {
             CliProvider::Codex => serde_json::json!({"tokens":{"account_id":owner,"access_token":"fixture-expired-access","refresh_token":"fixture-refresh"}}),
-            _ => serde_json::json!({"https://fixture.invalid":{"user_id":owner,"email":"fixture@example.test","key":"header.eyJ0aWVyIjoiZml4dHVyZSJ9.signature","refresh_token":"fixture-refresh"}}),
+            _ => serde_json::json!({"https://auth.x.ai::owner-fixture":{"oidc_issuer":"https://auth.x.ai","user_id":owner,"email":"fixture@example.test","key":"header.eyJ0aWVyIjoiZml4dHVyZSJ9.signature","refresh_token":"fixture-refresh"}}),
         };
         fs::write(self.home().join("auth.json"), serde_json::to_vec(&text).unwrap()).unwrap();
     }
@@ -170,7 +170,7 @@ fn account_homes_state_transitions_ignore_expiry_and_retain_generation() {
         // exp=1 is an expired access JWT. The CLI remains its refresh authority.
         let mut expired:serde_json::Value=serde_json::from_slice(&fs::read(f.home().join("auth.json")).unwrap()).unwrap();
         if provider==CliProvider::Codex { expired["tokens"]["access_token"]="fixture.eyJleHAiOjF9.signature".into(); }
-        else { expired["https://fixture.invalid"]["key"]="fixture.eyJleHAiOjF9.signature".into(); }
+        else { expired["https://auth.x.ai::owner-fixture"]["key"]="fixture.eyJleHAiOjF9.signature".into(); }
         fs::write(f.home().join("auth.json"),serde_json::to_vec(&expired).unwrap()).unwrap();
         assert_eq!(f.launch("expired-access",|_|false).unwrap().generation,1);
         assert_eq!(list(f.base.path()).unwrap()[0].state,HomeState::Ready);
@@ -473,7 +473,7 @@ fn account_homes_identity_only_or_empty_credentials_never_finish_login_or_launch
     for provider in [CliProvider::Codex,CliProvider::Grok] {
         let f=Fixture::new(provider); f.ready();
         let incomplete=if provider==CliProvider::Codex { serde_json::json!({"tokens":{"account_id":"owner-fixture","access_token":""}}) }
-            else { serde_json::json!({"https://fixture.invalid":{"user_id":"owner-fixture","email":"fixture@example.test"}}) };
+            else { serde_json::json!({"https://auth.x.ai::owner-fixture":{"oidc_issuer":"https://auth.x.ai","user_id":"owner-fixture","email":"fixture@example.test"}}) };
         fs::write(f.home().join("auth.json"),serde_json::to_vec(&incomplete).unwrap()).unwrap();
         assert_eq!(f.launch("work",|_|false).unwrap_err(),ERR_HOME_NOT_READY);
         assert_eq!(list(f.base.path()).unwrap()[0].state,HomeState::NeedsLogin);
@@ -1199,4 +1199,28 @@ fn l12b_fix6_slows_repeated_read_retries_and_recovers_after_the_cap() {
         HomeLoginPoll::RestoreFinished(Some(id)) if id == f.id));
     assert_eq!(list(base).unwrap(), [previous]);
     assert_eq!(seconds, [1, 1, 2, 4, 8, 16, 30, 30, 30, 30]);
+}
+
+#[test]
+fn lane_fb2_grok_tab_needs_access_and_identity_from_the_same_verified_entry() {
+    let home = tempdir().unwrap();
+    let path = home.path().join("auth.json");
+    let scope = "https://auth.x.ai::owner-fixture";
+    let mut document = serde_json::json!({
+        "aaa": {"key": "synthetic-other-access", "user_id": "different-owner"},
+        (scope): {
+            "oidc_issuer": "https://auth.x.ai", "user_id": "owner-fixture",
+            "refresh_token": "synthetic-refresh", "oidc_client_id": "synthetic-client",
+        },
+    });
+    fs::write(&path, document.to_string()).unwrap();
+    assert_eq!(check_owner(home.path(), CliProvider::Grok, "owner-fixture").unwrap_err(), ERR_HOME_NOT_READY);
+    document[scope]["key"] = "header.eyJ0aWVyIjoiZml4dHVyZSJ9.signature".into();
+    document[scope]["email"] = "fixture@example.test".into();
+    fs::write(&path, document.to_string()).unwrap();
+    assert_eq!(check_owner(home.path(), CliProvider::Grok, "owner-fixture").unwrap().as_deref(),
+        Some("fixture@example.test"));
+    document["https://auth.x.ai::other-verified"] = document[scope].clone();
+    fs::write(&path, document.to_string()).unwrap();
+    assert_eq!(check_owner(home.path(), CliProvider::Grok, "owner-fixture").unwrap_err(), ERR_HOME_NOT_READY);
 }

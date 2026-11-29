@@ -267,8 +267,12 @@ const USAGE_ERROR_MESSAGE: Record<string, string> = {
     "使用量を取得できませんでした。CLI 側でトークンが更新されると表示されます。",
   "usage.error.codex_unsupported": "切り替えると表示されます。",
   "usage.error.grok_unsupported": grokAccountStrings.usageUnsupported,
+  "usage.error.grok_relogin_required": grokAccountStrings.usageRelogin,
+  "usage.error.grok_relogin_after_sleep": grokAccountStrings.usageReloginAfterSleep,
   "usage.error.gemini_expired":
     "Gemini のログインを更新できませんでした。「ログイン」から agy を開いてください",
+  "usage.error.gemini_denied":
+    "このログインでは Gemini の使用量を読み取れません (Google が使用量の問い合わせを断りました)。agy はそのまま使えます",
   "usage.error.gemini_not_signed_in": "agy にログインしていません",
   "usage.error.gemini_credentials": "Gemini の認証情報を読み取れませんでした",
   "usage.error.gemini_unsupported": "この環境では Gemini の使用量を取得できません",

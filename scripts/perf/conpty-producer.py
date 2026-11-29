@@ -194,6 +194,8 @@ def run_once(program: Path, arguments: list[str], count: int, cols: int, rows: i
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output-dir", type=Path, required=True)
+    parser.add_argument("--work-dir", type=Path, required=True,
+                        help="Stage-three work directory containing the diagnostic output")
     parser.add_argument("--count", type=int, default=200_000)
     parser.add_argument("--runs", type=int, default=3)
     parser.add_argument("--cols", type=int, default=80)
@@ -205,7 +207,7 @@ def main():
             and 5 <= args.rows <= 200 and 0 <= args.read_delay_ms <= 2):
         parser.error("Diagnostic bounds exceeded")
     out = args.output_dir.resolve()
-    allowed = (Path.home() / "_work/mycmux-perf3-260924/fixA").resolve()
+    allowed = (args.work_dir / "fixA").resolve()
     if not out.is_relative_to(allowed):
         parser.error("Evidence must be under the fixA folder")
     out.mkdir(parents=True, exist_ok=True)

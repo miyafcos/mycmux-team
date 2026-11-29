@@ -231,19 +231,20 @@ fn login_in_progress(runtime: &Runtime, key: &HomeKey) -> bool {
 fn check_owner(home: &Path, provider: CliProvider, identity: &str) -> Result<Option<String>, String> {
     regular_file(&home.join("auth.json"))?;
     let bytes = read_optional(&home.join("auth.json"))?.ok_or_else(|| ERR_HOME_NOT_READY.to_string())?;
-    let auth: serde_json::Value = serde_json::from_slice(&bytes).map_err(|_| ERR_HOME_NOT_READY.to_string())?;
     // Identity-only or half-written JSON is not a finished login. Do not
     // inspect expiry or refresh tokens, and never return credential values.
-    let credential = match provider {
-        CliProvider::Codex => auth.get("tokens").and_then(|tokens| tokens.get("access_token")).and_then(|value| value.as_str()),
-        CliProvider::Grok => auth.as_object().and_then(|root| root.values().find_map(|value| value.as_object()))
-            .and_then(|entry| entry.get("key")).and_then(|value| value.as_str()),
-        _ => None,
-    };
-    if !credential.is_some_and(|value| !value.trim().is_empty()) { return Err(ERR_HOME_NOT_READY.into()); }
     let login = match provider {
-        CliProvider::Codex => codex::read_live_identity(&codex::CodexPaths { auth: home.join("auth.json") }),
-        CliProvider::Grok => grok::read_live_identity(&grok::GrokPaths { auth: home.join("auth.json"), lock: home.join("auth.json.lock") }),
+        CliProvider::Codex => {
+            let auth: serde_json::Value = serde_json::from_slice(&bytes).map_err(|_| ERR_HOME_NOT_READY.to_string())?;
+            let credential = auth.get("tokens").and_then(|tokens| tokens.get("access_token")).and_then(|value| value.as_str());
+            if !credential.is_some_and(|value| !value.trim().is_empty()) { return Err(ERR_HOME_NOT_READY.into()); }
+            codex::read_live_identity(&codex::CodexPaths { auth: home.join("auth.json") })
+        }
+        CliProvider::Grok => {
+            let text = std::str::from_utf8(&bytes).map_err(|_| ERR_HOME_NOT_READY.to_string())?;
+            let auth = grok::parse_document(text).map_err(|_| ERR_HOME_NOT_READY.to_string())?;
+            grok::live_identity_from_value(&auth).map_err(|_| ERR_HOME_NOT_READY.to_string())?
+        }
         _ => return Err(ERR_HOME_ISOLATION_UNAVAILABLE.into()),
     };
     if !login.present || login.error.is_some() || login.identity_key.is_none() { return Err(ERR_HOME_NOT_READY.into()); }

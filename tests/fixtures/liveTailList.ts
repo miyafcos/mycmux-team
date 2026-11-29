@@ -10,8 +10,8 @@ export function liveTailFixtureEntry(kind: LiveTailFactKind, now = LIVE_TAIL_TES
   const rawRows = kind === "error"
     ? ["API Error: 500 sample", "* Cooked for 3s · done 01:00"]
     : kind === "idle" ? ["Sample result", "* Cooked for 3s · done 01:00"]
-      : kind === "cmd" ? ["● Wait for sample report · 2m 4s", "⎿  $ sample-wait", "* Thinking… (3m 12s · ↓ 62.3k tokens)"]
-        : ["● Read sample draft", "Sample output", "* Thinking… (3m 12s · ↓ 62.3k tokens)"];
+      : kind === "cmd" ? ["● Wait for sample report · 2m 4s", "⎿  $ sample-wait", "* Thinking… (3m 12s · ↓ 55.6k tokens)"]
+        : ["● Read sample draft", "Sample output", "* Thinking… (3m 12s · ↓ 55.6k tokens)"];
   const crop = kind === "unreadable" ? unreadableLiveTail("read_failed", rawRows) : cropLiveTail(rawRows, "claude");
   const observation = { crop, rawRows, outputFresh: true, outputAcquiredAt: now, lastOutputAt: now - (kind === "frozen" ? 180_000 : 1_000), observedAt: now };
   const evidence = {

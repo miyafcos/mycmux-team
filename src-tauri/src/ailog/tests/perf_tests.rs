@@ -1,5 +1,5 @@
 use std::env;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::Instant;
@@ -1110,9 +1110,9 @@ fn measure_models_report_read_only() {
 #[test]
 #[ignore = "explicit snapshot-copy-only G1-3 measurement"]
 fn measure_g1_3_reports_read_only() {
-    let path = g1_3_path();
     let now: i64 = env::var("AILOG_PERF_NOW").expect("fixed anchor required").parse().unwrap();
-    let conn = read_only_connection(&path);
+    let measurement = g1_3_measurement(now);
+    let conn = measurement.open().unwrap();
     let filters = Filters::default();
     let selected = env::var("AILOG_PERF_PRESET").ok();
     for preset in ["7d", "30d", "90d", "all"] {
@@ -1147,30 +1147,347 @@ fn measure_g1_3_reports_read_only() {
 #[test]
 #[ignore = "explicit snapshot-copy-only session assembly comparison"]
 fn measure_g1_3_session_assembly_read_only() {
-    let path=g1_3_path();
     let now=env::var("AILOG_PERF_NOW").expect("fixed anchor required").parse().unwrap();
-    let conn=read_only_connection(&path);
+    let measurement = g1_3_measurement(now);
+    let conn = measurement.open().unwrap();
     for preset in ["7d","30d","90d","all"] {
         println!("AILOG_G1_3_SESSION_PRESET={preset}");
         query::measure_session_assembly_pair(&conn,&Range { preset:Some(preset.into()),anchor:Some(now),..Range::default() },now).unwrap();
     }
 }
 
-// Test-only G1-3 measurement support. No runtime database is an allowed input.
-fn g1_3_path() -> PathBuf {
-    let path=PathBuf::from(env::var("AILOG_PERF_DB").expect("explicit measurement path"));
-    if cfg!(windows) {
-        assert_eq!(path.canonicalize().unwrap(),PathBuf::from("D:/mycmux-g1-3-dbcopy/ailog-copy.db").canonicalize().unwrap());
-    } else {
-        assert_eq!(env::var("AILOG_G1_3_SYNTHETIC").as_deref(),Ok("1"));
-        assert!(path.is_absolute());
-        assert_eq!(path.file_name().unwrap(),"g1-3-synthetic.db");
-        assert_eq!(path.parent().unwrap().file_name().unwrap(),"target");
-        assert!(path.to_string_lossy().contains("/04_macrun/mirrors/mycmux-wt-grass-perf-261030-"));
-        let conn=read_only_connection(&path);
-        let marker:String=conn.query_row("SELECT value FROM index_state WHERE key='g1_3_synthetic_only'",[],|row|row.get(0)).unwrap();
-        assert_eq!(marker,"random-fixture-from-spec-only-v2");
+fn g1_3_canonical_path(path: &Path) -> std::io::Result<PathBuf> {
+    for ancestor in path.ancestors() {
+        let metadata = std::fs::symlink_metadata(ancestor)?;
+        #[cfg(windows)]
+        let reparse = {
+            use std::os::windows::fs::MetadataExt;
+            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+            metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+        };
+        #[cfg(not(windows))]
+        let reparse = metadata.file_type().is_symlink();
+        if reparse {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "measurement path crosses a reparse point"));
+        }
     }
+    path.canonicalize()
+}
+
+fn g1_3_windows_snapshot(
+    build_root: &Path,
+    requested: Option<&std::ffi::OsStr>,
+) -> std::io::Result<PathBuf> {
+    let directory = g1_3_canonical_path(&build_root.join("target/g1-3-perf"))?;
+    let expected = directory.join("ailog-copy.db");
+    let path = requested.map(|path| build_root.join(path)).unwrap_or_else(|| expected.clone());
+    let path = g1_3_canonical_path(&path)?;
+    let expected = g1_3_canonical_path(&expected)?;
+    if path != expected || path.parent() != Some(directory.as_path()) || !path.is_file() {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "expected the measurement snapshot"));
+    }
+    Ok(path)
+}
+
+#[test]
+fn fs2_windows_measurement_rejects_a_sibling_database() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let folder = root.join("target/g1-3-perf");
+    std::fs::create_dir_all(&folder).unwrap();
+    let expected = folder.join("ailog-copy.db");
+    let sibling = folder.join("other-copy.db");
+    for path in [&expected, &sibling] {
+        let conn = Connection::open(path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE rollup_dirty(day INTEGER);
+             INSERT INTO rollup_dirty VALUES (1);
+             CREATE TABLE index_state(key TEXT PRIMARY KEY, value TEXT);",
+        ).unwrap();
+    }
+    assert_eq!(g1_3_windows_snapshot(&root, None).unwrap(), expected);
+    assert!(
+        g1_3_windows_snapshot(&root, Some(sibling.as_os_str())).is_err(),
+        "a sibling database must not be eligible for a dirty-scene write"
+    );
+    let (scene, rows) = g1_3_windows_scene_copy(&expected, "clean", 0);
+    assert_eq!(rows, 0);
+    let scene_conn = scene.open_at(&scene.path, read_only_connection).unwrap();
+    for (conn, count) in [(read_only_connection(&expected), 1), (read_only_connection(&sibling), 1), (scene_conn, 0)] {
+        let rows: i64 = conn.query_row("SELECT COUNT(*) FROM rollup_dirty", [], |row| row.get(0)).unwrap();
+        assert_eq!(rows, count);
+    }
+}
+
+const G1_3_WINDOWS_SCENE_MARKER: &str = "g1_3_windows_scene_copy";
+
+struct G1_3Scene {
+    path: PathBuf,
+    identity: (u64, u64),
+    _directory: tempfile::TempDir,
+}
+
+impl G1_3Scene {
+    fn open_at(&self, candidate: &Path, open: impl FnOnce(&PathBuf) -> Connection) -> Result<Connection, String> {
+        let candidate = g1_3_canonical_path(candidate).map_err(|err| err.to_string())?;
+        if candidate != self.path {
+            return Err("expected the scene issued by this run".into());
+        }
+        let file = g1_3_scene_file(&candidate).map_err(|err| err.to_string())?;
+        if g1_3_file_identity(&file).map_err(|err| err.to_string())? != self.identity {
+            return Err("the issued scene file was replaced".into());
+        }
+        let conn = open(&candidate);
+        let marker: String = conn
+            .query_row("SELECT value FROM index_state WHERE key=?1", [G1_3_WINDOWS_SCENE_MARKER], |row| row.get(0))
+            .map_err(|err| err.to_string())?;
+        if marker != "1" {
+            return Err("the issued scene marker is invalid".into());
+        }
+        Ok(conn)
+    }
+}
+
+fn g1_3_scene_file(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // Read attributes and prevent replacement while SQLite opens the same path.
+        options.access_mode(0).share_mode(0x1 | 0x2);
+    }
+    options.open(path)
+}
+
+#[cfg(windows)]
+fn g1_3_file_identity(file: &std::fs::File) -> std::io::Result<(u64, u64)> {
+    use crate::util::windows_file_information::{FileInformation, GetFileInformationByHandle};
+    use std::os::windows::io::AsRawHandle;
+    let mut info = FileInformation::default();
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), info.as_mut_ptr()) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok((u64::from(info.volume), (u64::from(info.index_high) << 32) | u64::from(info.index_low)))
+}
+
+#[cfg(unix)]
+fn g1_3_file_identity(file: &std::fs::File) -> std::io::Result<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = file.metadata()?;
+    Ok((metadata.dev(), metadata.ino()))
+}
+
+fn g1_3_windows_scene_copy(snapshot: &PathBuf, scene: &str, now: i64) -> (G1_3Scene, i64) {
+    assert!(["clean", "today_dirty", "day_30_before_dirty"].contains(&scene));
+    let directory = tempfile::Builder::new()
+        .prefix("scene-")
+        .tempdir_in(snapshot.parent().unwrap())
+        .unwrap();
+    let path = directory.path().join("ailog-copy.db");
+    let input = read_only_connection(snapshot);
+    let mut copy = Connection::open(&path).unwrap();
+    rusqlite::backup::Backup::new(&input, &mut copy)
+        .unwrap()
+        .run_to_completion(128, std::time::Duration::from_millis(10), None)
+        .unwrap();
+    copy.execute("INSERT OR REPLACE INTO index_state(key,value) VALUES (?1,'1')", [G1_3_WINDOWS_SCENE_MARKER]).unwrap();
+    let rows = g1_3_apply_dirty_scene(&mut copy, scene, now);
+    drop(copy);
+
+    let path = g1_3_canonical_path(&path).unwrap();
+    let identity = g1_3_file_identity(&g1_3_scene_file(&path).unwrap()).unwrap();
+    (G1_3Scene { path, identity, _directory: directory }, rows)
+}
+
+fn fs3_fixture_snapshot(root: &Path, name: &str) -> PathBuf {
+    let folder = root.join("target/g1-3-perf");
+    std::fs::create_dir_all(&folder).unwrap();
+    let path = folder.join(name);
+    let conn = Connection::open(&path).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE rollup_dirty(day INTEGER);
+         INSERT INTO rollup_dirty VALUES (1);
+         CREATE TABLE index_state(key TEXT PRIMARY KEY, value TEXT);",
+    ).unwrap();
+    path
+}
+
+#[cfg(windows)]
+#[test]
+fn fs3_windows_snapshot_accepts_case_and_long_path_spellings() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let stored = fs3_fixture_snapshot(&root, "AILOG-COPY.db").canonicalize().unwrap();
+    let ordinary = temp.path().join("target/g1-3-perf/ailog-copy.db");
+    let forward_slashes = ordinary.to_str().unwrap().replace('\\', "/");
+    for input in [
+        None,
+        Some(ordinary.as_os_str()),
+        Some(std::ffi::OsStr::new(&forward_slashes)),
+        Some(stored.as_os_str()),
+        Some(std::ffi::OsStr::new("target/g1-3-perf/ailog-copy.db")),
+    ] {
+        assert_eq!(g1_3_windows_snapshot(&root, input).unwrap(), stored);
+    }
+}
+
+#[cfg(windows)]
+fn fs3_junction(link: &Path, target: &Path) {
+    for path in [link, target] {
+        assert!(
+            !path.as_os_str().as_encoded_bytes().contains(&b'/'),
+            "mklink /J fixture path {} contains a forward slash",
+            path.display()
+        );
+    }
+    let result = std::process::Command::new("cmd.exe")
+        .args(["/d", "/c", "mklink", "/J"])
+        .arg(link)
+        .arg(target)
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "the junction fixture must be created");
+}
+
+#[test]
+fn fs3_snapshot_rejects_a_reparse_path_to_the_approved_file() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let snapshot = fs3_fixture_snapshot(&root, "ailog-copy.db");
+    let alias = temp.path().join("alias");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(snapshot.parent().unwrap(), &alias).unwrap();
+    #[cfg(windows)]
+    {
+        fs3_junction(&alias, &temp.path().join("target").join("g1-3-perf"));
+
+        let outside = tempfile::tempdir().unwrap();
+        fs3_fixture_snapshot(outside.path(), "ailog-copy.db");
+        let redirected = temp.path().join("redirected");
+        std::fs::create_dir(&redirected).unwrap();
+        fs3_junction(&redirected.join("target"), &outside.path().join("target"));
+        assert!(
+            g1_3_windows_snapshot(&redirected.canonicalize().unwrap(), None).is_err(),
+            "the expected snapshot must stay inside the approved directory"
+        );
+    }
+    assert!(
+        g1_3_windows_snapshot(&root, Some(alias.join("ailog-copy.db").as_os_str())).is_err(),
+        "a path reaching the approved snapshot through a reparse point was accepted"
+    );
+}
+
+#[test]
+fn fs3_scene_ownership_is_checked_before_sqlite_open() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let snapshot = fs3_fixture_snapshot(&root, "ailog-copy.db");
+    let (owned, _) = g1_3_windows_scene_copy(&snapshot, "clean", 0);
+    let issued = &owned.path;
+
+    let unrelated = snapshot.parent().unwrap().join("scene-unrelated/ailog-copy.db");
+    std::fs::create_dir(unrelated.parent().unwrap()).unwrap();
+    std::fs::copy(&snapshot, &unrelated).unwrap();
+    let copy = snapshot.parent().unwrap().join("scene-copy/ailog-copy.db");
+    std::fs::create_dir(copy.parent().unwrap()).unwrap();
+    std::fs::copy(issued, &copy).unwrap();
+    let link = snapshot.parent().unwrap().join("scene-link/ailog-copy.db");
+    std::fs::create_dir(link.parent().unwrap()).unwrap();
+    std::fs::hard_link(issued, &link).unwrap();
+
+    let opens = std::cell::Cell::new(0);
+    let open = |path: &PathBuf| {
+        opens.set(opens.get() + 1);
+        read_only_connection(path)
+    };
+    for path in [&unrelated, &copy, &link] {
+        let result = owned.open_at(path, open);
+        assert_eq!(opens.get(), 0, "SQLite opened an unissued scene database");
+        assert!(result.is_err());
+    }
+    assert!(owned.open_at(issued, open).is_ok());
+    assert_eq!(opens.get(), 1);
+
+    std::fs::rename(issued, issued.with_file_name("original.db")).unwrap();
+    std::fs::copy(&copy, issued).unwrap();
+    let result = owned.open_at(issued, open);
+    assert_eq!(opens.get(), 1, "SQLite opened a different file at the issued path");
+    assert!(result.is_err());
+}
+
+#[test]
+fn fs3_scene_storage_ends_with_the_measurement_run() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let snapshot = fs3_fixture_snapshot(&root, "ailog-copy.db");
+    let path = {
+        let (scene, count) = g1_3_windows_scene_copy(&snapshot, "clean", 0);
+        assert_eq!(count, 0);
+        let path = scene.path.clone();
+        let owner = Arc::new(G1_3Measurement::Scene(scene));
+        let reader = Arc::clone(&owner);
+        drop(owner);
+        let conn = reader.open().unwrap();
+        assert!(path.is_file());
+        let count: i64 = conn.query_row("SELECT COUNT(*) FROM rollup_dirty", [], |row| row.get(0)).unwrap();
+        assert_eq!(count, 0);
+        path
+    };
+    assert!(snapshot.is_file());
+    assert!(!path.exists(), "the completed run retained a full scene copy");
+}
+
+enum G1_3Measurement {
+    Snapshot(PathBuf),
+    Scene(G1_3Scene),
+}
+
+impl G1_3Measurement {
+    fn open(&self) -> Result<Connection, String> {
+        match self {
+            Self::Snapshot(path) => Ok(read_only_connection(path)),
+            Self::Scene(scene) => scene.open_at(&scene.path, read_only_connection),
+        }
+    }
+}
+
+// On Windows, set AILOG_PERF_SCENE on the measurement invocation itself.
+// All its readers share one temporary copy of the approved input snapshot.
+fn g1_3_measurement(now: i64) -> G1_3Measurement {
+    let build_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).canonicalize().unwrap();
+    if cfg!(windows) {
+        let snapshot = g1_3_windows_snapshot(&build_root, env::var_os("AILOG_PERF_DB").as_deref())
+            .expect("use the dedicated input snapshot");
+        if let Some(scene) = env::var_os("AILOG_PERF_SCENE") {
+            let scene = scene.to_str().expect("scene name must be Unicode");
+            let (owned, count) = g1_3_windows_scene_copy(&snapshot, scene, now);
+            println!("AILOG_G1_3_SCENE={scene} dirty_rows={count}");
+            return G1_3Measurement::Scene(owned);
+        }
+        return G1_3Measurement::Snapshot(snapshot);
+    }
+    G1_3Measurement::Snapshot(g1_3_synthetic_path(&build_root))
+}
+
+fn g1_3_synthetic_path(build_root: &Path) -> PathBuf {
+    assert_eq!(env::var("AILOG_G1_3_SYNTHETIC").as_deref(), Ok("1"));
+    let synthetic = build_root.join("target/g1-3-synthetic.db");
+    let path = env::var_os("AILOG_PERF_DB")
+        .map(|path| build_root.join(path))
+        .unwrap_or_else(|| synthetic.clone())
+        .canonicalize()
+        .unwrap();
+    assert_eq!(path, synthetic, "use the dedicated synthetic fixture");
+    let conn = read_only_connection(&path);
+    let marker: String = conn
+        .query_row(
+            "SELECT value FROM index_state WHERE key='g1_3_synthetic_only'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(marker, "random-fixture-from-spec-only-v2");
     path
 }
 
@@ -1232,16 +1549,36 @@ fn create_g1_3_synthetic_fixture() {
 #[test]
 #[ignore="measurement database only; changes rollup_dirty rows and nothing else"]
 fn set_g1_3_dirty_scene() {
-    let path=g1_3_path();
-    let conn=Connection::open_with_flags(path,OpenFlags::SQLITE_OPEN_READ_WRITE).unwrap();
-    let now:i64=env::var("AILOG_PERF_NOW").unwrap().parse().unwrap();
-    let scene=env::var("AILOG_PERF_SCENE").unwrap();
-    assert!(["clean","today_dirty","day_30_before_dirty"].contains(&scene.as_str()));
-    let day=(now+9*3_600_000)/86_400_000;
-    conn.execute("DELETE FROM rollup_dirty",[]).unwrap();
-    if scene!="clean" { conn.execute("INSERT INTO rollup_dirty(day) VALUES (?1)",[if scene=="today_dirty" {day}else{day-30}]).unwrap(); }
-    let count:i64=conn.query_row("SELECT COUNT(*) FROM rollup_dirty",[],|row|row.get(0)).unwrap();
+    let now: i64 = env::var("AILOG_PERF_NOW").unwrap().parse().unwrap();
+    let scene = env::var("AILOG_PERF_SCENE").unwrap();
+    assert!(["clean", "today_dirty", "day_30_before_dirty"].contains(&scene.as_str()));
+    let count = if cfg!(windows) {
+        let build_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).canonicalize().unwrap();
+        let requested = env::var_os("AILOG_PERF_DB");
+        let snapshot = g1_3_windows_snapshot(&build_root, requested.as_deref())
+            .expect("use the dedicated input snapshot");
+        let (_owned, count) = g1_3_windows_scene_copy(&snapshot, &scene, now);
+        count
+    } else {
+        let build_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).canonicalize().unwrap();
+        let path = g1_3_synthetic_path(&build_root);
+        let mut conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE).unwrap();
+        g1_3_apply_dirty_scene(&mut conn, &scene, now)
+    };
     println!("AILOG_G1_3_SCENE={scene} dirty_rows={count}");
+}
+
+fn g1_3_apply_dirty_scene(conn: &mut Connection, scene: &str, now: i64) -> i64 {
+    let day = (now + 9 * 3_600_000) / 86_400_000;
+    let tx = conn.transaction().unwrap();
+    tx.execute("DELETE FROM rollup_dirty", []).unwrap();
+    if scene != "clean" {
+        let dirty_day = if scene == "today_dirty" { day } else { day - 30 };
+        tx.execute("INSERT INTO rollup_dirty(day) VALUES (?1)", [dirty_day]).unwrap();
+    }
+    let count = tx.query_row("SELECT COUNT(*) FROM rollup_dirty", [], |row| row.get(0)).unwrap();
+    tx.commit().unwrap();
+    count
 }
 
 fn g1_3_query(conn:&Connection,name:&str,range:&Range,now:i64)->Result<query::ReportTimings,String> {
@@ -1258,12 +1595,17 @@ fn g1_3_query(conn:&Connection,name:&str,range:&Range,now:i64)->Result<query::Re
     }
 }
 
-fn g1_3_spawn(name:&'static str,preset:&str,now:i64)->tokio::task::JoinHandle<(String,f64,query::ReportTimings)> {
-    let path=g1_3_path();let preset=preset.to_owned();
+fn g1_3_spawn(
+    name: &'static str,
+    preset: &str,
+    now: i64,
+    measurement: Arc<G1_3Measurement>,
+) -> tokio::task::JoinHandle<(String, f64, query::ReportTimings)> {
+    let preset = preset.to_owned();
     tokio::spawn(async move {
         let range=Range {preset:Some(preset),anchor:Some(now),..Default::default()};
         let started=Instant::now();
-        let timing=g1_3_gate(name,None,move ||Ok(read_only_connection(&path)),move |conn|g1_3_query(conn,name,&range,now)).await.unwrap();
+        let timing=g1_3_gate(name,None,move ||measurement.open(),move |conn|g1_3_query(conn,name,&range,now)).await.unwrap();
         (name.into(),started.elapsed().as_secs_f64()*1000.0,timing)
     })
 }
@@ -1272,16 +1614,18 @@ fn g1_3_spawn(name:&'static str,preset:&str,now:i64)->tokio::task::JoinHandle<(S
 #[ignore="measurement through the production report runtime with an explicit readonly database"]
 async fn measure_g1_3_opening_lanes_read_only() {
     let now:i64=env::var("AILOG_PERF_NOW").unwrap().parse().unwrap();
+    let measurement = Arc::new(g1_3_measurement(now));
     for preset in ["7d","30d","90d","all"] {
         for heavy in [false,true] {
             for iteration in 0..4 {
                 let mut heavy_job=None;
                 let finished=Arc::new(AtomicBool::new(false));
                 if heavy {
-                    let path=g1_3_path();let ended=finished.clone();
+                    let heavy_measurement = Arc::clone(&measurement);
+                    let ended=finished.clone();
                     let (ready,wait)=tokio::sync::oneshot::channel();
                     heavy_job=Some(tokio::spawn(async move {
-                        let value=g1_3_gate("model_handoffs",Some(1),move ||Ok(read_only_connection(&path)),move |conn| {
+                        let value=g1_3_gate("model_handoffs",Some(1),move ||heavy_measurement.open(),move |conn| {
                             let _=ready.send(());
                             g1_3_query(conn,"model_handoffs",&Range {preset:Some("all".into()),anchor:Some(now),..Default::default()},now)
                         }).await;
@@ -1290,13 +1634,13 @@ async fn measure_g1_3_opening_lanes_read_only() {
                     wait.await.unwrap();
                 }
                 let started=Instant::now();
-                let overview=g1_3_spawn("overview",preset,now);
-                let series=g1_3_spawn("series",preset,now);
-                let models=g1_3_spawn("models",preset,now);
-                let sessions=g1_3_spawn("sessions",preset,now);
+                let overview=g1_3_spawn("overview",preset,now,Arc::clone(&measurement));
+                let series=g1_3_spawn("series",preset,now,Arc::clone(&measurement));
+                let models=g1_3_spawn("models",preset,now,Arc::clone(&measurement));
+                let sessions=g1_3_spawn("sessions",preset,now,Arc::clone(&measurement));
                 let series=series.await.unwrap();
-                let breakdown=g1_3_spawn("breakdown",preset,now);
-                let pivot=g1_3_spawn("pivot",preset,now);
+                let breakdown=g1_3_spawn("breakdown",preset,now,Arc::clone(&measurement));
+                let pivot=g1_3_spawn("pivot",preset,now,Arc::clone(&measurement));
                 let rows=vec![overview.await.unwrap(),series,models.await.unwrap(),sessions.await.unwrap(),breakdown.await.unwrap(),pivot.await.unwrap()];
                 let wall=started.elapsed().as_secs_f64()*1000.0;
                 let overlaps=heavy && !finished.load(std::sync::atomic::Ordering::Acquire);
@@ -1319,13 +1663,15 @@ async fn g1_3_gate<T:Send+'static>(name:&'static str,id:Option<u64>,open:impl Fn
 async fn measure_g1_3_heavy_cancellation_read_only() {
     use crate::ailog::report_runtime::{runtime,Lane,ReportRequest,CANCELLED};
     let now:i64=env::var("AILOG_PERF_NOW").unwrap().parse().unwrap();
+    let measurement = Arc::new(g1_3_measurement(now));
     for name in ["model_handoffs","rework_rankings","usage_rhythm"] {
         for iteration in 0..4 {
-            let path=g1_3_path(); let next_path=path.clone();
+            let prior_measurement = Arc::clone(&measurement);
+            let next_measurement = Arc::clone(&measurement);
             let (ready,wait)=tokio::sync::oneshot::channel();
             let old=tokio::spawn(async move {
                 runtime().run("g1-3-cancellation",name,Some(ReportRequest {id:100,supersedes:vec![],channel:"measurement".into()}),Lane::Heavy,
-                    move ||Ok(read_only_connection(&path)),move |conn| {
+                    move ||prior_measurement.open(),move |conn| {
                         let _=ready.send(());
                         let range=Range {preset:Some("all".into()),anchor:Some(now),..Default::default()};
                         let filters=Filters::default();
@@ -1340,7 +1686,7 @@ async fn measure_g1_3_heavy_cancellation_read_only() {
             tokio::time::sleep(std::time::Duration::from_millis(25)).await;
             let started=Instant::now();
             runtime().run("g1-3-cancellation",name,Some(ReportRequest {id:101,supersedes:vec![100],channel:"measurement".into()}),Lane::Heavy,
-                move ||Ok(read_only_connection(&next_path)),|_|Ok(())).await.unwrap();
+                move ||next_measurement.open(),|_|Ok(())).await.unwrap();
             let release_ms=started.elapsed().as_secs_f64()*1000.0;
             let cancelled=old.await.unwrap().unwrap_err()==CANCELLED;
             println!("AILOG_G1_3_CANCELLATION={}",serde_json::json!({"report":name,"iteration":iteration,"release_ms":release_ms,"old_cancelled":cancelled}));

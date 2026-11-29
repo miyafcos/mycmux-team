@@ -16,7 +16,7 @@ probe = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(probe)
 
 
-def test_live_evidence_has_one_unique_send_and_independent_receipt_events():
+def test_synthetic_evidence_has_one_unique_send_and_independent_receipt_events():
     evidence = json.loads((ROOT / "tests/fixtures/codex-app-server/0.160.0-roundtrip.json").read_text(encoding="utf-8"))
     assert evidence["cliVersion"] == "0.160.0" and evidence["success"] is True
     assert evidence["reply"].strip() == probe.REPLY and evidence["toolItems"] == []

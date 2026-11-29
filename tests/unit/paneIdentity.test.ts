@@ -117,8 +117,8 @@ describe("numeric registry evidence", () => {
       section: "案件", label: index === 0 ? "北斗大学/2026" : "サンプル" + index,
       path: "C:/registry/" + index,
     }));
-    const result = resolvePaneIdentities({ registry, workspaces: [{ id: "w", name: "20261001" }],
-      tabs: [{ id: "t", workspaceId: "w", cwd: "C:/reports/instructor_sourcing_20261001", label: "調達" }] });
+    const result = resolvePaneIdentities({ registry, workspaces: [{ id: "w", name: "20260417" }],
+      tabs: [{ id: "t", workspaceId: "w", cwd: "C:/reports/sample_editor_20260417", label: "調達" }] });
     expect(result.tabs.get("t")?.project).toBeNull();
     expect(result.homes.size).toBe(0);
   });
