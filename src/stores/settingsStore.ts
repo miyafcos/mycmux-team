@@ -153,6 +153,7 @@ interface SettingsState {
   setShowSplitRightButton: (v: boolean) => void;
   setNativePaneTearoutEnabled: (v: boolean) => void;
   setLauncherHiddenIds: (v: string[]) => void;
+  setLauncherItemHidden: (id: string, hidden: boolean) => void;
   setAgentServiceVisible: (target: string, visible: boolean) => void;
   initializeDetectedAgentServices: (detection: AgentServiceDetection) => void;
   setGroupingApplyAnimationEnabled: (v: boolean) => void;
@@ -254,7 +255,39 @@ export const useSettingsStore = create<SettingsState>()(
       setShowSplitRightButton: (v) => set({ showSplitRightButton: v }),
       setNativePaneTearoutEnabled: (v) => set({ nativePaneTearoutEnabled: v,
         ...(typeof navigator !== "undefined" && /^Mac/i.test(navigator.platform) ? { macNativePaneTearoutEnabled: v } : {}) }),
-      setLauncherHiddenIds: (v) => set({ launcherHiddenIds: v }),
+      setLauncherHiddenIds: (v) => {
+        const prev = new Set(_get().launcherHiddenIds);
+        const next = new Set(v);
+        const added = v.filter((id) => !prev.has(id));
+        const removed = new Set([...prev].filter((id) => !next.has(id)));
+        updateSyncedPersistedField(api, "launcherHiddenIds", (stored) => {
+          if (!Array.isArray(stored)) {
+            return added.length === 0 && removed.size === 0 && v.length === 0 ? null : [...v];
+          }
+          if (added.length === 0 && removed.size === 0) return null;
+          const current = stored.filter((entry): entry is string => typeof entry === "string");
+          const kept = current.filter((id) => !removed.has(id));
+          const existing = new Set(kept);
+          for (const id of added) {
+            if (!existing.has(id)) {
+              kept.push(id);
+              existing.add(id);
+            }
+          }
+          return kept;
+        });
+      },
+      setLauncherItemHidden: (id, hidden) => {
+        updateSyncedPersistedField(api, "launcherHiddenIds", (stored) => {
+          const base = Array.isArray(stored)
+            ? stored.filter((entry): entry is string => typeof entry === "string")
+            : _get().launcherHiddenIds;
+          const next = new Set(base);
+          if (hidden) next.add(id);
+          else next.delete(id);
+          return [...next];
+        });
+      },
       setAgentServiceVisible: (target, visible) => updateSyncedPersistedField(api, "agentServiceVisibility",
         (stored) => ({ ...normalizeAgentServiceVisibility(stored), [target]: visible })),
       initializeDetectedAgentServices: (detection) => {

@@ -1,5 +1,6 @@
 ﻿import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, useCallback } from "react";
 import { reportTerminalDiagnostic, diagnosticException, terminalDiagnosticId } from "../../lib/terminalDiagnostics";
+import { watchTerminalQueue } from "../../lib/terminalRecoveryDiagnostics";
 import { ptyExitConfirmed } from "../../lib/codexRestoreLifecycle";
 import { registerManualDisplayRepaint } from "./manualTerminalDisplay";
 import { admitPaintRepair } from "./terminalPaintBudget";
@@ -1507,6 +1508,11 @@ export default memo(function XTermWrapper({
     let recoveryInFlight: Promise<void> | null = null;
     let writingBatch = false;
     let currentPendingBatch: PendingFrontendBatch | null = null;
+    const stopQueueDiagnostics = watchTerminalQueue(sessionId, () => term && !termDisposed ? {
+      term: terminalDiagnosticId(term),
+      bytes: pendingBatches.retainedBytes + (currentPendingBatch?.batch.bytes ?? 0),
+      batches: pendingBatches.length + Number(currentPendingBatch !== null),
+    } : undefined);
     let frontendChannelReady = false;
     let attachedInThisMount = false;
     let replayActive = false;
@@ -3012,8 +3018,9 @@ export default memo(function XTermWrapper({
     };
     const attachFrontendChannel = async (
       cols: number, rows: number, reason: SessionAttachOptions["reason"] = "mount",
+      beforeAttachmentCommit?: () => void,
     ): Promise<void> => {
-      const generation = pumpGeneration;
+      let generation = pumpGeneration;
       const attachment = captureSessionAttachment(sessionId, reason === "mount" && hasTearoutSessionAttachment(sessionId));
       // Read the launch parameters at attach time, not at effect-setup time:
       // the resume env (MYCMUX_AGENT_KIND / MYCMUX_SESSION_ID / MYCMUX_RESUME)
@@ -3032,7 +3039,14 @@ export default memo(function XTermWrapper({
         launch.cwd,
         launch.env,
         reason === "mount" && hasTearoutSessionAttachment(sessionId),
-        { reason, restoreConfirmed, restoreReason: launch.restoreReason, attachment, stillOwned: () => generation === pumpGeneration && !disposed && !termDisposed },
+        {
+          reason, restoreConfirmed, restoreReason: launch.restoreReason, attachment,
+          stillOwned: () => generation === pumpGeneration && !disposed && !termDisposed,
+          beforeAttachmentCommit: beforeAttachmentCommit && (() => {
+            beforeAttachmentCommit();
+            generation = pumpGeneration;
+          }),
+        },
       ).catch(error => { failTearoutSessionAttachment(sessionId, attachment, error); throw error; });
       if (generation !== pumpGeneration || disposed || termDisposed || !attachment.current() || !attached) return;
       if (launch.restoreReason) consumeCodexRestoreReason(sessionId);
@@ -3197,24 +3211,25 @@ export default memo(function XTermWrapper({
 
     const recoverFrontendStream = (reason: "channel-stall" | "write-stall"): Promise<void> => {
       if (recoveryInFlight) return recoveryInFlight;
-      if (disposed || termDisposed || !term || !isContainerWritable()) return Promise.resolve();
+      if (disposed || termDisposed || sessionExitPending || !term || !isContainerWritable()) return Promise.resolve();
       const diagnosticTerm = term;
       const attempt = ++channelAttempts;
       reportStalledDisplay(diagnosticTerm, "channel");
       reportTerminalDiagnostic("recovery", "start", sessionId, diagnosticTerm, { attempt, reused: 1 }, { reason: "channel" });
-      pumpGeneration += 1;
-      const recoveryGeneration = pumpGeneration;
-      frontendChannelReady = false;
-      writingBatch = false;
-      scrollbackSyncInFlight = null;
-      recoveryRedrawInFlight = null;
-      clearPendingDrainTimer();
-      if (currentPendingBatch) ackPendingBatch(currentPendingBatch);
-      currentPendingBatch = null;
-      for (const pending of pendingBatches.drain()) ackPendingBatch(pending);
-      scrollbackRetry.reset();
-      terminalScrollbackResyncNeeded.add(sessionId);
-      const request = attachFrontendChannel(term.cols, term.rows, reason).finally(() => {
+      let recoveryGeneration: number | undefined;
+      const request = attachFrontendChannel(term.cols, term.rows, reason, () => {
+        recoveryGeneration = ++pumpGeneration;
+        frontendChannelReady = false;
+        writingBatch = false;
+        scrollbackSyncInFlight = null;
+        recoveryRedrawInFlight = null;
+        clearPendingDrainTimer();
+        if (currentPendingBatch) ackPendingBatch(currentPendingBatch);
+        currentPendingBatch = null;
+        for (const pending of pendingBatches.drain()) ackPendingBatch(pending);
+        scrollbackRetry.reset();
+        terminalScrollbackResyncNeeded.add(sessionId);
+      }).finally(() => {
         if (recoveryInFlight === request) recoveryInFlight = null;
       });
       recoveryInFlight = request;
@@ -3224,7 +3239,17 @@ export default memo(function XTermWrapper({
             && frontendChannelReady && ownedChannelId !== undefined && getSessionChannelId(sessionId) === ownedChannelId;
           reportTerminalDiagnostic("recovery", acquired ? "end" : "aborted", sessionId, diagnosticTerm, { attempt, reused: 1 }, { reason: "channel" });
         },
-        () => reportTerminalDiagnostic("recovery", "failed", sessionId, diagnosticTerm, { attempt, reused: 1 }, { reason: "channel" }),
+        error => {
+          if (error === "terminal_reconnect_session_ended" && !disposed && !termDisposed) {
+            // The PTY can disappear before the exit event reaches this document.
+            sessionExitPending = true;
+            if (sessionStarted) reportSessionExit();
+          }
+          const suppression = typeof error === "string" && /^terminal_reconnect_suppressed:(\d{1,6})$/.exec(error);
+          if (suppression) terminalHealthMonitor.deferReconnects(Number(suppression[1]));
+          reportTerminalDiagnostic("recovery", suppression ? "aborted" : "failed",
+            sessionId, diagnosticTerm, { attempt, reused: 1 }, { reason: "channel" });
+        },
       );
       return request;
     };
@@ -3468,6 +3493,7 @@ export default memo(function XTermWrapper({
       resizeObserver?.disconnect();
       resizeObserver = null;
       disposed = true;
+      stopQueueDiagnostics();
       writeParsedDisposable?.dispose();
       writeParsedDisposable = null;
       renderDisposable?.dispose();

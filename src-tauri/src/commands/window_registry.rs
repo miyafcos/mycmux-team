@@ -311,7 +311,14 @@ pub async fn release_workspaces(
 /// Read by main's `buildSnapshot` so `data.json` keeps every window's
 /// workspaces (one missing there is gone on the next launch).
 #[tauri::command(async)]
-pub async fn get_window_fragments(state: State<'_, AppState>) -> Result<Vec<WindowFragment>, String> {
+pub async fn get_window_fragments(
+    window: tauri::Window,
+    state: State<'_, AppState>,
+    current_window_only: Option<bool>,
+) -> Result<Vec<WindowFragment>, String> {
+    if current_window_only == Some(true) {
+        return Ok(state.window_registry.fragment(window.label()).into_iter().collect());
+    }
     Ok(state.window_registry.fragments())
 }
 
@@ -417,11 +424,18 @@ pub async fn set_window_close_intent(
             let window = app.get_window(&label).ok_or("window has been destroyed")?;
             let state = app.state::<AppState>();
             let registry = &state.window_registry;
-            registry.commit_publisher_destroy(&label, publication_id.as_deref(), document, sequence)?;
+            if let Some(wire) = registry.agent_wire() {
+                wire.verify_destroy(&label, &app, &state, || {
+                    registry.commit_publisher_destroy(&label, publication_id.as_deref(), document, sequence)
+                })?;
+            } else {
+                registry.commit_publisher_destroy(&label, publication_id.as_deref(), document, sequence)?;
+            }
             if let Err(error) = window.destroy() {
                 registry.publisher_destroy_failed(&label, publication_id.as_deref(), document, sequence);
                 return Err(error.to_string());
             }
+            if let Some(wire) = registry.agent_wire() { wire.finish_window_destroy(&label); }
             Ok(())
         }).await;
     }

@@ -17,6 +17,7 @@ export interface PaneCloseConfirmOptions {
    * for good — so the question has to say which one it is asking.
    */
   peerWindowCount?: number;
+  targetLabels?: readonly string[];
 }
 
 export async function confirmPaneClose(
@@ -31,7 +32,7 @@ export async function confirmPaneClose(
   // A pane holding nothing live closes unprompted, the way it always has.
   // A workspace never did: it asked every time, and it keeps asking even when
   // no tab looks busy, because the close takes every pane in it.
-  if (victims.length === 0 && (scope === "pane" || scope === "tab")) return true;
+  if (!options.targetLabels?.length && victims.length === 0 && (scope === "pane" || scope === "tab")) return true;
 
   const body = scope === "tab"
     ? `「${victims[0].label}」は稼働中です。このタブを閉じて終了しますか？`
@@ -59,7 +60,10 @@ export async function confirmPaneClose(
         ? `このタブと裏のタブ ${behindCount} 個を閉じます`
         : "このタブを閉じます";
 
-  return confirm(named, {
+  const listed = options.targetLabels?.length
+    ? named + "\n\n" + options.targetLabels.join("\n")
+    : named;
+  return confirm(listed, {
     ...((scope === "pane" || scope === "tab")
       ? agentCloseDialogOptions(title)
       : {

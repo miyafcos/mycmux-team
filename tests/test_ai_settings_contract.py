@@ -26,7 +26,7 @@ def test_settings_dialog_separates_ai_and_automation_tabs() -> None:
             '| "automation"',
             '{ id: "ai", label: aiSettingsStrings.tabLabel }',
             '{ id: "automation", label: aiSettingsStrings.automationTabLabel }',
-            'activeTab === "ai" && <AiTab />',
+            'activeTab === "ai" && <AiTab onNavigate={navigateFromBody} />',
             'activeTab === "automation" && <AutomationTab />',
         ],
     )
@@ -34,6 +34,7 @@ def test_settings_dialog_separates_ai_and_automation_tabs() -> None:
 
 def test_ai_tab_lists_the_eight_declared_features() -> None:
     text = read_repo_text("src/components/settings/tabs/AiTab.tsx")
+    tabs_and_input = read_repo_text("src/components/settings/tabs/TabsAndInputTab.tsx")
     strings = read_repo_text("src/components/settings/settingsStrings.ts")
     expected_copy = (
         "AI機能を有効にする",
@@ -54,31 +55,50 @@ def test_ai_tab_lists_the_eight_declared_features() -> None:
         "報告本文を送ります",
         "タブ整理のAI判定",
         "各タブの画面末尾8行と作業フォルダを送ります",
-        "ailog セッション要約",
+        "AIログのセッション要約",
         "セッションログ全文を送ります（トークン消費が大きい機能です）",
-        "ailog 一括要約",
+        "AIログの一括要約",
         "選択したセッションのログを順に送ります",
         "タブ再配置",
-        "案件登録・作業フォルダ・会話の題名から配置案を作ります。役割の分類に使うAIは、下の設定で選べます。",
+        "案件登録・作業フォルダ・会話の題名から手元で組む配置案はAI機能がオフでも使えます。「属性でまとめる」は「AI機能を有効にする」がオンのとき、会話の題名・ラベル・作業フォルダ・案件登録を上の「使用する AI」に送ります。さらに下のJev設定もオンのときは、「役割で見渡す」だけでなく属性でまとめるの実行時にも、タブの名前・作業フォルダ・題名・親子関係をOpenRouter経由で送って役割案も判定します。",
+        "保存しました。Jevによる役割判定をオフにしました。",
     )
     for snippet in expected_copy:
         assert snippet in strings, f"Missing approved copy: {snippet}"
-    declared_features = (
-        "autoPaneNaming", "autoWorkspaceNaming", "replyDraft", "reportInboxSummary",
-        "tabSweep", "ailogSession", "ailogBatch", "tabRelayout",
+    assert text.count("<FeatureRow") == 1
+    assert tuple(re.findall(r"label=\{aiSettingsStrings\.features\.(\w+)\.label\}", text)) == ("replyDraft",)
+    fixed_features = (
+        "reportInboxSummary",
+        "tabSweep",
+        "ailogSession",
+        "ailogBatch",
+        "tabRelayout",
     )
-    assert text.count("<FeatureRow") == len(declared_features) == 8
-    assert tuple(re.findall(r"label=\{aiSettingsStrings\.features\.(\w+)\.label\}", text)) == declared_features
+    paired_defs = tuple(
+        re.findall(
+            r"key:\s*\"(\w+)\"[\s\S]*?label:\s*aiSettingsStrings\.features\.(\w+)\.label[\s\S]*?disclosure:\s*aiSettingsStrings\.features\.(\w+)\.disclosure",
+            text,
+        )
+    )
+    assert paired_defs == tuple((name, name, name) for name in fixed_features)
+    ul_block = re.search(r"<ul\b[^>]*>([\s\S]*?)</ul>", text)
+    assert ul_block, "Missing fixed AI features <ul> in AiTab.tsx"
+    assert "{FIXED_AI_FEATURES.map((item) => (" in ul_block.group(1)
+    assert "filter(" not in ul_block.group(1) and "slice(" not in ul_block.group(1)
+    assert "{item.label}" in ul_block.group(1) and "{item.disclosure}" in ul_block.group(1)
     for feature in ("autoPaneNaming", "autoWorkspaceNaming"):
         block = re.search(rf"\b{feature}: \{{(.*?)\n\s*\}},", strings, re.S)
         assert block, f"Missing declared feature: {feature}"
         disclosure = re.search(r'disclosure: "([^"]+)"', block.group(1))
         assert disclosure and "AI は使いません" in disclosure.group(1), feature
-        assert f"disclosure={{aiSettingsStrings.features.{feature}.disclosure}}" in text
+        assert f"disclosure={{aiSettingsStrings.features.{feature}.disclosure}}" in tabs_and_input
+        assert f"aiSettingsStrings.features.{feature}" not in text
     assert "AutomationTab" not in text
     assert 'checked={replyDraftSuggestionsEnabled}' in text
-    assert 'checked={autoPaneNamingEnabled}' in text
-    assert 'checked={autoWorkspaceNamingEnabled}' in text
+    assert 'checked={autoPaneNamingEnabled}' in tabs_and_input
+    assert 'checked={autoWorkspaceNamingEnabled}' in tabs_and_input
+    assert 'onNavigate("tabsAndInput")' in text
+    assert "aiSettingsStrings.presendReadingLinkAction" in text
     assert "JevSettingsSection" in text
     assert "ペイン再配置（準備中）" not in strings
     assert "監査完了まで利用できません" not in strings
@@ -190,12 +210,17 @@ def test_ai_settings_round_trip_through_data_json() -> None:
 
 def test_watchdog_notification_control_lives_only_in_automation() -> None:
     automation = read_repo_text("src/components/settings/tabs/AutomationTab.tsx")
-    notifications = read_repo_text("src/components/settings/tabs/NotificationsLayoutTab.tsx")
+    notifications = read_repo_text("src/components/settings/tabs/NotificationsTab.tsx")
+    tabs_and_input = read_repo_text("src/components/settings/tabs/TabsAndInputTab.tsx")
 
+    assert not (REPO_ROOT / "src/components/settings/tabs/NotificationsLayoutTab.tsx").exists()
     assert "dispatchWatchdogNotify" in automation
     assert "setDispatchWatchdogNotify" in automation
     assert "dispatchWatchdogNotify" not in notifications
     assert "setDispatchWatchdogNotify" not in notifications
+    assert "dispatchWatchdogNotify" not in tabs_and_input
+    assert "setDispatchWatchdogNotify" not in tabs_and_input
+    assert 'onNavigate("automation")' in notifications
 
 
 def test_backend_owned_settings_survive_a_snapshot_save() -> None:

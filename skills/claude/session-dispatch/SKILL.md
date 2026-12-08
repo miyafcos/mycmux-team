@@ -15,19 +15,17 @@ metadata:
 ---
 
 # session-dispatch — セッション分散ディスパッチ (L1)
-
 目的: コンテキスト限界に近づく前に、独立した重作業を新鮮なフルセッション (可視ペイン) へ流す。
-便益 = 要約劣化ゼロの品質維持・並列スループット・母艦の軽さ (2026-07-30 実測 816 本の分析が根拠)。
+`references/dispatch-operation-notes.md`
 
 ## 判定表 (依頼受領時に3秒で)
-
 | 依頼の型 | 振り先 |
 |---|---|
-| Q&A・相談・判断・軽微編集 (<10行/1-2ファイル)・skill/Git/MCP 操作 | 母艦のまま |
-| Codex 委譲の条件 (実装3+ファイル・新規100行超ほか delegation.md 参照) | codex 委譲 (delegation.md の既定の実行先) |
+| Q&A・相談・判断・母艦も書いてよい仕事 (想定 30 分以内・利用者とやり取りしながら決まる文書・書式の体裁・日本語大量 Write。delegation.md)・skill/Git/MCP 操作 | 母艦のまま (2 段目以上は 段ごとの点検の決まりに従う) |
+| Codex の席に出す仕事 (想定 30 分超の制作・並べられる量産・長い調べ物。delegation.md) で、下の行に当たらない物 | codex 委譲 |
 | 素材投入型 (パス束+検収/照合/修正反映) で現行作業と独立 | 新ペイン claude 1本 |
-| 一括・複数単位の重い依頼 (章・学年・科目・工程・検証観点) | **分割設計** (references/decompose-guide.md) → 新ペイン並列 (同時上限3)。納品物・作問・量産は分割案3〜5行を提示して GO / 内部作業は全自動+事後報告 |
-| 母艦が重い (compact 接近・長大化) ときに来た新規の重依頼 | 新ペインへ。母艦は司令塔に徹する |
+| 一括・複数単位の重い依頼 (章・学年・科目・工程・検証観点) | **分割設計** (references/decompose-guide.md) → 新ペイン並列 (席の数に上限は置かない)。納品物・作問・量産は分割案3〜5行を提示して GO / 内部作業は全自動+事後報告 |
+| 母艦が重い (compact 接近・長大化) ときに来た新規の重依頼 | 新ペインへ。母艦は司令塔に徹する (母艦は案件・製品ごとに 1 本・会話を替えるときの付け替えは references/dispatch-guide.md) |
 | 「どこまでやったっけ」系で、この先に重作業が続く | 母艦で現状整理 → 作業本体を spec 化して新ペイン |
 | 軽い読み調査・その場の検証 | 母艦直 (サブエージェント・ペインにしない) |
 | 素材大量の走査・分類・抽出 (MCP 不要) | codex ペイン (`gpt-6.2-sol` max を明示起動 `spawn-tab --no-activate -- powershell -NoLogo -NoExit -Command "codex --model gpt-6.2-sol -c model_reasoning_effort=max -c features.fast_mode=false"`。素の `spawn --target codex` は config.toml の既定で立ち、gpt-6.2-sol / max になるとは限らないので、委譲では使わない) |
@@ -36,7 +34,6 @@ metadata:
 非 mycmux セッション (cron 等) では spawn 不可 → Agent tool / Workflow で代替する。
 
 ## 表示形態と寿命 (既定=裏ペイン。横のタブは利用者の指定か確認承認後のみ — 2026-08-11 裁定)
-
 | 型 | 形態 | 完了時 |
 |---|---|---|
 | 自律完遂型 (機械検収コマンドを spec に書ける: 照合・変換・量産・調査・整備) | **裏ペイン** (--no-activate) | watcher が自動検収 PASS → **自動 close** |
@@ -49,7 +46,6 @@ metadata:
 - 自動 close の条件は「**親が spec に書いた機械検収が PASS**」のみ (子の DONE 自己申告では閉じない)
 
 ## 手順 (詳細・台帳スキーマ: references/dispatch-guide.md)
-
 0. **WIP gate (spawn 前に必ず)**: `python ~/.claude/ops/ops_common.py list --asks` で pending の
    判断カードを確認。**pending ask が3件以上、または最古が実働10分超なら、人間判断を要し得る新規 dispatch を保留**
    (先にカードを利用者と消化する)。自律完遂型 (判断カードが出ない見込みの機械作業) は続行可
@@ -58,11 +54,11 @@ metadata:
    effort・モデルは `--prompt-file` の spawn では CLI から渡らず、子は既定の設定で立つ。spec の実行指定は記録として書き、実際の effort は子のヘッダーで確かめる (spec に深さを書いても思考量は変わらない)
 2. **spawn**: 
    `python <resolved-mycmux-agent-cli> spawn --target claude --prompt-file <spec> --label <slug> --cwd <作業フォルダ> --no-activate`
-   — 既定は裏ペイン。`--split` は利用者の指定 or AskUserQuestion 承認後のみ足す。spawn / spawn-tab はどちらも `--no-activate` を付け、`--activate` は付けない (前面を奪うと戻せない)。
+   — 既定は裏ペイン。`--split` は利用者の指定 or AskUserQuestion 承認後のみ足す。spawn / spawn-tab はどちらも `--no-activate` を付け、`--activate` は付けない (前面を奪うと戻せない)。`~/.codex/hooks.json` が、作業に進んだ最後の Codex の席より新しいときは、量の席の前に 1 席で hook の信頼を通す (references/dispatch-guide.md「Codex の hook の信頼の画面」)。
    応答 JSON を台帳に記録
 3. **台帳記録**: `scripts/dispatch_ledger.py append --slug <YYMMDD-名前> --status open --json '<spawn応答+dir/cwd>'`
    (手書き `>>` 追記は禁止 — パス中の `\` で行が壊れる。slug は日付必須・キーは snake)
-3a. **ゴールと会話 ID の記録**: 下記の2つのコマンドは macOS/Linux では `python3`、Windows PowerShell では `py -3` で実行する。spawn の台帳記録直後、ゴールが分かっていれば `python3 -X utf8 "$HOME/.claude/skills/session-dispatch/scripts/dispatch_ledger.py" bind --slug <slug> --tab-session-id <tab_session_id> --goal-id <ゴールの ID>` を1回実行する。
+3a. **ゴールと会話 ID の記録**: この skill のコマンド例の `python3` は、macOS/Linux ではそのまま実行する。Windows PowerShell で `python3` が使えないときは `py -3` に読み替える (`"$HOME/..."` の引用と `-X utf8` はそのまま使える)。spawn の台帳記録直後、ゴールが分かっていれば `python3 -X utf8 "$HOME/.claude/skills/session-dispatch/scripts/dispatch_ledger.py" bind --slug <slug> --tab-session-id <tab_session_id> --goal-id <ゴールの ID>` を1回実行する。
    3b の watcher を起動してから、子の起動を画面か `status` で確かめ、spawn から60秒以上たってから `python3 -X utf8 "$HOME/.claude/skills/session-dispatch/scripts/dispatch_ledger.py" bind --slug <slug> --tab-session-id <tab_session_id> --find-session` を実行する。
    2回目で会話 ID が決まらなければ、回収した子の DONE に記載された会話の番号だけを `--agent-session-id <会話の番号>` で記録する。DONE が「不明」または番号が無い場合は記録を見送る。
    2回目で推して書いた番号 (`bound_by` が `codex-rollout`・`claude-transcript`) が DONE の番号と同じなら、同じ番号を `--agent-session-id` で渡して `given` の行を書く (ボードで確かになる)。
@@ -71,13 +67,13 @@ metadata:
 3b. **watcher 起動 (自律完遂型は必須)**: spawn 直後に
    `python ~/.claude/skills/session-dispatch/scripts/dispatch_watch.py --slug <slug>` を
    **バックグラウンド実行** (Bash run_in_background)。DONE 検知→spec の機械検収→PASS なら
-   close-tab+台帳更新まで watcher が勝手にやる。FAIL・TIMEOUT・TAB-GONE は exit 非0 で通知が返る。STALL (ログ停止 45 分) では終了せず、台帳に記録して監視を続ける (`--legacy-stall-exit` 指定時だけ exit 2)
+   close-tab+台帳更新まで watcher が勝手にやる (閉じは台帳の `close` と同じ道を通り、台帳に入ってから `DONE-VERIFIED-CLOSED`)。FAIL・TIMEOUT・TAB-GONE・`TAB-CLOSED-LEDGER-PENDING` (閉じたが台帳に入っていない・`--retry-ledger` で反映だけやり直す) は exit 非0 で通知が返る。終了値の一覧 (親のすること): `DONE-VERIFIED-CLOSE-UNKNOWN` (1・保留の印が残る・タブが一覧に残っていないかを確かめる)・`DONE-VERIFIED-CLOSE-UNCONFIRMED` (1・台帳と一覧を見て手で `close`)・`DONE-VERIFIED-STATE-CHANGED` (1・便の今の状態を確かめ、要れば見張りを張り直す)・`DONE-SETTLED-ELSEWHERE` (closed 系 0・lost 2)・`DONE-VERIFIED-ALREADY-CLOSED` (0)。詳細は `references/dispatch-guide.md` の watcher の節。STALL (ログ停止 45 分) では終了せず、台帳に記録して監視を続ける (`--legacy-stall-exit` 指定時だけ exit 2)
 3c. **複数の子をまとめて待つ・様子を見る**: DONE.md を grep したり待ちのスクリプトをその場で書いたりせず、`python -X utf8 ~/.claude/skills/session-dispatch/scripts/seat_watch.py wait --seat <slug> [--seat ...] [--watch "<ready の glob>"] --state <自分の dispatch フォルダ>/watch_state.json` を run_in_background で 1 回呼ぶ (どれかの DONE の節か ready が動いたら終了 0 で起きる)。今の様子は同じ引数の `status` (席ごと 1 行)。
    state が無い初回は、先に同じ引数で `status` を 1 回回して DONE=YES の席を先に回収し、それから wait を呼ぶ (wait は呼んだ後の変化でしか起きない。status も state を保存するので、続けて呼ぶ wait はそこが基準になる)。
-   同じ `--state` の wait は 1 本だけ動かす (張り直す前に前の待ちを止める)。
+   同じ `--state` の wait は 1 本だけ動かす (張り直す前に前の待ちを止める)。【期限付き: 常駐の取り次ぎ (別設計) に移るまで】この wait が空きメモリ不足で Claude Code に止められたら、前景で空きメモリを測り、前の待ちを止めて 0 本を確かめたうえで空きが 2.0GB 以上なら、聞かずにこの 1 本だけ張り直して事後に報告する。2.0GB 未満は伺う。重い検査・描画・push・heavy_lock を持つ処理は対象外で、止められたら伺う。取り次ぎへ移した便から、この注記を外す。
    `--seat` は slug、絶対パス、作業フォルダからの相対パス (`./name`・`../name`・区切り付きのパス) を受ける。保存済みの state に無い席は DONE.md がまだ無いときだけ、保存済みの state に無い glob は当たるファイルがまだ無いときだけ、今の状態を基準に取り込み、その後の変化で起きる。DONE.md が既にある席・当たるファイルが既にある glob は、待つ側がまだ見ていない知らせなので、足した直後の wait がすぐ CHANGED で起きる。
    `--state` の親フォルダは先に用意する。存在と書き込み可否を待つ前に確かめ、不可なら exit 2 で止まる。
-4. **回収**: watcher の verdict (`DONE-VERIFIED-CLOSED` なら完了) を確認。needs_review /
+4. **回収**: watcher の verdict (`DONE-VERIFIED-CLOSED` なら完了。`DONE-VERIFIED-TAB-GONE` はタブが一覧に無く台帳だけ整理した完了。`DONE-VERIFIED-STATE-CHANGED`・`DONE-SETTLED-ELSEWHERE` は検収の間に親が状態を変えたので、親が今の状態を見る) を確認。needs_review /
    watcher 無し運用は `dispatch_status.py` で突合し、**成果物を親が実体検証**
    (Test-Path / 行数 / diff / 実行出力)。DONE.md の自己申告は成果と見なさない
 4b. **判断カードの回収**: カードは母艦ターン開始時に自動注入される (ask-inject.py)。回答は
@@ -87,13 +83,21 @@ metadata:
    (打ち直すと観測だけする)、exit 5 = 届いたか不明 (自動では送り直さない。子の入力欄を見て、届いていれば
    `--mark-delivered`、届いていなければ入力欄の本文を消してから `--resend`)。**カード単体で答えられない
    低品質カードは利用者に出さず子へ契約違反を差し戻す**。却下は `dismiss <id> --reason <分類>`
-5. **片付け**: 自動 close 済み (`DONE-VERIFIED-CLOSED`) なら不要。needs_review を親検収で
-   通したら `close-tab --session <当該dispatch行の tab_session_id>` → `dispatch_ledger.py update
-   --slug <slug> --spawn-ts <ts> --status closed`。横のタブは対話終了時点で親が close
+5. **片付け**: `DONE-VERIFIED-CLOSED`・`DONE-VERIFIED-TAB-GONE` の席は片付け済み。親検収を通した席や対話終了後の横タブは
+   `python3 -X utf8 "$HOME/.claude/skills/session-dispatch/scripts/dispatch_ledger.py" close --slug <slug> --tab-session-id <当該便の tab_session_id>` で閉じる。タブが一覧になければ3秒あけて2回確認する。応答の `tab_closed` は、この呼び出しでタブの閉鎖を確認できたかを示す。別の台帳で見張った場合は、見張りと同じ `DISPATCH_LEDGER` を環境に置くか、サブコマンドの前に `--ledger <その台帳>` を付ける (`dispatch_status.py` も同じ順。空の指定は誤りで止まる)。`close` が `timed out`・`unknown` で止まったら、そのタブは再送も別の便への引き継ぎもできない (一覧から消えるまで待つか、確かめて `update --set close_unknown_tab=` で解く)。
+   画面で閉じた席や再起動の復元後も一覧に戻らない席は `python3 -X utf8 "$HOME/.claude/skills/session-dispatch/scripts/dispatch_ledger.py" reconcile` で下見する。
+   下見の `registry_problem` に理由が出たら適用を見送る。使える一覧なら `candidate_count`・`needs_review_count`・`candidates_fingerprint` を見る。
+   **`--apply` は起動・復元が済んだ既定の mycmux でのみ実行する。** 台本は別の `--profile`、空の一覧、呼び出し元のタブが欠けた一覧で止める (`close` も同じ。mycmux の中で自分の席を決められないときはタブを閉じる要求を出さない)。適用時は3秒あけた2回の一覧で不在を確かめる。
+   要検収は候補の `done`・`close_failed`、または `open`・`running`・`blocked`・`lost` で `done_file_exists` が真の便 (`done_path` を記録していれば、そのファイルがあるとき。無ければ便のフォルダに `DONE.md` か `DONE_01.md` などのレーン別の DONE があるとき。相対の `done_path` は記録した絶対の `dir` を起点に調べ、起点が決まらない便は `done_file_unverified` が真で要検収に数える)。候補 JSON の `status` と `done_file_exists` で確かめる。
+   `python3 -X utf8 "$HOME/.claude/skills/session-dispatch/scripts/dispatch_status.py" --no-pin` でも状況を確認し、要検収の便を親が片付ける。表の「DONE(要検収)」は上の件数と範囲が異なる。
+   片付け後に下見をやり直し、`python3 -X utf8 "$HOME/.claude/skills/session-dispatch/scripts/dispatch_ledger.py" reconcile --apply --expect-candidates <下見の candidate_count> --expect-fingerprint <下見の candidates_fingerprint>` を実行する。件数が変わるか、同じ件数でも候補が入れ替わると止まる。既定は 20 件までで、超えて閉じるには `--expect-candidates` と `--max-candidates` の両方を明示する。残る要検収の便も閉じてよいと親が確認した場合だけ `--allow-needs-review` を足す。
+   `superseded_count` は新しい未閉鎖便がある旧便、`sibling_alive_count` は同じ slug の古い便のタブが残っているため除いた新しい便の数。後者を `close` で片付けた場合は応答の `warning` を見る。
+   `newer open run` なら新しい便を先に片付ける。旧便のタブが既に無く台帳だけ閉じる必要があれば、slug 単位の表示への影響を確認して `python3 -X utf8 "$HOME/.claude/skills/session-dispatch/scripts/dispatch_ledger.py" update --slug <slug> --tab-session-id <旧便の tab_session_id> --status closed` を使う。
+   `ledger changed` は下見または `close` からやり直す。`close-tab succeeded` や追記後の照合エラーではタブの有無と台帳の closed 行を先に確かめる。`tab appeared in the second listing` は一覧を確認してから `close` をやり直す。
+   タブ番号の無い便は `close` と `reconcile` の対象外。`python3 -X utf8 "$HOME/.claude/skills/session-dispatch/scripts/dispatch_ledger.py" update --slug <slug> --spawn-ts <台帳の spawn_ts 全文> --status closed` を使う。表の spawn 列は先頭19文字だけ。
 
 ## 鉄則
-
-- spawn は可逆 (close-tab で戻せる) → 確認なしで自動実行し事後報告。同時 dispatch は 3 本まで
+- spawn は可逆 (close-tab で戻せる) → 確認なしで自動実行し事後報告。同時 dispatch の本数に上限は置かない
 - 子への追加指示は **`scripts/dispatch_send.py --slug <slug> --text ...`** (状態検査・本文投入・安定確認後の Enter 1回まで一括)。別コマンドで Enter を後追いしない。Enter 要求済み (`enter_sent: true`) は再送防止のため exit 0。配送未確認なら JSON の `warning` を確認し、本文も自動再送しない。配送の観測は `result: observed_delivered` で判断する
 - **close-tab / send は「その dispatch の行が持つ tab_session_id」だけに撃つ**。同じ slug が
   別日に2本あるとき、台帳の後勝ちマージで旧ペインへ撃つのが過去の事故経路 (2026-08-13 修正)
@@ -108,26 +112,9 @@ metadata:
 - 委譲契約の正本は `~/cmux-for-linux-dev-master/docs/agent-integration.md`。矛盾したらそちらが勝つ
 
 ## guard が停止している送りの完結 (v0.90.7)
-
-Enter が通らないときに人へ Enter を頼まない。`dispatch_send.py` は、guard が `alive: false` の場合、
-その送りを頼んだ呼び出しの中で入力欄と対象を読み直す。入力版が自分の本文1回分だけ進み、
-入力欄もその本文だけなら、期待値4点付きで Enter だけを1回送る。
-`stale_staged_draft` と本文・Enter の未書込みが返った場合は、自分の本文だけが残ることを再確認し、
-ctrl-c を1回 → 空欄と入力版の確認 → 本文と Enter を1回で送る、まで行う。
-他の入力・重複・対象の変更・読取不能では送らず、理由を返す。生きていない guard が持つと報告しない。
-Enter の応答消失、書込みの結果不明、受付未確認では本文を自動再送しない。
-
-v0.90.6 以前など `stale_staged_draft` を返さない版の明示的な拒否は、従来どおり止める。
-旧版での回り道が必要なときは、元の送り手が入力欄に自分の本文1回分だけと確認し、
-現在の期待値4点付き ctrl-c → 空欄の確認 → 本文と Enter を1回、の順で完結させる。
-
-判断カードは、enqueue 時に同じ PTY の Claude 会話 ID を保存できた場合、
-epoch が変わっても現在の同じ PTY の会話 ID が一致すれば、新しい epoch の期待値で答えを送る。
-会話が違う、ID が不明、同じ PTY が重複する場合は止める。保存済みの会話 ID がない旧カードは、
-epoch が変わったら従来どおり止める。
+Enter が通らないときに人へ Enter を頼まない。`dispatch_send.py` が `guard.alive: false`・`stale_staged_draft` を返したときに自分で直す範囲・旧版での回り道・判断カードの epoch の扱いは、`references/dispatch-guide.md` の同じ名前の節 (2026-12-05 に文言そのまま移した)。
 
 ## 見張り (dispatch_guard.py) — 2026-09-16 から停止中
-
 - 常駐の見張りは `~/.claude/dispatch/guard/DISABLED` がある間は動かない (ensure / run / once は何もせず終わる)。席の一覧は `/seats` で見る。STALL の子と `guard_pending: true` の送信は見張りが拾わないので、references/dispatch-guide.md の「STALL 時の介入」に沿って親が扱う。
 - spawn 前に `python -X utf8 ~/.claude/skills/session-dispatch/scripts/dispatch_preflight.py run --cwd <cwd> --spec <spec.md> --json` を実行する。exit 3 は必要な認証経路の不通で spawn を止める。settings.json は変更しない。
 - 人が書いた本文は送らない。send の返却値・台帳の lost / blocked・canary 試験は references/dispatch-guide.md。

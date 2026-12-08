@@ -3,7 +3,6 @@ import type { ThemeDefinition } from "../../types";
 import { RECOMMENDED_THEMES, THEMES, THEME_GROUPS } from "./themeDefinitions";
 import { useThemeStore } from "../../stores/themeStore";
 import { useToastStore } from "../../stores/toastStore";
-import { BackgroundPresetSegment } from "./BackgroundPresetSegment";
 
 interface ThemeCardEntry {
   cardKey: string;
@@ -126,7 +125,6 @@ export function ThemePicker() {
   const themeId = useThemeStore((s) => s.themeId);
   const themeTweaks = useThemeStore((s) => s.themeTweaks);
   const setTheme = useThemeStore((s) => s.setTheme);
-  const setThemeBackground = useThemeStore((s) => s.setThemeBackground);
   const restoreThemeSnapshot = useThemeStore((s) => s.restoreThemeSnapshot);
   const pushToast = useToastStore((s) => s.pushToast);
   const [showAll, setShowAll] = useState(false);
@@ -244,15 +242,7 @@ export function ThemePicker() {
           flexWrap: "wrap",
         }}
       >
-        <div style={{ display: "flex", alignItems: "center", gap: 10, minWidth: 0, flexWrap: "wrap", flex: 1 }}>
-          <div style={{ fontSize: 12, fontWeight: 700 }}>テーマ</div>
-          <div style={{ flex: 1, minWidth: 220, maxWidth: 420 }}>
-            <BackgroundPresetSegment
-              background={themeTweaks.background}
-              onChange={setThemeBackground}
-            />
-          </div>
-        </div>
+        <div style={{ fontSize: 12, fontWeight: 700 }}>テーマ</div>
         <button
           type="button"
           onClick={() => setShowAll((value) => !value)}

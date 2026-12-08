@@ -21,14 +21,15 @@ import AgentSelector from "../../src/components/setup/AgentSelector";
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 Element.prototype.scrollIntoView = () => {};
 let host: HTMLDivElement, root: Root;
-const session = { kind: "claude", id: "kept-session", label: "kept-record", cwd: "/synthetic", preview: "recorded prompt", last_activity: "2026-10-16T00:00:00Z", source: "claude-live", source_path: "", files_modified: [], incomplete_tasks: [] };
+const hiddenClaudeSession = { kind: "claude", id: "hidden-claude-session", label: "hidden-record", cwd: "/synthetic", preview: "hidden claude prompt", last_activity: "2026-10-16T00:00:00Z", source: "claude-live", source_path: "", files_modified: [], incomplete_tasks: [] };
+const visibleCodexSession = { kind: "codex", id: "kept-session", label: "kept-record", cwd: "/synthetic", preview: "recorded prompt", last_activity: "2026-10-16T01:00:00Z", source: "codex-live", source_path: "", files_modified: [], incomplete_tasks: [] };
 const installed = Object.fromEntries(LAUNCHABLE_AGENTS.map(({ target }) => [target, target !== "omp"]));
 beforeEach(() => {
   localStorage.clear();
   useSettingsStore.setState({ agentServiceVisibility: {}, launcherHiddenIds: [], crsmShowClaude: true, crsmShowCodex: true, crsmShowClaudeCodex: true });
   useAgentServiceDetectionStore.setState({ detection: { status: "idle" } });
   mocks.invoke.mockReset();
-  mocks.invoke.mockImplementation(async (command: string) => command === "detect_agent_services" ? { status: "success", installed } : command === "crsm_list_sessions" ? { sessions: [session], cacheAgeMs: 0, cacheGeneratedAtMs: Date.now(), cacheTtlMs: 60000, refreshing: false } : null);
+  mocks.invoke.mockImplementation(async (command: string) => command === "detect_agent_services" ? { status: "success", installed } : command === "crsm_list_sessions" ? { sessions: [hiddenClaudeSession, visibleCodexSession], cacheAgeMs: 0, cacheGeneratedAtMs: Date.now(), cacheTtlMs: 60000, refreshing: false } : null);
   host = document.createElement("div"); document.body.append(host); root = createRoot(host);
 });
 afterEach(() => { act(() => root.unmount()); host.remove(); });
@@ -37,7 +38,7 @@ const labels = () => [...host.querySelectorAll("label")];
 const launch = () => <LauncherPane workspaceId="ws" paneId="pane" tabId="tab" sessionId="session" isActive={false} />;
 
 describe("launcher and setup service choices", () => {
-  it("T3 hides new-launch services and existing hidden ids, retaining Web and resume records", async () => {
+  it("T3 hides new-launch services, resume rows for disabled services, and existing hidden ids while retaining visible Web and resume records", async () => {
     useSettingsStore.setState({ agentServiceVisibility: { claude: false, hermes: false }, launcherHiddenIds: ["codex", "web-grok"] });
     await render(launch());
     expect(host.querySelector('button[title="Claude Code"]')).toBeNull();
@@ -46,6 +47,7 @@ describe("launcher and setup service choices", () => {
     for (const item of AGENT_CATALOG.filter(item => item.kind === "web")) {
       expect(!!host.querySelector('button[title="' + item.label + '"]')).toBe(item.target !== "web-grok");
     }
+    expect(host.textContent).not.toContain("hidden claude prompt");
     expect(host.textContent).toContain("recorded prompt");
     expect(host.querySelector('button[title="Cursor"]')).not.toBeNull();
   });
@@ -57,14 +59,23 @@ describe("launcher and setup service choices", () => {
     await act(async () => useSettingsStore.getState().setAgentServiceVisible("hermes", false));
     expect(host.querySelector("[data-launcher-spec]")).toBeNull();
   });
-  it("T5 filters launcher settings and keeps the existing row toggle and Web checks", async () => {
+  it("T5 filters new-launch settings by global service visibility while keeping separate launcher row toggles and Web checks", async () => {
     useSettingsStore.setState({ agentServiceVisibility: { hermes: false } });
     await render(<LauncherTab />);
-    expect(labels().some(label => label.textContent?.includes("Hermes"))).toBe(false);
+    const fieldsets = [...host.querySelectorAll("fieldset")];
+    const globalGroup = fieldsets.find(fs => fs.querySelector("legend")?.textContent?.includes("使うサービス"))!;
+    const launchGroup = fieldsets.find(fs => fs.querySelector("legend")?.textContent?.includes("新規に起動"))!;
+    expect(globalGroup).toBeDefined();
+    expect(launchGroup).toBeDefined();
+    expect([...launchGroup.querySelectorAll("label")].some(label => label.textContent?.includes("Hermes"))).toBe(false);
+    expect([...globalGroup.querySelectorAll("label")].some(label => label.textContent?.startsWith("Hermes"))).toBe(true);
     expect(host.textContent).toContain(T.launcherMoreNote);
     expect(labels().some(label => label.textContent?.includes("ChatGPT"))).toBe(true);
-    const codex = labels().find(label => label.textContent?.includes("Codex") && !label.textContent?.includes("claude-codex"))!;
-    await act(async () => codex.querySelector<HTMLInputElement>("input")!.click());
+    const launchCodex = [...launchGroup.querySelectorAll("label")].find(
+      label => label.textContent?.includes("Codex") && !label.textContent?.includes("claude-codex"),
+    )!;
+    expect(useSettingsStore.getState().agentServiceVisibility).toEqual({ hermes: false });
+    await act(async () => launchCodex.querySelector<HTMLInputElement>("input")!.click());
     expect(useSettingsStore.getState().launcherHiddenIds).toContain("codex");
     expect(useSettingsStore.getState().agentServiceVisibility).toEqual({ hermes: false });
   });
@@ -111,12 +122,14 @@ describe("services settings tab (T4)", () => {
     expect([...host.querySelectorAll<HTMLInputElement>('input[type="checkbox"]')].every(input => input.checked)).toBe(true);
     expect(useSettingsStore.getState().agentServiceVisibility).toEqual({});
   });
-  it("appears immediately before Launcher in the Work section", async () => {
+  it("maps legacy initialTab='agentServices' to unified ランチャーと再開 immediately before AI", async () => {
     await render(<SettingsDialog initialTab="agentServices" onClose={vi.fn()} onOpenOnlinePanel={vi.fn()} />);
-    const navigation = [...document.querySelectorAll(".cmux-settings-nav-item")].map(node => node.textContent);
-    const index = navigation.indexOf(T.tabLabel);
+    const navigation = [...document.querySelectorAll(".cmux-settings-nav-item")];
+    const labelsText = navigation.map(node => node.textContent);
+    const index = labelsText.indexOf("ランチャーと再開");
     expect(index).toBeGreaterThan(0);
-    expect(navigation[index + 1]).toBe("ランチャー");
+    expect(labelsText[index + 1]).toBe("AI");
+    expect(navigation[index].getAttribute("data-active-settings-tab")).toBe("true");
     expect(host.textContent || document.body.textContent).toContain(T.firstRunNote);
   });
 });

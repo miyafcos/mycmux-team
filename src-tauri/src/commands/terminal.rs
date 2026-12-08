@@ -257,12 +257,14 @@ pub async fn create_session(
         _ => "mount",
     };
     let attach_origin = format!("window={} reason={reason}", caller.label());
+    let reconnect_webview = matches!(reason, "channel-stall" | "write-stall")
+        .then(|| caller.label().to_owned());
     // Capture owned handles; borrowed IPC State never crosses the worker boundary.
     let worker_app = app_handle.clone();
     let _ = state;
     crate::util::task::run_blocking("create_session", move || {
         let state = worker_app.state::<AppState>();
-        create_session_blocking(app_handle, state, session_id, command, args, cols, rows, on_data, cwd, env, background_only.unwrap_or(false), attach_origin, restore_confirmed.unwrap_or(false), restore_reason, |_| Ok(attachment_context), attachment_window)
+        create_session_blocking(app_handle, state, session_id, command, args, cols, rows, on_data, cwd, env, background_only.unwrap_or(false), attach_origin, restore_confirmed.unwrap_or(false), restore_reason, |_| Ok(attachment_context), attachment_window, reconnect_webview.as_deref())
     }).await
 }
 
@@ -284,12 +286,34 @@ fn create_session_blocking(
     restore_reason: Option<String>,
     attachment_context: impl FnOnce(bool) -> Result<crate::tearout::attachment_epoch::AttachmentContext, String>,
     attachment_window: crate::tearout::attachment_epoch::WindowProof,
+    reconnect_webview: Option<&str>,
 ) -> Result<crate::tearout::attachment_epoch::AttachmentContext, String> {
     crate::perf_timeline::mark("session.create.enter", Some(&session_id));
     #[cfg(feature = "e2e")]
     codex_restore_harness::publication_checkpoint(&session_id, "create-enter");
     let create_gate = codex_restore::creation_gate(&session_id);
     let creation_guard = create_gate.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(webview) = reconnect_webview {
+        if background_only {
+            return Err("stream recovery requires an existing foreground session".into());
+        }
+        if !state.session_manager.is_alive(&session_id) {
+            return Err("terminal_reconnect_session_ended".into());
+        }
+        let context = attachment_context(true)?;
+        crate::tearout::attachment_epoch::registry().lock().map_err(|e| e.to_string())?
+            .validate(&session_id, &attachment_window, &context, true)?;
+        crate::watchdog::admit_terminal_reconnect(webview, &session_id)?;
+        state.session_manager.attach_existing(&session_id, &attachment_window, &context, on_data)
+            .map_err(|error| if error == "tearout_session_not_alive" {
+                "terminal_reconnect_session_ended".into()
+            } else { error })?;
+        invalidate_codex_restore_notice(&app_handle, &session_id);
+        let epoch = state.session_manager.session_observation(&session_id).map(|value| value.0);
+        publish_codex_restore_epoch(&app_handle, &session_id, epoch);
+        crate::perf_timeline::mark("session.create.done", Some(&session_id));
+        return Ok(context);
+    }
     let mut requested_command = command;
     let mut args = args;
     let mut env_map = env.unwrap_or_default();

@@ -29,7 +29,6 @@ pub(crate) mod naming;
 mod telemetry;
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -1600,7 +1599,7 @@ fn read_bootstrap_window_limited(
     max_bytes: u64,
 ) -> Result<(Vec<u8>, u64), String> {
     if file_len <= max_bytes {
-        let file = File::open(path).map_err(|error| format!("open transcript: {error}"))?;
+        let file = crate::transcript_io::TranscriptFile::open("livebrief", path).map_err(|error| format!("open transcript: {error}"))?;
         let mut bytes = Vec::new();
         file.take(file_len)
             .read_to_end(&mut bytes)
@@ -1608,7 +1607,7 @@ fn read_bootstrap_window_limited(
         return Ok((bytes, 0));
     }
     let window_start = file_len.saturating_sub(max_bytes);
-    let mut file = File::open(path).map_err(|error| format!("open transcript: {error}"))?;
+    let mut file = crate::transcript_io::TranscriptFile::open("livebrief", path).map_err(|error| format!("open transcript: {error}"))?;
     file.seek(SeekFrom::Start(window_start))
         .map_err(|error| format!("seek transcript: {error}"))?;
     let mut bytes = Vec::new();
@@ -1684,7 +1683,7 @@ fn advance_transcript_with_history(
         return Err("transcript tail cursor no longer matches source".to_string());
     }
     crate::perf_timeline::mark("livebrief.tail.enter", Some(&binding.pty_session_id));
-    let mut file = File::open(&snapshot.cursor.path).map_err(|error| format!("open transcript tail: {error}"))?;
+    let mut file = crate::transcript_io::TranscriptFile::open("livebrief", &snapshot.cursor.path).map_err(|error| format!("open transcript tail: {error}"))?;
     file.seek(SeekFrom::Start(snapshot.cursor.read_offset)).map_err(|error| format!("seek transcript tail: {error}"))?;
     let mut appended = Vec::new();
     file.take(MAX_BOOTSTRAP_BYTES + 1).read_to_end(&mut appended).map_err(|error| format!("read transcript tail: {error}"))?;
@@ -1813,7 +1812,7 @@ impl ParsedRecords<'_> {
 
 fn transcript_anchor(path: &Path, committed_offset: u64) -> Result<String, String> {
     let start = committed_offset.saturating_sub(256);
-    let mut file = File::open(path).map_err(|error| format!("open transcript anchor: {error}"))?;
+    let mut file = crate::transcript_io::TranscriptFile::open("livebrief", path).map_err(|error| format!("open transcript anchor: {error}"))?;
     file.seek(SeekFrom::Start(start)).map_err(|error| format!("seek transcript anchor: {error}"))?;
     let mut bytes = Vec::new();
     file.take(committed_offset.saturating_sub(start)).read_to_end(&mut bytes).map_err(|error| format!("read transcript anchor: {error}"))?;

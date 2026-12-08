@@ -24,6 +24,10 @@ function visibleText(value: string) {
     ? "[非表示]" : line.replace(/sk-[^\s]+|ghp_[^\s]+|github_pat_[^\s]+|eyJ[^\s]+/g, "[非表示]")).join("\n");
 }
 
+function sameDshRun(a: DshRunRef | null | undefined, b: DshRunRef | null | undefined): boolean {
+  return Boolean(a && b && a.runId === b.runId && a.generation === b.generation);
+}
+
 /** Only the opt-in switch is visible while disabled. Opening settings never launches dsh. */
 export function DshAcpSection() {
   const enabled = useSettingsStore((s) => s.dshAcpExperimentEnabled === true);
@@ -31,6 +35,7 @@ export function DshAcpSection() {
   const dshHome = useSettingsStore((s) => s.dshAcpHomePath);
   const saved = useSettingsStore((s) => s.dshAcpSavedRun);
   const [snapshot, setSnapshot] = useState<DshState | null>(null);
+  const [ownedRun, setOwnedRun] = useState<DshRunRef | null>(null);
   const [cwd, setCwd] = useState(saved?.cwd ?? "");
   const [text, setText] = useState("Do not use tools or change files. Reply with exactly MYCMUX_DSH_OK.");
   const [error, setError] = useState("");
@@ -43,14 +48,29 @@ export function DshAcpSection() {
   const revision = useRef(0);
   const sendId = useRef<string | null>(null);
 
-  const receive = (next: DshState) => {
-    if (next.version !== 1) throw new Error("Unsupported dsh experiment version");
+  const receive = (next: DshState, acquireOwnership = false) => {
+    if (next.version !== 1) throw new Error("未対応の試験データの版です。");
+    const priorOwned = owned.current;
+    let nextOwned: DshRunRef | null = priorOwned;
+    if (acquireOwnership) {
+      nextOwned = next.process === "running" && next.run !== null ? next.run : null;
+    } else if (priorOwned !== null) {
+      if (!next.enabled) {
+        nextOwned = null;
+      } else if (sameDshRun(priorOwned, next.run)) {
+        nextOwned = next.process === "exited" ? null : next.run;
+      } else if (next.run !== null) {
+        nextOwned = null;
+      }
+    }
     if (!mounted.current) {
-      if (next.run && next.process === "running") void stopDshOwnedProcess(next.run).catch(() => {});
+      owned.current = null;
+      if (nextOwned) void stopDshOwnedProcess(nextOwned).catch(() => {});
       return;
     }
     if (next.delivery?.settledAtMs != null && ["settled", "cancelled", "rejected"].includes(next.delivery.status)) sendId.current = null;
-    owned.current = next.process === "running" ? next.run : null;
+    owned.current = nextOwned;
+    setOwnedRun(nextOwned);
     setSnapshot(next);
   };
   useEffect(() => {
@@ -106,7 +126,9 @@ export function DshAcpSection() {
     }
   };
   const toggle = (next: boolean) => void runAction(async () => {
-    receive(await setDshExperimentEnabled(next));
+    const updated = await setDshExperimentEnabled(next);
+    revision.current++;
+    receive(updated);
     if (!mounted.current) return;
     previousEnabled.current = next;
     useSettingsStore.getState().setDshAcpExperimentEnabled(next);
@@ -116,7 +138,8 @@ export function DshAcpSection() {
     if (!mounted.current) return;
     const current = await startDshExperiment({ executable: executable.trim(), cwd: resume ? saved!.cwd : cwd.trim(),
       dshHome: dshHome.trim() || null, resume: resume ? saved : null });
-    receive(current);
+    revision.current++;
+    receive(current, true);
     if (mounted.current && current.run?.convId) useSettingsStore.getState().setDshAcpSavedRun(current.run);
     sendId.current = null;
   });
@@ -160,9 +183,17 @@ export function DshAcpSection() {
       <button style={button} disabled={busy || connected || !cwd.trim() || !executable.trim()} onClick={() => connect(false)}>新しい会話に接続</button>
       <button style={button} disabled={busy || connected || !saved?.convId || !executable.trim()} onClick={() => connect(true)}>保存した会話を再開</button>
       <button style={button} disabled={busy || !connected || snapshot.sessionClosed || snapshot.activity === "unknown"}
-        onClick={() => void runAction(async () => { receive(await closeDshSession(snapshot!.run!)); })}>会話を閉じる</button>
-      <button style={button} disabled={busy || !snapshot?.run}
-        onClick={() => void runAction(async () => { receive(await stopDshOwnedProcess(snapshot!.run)); })}>接続プロセスを止める</button>
+        onClick={() => void runAction(async () => { const closed = await closeDshSession(snapshot!.run!); revision.current++; receive(closed); })}>会話を閉じる</button>
+      <button style={button} disabled={busy || !ownedRun}
+        onClick={() => {
+          const run = owned.current;
+          if (!run) return;
+          void runAction(async () => {
+            const stopped = await stopDshOwnedProcess(run);
+            revision.current++;
+            receive(stopped);
+          });
+        }}>接続プロセスを止める</button>
     </div>
     {saved?.convId && <div>保存した会話 ID：{visibleText(saved.convId)} / 作業フォルダ：{saved.cwd}</div>}
     <label>試験のメッセージ
@@ -181,7 +212,7 @@ export function DshAcpSection() {
         onClick={() => void runAction(async () => { receive(await answerDshPermission({ expectedRun: snapshot.run!,
           permissionId: permission.permissionId, choice })); })}>{choice === "allow" ? "1 回許可" : "拒否"}</button>)}
     </div>)}
-    <div role="status">接続：{connected ? "接続中" : snapshot?.process === "exited" ? "停止済み" : snapshot?.process === "unknown" ? "停止は未確認" : "未接続"} /
+    <div role="status">接続：{connected ? (ownedRun ? "接続中" : "別のウィンドウで接続中") : snapshot?.process === "exited" ? "停止済み" : snapshot?.process === "unknown" ? "停止は未確認" : "未接続"} /
       状態：{snapshot?.activity === "pending" ? "作業中（要求からの推定）" : snapshot?.activity === "quiescent" ? "静止を確認" : "不明"}
       {receipt && <>
         <div>{phases[receipt.status] ?? "不明"} / 送信 ID：{receipt.operationId}</div>

@@ -1016,6 +1016,41 @@ mod tests {
     }
 
     #[test]
+    fn c2bf_off_retains_history_written_during_trial_setting_io() {
+        use crate::pty::scrollback_store;
+        use std::cell::Cell;
+
+        let temp = tempfile::tempdir().unwrap();
+        let mut roots = roots(&temp);
+        let tab = "aaaaaaaa-0000-4000-8000-000000000091";
+        let session = make_session_id("pending", "pane", tab);
+        write_data_json(&roots, APP_DATA_DIR_PREFIX, &[]);
+        let path = scrollback_path(&roots, APP_DATA_DIR_PREFIX, tab);
+        let directory = path.parent().unwrap();
+
+        let acquired = SystemTime::now();
+        let clock = Cell::new(acquired);
+        let (cutoff, trial) = crate::startup_with_cutoff(|| clock.get(), || {
+            let mut written = None;
+            assert!(scrollback_store::save_if_changed(
+                directory, &session, 0, 6, b"output", &mut written,
+            ).unwrap());
+            fs::File::options().write(true).open(&path).unwrap()
+                .set_modified(acquired + Duration::from_secs(1)).unwrap();
+            clock.set(acquired + Duration::from_secs(2));
+            crate::agent_wire::Trial::read_at_startup(Ok(roots.mycmux_dir.clone()))
+        });
+        assert!(!trial.status().running_enabled);
+        roots.scrollback_startup_cutoff = cutoff;
+
+        run_retention_once(&roots, clock.get()).unwrap();
+        assert_eq!(
+            scrollback_store::load(directory, &session).map(|saved| saved.data),
+            Some(b"output".to_vec())
+        );
+    }
+
+    #[test]
     fn l3_fix3_08_retention_leaves_history_in_another_profile_for_legacy_writers() {
         use crate::pty::scrollback_store;
         let temp = tempfile::tempdir().unwrap();

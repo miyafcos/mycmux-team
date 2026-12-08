@@ -117,6 +117,36 @@ function unconfirmedSendText(reason: string | undefined): string {
  * Dashboard command composer. Direct reply remains exactly one selected session;
  * one or more structured @ nodes switch the route into a sealed batch.
  */
+export function TrialReplyComposer({ draft, readOnly, canSend, sending, label, onChange, onSend }: {
+  draft: string;
+  readOnly: boolean;
+  canSend: boolean;
+  sending: boolean;
+  label: string;
+  onChange: (draft: string) => void;
+  onSend: () => void;
+}) {
+  const composing = useRef(false);
+  const disabled = !canSend || !draft.trim();
+  return <form className="trial-conversation__reply" onSubmit={event => {
+    event.preventDefault();
+    if (!composing.current && !disabled) onSend();
+  }}>
+    <textarea aria-label="Codex への入力" rows={3} value={draft} readOnly={readOnly}
+      onChange={event => onChange(event.target.value)}
+      onCompositionStart={() => { composing.current = true; }}
+      onCompositionEnd={() => { composing.current = false; }}
+      onKeyDown={event => {
+        if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229 || composing.current) return;
+        if (event.key === "Enter" && !event.shiftKey && !event.altKey && !event.metaKey && !event.ctrlKey) {
+          event.preventDefault();
+          if (!disabled) onSend();
+        }
+      }} />
+    <button type="submit" disabled={disabled}>{sending ? "確認中…" : label}</button>
+  </form>;
+}
+
 export function ReplyComposer({ card, inputRef, mentionTargets, questionActive = false, showSuggestions = true, tabSessionId, tabAgentKind, onSlashCommandSent }: {
   card: DashboardCardModel | null;
   inputRef: RefObject<HTMLTextAreaElement | null>;

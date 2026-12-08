@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import { scheduleRecoveryHeapSamples, terminalRecoveryMeasurements } from "./terminalRecoveryDiagnostics";
 
 export type DiagnosticKind = "renderer" | "progress" | "recovery";
 const EVENT_COUNTERS = {
@@ -91,7 +92,10 @@ function finishDiagnosticSend(): void {
   sendDiagnostic(terminalDiagnosticPayload("renderer", "coalesced", "", counts));
 }
 
-function sendDiagnostic(diagnostic: ReturnType<typeof terminalDiagnosticPayload>, counter?: string): void {
+function sendDiagnostic(diagnostic: ReturnType<typeof terminalDiagnosticPayload> & {
+  freeze?: ReturnType<typeof terminalRecoveryMeasurements>;
+  recoveryId?: string;
+}, counter?: string): boolean {
   if (pendingSends >= MAX_PENDING_DIAGNOSTICS) {
     // Retain fixed counters while IPC is congested, without queuing payloads.
     const counts = overflowCounts ??= {};
@@ -103,11 +107,12 @@ function sendDiagnostic(diagnostic: ReturnType<typeof terminalDiagnosticPayload>
     for (const [key, value] of Object.entries(added)) {
       counts[key] = Math.min(Number.MAX_SAFE_INTEGER, (counts[key] ?? 0) + value);
     }
-    return;
+    return false;
   }
   pendingSends++;
   try { void invoke<void>("report_renderer_heartbeat", { diagnostic }).then(finishDiagnosticSend, finishDiagnosticSend); }
-  catch { pendingSends--; }
+  catch { pendingSends--; return false; }
+  return true;
 }
 
 function flushDiagnosticWindow(sessionId: string, evicted = false): void {
@@ -138,6 +143,18 @@ export function reportTerminalDiagnostic(kind: DiagnosticKind, event: Diagnostic
   if (reason && outcomes.includes(event)) counter = `count_${reason}_${event}`;
   if (event === "dispose-result" && numbers.dispose_ok === 0) counter = "count_dispose_failed";
   if (event === "budget-denied" && numbers.budget_protected === 1) counter = "count_budget_protected";
+  if (kind === "recovery" || (kind === "progress" && event === "stall" && reason === "channel")) {
+    const freeze = terminalRecoveryMeasurements(sessionId, terminalDiagnosticId);
+    if (freeze) {
+      const recoveryId = kind === "recovery" && event === "start" ? crypto.randomUUID() : undefined;
+      const sent = sendDiagnostic({
+        ...terminalDiagnosticPayload(kind, event, sessionId, { ...numbers, term: terminalDiagnosticId(term) }, labels),
+        freeze, recoveryId,
+      }, counter);
+      if (sent && recoveryId) scheduleRecoveryHeapSamples(recoveryId);
+      return;
+    }
+  }
   if (reason === "manual") {
     // The menu already rate-limits completed attempts.
     sendDiagnostic(terminalDiagnosticPayload(kind, event, sessionId, { ...numbers, term: terminalDiagnosticId(term) }, labels), counter);

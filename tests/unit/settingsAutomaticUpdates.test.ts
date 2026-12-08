@@ -136,6 +136,27 @@ describe.each(["MacIntel", "Win32"])("automatic settings updates on %s", (platfo
     expect(shared.writes).toBe(writes);
     expect(shared.saved().version).toBe(7);
   }, 15_000);
+  it("S1R-002: preserves version 7 and both visibility fields when a child writes an unrelated setting before main opens", async () => {
+    shared.data.set("mycmux-settings", JSON.stringify({ version: 7, state: {
+      agentServiceVisibility: { codex: true },
+      launcherHiddenIds: ["codex", "web-grok"],
+      notificationsEnabled: true,
+    } }));
+    const child = await settings("mycmux-w-child");
+    child.store.getState().setNotificationsEnabled(false);
+    expect(shared.saved()).toMatchObject({
+      version: 7,
+      state: {
+        agentServiceVisibility: { codex: true },
+        launcherHiddenIds: ["codex", "web-grok"],
+        notificationsEnabled: false,
+      },
+    });
+    const main = await settings("main");
+    expect(main.store.getState().agentServiceVisibility.codex).toBe(true);
+    expect(main.store.getState().launcherHiddenIds).toEqual(["codex", "web-grok"]);
+    expect(shared.saved().version).toBe(7);
+  }, 15_000);
 });
 
 describe("automatic account state updates with a stale child cache", () => {

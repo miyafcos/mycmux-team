@@ -207,7 +207,7 @@ def test_auto_display_names_preserve_control_labels_and_do_not_close_tabs() -> N
     assert "autoPaneNamingEnabled" in auto
     assert "autoPaneNamingEnabled" in read("src/stores/settingsStore.ts")
     assert "setAutoPaneNamingEnabled" in read("src/stores/settingsStore.ts")
-    assert "aiSettingsStrings.features.autoPaneNaming.disclosure" in read("src/components/settings/tabs/AiTab.tsx")
+    assert "aiSettingsStrings.features.autoPaneNaming.disclosure" in read("src/components/settings/tabs/TabsAndInputTab.tsx")
 
 
 def test_grouping_mode_is_wired_without_closing_tabs() -> None:

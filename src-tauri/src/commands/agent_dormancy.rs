@@ -32,7 +32,7 @@ fn save_record(source: &Path, target: &Path, kind: &str, session_id: &str, pty: 
     let before = fs::metadata(source).map_err(|error| format!("Cannot inspect conversation record: {error}"))?;
     if before.len() == 0 { return Err("Conversation record is empty".into()); }
     // Do not accept a torn last reply as evidence that the completed turn was saved.
-    let reader = BufReader::new(fs::File::open(source).map_err(|error| error.to_string())?);
+    let reader = BufReader::new(crate::transcript_io::TranscriptFile::open("agent_dormancy", source).map_err(|error| error.to_string())?);
     for line in reader.lines() {
         let line = line.map_err(|error| error.to_string())?;
         if !line.trim().is_empty() && serde_json::from_str::<serde_json::Value>(&line).is_err() {

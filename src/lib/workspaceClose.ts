@@ -1,3 +1,9 @@
+import {
+  agentWireTrialBoot, cancelTrialClose, confirmTrialClose, finalizeTrialClose,
+  captureTrialCloseOwners, prepareTrialClose, requireCompleteTrialClose, stoppedTrialCloseOwners, wireTabs,
+  type TrialCloseResult,
+} from "./agentWireProduct";
+
 /**
  * The destructive half of closing a workspace, shared by the GUI gesture
  * (AppShell, after confirmPaneClose) and the socket command (workspace.close,
@@ -18,7 +24,9 @@ export interface WorkspaceCloseResult {
 
 export async function closeWorkspaceAfterConfirmation(
   workspaceId: string,
+  prepared?: TrialCloseResult,
 ): Promise<WorkspaceCloseResult> {
+  if (agentWireTrialBoot()) return closeTrialWorkspace(workspaceId, prepared);
   const [stores, { pushClosedWorkspace }, { evictTerminalCache }, ipc, { tabHasPty }] = await Promise.all([
     import("../stores/workspaceStore"),
     import("../stores/closedPaneStore"),
@@ -67,5 +75,72 @@ export async function closeWorkspaceAfterConfirmation(
     tabCount: ws.panes.reduce((count, pane) => count + pane.tabs.length, 0),
     killedSessionIds,
     undoRecorded,
+  };
+}
+
+
+export async function prepareTrialWorkspaceClose(workspaceId: string, automatic = false): Promise<TrialCloseResult> {
+  const { useWorkspaceListStore } = await import("../stores/workspaceStore");
+  const state = useWorkspaceListStore.getState();
+  if (automatic && state.activeWorkspaceId === workspaceId) throw new Error("workspace.close refuses the active workspace");
+  const scope = { kind: "workspace", workspaceId } as const;
+  return prepareTrialClose(scope, wireTabs(state.workspaces, scope), automatic);
+}
+
+async function closeTrialWorkspace(
+  workspaceId: string, prepared?: TrialCloseResult,
+): Promise<WorkspaceCloseResult> {
+  const [stores, { pushClosedWorkspace, withClosedPaneOrder }, { evictTerminalCache }, ipc] = await Promise.all([
+    import("../stores/workspaceStore"),
+    import("../stores/closedPaneStore"),
+    import("../components/terminal/terminalCache"),
+    import("./ipc"),
+  ]);
+  const { useWorkspaceListStore, usePaneMetadataStore, useWorkspaceLayoutStore, useUiStore } = stores;
+  const before = useWorkspaceListStore.getState();
+  const workspace = before.getWorkspace(workspaceId);
+  if (!workspace) throw new Error("trial_close_targets_changed");
+  const scope = { kind: "workspace", workspaceId } as const;
+  const plan = prepared ?? await prepareTrialWorkspaceClose(workspaceId, true);
+  const latest = useWorkspaceListStore.getState();
+  if (!prepared && latest.activeWorkspaceId === workspaceId) {
+    await cancelTrialClose(plan.operation);
+    throw new Error("workspace.close refuses the active workspace");
+  }
+  const owners = captureTrialCloseOwners(latest.workspaces);
+  const receipt = await confirmTrialClose(plan.operation, wireTabs(latest.workspaces, scope)).catch(async error => {
+    await cancelTrialClose(plan.operation).catch(() => {});
+    throw error;
+  });
+  const live = useWorkspaceListStore.getState().getWorkspace(workspaceId);
+  const stopped = stoppedTrialCloseOwners(receipt, live ? [live] : [], owners);
+  const complete = receipt.phase === "complete" && live && stopped.length === receipt.targets.length
+    && wireTabs([live], scope).length === stopped.length;
+  const killedSessionIds: string[] = [];
+  if (!complete) {
+    if (receipt.phase === "partial" || receipt.phase === "complete") {
+      for (const { workspace, pane, tab, epoch } of stopped) {
+        if (epoch !== null) evictTerminalCache(tab.sessionId);
+        usePaneMetadataStore.getState().removeMetadata(tab.sessionId);
+        useWorkspaceLayoutStore.getState().removeTabFromPane(workspace.id, pane.id, tab.id);
+      }
+      await cancelTrialClose(plan.operation);
+    }
+    requireCompleteTrialClose(receipt);
+    throw new Error("trial_close_targets_changed");
+  }
+  const undoRecorded = withClosedPaneOrder(receipt.normalCloseOrder, () => pushClosedWorkspace(live, useUiStore.getState().activePaneId));
+  for (const { tab, epoch } of stopped) {
+    if (epoch === null) continue;
+    evictTerminalCache(tab.sessionId);
+    usePaneMetadataStore.getState().removeMetadata(tab.sessionId);
+    killedSessionIds.push(tab.sessionId);
+  }
+  useWorkspaceListStore.getState().removeWorkspace(workspaceId);
+  await finalizeTrialClose(plan.operation);
+  await ipc.removeWorkspaceScrollback(workspaceId, killedSessionIds).catch(() => {});
+  return {
+    closed: true, name: workspace.name, paneCount: live.panes.length,
+    tabCount: stopped.length + receipt.trialTabs.length, killedSessionIds, undoRecorded,
   };
 }

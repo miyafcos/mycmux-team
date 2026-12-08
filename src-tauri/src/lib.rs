@@ -24,6 +24,10 @@ mod agent_titles;
 mod agent_transcript;
 mod agent_state;
 mod agent_adapters;
+mod agent_wire;
+#[cfg(feature = "e2e")]
+#[doc(hidden)]
+pub mod agent_wire_probe;
 mod codex_app_server;
 mod dsh_acp;
 mod attention;
@@ -36,6 +40,7 @@ mod agent_services;
 mod commands;
 mod db;
 mod diag;
+mod transcript_io;
 mod ipc_caller;
 #[cfg(test)]
 extern crate self as mycmux_lib;
@@ -613,6 +618,10 @@ app_commands![
             commands::cli_accounts::switch_cli_account,
             commands::cli_accounts::remove_cli_account,
             commands::cli_accounts::rename_cli_account,
+            commands::cli_accounts::list_gemini_accounts,
+            commands::cli_accounts::switch_gemini_account,
+            commands::cli_accounts::rename_gemini_account,
+            commands::cli_accounts::remove_gemini_account,
             commands::cli_accounts::list_cli_account_homes,
             commands::cli_accounts::get_cli_account_home_login,
             commands::cli_accounts::unregister_cli_account_home,
@@ -622,7 +631,26 @@ app_commands![
             pocket::get_pocket_entry,
             status_feed::get_session_status_snapshot,
             socket::socket_response,
+            agent_wire::ipc::agent_wire_status,
+            agent_wire::ipc::agent_wire_set_enabled,
+            agent_wire::ipc::agent_wire_start,
+            agent_wire::ipc::agent_wire_send,
+            agent_wire::ipc::agent_wire_steer,
+            agent_wire::ipc::agent_wire_interrupt,
+            agent_wire::ipc::agent_wire_answer,
+            agent_wire::ipc::agent_wire_close,
+            agent_wire::ipc::agent_wire_history,
 ];
+
+fn startup_with_cutoff<T>(
+    clock: impl FnOnce() -> std::time::SystemTime,
+    prepare_trial: impl FnOnce() -> T,
+) -> (std::time::SystemTime, T) {
+    // Match the legacy startup sweep: publications after the instance lock
+    // are newer than the cutoff, even when trial settings take time to read.
+    let cutoff = clock();
+    (cutoff, prepare_trial())
+}
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -668,7 +696,12 @@ pub fn run() {
         }
     };
 
-    let scrollback_startup_cutoff = std::time::SystemTime::now();
+    let (scrollback_startup_cutoff, (agent_wire_trial, agent_wire_runtime)) =
+        startup_with_cutoff(std::time::SystemTime::now, || {
+            let trial = agent_wire::Trial::read_at_startup(test_profile::runtime_dir());
+            let runtime = agent_wire::Coordinator::from_boot(&trial);
+            (trial, runtime)
+        });
     let initial_open_paths = open_with::paths_from_args(
         std::env::args(),
         &std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
@@ -728,13 +761,16 @@ pub fn run() {
         }
     }
 
+    crsm_core::set_transcript_reader(|path| {
+        Ok(Box::new(transcript_io::TranscriptFile::open("crsm", path)?))
+    });
     let metadata_store = pty::monitor::new_metadata_store();
 
     let session_state_store = session_state::SessionStateStore::new();
     let status_feed = status_feed::StatusFeed::new(session_state_store.clone());
     session_state_store.set_change_listener(status_feed.change_listener());
     let session_manager = Arc::new(SessionManager::new());
-    let state = AppState {
+    let mut state = AppState {
         session_manager: session_manager.clone(),
         scrollback_dir: OnceLock::new(),
         session_state_store: session_state_store.clone(),
@@ -748,12 +784,16 @@ pub fn run() {
         hook_service: agent_state::HookService::with_session_manager(session_state_store, session_manager),
         window_registry: window_registry::WindowRegistry::new(),
     };
+    if let Some(runtime) = agent_wire_runtime {
+        state.window_registry = state.window_registry.with_agent_wire(Some(runtime));
+    }
 
-    let application = tauri::Builder::default()
+    let application = agent_wire::advertise_trial(tauri::Builder::default(), &agent_wire_trial)
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_dialog::init())
-        .plugin(tauri_plugin_updater::Builder::new().build())
-        .plugin(tauri_plugin_process::init())
+        .plugin(tauri_plugin_updater::Builder::new().build());
+    let application = agent_wire::register_process_plugin(application, agent_wire_trial);
+    let application = application
         .plugin(
             tauri_plugin_window_state::Builder::default()
                 // A `--profile` run keeps its geometry under profiles/<name>/;

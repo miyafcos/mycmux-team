@@ -1,6 +1,7 @@
 import { CLI_LOGIN_TIMEOUT_MS, type CliAccountProfile, type CliLiveLogin, type CliLoginMode, type CliProvider, type SwitchableCliProvider } from "./ipc";
 import type { AgentSessionKind } from "../types";
 import { grokAccountStrings } from "./grokAccountStrings";
+import { TRIAL_ACCOUNT_DRAFTS_UNCONFIRMED, TRIAL_STOP_UNCONFIRMED, trialStopUnconfirmedMessage } from "./agentWireLifecycle";
 
 export const CLI_ACCOUNT_POLL_INTERVAL_MS = 60_000;
 
@@ -24,6 +25,8 @@ export { listCliAccountHomes, getCliAccountHomeLogin, unregisterCliAccountHome }
 export type { CliAccountHomeStatus, CliAccountHomeLoginStatus, CliLoginPurpose } from "./ipc";
 
 const CLI_ACCOUNT_MESSAGES: Record<string, string | { readonly ja: string; readonly en: string }> = {
+  [TRIAL_STOP_UNCONFIRMED]: trialStopUnconfirmedMessage,
+  [TRIAL_ACCOUNT_DRAFTS_UNCONFIRMED]: "会話の原稿の保存を確認できませんでした。各窓の原稿を確認してから切り替えてください。",
   "cli_account.error.home_session_unsupported":
     "このアカウント用のタブの会話は、複製と共有にまだ対応していません。元のタブで続けてください。",
   "cli_account.error.home_login_timeout":

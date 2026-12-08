@@ -1,7 +1,9 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 import type { CSSProperties } from "react";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
+import { useAgentServiceVisibility } from "../../../hooks/useAgentServiceVisibility";
 import { useSettingsStore } from "../../../stores/settingsStore";
+import { updateSyncedPersistedField } from "../../../stores/syncedPersist";
 import { useLauncherDirsStore } from "../../../stores/launcherDirsStore";
 import { revealInExplorer } from "../../../lib/ipc";
 import type { LauncherDirSection } from "../../../lib/ipc";
@@ -10,8 +12,9 @@ import type { LauncherRule, RuleForm, RuleMode } from "../../../lib/launcherDirs
 import { dirSections, launchItems, middleEllipsis } from "../../workspace/launcherModel";
 import { AgentKindIcon } from "../../icons/AgentIcons";
 import { checkboxLabelStyle, dialogButtonStyle, dividerStyle, sectionHeadingStyle } from "../tabStyles";
-import { useAgentServiceVisibility } from "../../../hooks/useAgentServiceVisibility";
 import { agentServiceVisibilityStrings } from "../../../lib/agentServiceVisibilityStrings";
+import { AgentServicesTab } from "./AgentServicesTab";
+import { ResumeTab } from "./ResumeTab";
 import { launcherTabStrings as T } from "./launcherTabStrings";
 
 const smallButton: CSSProperties = {
@@ -170,15 +173,39 @@ function RuleEditor({ initial, sections, busy, onSave, onCancel }: {
   </form>;
 }
 
-export function LauncherTab() {
+export function LauncherTab({ onOpenCrsmPalette, onClose }: {
+  onOpenCrsmPalette?: () => void;
+  onClose?: () => void;
+} = {}) {
+  const launchScopeNoteId = useId();
   const serviceVisible = useAgentServiceVisibility();
   const hiddenIds = useSettingsStore((state) => state.launcherHiddenIds);
-  const setHiddenIds = useSettingsStore((state) => state.setLauncherHiddenIds);
   const hidden = new Set(hiddenIds);
   const store = useLauncherDirsStore();
   const { view, load, loading } = store;
   const sections = useMemo(() => dirSections(view), [view]);
   const items = useMemo(() => launchItems(), []);
+  const visibleAgents = useMemo(
+    () => items.filter((entry) => entry.kind === "agent" && serviceVisible(entry.target)),
+    [items, serviceVisible],
+  );
+  const webItems = useMemo(() => items.filter((entry) => entry.kind === "web"), [items]);
+  const folderLabelsById = useMemo(
+    () => new Map(sections.map((section) => [section.id, section.label])),
+    [sections],
+  );
+  const renderedLaunchRowsById = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const entry of visibleAgents) map.set(entry.target, entry.short);
+    map.set("shell", T.terminalRow);
+    for (const entry of webItems) map.set(entry.target, entry.short);
+    map.set("resume", T.resumeRow);
+    return map;
+  }, [visibleAgents, webItems]);
+  const hiddenGlobalAgentById = useMemo(
+    () => new Map(items.filter((entry) => entry.kind === "agent" && !serviceVisible(entry.target)).map((entry) => [entry.target, entry.label])),
+    [items, serviceVisible],
+  );
   const [errorArea, setErrorArea] = useState<"folders" | "candidates" | "rules" | "details">("folders");
   const [localError, setLocalError] = useState<string | null>(null);
   const [editingRule, setEditingRule] = useState<RuleForm | null>(null);
@@ -189,10 +216,20 @@ export function LauncherTab() {
   useEffect(() => { void load(); }, [load]);
 
   const toggle = (id: string, show: boolean) => {
-    const next = new Set(hidden);
-    if (show) next.delete(id);
-    else next.add(id);
-    setHiddenIds([...next]);
+    const storeState = typeof useSettingsStore.getState === "function" ? useSettingsStore.getState() : null;
+    if (storeState && typeof storeState.setLauncherItemHidden === "function") {
+      storeState.setLauncherItemHidden(id, !show);
+      return;
+    }
+    updateSyncedPersistedField(useSettingsStore, "launcherHiddenIds", (stored) => {
+      const base = Array.isArray(stored)
+        ? stored.filter((entry): entry is string => typeof entry === "string")
+        : hiddenIds;
+      const next = new Set(base);
+      if (show) next.delete(id);
+      else next.add(id);
+      return [...next];
+    });
   };
   const run = (area: "folders" | "candidates" | "rules" | "details", operation: () => Promise<unknown>) => {
     setErrorArea(area);
@@ -221,18 +258,24 @@ export function LauncherTab() {
     <div role="alert" style={{ fontSize: "var(--cmux-font-size-xs)", color: "var(--cmux-red)", marginTop: 8, overflowWrap: "anywhere" }}>{errorText}</div>
   ) : null;
 
-  const row = (id: string, label: string, iconKind?: string, note?: string) => (
-    <label key={id} style={{ ...checkboxLabelStyle, alignItems: "flex-start" }}>
-      <input type="checkbox" checked={!hidden.has(id)} onChange={(event) => toggle(id, event.target.checked)} />
-      <span style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
-        {iconKind ? <AgentKindIcon kind={iconKind} size={16} /> : null}
-        <span style={{ minWidth: 0 }}>
-          <span style={{ display: "block" }}>{label}</span>
-          {note ? <span style={{ display: "block", ...noteStyle }}>{note}</span> : null}
+  const row = (id: string, label: string, iconKind?: string, note?: string) => {
+    const sharedFolderLabel = folderLabelsById.get(id);
+    const fullNote = sharedFolderLabel
+      ? [note, T.sharedFolderSectionToggleNote(sharedFolderLabel)].filter(Boolean).join(" / ")
+      : note;
+    return (
+      <label key={id} style={{ ...checkboxLabelStyle, alignItems: "flex-start" }}>
+        <input type="checkbox" checked={!hidden.has(id)} onChange={(event) => toggle(id, event.target.checked)} />
+        <span style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
+          {iconKind ? <AgentKindIcon kind={iconKind} size={16} /> : null}
+          <span style={{ minWidth: 0 }}>
+            <span style={{ display: "block" }}>{label}</span>
+            {fullNote ? <span style={{ display: "block", ...noteStyle }}>{fullNote}</span> : null}
+          </span>
         </span>
-      </span>
-    </label>
-  );
+      </label>
+    );
+  };
   const editor = (initial: RuleForm) => <RuleEditor key={initial.id || "new-rule"} initial={initial} sections={view?.doc.sections ?? []} busy={loading}
     onCancel={() => setEditingRule(null)} onSave={(rule) => { setErrorArea("rules"); setLocalError(null); return store.upsertRule(rule); }} />;
   const scanNow = (area: "candidates" | "rules") => run(area, store.scanNow);
@@ -247,15 +290,24 @@ export function LauncherTab() {
 
   return (
     <div style={{ fontSize: "var(--cmux-font-size-sm)", minWidth: 0 }}>
-      <div style={sectionHeadingStyle}>{T.launchHeading}</div>
-      {items.filter((entry) => entry.kind === "agent" && serviceVisible(entry.target)).map((entry) => row(entry.target, entry.short, entry.iconKind, entry.label))}
-      {row("shell", T.terminalRow, "shell")}
-      <div style={noteStyle}>{agentServiceVisibilityStrings.launcherMoreNote}</div>
+      <AgentServicesTab />
       <div style={dividerStyle} />
-      <div style={sectionHeadingStyle}>{T.webHeading}</div>
-      {items.filter((entry) => entry.kind === "web").map((entry) => row(entry.target, entry.short, entry.iconKind))}
+      <fieldset style={{ border: 0, padding: 0, margin: 0, minWidth: 0 }} aria-describedby={launchScopeNoteId}>
+        <legend style={sectionHeadingStyle}>{T.launchHeading}</legend>
+        <div id={launchScopeNoteId} style={{ ...noteStyle, marginBottom: 6 }}>{T.launchScopeNote}</div>
+        {visibleAgents.map((entry) => row(entry.target, entry.short, entry.iconKind, entry.label))}
+        {row("shell", T.terminalRow, "shell")}
+        <div style={noteStyle}>{agentServiceVisibilityStrings.launcherMoreNote}</div>
+      </fieldset>
+      <div style={dividerStyle} />
+      <fieldset style={{ border: 0, padding: 0, margin: 0, minWidth: 0 }}>
+        <legend style={sectionHeadingStyle}>{T.webHeading}</legend>
+        {webItems.map((entry) => row(entry.target, entry.short, entry.iconKind))}
+      </fieldset>
       <div style={dividerStyle} />
       {row("resume", T.resumeRow, undefined, T.resumeNote)}
+      <div style={dividerStyle} />
+      <ResumeTab onOpenCrsmPalette={onOpenCrsmPalette} onClose={onClose} />
 
       <div style={dividerStyle} />
       <div style={sectionHeadingStyle}>{T.foldersHeading}</div>
@@ -270,10 +322,19 @@ export function LauncherTab() {
                 <EditableLabel value={section.label} disabled={loading} onEmpty={emptyLabel} onSave={(label) => run("folders", () => store.setSectionLabel(section.id, label))} />
               </div>
               <span style={noteStyle}>{T.sectionCount(section.items.length, manual.length, section.items.length - manual.length)}</span>
-              <label style={{ ...checkboxLabelStyle, marginLeft: "auto", padding: 0, fontSize: "var(--cmux-font-size-xs)" }}>
-                <input type="checkbox" checked={!hidden.has(section.id)} onChange={(event) => toggle(section.id, event.target.checked)} />
-                {T.showSection}
-              </label>
+              {renderedLaunchRowsById.has(section.id) ? (
+                <span style={{ ...noteStyle, marginLeft: "auto" }}>
+                  {T.sharedWithLaunchRowStatus(renderedLaunchRowsById.get(section.id)!, !hidden.has(section.id))}
+                </span>
+              ) : (
+                <label style={{ ...checkboxLabelStyle, marginLeft: "auto", padding: 0, fontSize: "var(--cmux-font-size-xs)" }}>
+                  <input type="checkbox" checked={!hidden.has(section.id)} onChange={(event) => toggle(section.id, event.target.checked)} />
+                  <span>
+                    {T.showSection}
+                    {hiddenGlobalAgentById.has(section.id) ? `（${T.sharedWithHiddenServiceNote(hiddenGlobalAgentById.get(section.id)!)}）` : ""}
+                  </span>
+                </label>
+              )}
               <button type="button" style={smallButton} disabled={loading} onClick={() => pickFolder(section.id)}>{T.pickFolder}</button>
             </div>
             {section.items.length === 0 ? <div style={{ ...noteStyle, padding: "6px 0" }}>{T.sectionEmpty}</div> : section.items.map((item) => {

@@ -110,7 +110,7 @@ fn join_savepoint_full_in_roots(bundle_dir: &Path, config_path: &Path, home: &Pa
             if identity.kind == SavepointAgentKind::ClaudeCodex {
                 crate::agent_transcript::copy_claude_transcript(&transcript, &target)?;
             } else {
-                fs::copy(&transcript, &target).map_err(|error| {
+                crate::transcript_io::copy("online.join", &transcript, &target).map_err(|error| {
                     format!("Failed to copy {} to {}: {error}", transcript.display(), target.display())
                 })?;
             }

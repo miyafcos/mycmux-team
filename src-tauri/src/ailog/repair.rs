@@ -866,7 +866,7 @@ fn stage_source(
 ) -> Result<(), String> {
     let cancel=control.cancel;
     let metadata = std::fs::metadata(physical).map_err(|e| e.to_string())?;
-    let file = std::fs::File::open(physical).map_err(|e| e.to_string())?;
+    let file = crate::transcript_io::TranscriptFile::open("ailog.repair", physical).map_err(|e| e.to_string())?;
     let gzip = physical.extension().and_then(|v| v.to_str()) == Some("gz");
     let logical_archive =
         Path::new(&source.path).extension().and_then(|v| v.to_str()) == Some("gz");
@@ -990,7 +990,7 @@ pub fn recover_usage_prefix(
     bytes: u64,
     seed: &parse_codex::CodexParseState,
 ) -> Result<accounting::CodexUsageState, String> {
-    let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let file = crate::transcript_io::TranscriptFile::open("ailog.repair", path).map_err(|e| e.to_string())?;
     let mut reader = BufReader::new(file.take(bytes));
     let mut state = seed.clone();
     state.usage = Default::default();

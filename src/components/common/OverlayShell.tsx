@@ -190,6 +190,12 @@ export function OverlayShell({
         if (active === panel || !active || !panel.contains(active)) {
           event.preventDefault();
           (event.shiftKey ? last : first).focus();
+        } else if (!focusable.includes(active) && typeof active.compareDocumentPosition === "function") {
+          event.preventDefault();
+          const target = event.shiftKey
+            ? [...focusable].reverse().find((el) => Boolean(active.compareDocumentPosition(el) & 2)) ?? last
+            : focusable.find((el) => Boolean(active.compareDocumentPosition(el) & 4)) ?? first;
+          target.focus();
         } else if (event.shiftKey && active === first) {
           event.preventDefault();
           last.focus();

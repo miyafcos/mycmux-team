@@ -8,7 +8,6 @@ mod naming_sources;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
-    fs::File,
     io::{Read, Seek, SeekFrom},
     path::{Path, PathBuf},
     sync::{Mutex, OnceLock},
@@ -109,7 +108,7 @@ static HEADINGS: OnceLock<Mutex<HashMap<FileKey, Option<String>>>> = OnceLock::n
 const CACHE_LIMIT: usize = 512;
 
 pub(super) fn chunk(path: &Path, budget: u64, tail: bool) -> Option<Vec<u8>> {
-    let mut file = File::open(path).ok()?;
+    let mut file = crate::transcript_io::TranscriptFile::open("agent_titles", path).ok()?;
     let start = if tail {
         file.metadata().ok()?.len().saturating_sub(budget)
     } else {

@@ -50,7 +50,7 @@ fn launch(app: &AppHandle, pty: &str, command: &str, args: Vec<String>, env: Has
     create_session_blocking(app.clone(), app.state(), pty.into(), command.into(), args, 80, 24,
         channel, Some(std::env::var("HOME").unwrap()), Some(env), true, "restore-regression".into(), true, None,
         |existing| crate::tearout::attachment_epoch::issue_e2e_context(pty, &context_window, existing),
-        attachment_window).unwrap();
+        attachment_window, None).unwrap();
 }
 fn wait_for(mut condition: impl FnMut() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(8);

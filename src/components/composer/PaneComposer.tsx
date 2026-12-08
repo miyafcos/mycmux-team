@@ -49,7 +49,11 @@ export function PaneComposer({ sessionId, target, presendVisible = true }: PaneC
   const draft = useComposerStore((state) => state.draftBySession[sessionId] ?? "");
   const setDraft = useComposerStore((state) => state.setDraft);
   const clearDraft = useComposerStore((state) => state.clearDraft);
-  const canRecover = useComposerStore((state) => state.paneSendsBySession[sessionId]?.some(isRecoverablePaneSend) ?? false);
+  const recoverySource = useComposerStore((state) => {
+    const drafts = state.paneSendsBySession[sessionId];
+    if (drafts?.some(draft => draft.reloadOrigin && isRecoverablePaneSend(draft))) return "reload";
+    return drafts?.some(isRecoverablePaneSend) ? "tearout" : null;
+  });
   const [focused, setFocused] = useState(false);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const appendedCaret = useRef<number | null>(null);
@@ -138,6 +142,9 @@ export function PaneComposer({ sessionId, target, presendVisible = true }: PaneC
     // and erasing in the background leaves the line in the pane *and* in the
     // editor when the write fails, and the next send submits it twice.
     void writeToPane(eraseSequenceFor(pending)).then(() => {
+      // The line may be a password that never showed on screen. From here this
+      // window stores nothing of the session, and its stored value is removed.
+      useComposerStore.getState().markSessionUnpersisted(sessionId);
       resetSessionDraft(sessionId);
       // The pane's line was typed before any of this, so it goes after whatever
       // the editor already held and before anything typed during the wait.
@@ -228,12 +235,19 @@ export function PaneComposer({ sessionId, target, presendVisible = true }: PaneC
           waitingForAgent={presend.waitingForAgent} tabEnabled={presend.tabEnabled} pause={presend.pause}
           onToggle={presend.toggle} onAppend={appendReading} />
       ) : null}
-      {canRecover ? (
+      {recoverySource ? (
         <div className="cmux-composer-recovery">
-          <span>タブ移動時に送信結果が確認できなかった本文があります。タブの入力行を確認してください。</span>
+          <span>{recoverySource === "reload"
+            ? "画面を作り直す前の入力が残っています。送信済みか、タブの入力行に残っているかを確認してください。"
+            : "タブ移動時に送信結果が確認できなかった本文があります。タブの入力行を確認してください。"}</span>
           <button type="button" onClick={() => useComposerStore.getState().restoreMovedPaneSends(sessionId)}>
             下書きに戻す
           </button>
+          {recoverySource === "reload" ? (
+            <button type="button" onClick={() => useComposerStore.getState().discardReloadedPaneSends(sessionId)}>
+              捨てる
+            </button>
+          ) : null}
         </div>
       ) : null}
       <div className={`cmux-composer-shell${focused ? " is-focused" : ""}`}>

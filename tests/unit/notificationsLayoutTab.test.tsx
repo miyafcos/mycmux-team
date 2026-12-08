@@ -2,8 +2,9 @@
 
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { NotificationsLayoutTab } from "../../src/components/settings/tabs/NotificationsLayoutTab";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { NotificationsTab } from "../../src/components/settings/tabs/NotificationsTab";
+import { TabsAndInputTab } from "../../src/components/settings/tabs/TabsAndInputTab";
 import { useSettingsStore } from "../../src/stores/settingsStore";
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
@@ -39,17 +40,23 @@ afterEach(() => {
 });
 
 describe("notification toast settings", () => {
-  it("places the notification explanation before its sound setting", () => {
-    act(() => root.render(<NotificationsLayoutTab />));
+  it("places the notification explanation before its sound setting and links to automation", () => {
+    const onNavigate = vi.fn();
+    act(() => root.render(<NotificationsTab onNavigate={onNavigate} />));
     const text = container.textContent ?? "";
     expect(text.indexOf("通知をオフにすると")).toBeGreaterThanOrEqual(0);
     expect(text.indexOf("通知サウンド")).toBeGreaterThanOrEqual(0);
     expect(text.indexOf("通知をオフにすると")).toBeLessThan(text.indexOf("通知サウンド"));
+    const button = Array.from(container.querySelectorAll("button"))
+      .find((item) => item.textContent === "「自動化」を開く");
+    expect(button).toBeDefined();
+    act(() => button!.click());
+    expect(onNavigate).toHaveBeenCalledWith("automation");
   });
   it("dims and disables every child setting while the notification master is off", () => {
     useSettingsStore.setState({ notificationsEnabled: false });
 
-    act(() => root.render(<NotificationsLayoutTab />));
+    act(() => root.render(<NotificationsTab />));
 
     for (const label of ["通知サウンド", "AIの自動処理結果", "操作の結果", "システム・接続"]) {
       const checkbox = checkboxFor(label);
@@ -61,7 +68,7 @@ describe("notification toast settings", () => {
   });
 
   it("updates each toast category without changing the other categories", () => {
-    act(() => root.render(<NotificationsLayoutTab />));
+    act(() => root.render(<NotificationsTab />));
 
     act(() => checkboxFor("AIの自動処理結果").click());
 
@@ -73,9 +80,9 @@ describe("notification toast settings", () => {
     expect(container.textContent).toContain("失敗・エラーは通知設定に関わらず常に表示します。");
   });
 
-  it("shows the grouping apply animation setting enabled by default and persists its toggle", () => {
+  it("shows the grouping apply animation setting in TabsAndInputTab enabled by default and persists its toggle", () => {
     expect(useSettingsStore.getInitialState().groupingApplyAnimationEnabled).toBe(true);
-    act(() => root.render(<NotificationsLayoutTab />));
+    act(() => root.render(<TabsAndInputTab />));
 
     const checkbox = checkboxFor("タブ再配置の適用時に動きを表示");
     expect(checkbox.checked).toBe(true);

@@ -126,6 +126,13 @@ impl TearoutState {
     }
 }
 
+/// The hidden spare window no tear-out has taken yet (it does not keep the app alive).
+pub(crate) fn idle_spare_label(app: &AppHandle) -> Option<String> {
+    let state = app.try_state::<TearoutState>()?;
+    let spare = state.spare.lock().ok()?;
+    spare.as_ref().map(|(label, _)| label.clone())
+}
+
 /// An idle spare must not keep the app alive or receive crash-rescued work.
 pub fn release_idle_after_destroy(app: &AppHandle, dying: &str) {
     expire_releases_for_window(app, dying);
@@ -540,6 +547,11 @@ pub async fn tearout_prepare(
                 return Err("tearout_receiver_unavailable".into());
             }
         }
+        let mut wire = app_state.window_registry.agent_wire().map(crate::agent_wire::Coordinator::serialize_placement);
+        if let Some(wire) = wire.as_mut() {
+            wire.begin_move(&id, &source_proof.label, &receiver,
+                crate::window_registry::workspace_config_ids(&configs))?;
+        }
         let mut transfer = transfer::Transfer::new(source_proof.label.clone(), receiver, configs, delivery_token, finalizer);
         transfer.attachment_source = Some(source_proof);
         transfer.attachment_receiver = Some(receiver_proof);
@@ -576,6 +588,16 @@ pub async fn tearout_phase(
                     Ok(())
                 })?;
             }
+        }
+        let trial_phase = match phase {
+            transfer::Phase::Committed => Some(crate::agent_wire::WireMovePhase::Committed),
+            transfer::Phase::Received => Some(crate::agent_wire::WireMovePhase::Received),
+            transfer::Phase::RolledBack => Some(crate::agent_wire::WireMovePhase::RolledBack),
+            _ => None,
+        };
+        let mut wire = app_state.window_registry.agent_wire().map(crate::agent_wire::Coordinator::serialize_placement);
+        if let (Some(wire), Some(phase)) = (wire.as_mut(), trial_phase) {
+            wire.advance_move(&id, phase);
         }
         if phase == transfer::Phase::Committed {
             app_state.window_registry.queue_adoption(&transfer.receiver, transfer.configs.clone());

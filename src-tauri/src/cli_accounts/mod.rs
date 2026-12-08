@@ -2,6 +2,7 @@ mod atomic;
 pub(crate) mod api;
 pub(crate) mod claude;
 pub(crate) mod codex;
+pub(crate) mod gemini;
 pub(crate) mod grok;
 pub(crate) mod json_splice;
 pub(crate) mod live_sync;

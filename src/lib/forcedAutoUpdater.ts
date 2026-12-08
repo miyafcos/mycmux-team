@@ -4,6 +4,8 @@ import { check, type Update } from "@tauri-apps/plugin-updater";
 import { updateStrings } from "../components/layout/updateStrings";
 import { useUpdateAvailabilityStore } from "../stores/updateAvailabilityStore";
 import { hasWindowRole } from "./windowContext";
+import { TRIAL_STOP_UNCONFIRMED, trialStopUnconfirmedMessage } from "./agentWireLifecycle";
+import { agentWireTrialBoot, trialUpdateFixture } from "./agentWireProduct";
 
 export type UpdatePhase = "idle" | "checking" | "latest" | "available" | "downloading" | "ready" | "error" | "skipped";
 export type UpdateSource = "manual" | "startup" | "interval" | "resume" | "online";
@@ -59,6 +61,7 @@ async function canUseUpdater(): Promise<boolean> {
   if (!hasWindowRole()) return false;
   try {
     const profile = await invoke<string | null>("get_test_profile");
+    if (import.meta.env.VITE_E2E === "1" && trialUpdateFixture(profile)) return hasWindowRole();
     return profile === null && hasWindowRole();
   } catch {
     return false;
@@ -98,6 +101,18 @@ async function executeAvailabilityCheck(source: UpdateSource): Promise<UpdateChe
       useUpdateAvailabilityStore.setState({ state: "error", version, currentVersion, message });
       setStatus({ phase: "ready", source, version, message });
       return { phase: "ready", updateInstalled: true, version };
+    }
+    if (import.meta.env.VITE_E2E === "1") {
+      const fixtureVersion = agentWireTrialBoot()?.fixtureUpdateVersion;
+      if (fixtureVersion) {
+        releaseUpdate(availableUpdate);
+        availableUpdate = null;
+        useUpdateAvailabilityStore.setState({
+          state: "available", version: fixtureVersion, currentVersion: "", message: "",
+        });
+        setStatus({ phase: "available", source, version: fixtureVersion, message: "" });
+        return { phase: "available", updateInstalled: false, version: fixtureVersion };
+      }
     }
     const update = await check();
     if (!hasWindowRole()) {
@@ -169,8 +184,13 @@ export async function installAvailableUpdate(): Promise<UpdateCheckResult> {
       const pending = await readInstalledUpdate();
       if (!hasWindowRole()) return skipped("manual", updateStrings.unavailable);
       if (!pending) {
-        if (!availableUpdate) return skipped("manual", updateStrings.unavailable);
-        version = String(availableUpdate.version);
+        let fixtureVersion: string | undefined;
+        if (import.meta.env.VITE_E2E === "1") fixtureVersion = agentWireTrialBoot()?.fixtureUpdateVersion;
+        if (import.meta.env.VITE_E2E === "1" && fixtureVersion) version = fixtureVersion;
+        else {
+          if (!availableUpdate) return skipped("manual", updateStrings.unavailable);
+          version = String(availableUpdate.version);
+        }
         useUpdateAvailabilityStore.setState({ state: "installing", message: "" });
         setStatus({ phase: "downloading", source: "manual", version, message: updateStrings.downloading(version) });
         installedUpdate = await invoke<RestartPending>("update_restart_pending", { installVersion: version });
@@ -186,7 +206,10 @@ export async function installAvailableUpdate(): Promise<UpdateCheckResult> {
     } catch (error) {
       const updateInstalled = installedUpdate !== null;
       console.warn(updateInstalled ? "[updater] Update restart failed" : "[updater] Update installation failed");
-      const message = updateInstalled ? updateStrings.restartPending(version) : updateStrings.installError;
+      let message = updateInstalled ? updateStrings.restartPending(version) : updateStrings.installError;
+      if ((error instanceof Error ? error.message : error) === TRIAL_STOP_UNCONFIRMED) {
+        message = updateInstalled ? `v${version} の更新は完了しました。${trialStopUnconfirmedMessage}` : trialStopUnconfirmedMessage;
+      }
       useUpdateAvailabilityStore.setState({ state: "error", message });
       setStatus({ phase: "error", source: "manual", version, message, error });
       return { phase: "error", updateInstalled, version, error };

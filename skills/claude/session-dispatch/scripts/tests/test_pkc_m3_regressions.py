@@ -181,7 +181,10 @@ def test_dot_relative_seat_uses_cwd(tmp_path, monkeypatch, relative):
     with monkeypatch.context() as context:
         context.chdir(nested)
         context.setattr(watch, 'DISPATCH_ROOT', tmp_path / 'unrelated')
-        assert watch.resolve_seats([relative]) == [(nested / relative).resolve()]
+        # the known folder, not a path built from the same relative text ((nested / '..').resolve() keeps
+        # a `nested\..` extended path on Windows with Python 3.10)
+        expected = {'.': nested, '..': tmp_path}[relative]
+        assert watch.resolve_seats([relative]) == [expected.resolve()]
 
 
 @pytest.mark.parametrize('multi', [False, True])

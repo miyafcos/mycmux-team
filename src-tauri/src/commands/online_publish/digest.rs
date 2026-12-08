@@ -87,7 +87,7 @@ fn user_text(entry: &Value) -> Option<String> {
 }
 
 fn digest_claude_transcript(jsonl_path: &Path) -> Result<SessionDigest, String> {
-    let file = fs::File::open(jsonl_path)
+    let file = crate::transcript_io::TranscriptFile::open("online_publish.digest", jsonl_path)
         .map_err(|error| format!("Failed to open {}: {error}", jsonl_path.display()))?;
     let reader = std::io::BufReader::new(file);
     let mut digest = SessionDigest::default();
@@ -170,7 +170,7 @@ pub(crate) struct CodexSessionMeta {
 }
 
 pub(crate) fn read_codex_session_meta(jsonl_path: &Path) -> Result<CodexSessionMeta, String> {
-    let file = fs::File::open(jsonl_path)
+    let file = crate::transcript_io::TranscriptFile::open("online_publish.digest", jsonl_path)
         .map_err(|error| format!("Failed to open {}: {error}", jsonl_path.display()))?;
     let mut reader = std::io::BufReader::new(file);
     let mut first_line = String::new();
@@ -252,7 +252,7 @@ fn digest_codex_transcript(jsonl_path: &Path) -> Result<SessionDigest, String> {
     if meta.id != meta.root_session_id {
         return Err("Codex transcript is a child rollout, not a root session".to_string());
     }
-    let file = fs::File::open(jsonl_path)
+    let file = crate::transcript_io::TranscriptFile::open("online_publish.digest", jsonl_path)
         .map_err(|error| format!("Failed to open {}: {error}", jsonl_path.display()))?;
     let reader = std::io::BufReader::new(file);
     let mut digest = SessionDigest {

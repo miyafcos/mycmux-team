@@ -1,29 +1,14 @@
-import { recoverNamesFromContent, undoRecoveredNames, type NameRecoveryFeedback } from "../../../lib/nameRecoveryAction";
-import { useAutoNameRuntimeStore } from "../../../stores/autoNameRuntimeStore";
 import { useEffect, useRef, useState } from "react";
 import { AI_PROVIDERS, aiProviderDef, classifyModelForProvider } from "../../../lib/aiModels";
+import { getAppSettings, onAilogMirrorFullTextRootChanged, setAilogMirrorFullTextRoot } from "../../../lib/ipc";
 import { useAiSettingsStore } from "../../../stores/aiSettingsStore";
 import { useSettingsStore } from "../../../stores/settingsStore";
-import { getAppSettings, onAilogMirrorFullTextRootChanged, setAilogMirrorFullTextRoot } from "../../../lib/ipc";
-import { useToastStore } from "../../../stores/toastStore";
+import { useUiStore } from "../../../stores/uiStore";
 import { aiSettingsStrings } from "../settingsStrings";
-import { checkboxLabelStyle, checkboxLabelStyleFor, dividerStyle, sectionHeadingStyle } from "../tabStyles";
-
+import { checkboxLabelStyle, checkboxLabelStyleFor, dialogButtonStyle, dividerStyle, sectionHeadingStyle } from "../tabStyles";
 import { JevSettingsSection } from "./JevSettingsSection";
-import { ClaudeSkillsSection } from "./ClaudeSkillsSection";
-import { AgentIntegrationsSection } from "./AgentIntegrationsSection";
-import { CodexAppServerSection } from "./CodexAppServerSection";
-import { DshAcpSection } from "./DshAcpSection";
 
 const CUSTOM_MODEL_VALUE = "__custom__";
-const nameRecoveryFeedback: NameRecoveryFeedback = (result, undo) => {
-  const messages = {
-    applied: "名前を付け直しました。",
-    failed: "作業内容を取得できませんでした。名前の付け直しは元に戻せます。",
-    undone: "名前の付け直しを元に戻しました。後から手で付けた名前は残ります。",
-  };
-  useToastStore.getState().pushToast(messages[result], result === "failed" ? "error" : "info", undo ? { label: "元に戻す", run: undo } : undefined);
-};
 const hintStyle = { marginTop: 4, fontSize: 11, lineHeight: 1.6, color: "var(--cmux-text-dim)" } as const;
 const selectStyle = { width: 300, fontSize: 12, padding: "5px 8px" } as const;
 const badgeStyle = {
@@ -44,38 +29,62 @@ interface FeatureRowProps {
   badge?: string;
   disclosure: string;
   enabled: boolean;
-  checked?: boolean;
-  onChange?: (checked: boolean) => void;
-  unavailable?: boolean;
+  checked: boolean;
+  onChange: (checked: boolean) => void;
 }
 
-function FeatureRow({ label, badge, disclosure, enabled, checked, onChange, unavailable = false }: FeatureRowProps) {
-  const title = (
-    <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
-      <span>{label}</span>
-      {badge ? <span style={badgeStyle}>{badge}</span> : null}
-    </div>
-  );
-
+function FeatureRow({ label, badge, disclosure, enabled, checked, onChange }: FeatureRowProps) {
   return (
-    <div style={{ opacity: unavailable || !enabled ? 0.5 : 1 }} aria-disabled={unavailable || !enabled || undefined}>
-      {onChange ? (
-        <label style={checkboxLabelStyleFor(enabled && !unavailable)}>
-          <input
-            type="checkbox"
-            checked={checked}
-            disabled={!enabled || unavailable}
-            onChange={(event) => onChange(event.target.checked)}
-          />
-          {title}
-        </label>
-      ) : (
-        <div style={{ ...checkboxLabelStyle, cursor: "default" }}>{title}</div>
-      )}
+    <div style={{ opacity: !enabled ? 0.5 : 1 }} aria-disabled={!enabled || undefined}>
+      <label style={checkboxLabelStyleFor(enabled)}>
+        <input
+          type="checkbox"
+          checked={checked}
+          disabled={!enabled}
+          onChange={(event) => onChange(event.target.checked)}
+        />
+        <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
+          <span>{label}</span>
+          {badge ? <span style={badgeStyle}>{badge}</span> : null}
+        </div>
+      </label>
       <div style={hintStyle}>{disclosure}</div>
     </div>
   );
 }
+
+const FIXED_AI_FEATURES = [
+  {
+    key: "reportInboxSummary",
+    label: aiSettingsStrings.features.reportInboxSummary.label,
+    badge: aiSettingsStrings.automaticBadge,
+    disclosure: aiSettingsStrings.features.reportInboxSummary.disclosure,
+  },
+  {
+    key: "tabSweep",
+    label: aiSettingsStrings.features.tabSweep.label,
+    badge: aiSettingsStrings.manualBadge,
+    disclosure: aiSettingsStrings.features.tabSweep.disclosure,
+  },
+  {
+    key: "ailogSession",
+    label: aiSettingsStrings.features.ailogSession.label,
+    badge: aiSettingsStrings.manualBadge,
+    disclosure: aiSettingsStrings.features.ailogSession.disclosure,
+  },
+  {
+    key: "ailogBatch",
+    label: aiSettingsStrings.features.ailogBatch.label,
+    badge: aiSettingsStrings.manualBadge,
+    disclosure: aiSettingsStrings.features.ailogBatch.disclosure,
+  },
+  {
+    key: "tabRelayout",
+    label: aiSettingsStrings.features.tabRelayout.label,
+    badge: undefined,
+    disclosure: aiSettingsStrings.features.tabRelayout.disclosure,
+  },
+] as const;
 
 function AilogFullTextMirrorSettings() {
   const [root, setRoot] = useState<string | null>();
@@ -86,7 +95,7 @@ function AilogFullTextMirrorSettings() {
   const readRevision = useRef(0);
   const latestSave = useRef(0);
   const confirmedSave = useRef(0);
-  const title = "AI ログの全文の控え";
+  const title = aiSettingsStrings.mirrorTitle;
 
   useEffect(() => {
     let mounted = true;
@@ -109,13 +118,11 @@ function AilogFullTextMirrorSettings() {
           setDraft(saved ?? "");
         }
       }, () => {
-        // A failed read of our own notice cannot undo a confirmed reply.
         if (isCurrent() && (observedSave === 0 || observedSave > confirmedSave.current)) {
           setReadError(true);
         }
       });
     };
-    // Subscribe before loading so a concurrent save cannot go unnoticed.
     void onAilogMirrorFullTextRootChanged(refresh).then((stop) => {
       if (!mounted) {
         stop();
@@ -146,8 +153,8 @@ function AilogFullTextMirrorSettings() {
       }
     } catch (cause) {
       setSaveError(cause === "ailog.mirror.root_not_absolute"
-        ? "保存先には絶対パスを入力してください。"
-        : "保存先の設定を保存できませんでした。");
+        ? aiSettingsStrings.mirrorNotAbsoluteError
+        : aiSettingsStrings.mirrorSaveError);
     } finally {
       setSaving(false);
     }
@@ -155,10 +162,10 @@ function AilogFullTextMirrorSettings() {
 
   const disabled = root === undefined || saving;
   const readMessage = readError
-    ? root === undefined ? "保存先を読み込めませんでした。" : "保存先を読み直せませんでした。"
+    ? root === undefined ? aiSettingsStrings.mirrorReadInitialError : aiSettingsStrings.mirrorReadRefreshError
     : undefined;
-  const status = root === undefined ? (readError ? null : "読み込み中")
-    : readError ? "現在の保存先を確認できません" : root ?? "控えない";
+  const status = root === undefined ? (readError ? null : aiSettingsStrings.mirrorLoading)
+    : readError ? aiSettingsStrings.mirrorUnconfirmed : root ?? aiSettingsStrings.mirrorDisabled;
   return (
     <section aria-label={title}>
       <div style={{ ...sectionHeadingStyle, marginTop: 24 }}>{title}</div>
@@ -170,7 +177,7 @@ function AilogFullTextMirrorSettings() {
         if (!disabled && draft.trim()) void save(draft);
       }} style={{ display: "grid", gap: 8, marginTop: 8 }}>
         <label style={{ display: "grid", gap: 6 }}>
-          保存先の絶対パス
+          {aiSettingsStrings.mirrorPathLabel}
           <input
             type="text"
             value={draft}
@@ -180,8 +187,8 @@ function AilogFullTextMirrorSettings() {
           />
         </label>
         <div style={{ display: "flex", gap: 8 }}>
-          <button type="submit" disabled={disabled || !draft.trim()}>保存</button>
-          <button type="button" disabled={disabled || (!readError && root === null)} onClick={() => void save(null)}>控えない</button>
+          <button type="submit" disabled={disabled || !draft.trim()}>{aiSettingsStrings.mirrorSaveButton}</button>
+          <button type="button" disabled={disabled || (!readError && root === null)} onClick={() => void save(null)}>{aiSettingsStrings.mirrorDisabled}</button>
         </div>
         {readMessage ? <div role="alert">{readMessage}</div> : null}
         {saveError ? <div role="alert">{saveError}</div> : null}
@@ -190,7 +197,11 @@ function AilogFullTextMirrorSettings() {
   );
 }
 
-export function AiTab() {
+interface AiTabProps {
+  onNavigate?: (tab: "tabsAndInput") => void;
+}
+
+export function AiTab({ onNavigate }: AiTabProps = {}) {
   const provider = useAiSettingsStore((s) => s.aiProvider);
   const model = useAiSettingsStore((s) => s.aiModel);
   const enabled = useAiSettingsStore((s) => s.aiEnabled);
@@ -199,12 +210,6 @@ export function AiTab() {
   const setEnabled = useAiSettingsStore((s) => s.setAiEnabled);
   const replyDraftSuggestionsEnabled = useSettingsStore((s) => s.replyDraftSuggestionsEnabled);
   const setReplyDraftSuggestionsEnabled = useSettingsStore((s) => s.setReplyDraftSuggestionsEnabled);
-  const autoPaneNamingEnabled = useSettingsStore((s) => s.autoPaneNamingEnabled);
-  const setAutoPaneNamingEnabled = useSettingsStore((s) => s.setAutoPaneNamingEnabled);
-
-  const autoWorkspaceNamingEnabled = useSettingsStore(s => s.autoWorkspaceNamingEnabled);
-  const setAutoWorkspaceNamingEnabled = useSettingsStore(s => s.setAutoWorkspaceNamingEnabled);
-  const recovery = useAutoNameRuntimeStore(s => s.recovery);
 
   const def = aiProviderDef(provider);
   const isPreset = def.presets.some((preset) => preset.id === model);
@@ -218,10 +223,20 @@ export function AiTab() {
 
   const classification = classifyModelForProvider(provider, model);
 
+  const openTabsAndInput = () => {
+    if (onNavigate) onNavigate("tabsAndInput");
+    else useUiStore.getState().requestSettingsTab("tabsAndInput");
+  };
+
   return (
     <div>
       <label style={checkboxLabelStyle}>
-        <input type="checkbox" checked={enabled} onChange={(event) => setEnabled(event.target.checked)} />
+        <input
+          id="cmux-ai-enabled-checkbox"
+          type="checkbox"
+          checked={enabled}
+          onChange={(event) => setEnabled(event.target.checked)}
+        />
         <span>{aiSettingsStrings.enableLabel}</span>
       </label>
       <div style={hintStyle}>{aiSettingsStrings.enableHint}</div>
@@ -280,28 +295,6 @@ export function AiTab() {
       )}
       {customModelMode && classification === "custom" ? <div style={hintStyle}>{aiSettingsStrings.modelCustom}</div> : null}
 
-      <div style={{ ...sectionHeadingStyle, marginTop: 24 }}>名前の自動設定（AIを使わない）</div>
-      <div style={{ display: "grid", gap: 14 }}>
-        <FeatureRow
-          label={aiSettingsStrings.features.autoPaneNaming.label}
-          badge={aiSettingsStrings.automaticBadge}
-          disclosure={aiSettingsStrings.features.autoPaneNaming.disclosure}
-          enabled={true}
-          checked={autoPaneNamingEnabled}
-          onChange={setAutoPaneNamingEnabled}
-        />
-        <FeatureRow
-          label={aiSettingsStrings.features.autoWorkspaceNaming.label}
-          disclosure={aiSettingsStrings.features.autoWorkspaceNaming.disclosure}
-          enabled={true}
-          checked={autoWorkspaceNamingEnabled}
-          onChange={setAutoWorkspaceNamingEnabled}
-        />
-        <div style={{ display: "grid", gap: 8, justifyItems: "start" }}>
-          <button onClick={() => void recoverNamesFromContent(undefined, nameRecoveryFeedback)}>自動の名前に戻す (手で付けた名前以外)</button>
-          {recovery && <button onClick={() => undoRecoveredNames(nameRecoveryFeedback)}>名前の付け直しを元に戻す</button>}
-        </div>
-      </div>
       <div style={{ ...sectionHeadingStyle, marginTop: 24 }}>{aiSettingsStrings.featureTitle}</div>
       <div style={{ display: "grid", gap: 14 }}>
         <FeatureRow
@@ -312,44 +305,34 @@ export function AiTab() {
           checked={replyDraftSuggestionsEnabled}
           onChange={setReplyDraftSuggestionsEnabled}
         />
-        <FeatureRow
-          label={aiSettingsStrings.features.reportInboxSummary.label}
-          badge={aiSettingsStrings.automaticBadge}
-          disclosure={aiSettingsStrings.features.reportInboxSummary.disclosure}
-          enabled={enabled}
-        />
-        <FeatureRow
-          label={aiSettingsStrings.features.tabSweep.label}
-          badge={aiSettingsStrings.manualBadge}
-          disclosure={aiSettingsStrings.features.tabSweep.disclosure}
-          enabled={enabled}
-        />
-        <FeatureRow
-          label={aiSettingsStrings.features.ailogSession.label}
-          badge={aiSettingsStrings.manualBadge}
-          disclosure={aiSettingsStrings.features.ailogSession.disclosure}
-          enabled={enabled}
-        />
-        <FeatureRow
-          label={aiSettingsStrings.features.ailogBatch.label}
-          badge={aiSettingsStrings.manualBadge}
-          disclosure={aiSettingsStrings.features.ailogBatch.disclosure}
-          enabled={enabled}
-        />
-        <FeatureRow
-          label={aiSettingsStrings.features.tabRelayout.label}
-          disclosure={aiSettingsStrings.features.tabRelayout.disclosure}
-          enabled={enabled}
-        />
+
+        <div>
+          <div style={{ ...hintStyle, marginTop: 0, marginBottom: 8 }}>{aiSettingsStrings.fixedFeaturesHint}</div>
+          <ul style={{ margin: 0, paddingLeft: 18, display: "grid", gap: 10, fontSize: 12, color: "var(--cmux-text)" }}>
+            {FIXED_AI_FEATURES.map((item) => (
+              <li key={item.key}>
+                <div style={{ display: "inline-flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                  <span style={{ fontWeight: 600 }}>{item.label}</span>
+                  {item.badge ? <span style={badgeStyle}>{item.badge}</span> : null}
+                </div>
+                <div style={hintStyle}>{item.disclosure}</div>
+              </li>
+            ))}
+          </ul>
+        </div>
       </div>
+
+      <div style={dividerStyle} />
+      <div style={sectionHeadingStyle}>{aiSettingsStrings.presendReadingLinkTitle}</div>
+      <div style={{ ...hintStyle, marginTop: 0, marginBottom: 10 }}>
+        {aiSettingsStrings.presendReadingLinkHint}
+      </div>
+      <button type="button" style={dialogButtonStyle} onClick={openTabsAndInput}>
+        {aiSettingsStrings.presendReadingLinkAction}
+      </button>
 
       <AilogFullTextMirrorSettings />
       <JevSettingsSection aiEnabled={enabled} />
-      <div style={dividerStyle} />
-      <ClaudeSkillsSection />
-      <AgentIntegrationsSection />
-      <CodexAppServerSection />
-      <DshAcpSection />
     </div>
   );
 }

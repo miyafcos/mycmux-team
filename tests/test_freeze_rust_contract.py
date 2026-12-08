@@ -70,7 +70,8 @@ def test_renderer_heartbeat_keeps_the_shared_name_schema_and_async_contract() ->
     source = WATCHDOG.read_text(encoding="utf-8")
     assert re.search(
         r"#\[tauri::command\]\s*pub async fn report_renderer_heartbeat\(\s*caller: tauri::Webview,"
-        r"\s*heartbeat: Option<RendererHeartbeat>,\s*diagnostic: Option<TerminalDiagnostic>,\s*\)"
+        r"\s*heartbeat: Option<RendererHeartbeat>,\s*diagnostic: Option<TerminalDiagnostic>,"
+        r"\s*heap_sample: Option<RecoveryHeapSample>,\s*\)"
         r"\s*-> Result<\(\), String>", source,
     )
     fields = re.search(
@@ -91,7 +92,10 @@ def test_renderer_heartbeat_keeps_the_shared_name_schema_and_async_contract() ->
 
 def test_heartbeat_rejects_empty_invocations_and_invalid_diagnostics() -> None:
     body = function_body(WATCHDOG.read_text(encoding="utf-8"), "report_renderer_heartbeat")
-    assert re.search(r"heartbeat\.is_none\(\)\s*&&\s*diagnostic\.is_none\(\)\s*\{\s*return Err", body)
+    assert re.search(
+        r"heartbeat\.is_none\(\)\s*&&\s*diagnostic\.is_none\(\)\s*&&\s*heap_sample\.is_none\(\)"
+        r"\s*\{\s*return Err", body,
+    )
     assert re.search(r"diagnostic\.line\(caller\.label\(\)\)\s*\.ok_or_else\(", body)
 
 

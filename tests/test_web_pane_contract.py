@@ -120,7 +120,7 @@ def test_web_tab_never_falls_through_to_terminal_rendering() -> None:
     assert "activeTab && isTerminalTab(activeTab) && isRestorableTab(activeTab) && !isTearoutSessionDormant(activeTab.sessionId) && agent" in pane
     assert "pane.tabs.filter(tab => isTerminalTab(tab) && isRestorableTab(tab) && !isTearoutSessionDormant(tab.sessionId))" in pane
     assert "pane.tabs.filter(tab => retainedTabIds.includes(tab.id) && !isTearoutSessionDormant(tab.sessionId))" in pane
-    assert "visible={tab.id === activeTab?.id}" in pane
+    assert "visible={!trialTab && tab.id === activeTab?.id}" in pane
 
 
 def test_web_runtime_is_not_disposed_on_react_workspace_unmount() -> None:

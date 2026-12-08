@@ -273,7 +273,7 @@ pub fn scan(
                     oversized = true;
                     continue;
                 }
-                let file = fs::File::open(file.path())
+                let file = crate::transcript_io::TranscriptFile::open("launcher_dirs.session_mentions", file.path())
                     .map_err(|error| format!("open transcript: {error}"))?;
                 let mut reader = BufReader::new(file.take(MAX_FILE_BYTES));
                 let mut line = Vec::new();

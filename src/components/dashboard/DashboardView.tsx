@@ -93,6 +93,11 @@ import { targetKey } from "../../lib/livebrief";
 import { LayoutMinimapPanel } from "./LayoutMinimapPanel";
 import { resolveDisplayState } from "./dashboardModel";
 import { ChatColumn } from "./ChatColumn";
+import { TrialConversation } from "../terminal/TrialConversation";
+import { trialUiEnabled, type AgentWireTabProjection } from "../../lib/agentWireProduct";
+import {
+  selectTrialDashboardTab, useTrialConversationStore, useTrialTabs, useTrialWindow,
+} from "../../stores/trialConversationStore";
 import { chatColumnColor } from "../../lib/chatColumnColors";
 import ErrorBoundary from "../common/ErrorBoundary";
 import BrowserPane from "../workspace/BrowserPane";
@@ -144,7 +149,14 @@ function useReducedMotion(): boolean {
   return reducedMotion;
 }
 
-export function DashboardView({ onClose }: { onClose: () => void }) {
+interface TrialDashboardSelection {
+  tabs: AgentWireTabProjection[];
+  active?: AgentWireTabProjection;
+  select: (tab?: string) => void;
+}
+
+function DashboardView({ onClose, trial }: { onClose: () => void; trial?: TrialDashboardSelection }) {
+  const activeTrialTab = trial?.active;
   const rootRef = useRef<HTMLDivElement>(null);
   const chatColumnsRef = useRef<HTMLDivElement>(null);
   const searchRef = useRef<HTMLInputElement>(null);
@@ -358,7 +370,7 @@ export function DashboardView({ onClose }: { onClose: () => void }) {
   }, []);
   // Direct composer routing must use the same column the user sees as active.
   // Do not fall back to another card if a stale layout id disappears.
-  const activeColumnCard = activeColumnTabId && !isDashboardSpecialColumn(activeColumnTabId)
+  const activeColumnCard = !activeTrialTab && activeColumnTabId && !isDashboardSpecialColumn(activeColumnTabId)
     ? cards.find((candidate) => candidate.tab.id === activeColumnTabId) ?? null
     : null;
   const selectedSessionId = selectedCard?.tab.sessionId ?? null;
@@ -1039,6 +1051,7 @@ export function DashboardView({ onClose }: { onClose: () => void }) {
       // The toggle is AppShell's to handle; let it pass untouched. Reading it
       // from the bindings keeps it right on macOS, where the keys are ⇧⌘G.
       if (actions.includes("dashboard.open")) return;
+      if (activeTrialTab && event.key !== "Escape") return;
       const target = event.target as HTMLElement | null;
       if (!isEditableTarget(target)) {
         const columnAction = actions.find((action) => action.startsWith("dashboard.column."));
@@ -1196,7 +1209,7 @@ export function DashboardView({ onClose }: { onClose: () => void }) {
     };
     document.addEventListener("keydown", onKeyDown, true);
     return () => document.removeEventListener("keydown", onKeyDown, true);
-  }, [cards, close, closeChatColumn, focusActiveChatColumnHeader, jumpToCard, selectedCard, urgentCards, viewState, visibleCards]);
+  }, [cards, close, closeChatColumn, focusActiveChatColumnHeader, jumpToCard, selectedCard, urgentCards, viewState, visibleCards, activeTrialTab]);
 
   const clearDone = () => {
     for (const card of clearableCards) {
@@ -1281,7 +1294,7 @@ export function DashboardView({ onClose }: { onClose: () => void }) {
         hideWorkspaceBadge={false}
         selectedTabId={selectedCard?.tab.id ?? null}
         now={now}
-        onSelect={viewState.toggleChatColumn}
+        onSelect={trial && activeTrialTab ? id => { trial.select(); viewState.toggleChatColumn(id); } : viewState.toggleChatColumn}
         onJump={jumpToCard}
         onHoverChange={setListHovered}
         collapsed={viewState.sessionListCollapsed}
@@ -1291,7 +1304,16 @@ export function DashboardView({ onClose }: { onClose: () => void }) {
         }}
       />
       <section data-dashboard-center="true" className="cmux-dashboard-chat-pane">
-        <div className="cmux-dashboard-chat-columns-shell">
+        {trial && trial.tabs.length > 0 && <div className="trial-dashboard-tabs" role="group" aria-label="会話のタブ">
+          {activeTrialTab && <button type="button" onClick={() => trial.select()}>一覧の会話へ戻る</button>}
+          {trial.tabs.map((tab, index) => <button type="button" key={tab.tabId}
+            data-dashboard-trial-tab={tab.tabId} aria-pressed={tab.tabId === activeTrialTab?.tabId}
+            onClick={() => trial.select(tab.tabId)}>
+            {trial.tabs.length === 1 ? "Codex" : `Codex ${index + 1}`}
+          </button>)}
+        </div>}
+        {activeTrialTab && <TrialConversation key={activeTrialTab.tabId} tab={activeTrialTab} />}
+        <div className="cmux-dashboard-chat-columns-shell" {...(activeTrialTab ? { hidden: true, style: { display: "none" } } : {})}>
           <div
             ref={chatColumnsRef}
             onScroll={(event) => { if (event.target === event.currentTarget) scheduleCompactColumnSelection(); }}
@@ -1447,22 +1469,22 @@ export function DashboardView({ onClose }: { onClose: () => void }) {
             {dashboardChatDropPreview?.kind === "full" ? <span className="cmux-dashboard-chat-drop-capped" role="img" aria-label={dashboardStrings.chatColumnCapLabel(viewState.chatColumnLimit)} title={dashboardStrings.chatColumnCapLabel(viewState.chatColumnLimit)}>{viewState.chatColumnLimit}</span> : null}
           </div>
         </div>
-        <div className="cmux-dashboard-composer-destination" aria-live="polite">
+        {!activeTrialTab && <div className="cmux-dashboard-composer-destination" aria-live="polite">
           <span hidden={chatColumnTabIds.length === 1 && !!activeColumnCard} title={composerDestination} aria-label={composerDestination}>
             <DashboardGlyph icon={activeColumnCard || activeColumnIsInbox || activeColumnIsPreview ? CornerDownRight : Info} label={composerDestination} />
             {activeColumnCard ? <span aria-hidden="true">{activeColumnCard.label}</span> : activeColumnIsPreview && viewState.previewColumn ? <span aria-hidden="true">{viewState.previewColumn.label}</span> : null}
             {chatColumnTabIds.length > 0 ? <span aria-hidden="true"> {activeChatColumn + 1}/{chatColumnTabIds.length}</span> : null}
           </span>
 
-        </div>
-        <WorkOrderContract
+        </div>}
+        {!activeTrialTab && <WorkOrderContract
           card={activeColumnCard}
           mentionTargets={cards}
           reportInboxOpen={activeColumnIsInbox}
           onFix={() => composerRef.current?.focus()}
-        />
+        />}
         {/* インボックスは @ で配る場所なので、入力欄はここでこそ必要になる。 */}
-        <ReplyComposer card={activeColumnCard} inputRef={composerRef} mentionTargets={cards} questionActive={Boolean(activeColumnQuestion)} />
+        {!activeTrialTab && <ReplyComposer card={activeColumnCard} inputRef={composerRef} mentionTargets={cards} questionActive={Boolean(activeColumnQuestion)} />}
       </section>
       <div
         data-dashboard-resizer="true"
@@ -1489,3 +1511,15 @@ export function DashboardView({ onClose }: { onClose: () => void }) {
     </div>
   </div>;
 }
+
+function TrialDashboardView(props: { onClose: () => void }) {
+  useTrialWindow();
+  const tabs = useTrialTabs();
+  const tabId = useTrialConversationStore(state => state.dashboardTabId);
+  return <DashboardView {...props} trial={{
+    tabs, active: tabs.find(tab => tab.tabId === tabId), select: selectTrialDashboardTab,
+  }} />;
+}
+
+const BootDashboardView = trialUiEnabled ? TrialDashboardView : DashboardView;
+export { BootDashboardView as DashboardView };

@@ -14,7 +14,6 @@ import {
   switchWarningText,
 } from "../../lib/cliAccounts";
 import {
-  GEMINI_ACCOUNT_LIMIT,
   PROVIDER_SHORT,
   SHARED_RESET_TITLE,
   displayWindows,
@@ -34,6 +33,7 @@ import { subscriptionTitle } from "../../lib/accountSubscription";
 import { accountLimitLabel, groupAccountRows, type AccountPanelGroup } from "../../lib/accountAvailability";
 import { useCliAccountStore } from "../../stores/cliAccountStore";
 import { openGeminiLogin, useCliLoginStore } from "../../stores/cliLoginStore";
+import { GEMINI_ADD_ACCOUNT } from "../../lib/geminiAccounts";
 import { usePaneMetadataStore } from "../../stores/paneMetadataStore";
 import { useWorkspaceListStore } from "../../stores/workspaceListStore";
 import { useUsageStore } from "../../stores/usageStore";
@@ -860,7 +860,7 @@ function Footer({ onOpenUsageSettings }: { onOpenUsageSettings: () => void }) {
         </button>
         </div>
       </div>
-      {showGeminiLimit && <div role="status" style={{ fontSize: "var(--cmux-font-size-xs)" }}>{GEMINI_ACCOUNT_LIMIT}</div>}
+      {showGeminiLimit && <div role="status" style={{ fontSize: "var(--cmux-font-size-xs)" }}>{GEMINI_ADD_ACCOUNT}</div>}
     </footer>
   );
 }

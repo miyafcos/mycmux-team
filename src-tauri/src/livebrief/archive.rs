@@ -2,6 +2,7 @@
 //! Sources are append-only logical snapshots, not filesystem transactions.
 use std::collections::{HashMap, VecDeque};
 use std::fs::{File, ReadDir};
+use crate::transcript_io::TranscriptFile;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock, atomic::{AtomicBool, AtomicUsize, Ordering}};
@@ -134,7 +135,7 @@ struct Fingerprint { start: u64, end: u64, hash: String }
 struct TurnHint { start: u64, end: u64, turn: Option<String> }
 struct Source { generation: String, key: String, invalid: AtomicBool, spans: Mutex<VecDeque<Fingerprint>>, turns: Mutex<VecDeque<TurnHint>> }
 struct Opened {
-    file: File, path: PathBuf, identity: String, source: Arc<Source>,
+    file: TranscriptFile, path: PathBuf, identity: String, source: Arc<Source>,
     head: Fingerprint, fence: u64, anchor: String, length: u64, modified: Option<SystemTime>, incomplete: bool,
 }
 struct Candidate { item: Item, digest: Option<String>, suppressed: bool }
@@ -331,8 +332,8 @@ impl Reader {
         serde_json::from_slice(&URL_SAFE_NO_PAD.decode(parts[1]).map_err(|_| "cursorExpired".to_string())?).map_err(|_| "cursorExpired".into())
     }
     fn attach(&mut self, state: &ArchiveState, path: PathBuf) -> Result<(), String> {
-        let mut file = File::open(&path).map_err(io_error)?;
-        let identity = file_identity(&file)?;
+        let mut file = TranscriptFile::open("archive", &path).map_err(io_error)?;
+        let identity = file_identity(file.as_file())?;
         let metadata = file.metadata().map_err(io_error)?;
         let head = fingerprint(&mut file, 0, metadata.len().min(256))?;
         let key = format!("{}:{}:{identity}", self.descriptor.expected_agent_kind, self.descriptor.expected_agent_session_id);
@@ -658,8 +659,8 @@ impl ArchiveState {
 }
 
 fn prefix(text: &str, bytes: usize) -> &str { let mut end = text.len().min(bytes); while !text.is_char_boundary(end) { end -= 1; } &text[..end] }
-fn read_bytes(file: &mut File, start: u64, length: usize) -> Result<Vec<u8>, String> { let mut bytes = vec![0; length]; file.seek(SeekFrom::Start(start)).map_err(io_error)?; file.read_exact(&mut bytes).map_err(io_error)?; Ok(bytes) }
-fn fingerprint(file: &mut File, start: u64, end: u64) -> Result<Fingerprint, String> { Ok(Fingerprint { start, end, hash: sha256_hex(&read_bytes(file,start,(end-start) as usize)?) }) }
+fn read_bytes(file: &mut TranscriptFile, start: u64, length: usize) -> Result<Vec<u8>, String> { let mut bytes = vec![0; length]; file.seek(SeekFrom::Start(start)).map_err(io_error)?; file.read_exact(&mut bytes).map_err(io_error)?; Ok(bytes) }
+fn fingerprint(file: &mut TranscriptFile, start: u64, end: u64) -> Result<Fingerprint, String> { Ok(Fingerprint { start, end, hash: sha256_hex(&read_bytes(file,start,(end-start) as usize)?) }) }
 fn validate_span(source: &Source, span: Span, hash: &str) -> Result<(), String> {
     let mut spans = source.spans.lock().unwrap_or_else(|p| p.into_inner());
     if let Some(i) = spans.iter().position(|p| p.start == span.start && p.end == span.end) { let prior = spans.remove(i).unwrap(); if prior.hash != hash { source.invalid.store(true, Ordering::SeqCst); return Err("sourceChanged".into()); } }
@@ -673,7 +674,7 @@ fn remember_turn(source: &Source, start: u64, end: u64, turn: Option<String>) {
     if hints.len() >= 64 { hints.pop_front(); }
     hints.push_back(TurnHint { start, end, turn });
 }
-fn find_fence(file: &mut File, length: u64, search: &mut u64, budget: &mut Budget) -> Result<Option<u64>, String> {
+fn find_fence(file: &mut TranscriptFile, length: u64, search: &mut u64, budget: &mut Budget) -> Result<Option<u64>, String> {
     while *search > 0 && budget.available() {
         let len = (*search as usize).min(BLOCK).min(budget.remaining); if len == 0 { break; }
         let start = *search-len as u64; let bytes = read_bytes(file,start,len)?; budget.remaining -= len;

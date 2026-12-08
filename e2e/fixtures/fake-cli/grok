@@ -19,7 +19,7 @@ def main() -> None:
         await_credentials_permission(directory)
         write_json(directory / "auth.json", {
             "https://auth.x.ai::00000000-0000-4000-8000-000000000001": {
-                "auth_mode": "oauth",
+                "auth_mode": "oidc",
                 "coding_data_retention_opt_out": True,
                 "create_time": "2026-10-09T00:00:00Z",
                 "email": "grok@example.test",

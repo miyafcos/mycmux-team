@@ -16,6 +16,7 @@ import {
   type CliSwitchResult,
 } from "../lib/ipc";
 import { cliAccountMessage } from "../lib/cliAccounts";
+import { TRIAL_ACCOUNT_DRAFTS_UNCONFIRMED, TRIAL_STOP_UNCONFIRMED } from "../lib/agentWireLifecycle";
 import {
   SWITCH_REVERT_CHECK_MS,
   switchRevertMessage,
@@ -32,6 +33,7 @@ export type SwitchExecution =
   | { kind: "cancelled" };
 
 const API_REJECTIONS = new Set([
+  TRIAL_STOP_UNCONFIRMED, TRIAL_ACCOUNT_DRAFTS_UNCONFIRMED,
   "cli_account.error.profile_not_found", "cli_account.error.needs_relogin",
   "cli_account.error.switch_busy", "cli_account.error.switch_expired",
 ]);

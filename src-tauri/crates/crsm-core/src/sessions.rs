@@ -1,9 +1,9 @@
 use crate::cache::{
-    cache_path, file_stamp, load_cache, save_cache, stamp_key, CacheFile, CacheLookup,
+    cache_path, file_stamp, load_cache, save_cache, stamp_key, CacheFile, CacheLookup, FileStamp,
     CACHE_SCHEMA_VERSION,
 };
 use crate::models::{AgentKind, SessionEntry};
-use crate::path_norm::{claude_session_path, home_dir};
+use crate::path_norm::{claude_project_key, home_dir};
 use crate::preview::{
     extract_claude_visible_text, extract_codex_visible_text, extract_text_from_value, trim_preview,
 };
@@ -11,7 +11,7 @@ use chrono::{DateTime, Local, NaiveDateTime, TimeZone, Utc};
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
-use std::fs::{self, File};
+use std::fs;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 
@@ -154,21 +154,58 @@ fn modified_time(path: &Path) -> DateTime<Utc> {
         .unwrap_or_else(|_| Utc::now())
 }
 
-fn list_claude_index(home: &Path, old_cache: Option<&CacheLookup>) -> Vec<SessionEntry> {
-    let index_path = home
+struct SessionScan<'a> {
+    home: &'a Path,
+    old_cache: Option<&'a CacheLookup>,
+    file_stamps: HashMap<String, FileStamp>,
+    claude_live: HashMap<String, Option<SessionEntry>>,
+}
+
+impl SessionScan<'_> {
+    fn read_entry(&mut self, path: &Path, read: impl FnOnce(&Path) -> Option<SessionEntry>) -> Option<SessionEntry> {
+        let key = stamp_key(path);
+        // Stamp what was available before reading: an append during the read
+        // must not certify this result for the next scan.
+        let stamp = file_stamp(path);
+        let entry = self.old_cache.and_then(|cache| cache.entry(&key, stamp.as_ref()))
+            .or_else(|| read(path))?;
+        if let Some(stamp) = stamp {
+            self.file_stamps.insert(key, stamp);
+        }
+        Some(entry)
+    }
+
+    fn claude_live_entry(&mut self, path: &Path) -> Option<&SessionEntry> {
+        let key = stamp_key(path);
+        if !self.claude_live.contains_key(&key) {
+            let home = self.home;
+            let entry = self.read_entry(path, |path| scan_claude_live_file(home, path));
+            self.claude_live.insert(key.clone(), entry);
+        }
+        self.claude_live.get(&key).and_then(Option::as_ref)
+    }
+}
+
+fn list_claude_index(scan: &mut SessionScan<'_>) -> Vec<SessionEntry> {
+    let index_path = scan.home
         .join(".claude")
         .join("session-archive")
         .join("index.jsonl");
-    if !index_path.is_file() {
-        return Vec::new();
+    let key = stamp_key(&index_path);
+    let stamp = file_stamp(&index_path);
+    let entries = scan.old_cache.and_then(|cache| cache.index_entries(&key, stamp.as_ref()))
+        .or_else(|| read_claude_index(scan.home, &index_path));
+    if let (Some(stamp), Some(_)) = (stamp, &entries) {
+        scan.file_stamps.insert(key, stamp);
     }
-    if let Some(cache) = old_cache.filter(|cache| cache.unchanged(&index_path)) {
-        return cache.entries_for_path(&index_path);
-    }
+    entries.unwrap_or_default()
+}
 
-    let Ok(file) = File::open(&index_path) else {
-        return Vec::new();
-    };
+fn read_claude_index(home: &Path, index_path: &Path) -> Option<Vec<SessionEntry>> {
+    if !index_path.is_file() {
+        return None;
+    }
+    let file = crate::transcript::open(index_path).ok()?;
     let mut out = Vec::new();
     for line in BufReader::new(file).lines().map_while(Result::ok) {
         let Ok(item) = serde_json::from_str::<ClaudeIndexEntry>(&line) else {
@@ -177,13 +214,11 @@ fn list_claude_index(home: &Path, old_cache: Option<&CacheLookup>) -> Vec<Sessio
         let cwd = item
             .cwd
             .unwrap_or_else(|| home.to_string_lossy().to_string());
-        let transcript_path = claude_session_path(home, &cwd, &item.session_id);
         let first = item.first_message.unwrap_or_default();
         // Default to false: index.jsonl's first_message is often the assistant's
         // initial bullet (e.g. "● ..."), not a real user prompt. We trust the
         // live transcript scan below to override when it's available; archived
         // sessions without a live transcript stay hidden under the toggle.
-        let mut has_user_messages = false;
         let conclusion = item.assistant_conclusion.unwrap_or_default();
         let label = trim_preview(
             if first.is_empty() {
@@ -200,38 +235,28 @@ fn list_claude_index(home: &Path, old_cache: Option<&CacheLookup>) -> Vec<Sessio
             .collect::<Vec<_>>()
             .join("\n");
         let activity = parse_datetime(item.timestamp.as_deref());
-        let transcript_opt = transcript_path.is_file().then_some(transcript_path.clone());
-        let mut final_preview = preview;
-        if let Some(ref tp) = transcript_opt {
-            if let Some(live_entry) = scan_claude_live_file(home, tp) {
-                if live_entry.preview.len() > final_preview.len() {
-                    final_preview = live_entry.preview;
-                }
-                has_user_messages = live_entry.has_user_messages;
-            }
-        }
         out.push(SessionEntry {
             kind: AgentKind::Claude,
             id: item.session_id,
             cwd,
             label,
-            preview: final_preview,
+            preview,
             last_activity: activity,
             started_at: item.timestamp.as_deref().map(|_| activity),
             source: "claude-index".to_string(),
-            source_path: index_path.clone(),
-            transcript_path: transcript_opt,
+            source_path: index_path.to_owned(),
+            transcript_path: None,
             summary_file: item.summary_file,
             files_modified: item.files_modified.unwrap_or_default(),
             incomplete_tasks: item.incomplete_tasks.unwrap_or_default(),
-            has_user_messages,
+            has_user_messages: false,
         });
     }
-    out
+    Some(out)
 }
 
-fn list_claude_live(home: &Path, old_cache: Option<&CacheLookup>) -> Vec<SessionEntry> {
-    let projects_dir = home.join(".claude").join("projects");
+fn list_claude_live(scan: &mut SessionScan<'_>) -> Vec<SessionEntry> {
+    let projects_dir = scan.home.join(".claude").join("projects");
     let Ok(project_dirs) = fs::read_dir(projects_dir) else {
         return Vec::new();
     };
@@ -251,17 +276,8 @@ fn list_claude_live(home: &Path, old_cache: Option<&CacheLookup>) -> Vec<Session
             if path.extension().and_then(|value| value.to_str()) != Some("jsonl") {
                 continue;
             }
-            if let Some(cache) = old_cache.and_then(|cache| {
-                cache
-                    .unchanged(&path)
-                    .then(|| cache.entry_for_path(&path))
-                    .flatten()
-            }) {
-                out.push(cache);
-                continue;
-            }
-            if let Some(entry) = scan_claude_live_file(home, &path) {
-                out.push(entry);
+            if let Some(entry) = scan.claude_live_entry(&path) {
+                out.push(entry.clone());
             }
         }
     }
@@ -269,7 +285,7 @@ fn list_claude_live(home: &Path, old_cache: Option<&CacheLookup>) -> Vec<Session
 }
 
 fn scan_claude_live_file(home: &Path, path: &Path) -> Option<SessionEntry> {
-    let file = File::open(path).ok()?;
+    let file = crate::transcript::open(path).ok()?;
     let mut session_id = path.file_stem()?.to_string_lossy().to_string();
     let mut cwd = home.to_string_lossy().to_string();
     let mut preview_parts = Vec::new();
@@ -326,48 +342,19 @@ fn scan_claude_live_file(home: &Path, path: &Path) -> Option<SessionEntry> {
     })
 }
 
-fn list_codex(home: &Path, old_cache: Option<&CacheLookup>) -> Vec<SessionEntry> {
-    let sessions_dir = home.join(".codex").join("sessions");
+fn list_codex(scan: &mut SessionScan<'_>) -> Vec<SessionEntry> {
+    let sessions_dir = scan.home.join(".codex").join("sessions");
     let mut files = Vec::new();
     collect_jsonl_files(&sessions_dir, &mut files);
-    let mut out = Vec::new();
-    for path in files {
-        if let Some(cache) = old_cache.and_then(|cache| {
-            cache
-                .unchanged(&path)
-                .then(|| cache.entry_for_path(&path))
-                .flatten()
-        }) {
-            out.push(cache);
-            continue;
-        }
-        if let Some(entry) = scan_codex_session(&path) {
-            out.push(entry);
-        }
-    }
-    out
+    files.into_iter().filter_map(|path| scan.read_entry(&path, scan_codex_session)).collect()
 }
 
-fn list_claude_codex(home: &Path, old_cache: Option<&CacheLookup>) -> Vec<SessionEntry> {
+fn list_claude_codex(scan: &mut SessionScan<'_>) -> Vec<SessionEntry> {
+    let home = scan.home;
     let projects_dir = home.join(".claude-codex").join("config").join("projects");
     let mut files = Vec::new();
     collect_jsonl_files_skipping_subagents(&projects_dir, &mut files);
-    let mut out = Vec::new();
-    for path in files {
-        if let Some(cache) = old_cache.and_then(|cache| {
-            cache
-                .unchanged(&path)
-                .then(|| cache.entry_for_path(&path))
-                .flatten()
-        }) {
-            out.push(cache);
-            continue;
-        }
-        if let Some(entry) = scan_claude_codex_file(home, &path) {
-            out.push(entry);
-        }
-    }
-    out
+    files.into_iter().filter_map(|path| scan.read_entry(&path, |path| scan_claude_codex_file(home, path))).collect()
 }
 
 fn collect_jsonl_files(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -426,7 +413,7 @@ fn cache_has_current_sources(home: &Path, cache: &CacheFile) -> bool {
 }
 
 fn scan_claude_codex_file(home: &Path, path: &Path) -> Option<SessionEntry> {
-    let file = File::open(path).ok()?;
+    let file = crate::transcript::open(path).ok()?;
     let mut session_id = path.file_stem()?.to_string_lossy().to_string();
     let mut cwd = home.to_string_lossy().to_string();
     let mut preview_parts = Vec::new();
@@ -502,7 +489,7 @@ fn spawned_by_parent(payload: &Value) -> bool {
 }
 
 fn scan_codex_session(path: &Path) -> Option<SessionEntry> {
-    let file = File::open(path).ok()?;
+    let file = crate::transcript::open(path).ok()?;
     let mut lines = BufReader::new(file).lines();
     let meta_line = lines.next()?.ok()?;
     let meta: Value = serde_json::from_str(&meta_line).ok()?;
@@ -706,34 +693,58 @@ pub fn list_all_sessions(options: &ListOptions) -> Result<Vec<SessionEntry>, Ses
         }
     }
     let old_cache = old_cache_file.as_ref().map(CacheFile::lookup);
-    let mut entries = Vec::new();
-    entries.extend(list_claude_index(&home, old_cache.as_ref()));
+    let mut scan = SessionScan {
+        home: &home,
+        old_cache: old_cache.as_ref(),
+        file_stamps: HashMap::new(),
+        claude_live: HashMap::new(),
+    };
+    let mut entries = dedupe_sessions(list_claude_index(&mut scan));
+    let mut index_previews = HashMap::new();
+    let mut project_keys = HashMap::new();
+    let projects_dir = home.join(".claude").join("projects");
+    for entry in &mut entries {
+        index_previews.insert(entry.id.clone(), entry.preview.clone());
+        let project = project_keys.entry(entry.cwd.clone()).or_insert_with(|| claude_project_key(&entry.cwd));
+        let path = projects_dir.join(project.as_str()).join(format!("{}.jsonl", entry.id));
+        entry.transcript_path = path.is_file().then_some(path);
+        if let Some(live) = entry.transcript_path.as_deref().and_then(|path| scan.claude_live_entry(path)) {
+            if live.preview.len() > entry.preview.len() {
+                entry.preview.clone_from(&live.preview);
+            }
+            entry.has_user_messages = live.has_user_messages;
+        }
+    }
     let index_ids = entries
         .iter()
         .filter(|entry| entry.kind == AgentKind::Claude)
         .map(|entry| entry.id.clone())
         .collect::<HashSet<_>>();
     entries.extend(
-        list_claude_live(&home, old_cache.as_ref())
+        list_claude_live(&mut scan)
             .into_iter()
             .filter(|entry| !index_ids.contains(&entry.id)),
     );
-    entries.extend(list_claude_codex(&home, old_cache.as_ref()));
-    entries.extend(list_codex(&home, old_cache.as_ref()));
+    entries.extend(list_claude_codex(&mut scan));
+    entries.extend(list_codex(&mut scan));
     let entries = dedupe_sessions(entries);
 
     if options.use_cache {
-        let mut file_stamps = HashMap::new();
-        for entry in &entries {
-            if let Some(stamp) = file_stamp(&entry.source_path) {
-                file_stamps.insert(stamp_key(&entry.source_path), stamp);
-            }
-        }
+        let visible_live_paths: HashSet<_> = entries.iter()
+            .filter(|entry| entry.source == "claude-live")
+            .map(|entry| stamp_key(&entry.source_path))
+            .collect();
+        let hidden_live_entries = scan.claude_live.into_iter()
+            .filter(|(key, _)| !visible_live_paths.contains(key))
+            .filter_map(|(_, entry)| entry)
+            .collect();
         let cache = CacheFile {
             schema_version: CACHE_SCHEMA_VERSION,
             generated_at: Utc::now(),
-            file_stamps,
+            file_stamps: scan.file_stamps,
             entries: entries.clone(),
+            claude_hidden_live_entries: hidden_live_entries,
+            claude_index_previews: Some(index_previews),
         };
         let _ = save_cache(&home, &cache);
         let _ = fs::remove_file(refresh_lock_path(&home));
@@ -758,7 +769,7 @@ pub fn summary_text_for_session(home: &Path, entry: &SessionEntry) -> Option<Str
         .join(".claude")
         .join("session-archive")
         .join(summary_file);
-    let file = File::open(path).ok()?;
+    let file = crate::transcript::open(&path).ok()?;
     let mut lines = Vec::new();
     for line in BufReader::new(file).lines().map_while(Result::ok).take(80) {
         lines.push(line);

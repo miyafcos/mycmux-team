@@ -18,7 +18,7 @@ vi.mock("@tauri-apps/api/core",async original=>({...await original<typeof import
 import { TerminalHistoryEntry, HISTORY_MAPPING_POLL_MS, TERMINAL_HISTORY_EVENT } from "../../src/components/terminal/TerminalHistoryEntry";
 import { useTerminalHistoryPanel } from "../../src/components/terminal/useTerminalHistoryPanel";
 import { TerminalTranscriptPanel } from "../../src/components/terminal/TerminalTranscriptPanel";
-import { NotificationsLayoutTab } from "../../src/components/settings/tabs/NotificationsLayoutTab";
+import { TabsAndInputTab } from "../../src/components/settings/tabs/TabsAndInputTab";
 import { notificationSettingsStrings } from "../../src/components/settings/settingsStrings";
 import { terminalTurnStrings } from "../../src/components/terminal/terminalTurnStrings";
 import { focusController } from "../../src/lib/focusController";
@@ -271,7 +271,7 @@ describe("persistent exact-session history entry (P1)", () => {
   });
 
   it("setting UI routes the magnifier immediately and cancels its polling", async () => {
-    await render(<><Harness /><NotificationsLayoutTab /></>);
+    await render(<><Harness /><TabsAndInputTab /></>);
     const label = [...container.querySelectorAll("label")].find((node) => node.textContent?.includes(notificationSettingsStrings.terminalHistoryLabel))!;
     await act(async () => { label.querySelector<HTMLInputElement>("input")!.click(); });
     expect(useSettingsStore.getState().showTerminalHistoryButton).toBe(false);

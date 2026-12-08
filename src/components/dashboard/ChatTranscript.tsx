@@ -1,3 +1,4 @@
+import { TrialTranscript, type TrialTranscriptProps } from "./TrialTranscript";
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent } from "react";
 import { createPortal } from "react-dom";
 import { ChevronDown, ChevronUp } from "lucide-react";
@@ -189,7 +190,7 @@ function ChatActivityFooter({ displayState, agentKind, lastOutputAt }: {
   </div>;
 }
 
-export function ChatTranscript(props: Parameters<typeof LegacyChatTranscript>[0] & {
+export function ChatTranscript(props: { trial: TrialTranscriptProps } | (Parameters<typeof LegacyChatTranscript>[0] & {
   archiveEnabled?: boolean;
   archiveVisible?: boolean;
   archiveDescriptor?: TranscriptDescriptor | null;
@@ -198,7 +199,8 @@ export function ChatTranscript(props: Parameters<typeof LegacyChatTranscript>[0]
   onArchiveUserMessages?: (messages:readonly {text:string;occurredAt:number}[]) => void;
   transcriptSearch?: ArchiveTranscriptProps["transcriptSearch"];
   onSearchNavigation?: ArchiveTranscriptProps["onSearchNavigation"];
-}) {
+})) {
+  if ("trial" in props) return <TrialTranscript {...props.trial} />;
   const transcript = props.archiveEnabled || props.archiveReader || props.archiveDescriptor ? <ArchiveTranscript
     descriptor={props.archiveDescriptor ?? null} prepared={props.archiveReader} visible={props.archiveVisible} retainedState={props.archiveRetainedState}
     tabId={props.tabId} context={props.linkContext} targetEventId={props.targetEventId} targetEventRequest={props.targetEventRequest} onUserMessages={props.onArchiveUserMessages}

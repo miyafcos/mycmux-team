@@ -3,7 +3,7 @@
     "key": "eyJhbGciOiJub25lIn0.eyJzdWIiOiJncm9rLXVzZXItYSIsInRpZXIiOiJzdXBlcmdyb2sifQ.",
     "refresh_token": "fixture-refresh-token-not-real",
     "expires_at": "2026-08-20T12:00:00Z",
-    "auth_mode": "oauth",
+    "auth_mode": "oidc",
     "user_id": "grok-user-a",
     "principal_id": "principal-a",
     "team_id": "team-a",

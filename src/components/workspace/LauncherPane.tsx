@@ -34,7 +34,10 @@ import { closePaneOperation } from "../../lib/paneCloseOperation";
 import { useUiStore } from "../../stores/uiStore";
 import { useLauncherDirsStore } from "../../stores/launcherDirsStore";
 import { useAgentServiceVisibility } from "../../hooks/useAgentServiceVisibility";
+import { isAgentServiceVisible, normalizeAgentServiceVisibility } from "../../lib/agentServiceVisibility";
+import { useAgentServiceDetectionStore } from "../../stores/agentServiceDetectionStore";
 import { useSettingsStore } from "../../stores/settingsStore";
+import { applyExternalStoreUpdate, readSyncedPersistedState } from "../../stores/syncedPersist";
 import { useWorkspaceListStore } from "../../stores/workspaceListStore";
 import { usePaneHoverFocus } from "../../hooks/usePaneHoverFocus";
 import { isRestorableTab } from "../../lib/tabLifecycle";
@@ -90,6 +93,36 @@ const SECTION_PREVIEW = 5;
  * preview is the palette's job, which is what the "すべて" link opens.
  */
 const RESUME_FETCH_LIMIT = 40;
+
+interface LauncherGateSnapshot {
+  agentServiceVisibility: Record<string, boolean>;
+  launcherHiddenIds: string[];
+  crsmShowClaude: boolean;
+  crsmShowCodex: boolean;
+  crsmShowClaudeCodex: boolean;
+  hideSessionsWithoutUserMessages: boolean;
+}
+
+function isLauncherResumeAllowed(
+  kind: CrsmSessionEntry["kind"],
+  hasUserMessages: boolean,
+  gate: {
+    showResume: boolean;
+    isServiceVisible: (target: string) => boolean;
+    crsmShowClaude: boolean;
+    crsmShowCodex: boolean;
+    crsmShowClaudeCodex: boolean;
+    hideSessionsWithoutUserMessages: boolean;
+  },
+): boolean {
+  if (!gate.showResume || !gate.isServiceVisible(kind)) return false;
+  if (gate.hideSessionsWithoutUserMessages && !hasUserMessages) return false;
+  if (kind === "claude") return gate.crsmShowClaude;
+  if (kind === "codex") return gate.crsmShowCodex;
+  if (kind === "claude-codex") return gate.crsmShowClaudeCodex;
+  // grok has no CRSM transcript support, the same exclusion CrsmPalette makes.
+  return false;
+}
 
 /**
  * Clicking anything in this pane must not move the focus off the search box.
@@ -508,17 +541,17 @@ function LauncherTab({
   }, [showResume]);
 
   const resumes: LauncherResumeItem[] = useMemo(() => {
-    if (!showResume) return [];
-    const kindShown = (kind: CrsmSessionEntry["kind"]): boolean => {
-      if (kind === "claude") return crsmShowClaude;
-      if (kind === "codex") return crsmShowCodex;
-      if (kind === "claude-codex") return crsmShowClaudeCodex;
-      // grok has no CRSM transcript support, the same exclusion CrsmPalette makes.
-      return false;
-    };
     return sessions
-      .filter((s) => kindShown(s.kind))
-      .filter((s) => !hideSessionsWithoutUserMessages || s.has_user_messages !== false)
+      .filter((s) =>
+        isLauncherResumeAllowed(s.kind, s.has_user_messages !== false, {
+          showResume,
+          isServiceVisible: serviceVisible,
+          crsmShowClaude,
+          crsmShowCodex,
+          crsmShowClaudeCodex,
+          hideSessionsWithoutUserMessages,
+        }),
+      )
       .map((s) => ({
         kind: "resume" as const,
         id: s.id,
@@ -532,7 +565,7 @@ function LauncherTab({
         iconKind: s.kind === "claude-codex" ? "claude-codex" : s.kind,
       }));
   }, [
-    showResume, sessions, crsmShowClaude, crsmShowCodex, crsmShowClaudeCodex,
+    showResume, sessions, serviceVisible, crsmShowClaude, crsmShowCodex, crsmShowClaudeCodex,
     hideSessionsWithoutUserMessages,
   ]);
 
@@ -584,9 +617,76 @@ function LauncherTab({
     void closePaneOperation({ kind: "tab", workspaceId, paneId, tabId }, "ui");
   }, [workspaceId, paneId, tabId]);
 
+  const readLatestLauncherGate = useCallback((): {
+    gate: LauncherGateSnapshot;
+    isServiceVisible: (target: string) => boolean;
+    syncBlockedView: () => void;
+  } => {
+    const current = typeof useSettingsStore.getState === "function" ? useSettingsStore.getState() : null;
+    const persisted = readSyncedPersistedState(useSettingsStore);
+    const gate: LauncherGateSnapshot = {
+      agentServiceVisibility:
+        persisted && Object.prototype.hasOwnProperty.call(persisted, "agentServiceVisibility")
+          ? normalizeAgentServiceVisibility(persisted.agentServiceVisibility)
+          : (current?.agentServiceVisibility ?? {}),
+      launcherHiddenIds:
+        persisted && Array.isArray(persisted.launcherHiddenIds)
+          ? persisted.launcherHiddenIds.filter((entry): entry is string => typeof entry === "string")
+          : (current?.launcherHiddenIds ?? hiddenIds),
+      crsmShowClaude:
+        persisted && typeof persisted.crsmShowClaude === "boolean"
+          ? persisted.crsmShowClaude
+          : (current?.crsmShowClaude ?? crsmShowClaude),
+      crsmShowCodex:
+        persisted && typeof persisted.crsmShowCodex === "boolean"
+          ? persisted.crsmShowCodex
+          : (current?.crsmShowCodex ?? crsmShowCodex),
+      crsmShowClaudeCodex:
+        persisted && typeof persisted.crsmShowClaudeCodex === "boolean"
+          ? persisted.crsmShowClaudeCodex
+          : (current?.crsmShowClaudeCodex ?? crsmShowClaudeCodex),
+      hideSessionsWithoutUserMessages:
+        persisted && typeof persisted.hideSessionsWithoutUserMessages === "boolean"
+          ? persisted.hideSessionsWithoutUserMessages
+          : (current?.hideSessionsWithoutUserMessages ?? hideSessionsWithoutUserMessages),
+    };
+    const detection =
+      typeof useAgentServiceDetectionStore.getState === "function"
+        ? useAgentServiceDetectionStore.getState()?.detection
+        : undefined;
+    const isServiceVisible = (target: string) =>
+      persisted
+        ? isAgentServiceVisible(target, gate.agentServiceVisibility, detection)
+        : serviceVisible(target);
+    const syncBlockedView = () => {
+      if (!persisted || typeof useSettingsStore.setState !== "function") return;
+      applyExternalStoreUpdate(useSettingsStore, gate);
+    };
+    return { gate, isServiceVisible, syncBlockedView };
+  }, [
+    hiddenIds,
+    crsmShowClaude,
+    crsmShowCodex,
+    crsmShowClaudeCodex,
+    hideSessionsWithoutUserMessages,
+    serviceVisible,
+  ]);
+
+  const confirmServiceVisibleForAction = useCallback(
+    (target: string): boolean => {
+      const { isServiceVisible, syncBlockedView } = readLatestLauncherGate();
+      if (!isServiceVisible(target)) {
+        syncBlockedView();
+        return false;
+      }
+      return true;
+    },
+    [readLatestLauncherGate],
+  );
+
   const launchAgent = useCallback(
     (target: string, spec?: { model?: string; effort?: string; account?: string }) => {
-      if (!serviceVisible(target)) return;
+      if (!confirmServiceVisibleForAction(target)) return;
       // L1: never assemble the env by hand — sanitizeLaunchSpecValue lives in
       // here and is what stops `--model -x` reaching the CLI.
       const launchEnv = buildLaunchSpecEnv({ target, account: spec?.account, model: spec?.model, effort: spec?.effort });
@@ -600,7 +700,7 @@ function LauncherTab({
       });
       closeLauncherTab();
     },
-    [addTabToPaneWithOptions, workspaceId, paneId, targetCwd, closeLauncherTab, serviceVisible],
+    [addTabToPaneWithOptions, workspaceId, paneId, targetCwd, closeLauncherTab, confirmServiceVisibleForAction],
   );
 
   const launchTerminal = useCallback((command?: string) => {
@@ -628,6 +728,22 @@ function LauncherTab({
 
   const launchResume = useCallback(
     (item: LauncherResumeItem) => {
+      const { gate, isServiceVisible, syncBlockedView } = readLatestLauncherGate();
+      const sourceSession = sessions.find((s) => s.id === item.id);
+      const hasUserMessages = sourceSession ? sourceSession.has_user_messages !== false : true;
+      if (
+        !isLauncherResumeAllowed(item.agentKind, hasUserMessages, {
+          showResume: !gate.launcherHiddenIds.includes("resume"),
+          isServiceVisible,
+          crsmShowClaude: gate.crsmShowClaude,
+          crsmShowCodex: gate.crsmShowCodex,
+          crsmShowClaudeCodex: gate.crsmShowClaudeCodex,
+          hideSessionsWithoutUserMessages: gate.hideSessionsWithoutUserMessages,
+        })
+      ) {
+        syncBlockedView();
+        return;
+      }
       // Same env pair CrsmPalette sends (CrsmPalette.tsx:912): launcher.sh
       // resolves the session file, restores its cwd and picks the resume flags
       // per CLI, so none of that is rebuilt here.
@@ -642,7 +758,7 @@ function LauncherTab({
       });
       closeLauncherTab();
     },
-    [addTabToPaneWithOptions, workspaceId, paneId, closeLauncherTab],
+    [addTabToPaneWithOptions, workspaceId, paneId, closeLauncherTab, readLatestLauncherGate, sessions],
   );
 
   const activate = useCallback(
@@ -673,7 +789,7 @@ function LauncherTab({
 
   const openSpec = useCallback((target: string) => {
     const entry = getCatalogEntry(target);
-    if (!entry || entry.kind !== "agent" || !serviceVisible(target)) return;
+    if (!entry || entry.kind !== "agent" || !confirmServiceVisibleForAction(target)) return;
     setSpecTarget(target);
     setSpecOpening((opening) => opening + 1);
     setSpecRow(specRowsFor(entry, isLaunchAccountTarget(target))[0]);

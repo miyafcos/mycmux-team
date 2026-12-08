@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { terminalHeartbeatCounts } from "../components/terminal/terminalCache";
+import { pendingAppInvokes } from "./trackedTauriCore";
 
 const LONG_TASK_WARNING_THRESHOLD_MS = 200;
 const LONG_TASK_WARNING_THROTTLE_MS = 5_000;
@@ -173,6 +174,22 @@ function dominantFrameWork(frame: LongAnimationFrame): { workKind: RendererWork;
 }
 
 let rendererHeartbeatCleanup: (() => void) | null = null;
+let lastLongTaskMs: number | null = null;
+
+export function rendererHeapUsedMib(): number | null {
+  const heap = globalThis.performance ? readHeapSnapshot(globalThis.performance) : null;
+  return heap ? heap.usedJSHeapSize / BYTES_PER_MIB : null;
+}
+
+export function rendererRecoveryMeasurements() {
+  const counts = terminalHeartbeatCounts();
+  return {
+    heapUsedMib: rendererHeapUsedMib(),
+    xtermCount: counts.liveCount + counts.cacheCount,
+    pendingInvokes: pendingAppInvokes(),
+    lastLongTaskMs,
+  };
+}
 
 /** Lightweight production diagnostics; the verbose DEV diagnostics stay separate. */
 export function initializeRendererHeartbeat(): () => void {
@@ -204,6 +221,7 @@ export function initializeRendererHeartbeat(): () => void {
             }
             longTasks += 1;
             maxLongTaskMs = Math.max(maxLongTaskMs, entry.duration);
+            lastLongTaskMs = entry.duration;
           }
         } catch {
           // A diagnostics callback must never interrupt rendering.
@@ -221,8 +239,7 @@ export function initializeRendererHeartbeat(): () => void {
   try {
     heartbeatId = globalThis.setInterval(() => {
       try {
-        const heap = globalThis.performance ? readHeapSnapshot(globalThis.performance) : null;
-        const heapMib = heap ? heap.usedJSHeapSize / BYTES_PER_MIB : null;
+        const heapMib = rendererHeapUsedMib();
         const heapAlert = heapMib !== null && (heapMib >= 600 || (previousHeapMib !== null && previousHeapMib > 0 && heapMib >= previousHeapMib * 2));
         previousHeapMib = heapMib;
         const counts = terminalHeartbeatCounts();
@@ -240,7 +257,7 @@ export function initializeRendererHeartbeat(): () => void {
           longTasks,
           maxLongTaskMs,
           xtermCount: counts.liveCount + counts.cacheCount,
-          pendingInvokes: 0,
+          pendingInvokes: pendingAppInvokes(),
           visibility,
           focus: document.hasFocus(),
           heapAlert, ...counts,
@@ -262,6 +279,7 @@ export function initializeRendererHeartbeat(): () => void {
     }, RENDERER_HEARTBEAT_INTERVAL_MS);
   } catch {
     try { observer?.disconnect(); } catch { /* optional diagnostics */ }
+    lastLongTaskMs = null;
     return noop;
   }
 

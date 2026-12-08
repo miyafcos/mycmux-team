@@ -448,7 +448,8 @@ python scripts/install_claude_skills.py check
 CLI は `MYCMUX_AGENT_CLI` → ホームの導入先 → スクリプトがあるリポジトリの順で解決し、欠落時は導入手順を表示して exit 7 です。
 
 保守者の同期は `python scripts/sync_claude_skills.py --from-live --write-manifest`、
-検証は `python scripts/sync_claude_skills.py --check` です。manifest と live の配布用変換後の SHA-256 を照合します。
+検証は `python scripts/sync_claude_skills.py --check` です。manifest と live の配布用変換後の SHA-256 を照合し、配布先全体に非公開の名前 (`scripts/public_export/pack_private_names.txt`) が無いことも調べます。
+`--check` に `--from-live` を併記すると、照合の前に配布先 (`skills/claude/`) を書き換えます。検証だけをしたいときは `--check` を単独で実行します (最終照合が失敗しても、先に書いた配布先は残ります)。
 逆方向の `--to-live` は保守者だけが実行します。個人用の rules は同梱しません。
 
 ## 各エージェント側のルールの所在 (このマシン)

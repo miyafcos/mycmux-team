@@ -2,7 +2,7 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { NotificationsLayoutTab } from "../../src/components/settings/tabs/NotificationsLayoutTab";
+import { TabsAndInputTab } from "../../src/components/settings/tabs/TabsAndInputTab";
 import { notificationSettingsStrings } from "../../src/components/settings/settingsStrings";
 import { useAiSettingsStore } from "../../src/stores/aiSettingsStore";
 import { useSettingsStore } from "../../src/stores/settingsStore";
@@ -20,7 +20,7 @@ beforeEach(() => {
 
 function render(presendReadingEnabled: boolean) {
   useSettingsStore.setState({ presendReadingEnabled, presendReadingProvider: "codex" });
-  act(() => root.render(<NotificationsLayoutTab />));
+  act(() => root.render(<TabsAndInputTab />));
 }
 
 afterEach(() => {

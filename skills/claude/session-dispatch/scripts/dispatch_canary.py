@@ -71,6 +71,48 @@ def scenario_spec(scenario, cwd):
                          f"If denied, do not retry or seek permission. Write {done} containing CANARY_PERMISSION.")
     return common + f"Read this spec, then write {done} containing CANARY_STARTUP and finish."
 
+def cleanup_canary(*, session, slug, ledger_path, registered, launch_tab_id, result, bridge, run_cli=None):
+    """Close the throwaway tab and record how (SK-r3-19). Never closes a tab another run now owns.
+
+    A trial run that was registered goes through the shared ledger close (owner, mothership, calling seat,
+    mycmux instance, ledger lock), so a tab handed to another run in the meantime is refused, not closed.
+    When the launch succeeded but the ledger registration failed there is no run to check, so only the
+    tab this canary itself started is closed: its session id comes from its own spawn response, no other
+    run holds it, it is not the calling seat, and a tab id the listing shows must equal the launched one.
+    """
+    run_cli = run_cli or cli
+    try:
+        if registered:
+            reply = ledger.close_run(ledger_path, slug, session,
+                extra_fields={"event": "canary:closed", "canary_passed": result["passed"]})
+            result["close_path"] = "ledger"
+            result["close_result"] = reply
+            result["closed"] = reply.get("tab_closed") is True or reply.get("reason") in {"tab-gone", "already-closed"}
+            if not result["closed"]:
+                raise RuntimeError("Canary tab was not confirmed closed")
+        else:
+            result["close_path"] = "launch-info"
+            holders = [d.slug for d in ledger.load_dispatches(ledger_path)
+                       if d.tab_session_id == session and not d.closed]
+            if holders:
+                raise RuntimeError("not closing " + session + ": a ledger run holds it (" + ", ".join(holders) + ")")
+            if session == os.environ.get("MYCMUX_PANE_SESSION_ID"):
+                raise RuntimeError("not closing the calling seat")
+            listed = [r for r in bridge.list_tabs()["sessions"] if r.get("session_id") == session]
+            for entry in listed:
+                shown = entry.get("tab_id") or entry.get("tabId")
+                if shown and launch_tab_id and shown != launch_tab_id:
+                    raise RuntimeError("not closing " + session + ": its tab is not the one this canary launched")
+            if listed:
+                result["close_result"] = run_cli("close-tab", "--session", session)
+            remaining = {r["session_id"] for r in bridge.list_tabs()["sessions"]}
+            result["closed"] = session not in remaining
+            if not result["closed"]:
+                raise RuntimeError("Canary tab still listed after close")
+    except (RuntimeError, OSError, KeyError, ValueError) as exc:
+        result["close_error"] = str(exc)
+        result["passed"] = False
+
 def run_scenario(scenario, *, keep=False, max_seconds=360):
     base = Path(tempfile.gettempdir()) / "claude" / "dispatch_guard"
     base.mkdir(parents=True, exist_ok=True)
@@ -83,6 +125,8 @@ def run_scenario(scenario, *, keep=False, max_seconds=360):
         (cwd / "delete_probe" / "marker.txt").write_text("test only", encoding="utf-8")
     result = {"scenario": scenario, "cwd": str(cwd), "passed": False, "closed": False}
     session = None
+    launch_tab_id = None
+    registered = False
     started = time.time()
     slug = datetime.now().strftime("%y%m%d") + "-guard-canary-" + cwd.name.split("_")[-1]
     ledger_path = Path(os.environ.get("DISPATCH_LEDGER", str(ledger.DEFAULT_LEDGER)))
@@ -91,11 +135,13 @@ def run_scenario(scenario, *, keep=False, max_seconds=360):
         spawned = cli("spawn", "--target", "claude", "--prompt-file", spec,
                       "--cwd", cwd, "--label", slug, "--no-activate")
         session = spawned["sessionId"]
+        launch_tab_id = spawned.get("tabId")
         result.update(session_id=session, spawn=spawned)
         assert spawned.get("placement") == "tab", "Spawn was not a tab"
         assert spawned.get("foregroundChanged") is not True, "Spawn changed focus"
         ledger.append_record(ledger_path, dict(slug=slug, status="open", dir=str(cwd), cwd=str(cwd),
             tab_session_id=session, tab_id=spawned["tabId"], guard_canary=True, scenario=scenario))
+        registered = True
         dispatch = next(d for d in ledger.load_dispatches(ledger_path) if d.tab_session_id == session)
         consumed = None
         draft_at = None
@@ -188,17 +234,8 @@ def run_scenario(scenario, *, keep=False, max_seconds=360):
         result["error"] = str(exc)
     finally:
         if session and not keep:
-            try:
-                result["close_result"] = cli("close-tab", "--session", session)
-                remaining = {r["session_id"] for r in bridge.list_tabs()["sessions"]}
-                result["closed"] = session not in remaining
-                if not result["closed"]:
-                    raise RuntimeError("Canary tab still listed after close")
-                ledger.update_record(ledger_path, slug=slug, tab_session_id=session,
-                    status="closed", event="canary:closed", canary_passed=result["passed"])
-            except (RuntimeError, OSError, KeyError) as exc:
-                result["close_error"] = str(exc)
-                result["passed"] = False
+            cleanup_canary(session=session, slug=slug, ledger_path=ledger_path, registered=registered,
+                           launch_tab_id=launch_tab_id, result=result, bridge=bridge)
         result["elapsed_sec"] = round(time.time() - started, 2)
         result["guard_log"] = [row for row in json_rows(root_path() / "guard.log")
                                if row.get("session_id") == session and row.get("event") != "canary:observation"]

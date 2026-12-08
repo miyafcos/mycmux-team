@@ -55,11 +55,11 @@ describe("pane focus setting", () => {
 
   it("S04 renders a live native radio group independent of notifications", async () => {
     const { useSettingsStore } = await import("../../src/stores/settingsStore");
-    const { NotificationsLayoutTab } = await import("../../src/components/settings/tabs/NotificationsLayoutTab");
+    const { TabsAndInputTab } = await import("../../src/components/settings/tabs/TabsAndInputTab");
     useSettingsStore.getState().setNotificationsEnabled(false);
     const host = document.createElement("div"); document.body.append(host);
     const root = createRoot(host);
-    await act(async () => { root.render(createElement(NotificationsLayoutTab)); });
+    await act(async () => { root.render(createElement(TabsAndInputTab)); });
     const fieldset = host.querySelector("fieldset")!;
     expect(fieldset.querySelector("legend")?.textContent).toBe("タブのフォーカス");
     const radios = [...fieldset.querySelectorAll<HTMLInputElement>("input[type=radio]")];

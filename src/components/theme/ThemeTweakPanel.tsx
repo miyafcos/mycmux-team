@@ -7,12 +7,14 @@ import type {
   ThemeTweaks,
 } from "../../types";
 import {
+  DEFAULT_THEME_BACKGROUND,
   THEME_TWEAK_GROUPS,
   THEME_TWEAK_PRESETS,
   hasThemeTweak,
   isDefaultThemeBackground,
   readThemeColor,
 } from "../../lib/themeTweaks";
+import { appearanceStrings } from "../../lib/appearanceStrings";
 import { ThemeBackgroundPanel } from "./ThemeBackgroundPanel";
 import { ThemeFontSettings } from "./ThemeFontSettings";
 
@@ -336,8 +338,8 @@ export function ThemeTweakPanel({
     return themeTweaks.colors[key] ?? readThemeColor(baseTheme, key);
   };
 
-  const resetDisabled =
-    changedCount === 0 && isDefaultThemeBackground(themeTweaks.background);
+  const backgroundResetDisabled = isDefaultThemeBackground(themeTweaks.background);
+  const resetDisabled = changedCount === 0 && backgroundResetDisabled;
 
   return (
     <div style={embedded ? undefined : { height: "100%", overflowY: "auto", padding: 18 }}>
@@ -408,23 +410,46 @@ export function ThemeTweakPanel({
                 );
               })}
             </div>
-          <button
-            type="button"
-            onClick={resetThemeTweaks}
-            disabled={resetDisabled}
-            style={{
-              height: 32,
-              minWidth: 82,
-              border: "1px solid var(--cmux-border)",
-              borderRadius: 7,
-              background: "transparent",
-              color: resetDisabled ? "var(--cmux-text-dim)" : "var(--cmux-text-secondary)",
-              cursor: resetDisabled ? "default" : "pointer",
-              fontSize: 11,
-            }}
-          >
-            すべて戻す
-          </button>
+            <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+              <button
+                type="button"
+                onClick={() => setThemeBackground(DEFAULT_THEME_BACKGROUND)}
+                disabled={backgroundResetDisabled}
+                title={appearanceStrings.resetBackgroundTitle}
+                style={{
+                  height: 32,
+                  padding: "0 10px",
+                  border: "1px solid var(--cmux-border)",
+                  borderRadius: 7,
+                  background: "transparent",
+                  color: backgroundResetDisabled ? "var(--cmux-text-dim)" : "var(--cmux-text-secondary)",
+                  cursor: backgroundResetDisabled ? "default" : "pointer",
+                  fontSize: 11,
+                  whiteSpace: "nowrap",
+                }}
+              >
+                {appearanceStrings.resetBackgroundLabel}
+              </button>
+              <button
+                type="button"
+                onClick={resetThemeTweaks}
+                disabled={resetDisabled}
+                title={appearanceStrings.resetTweaksTitle}
+                style={{
+                  height: 32,
+                  padding: "0 10px",
+                  border: "1px solid var(--cmux-border)",
+                  borderRadius: 7,
+                  background: "transparent",
+                  color: resetDisabled ? "var(--cmux-text-dim)" : "var(--cmux-text-secondary)",
+                  cursor: resetDisabled ? "default" : "pointer",
+                  fontSize: 11,
+                  whiteSpace: "nowrap",
+                }}
+              >
+                {appearanceStrings.resetAllTweaksLabel}
+              </button>
+            </div>
           </div>
         </div>
         <div

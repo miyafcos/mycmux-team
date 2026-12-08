@@ -52,11 +52,10 @@ import { OVERLAY_EXIT_MS, useDeferredUnmount } from "../../hooks/useDeferredUnmo
 import { closePaneOperation } from "../../lib/paneCloseOperation";
 import { beginLayoutOperation, isPreparingLayoutQuit } from "../../lib/layoutQuit";
 import { confirmPaneClose } from "../../lib/paneCloseConfirmation";
-import { closeWorkspaceAfterConfirmation } from "../../lib/workspaceClose";
-import {
-  peekClosedPane,
-  popClosedPane,
-} from "../../stores/closedPaneStore";
+import { closeWorkspaceAfterConfirmation, prepareTrialWorkspaceClose } from "../../lib/workspaceClose";
+import { agentWireTrialBoot, cancelTrialClose, trialClosePresentation } from "../../lib/agentWireProduct";
+import { reopenClosedTrialWindow, restoreOrdinaryClosedPane } from "../../lib/trialClosedTab";
+import { closeTrialConversation, selectedTrialPaneTab } from "../../stores/trialConversationStore";
 import { useOnlineSavepointStore } from "../../stores/onlineSavepointStore";
 import { paneContainsSession } from "../../stores/workspaceListStore";
 import {
@@ -714,6 +713,19 @@ export default function AppShell({ uiVariant = "default" }: AppShellProps) {
       if (!finish) return;
       try {
         const workspaceName = requestedWorkspace.name ?? "ワークスペース";
+        if (agentWireTrialBoot()) {
+          const plan = await prepareTrialWorkspaceClose(id);
+          try {
+            const latest = useWorkspaceListStore.getState();
+            const { panes, targetLabels } = trialClosePresentation(plan, latest.workspaces, { kind: "workspace", workspaceId: id });
+            const currentName = latest.getWorkspace(id)?.name ?? workspaceName;
+            if (!await confirmPaneClose(panes, "workspace", { workspaceName: currentName, targetLabels })) return;
+            await closeWorkspaceAfterConfirmation(id, plan);
+          } finally {
+            await cancelTrialClose(plan.operation).catch(() => {});
+          }
+          return;
+        }
         if (!await confirmPaneClose(requestedWorkspace.panes, "workspace", { workspaceName })) return;
 
         // Re-read fresh from the store (not the `workspaces` closure) — panes
@@ -766,60 +778,11 @@ export default function AppShell({ uiVariant = "default" }: AppShellProps) {
 
   const restoreClosedPane = useCallback(() => {
     if (isPreparingLayoutQuit()) return;
-    const {
-      workspaces: ws,
-      activeId: aid,
-      activePaneId: apid,
-      lastActivePaneId: lpid,
-    } = stateRef.current;
-    // Peek before committing: the entry stays on the stack unless we can
-    // actually place the restored pane somewhere.
-    const closedPane = peekClosedPane();
-    if (!closedPane) return;
-    const sourceWs = closedPane.workspaceId
-      ? ws.find((workspace) => workspace.id === closedPane.workspaceId)
-      : undefined;
-    let targetWs = sourceWs ?? ws.find((workspace) => workspace.id === aid);
-    if (!targetWs) {
-      // A window with no workspace at all — what the Dock opens — used to
-      // answer the shortcut with nothing at all. Give the pane somewhere to
-      // land: the directory it was closed in.
-      const createdId = createWorkspaceAtCwd(closedPane.cwd ?? "", { activate: true });
-      targetWs = useWorkspaceListStore.getState().getWorkspace(createdId);
+    if (agentWireTrialBoot()) {
+      void reopenClosedTrialWindow();
+      return;
     }
-    if (!targetWs) return;
-    const targetIsActive = targetWs.id === aid;
-    const targetLastPaneSession = targetIsActive
-      ? null
-      : useWorkspaceListStore.getState().lastActivePaneByWorkspace[targetWs.id] ?? null;
-    const anchorPane = targetIsActive
-      ? (targetWs.panes.find((pane) => paneMatchesSession(pane, apid))
-        ?? targetWs.panes.find((pane) => paneMatchesSession(pane, lpid))
-        ?? targetWs.panes[0])
-      : (targetWs.panes.find((pane) => paneMatchesSession(pane, targetLastPaneSession))
-        ?? targetWs.panes[0]);
-    if (!anchorPane) return;
-    popClosedPane();
-    if (!targetIsActive) setActiveWorkspace(targetWs.id);
-    const launchEnv: Record<string, string> | undefined =
-      closedPane.agentKind && closedPane.agentSessionId
-        ? {
-            MYCMUX_RESUME: closedPane.agentKind,
-            MYCMUX_SESSION_ID: closedPane.agentSessionId,
-            MYCMUX_AGENT_KIND: closedPane.agentKind,
-          }
-        : undefined;
-    addPaneToWorkspaceWithOptions(targetWs.id, anchorPane.id, "right", {
-      agentId: "shell-starter",
-      label: closedPane.label ?? undefined,
-      labelSource: closedPane.labelSource,
-      displayName: closedPane.displayName,
-      displayNameSource: closedPane.displayNameSource,
-      cwd: closedPane.cwd ?? undefined,
-      agentKind: closedPane.agentKind ?? undefined,
-      agentSessionId: closedPane.agentSessionId ?? undefined,
-      launchEnv,
-    });
+    restoreOrdinaryClosedPane(stateRef.current, setActiveWorkspace, addPaneToWorkspaceWithOptions);
   }, [addPaneToWorkspaceWithOptions, setActiveWorkspace]);
 
   useEffect(() => {
@@ -852,10 +815,16 @@ export default function AppShell({ uiVariant = "default" }: AppShellProps) {
       // UsageAccountsDialog's OAuth-code field shouldn't pop CrsmPalette on
       // Ctrl+P. xterm's own hidden helper textarea is exempted so terminal
       // typing keeps triggering global shortcuts exactly as before.
-      if (isEditableTarget(e.target) && !isXtermTarget(e.target)) return;
+      const trialEnabled = Boolean(globalThis.window?.__MYCMUX_AGENT_WIRE_BOOT__);
+      const trialFocus = trialEnabled
+        ? (e.target instanceof Element && e.target !== document.body ? e.target : document.activeElement)
+        : null;
+      const trialBody = trialFocus?.closest("[data-trial-conversation]");
+      const editable = isEditableTarget(e.target) && !isXtermTarget(e.target);
+      if (editable && !trialBody) return;
 
       // Get all actions that match this keyboard event (BridgeSpace pattern)
-      const actions = getActionsForEvent(e);
+      const actions = editable ? getActionsForEvent(e).filter(action => action === "pane.close") : getActionsForEvent(e);
       
       // No match → let event pass through to focused element (terminal, input, etc.)
       if (actions.length === 0) return;
@@ -996,6 +965,16 @@ export default function AppShell({ uiVariant = "default" }: AppShellProps) {
         case "pane.close": {
           const activeWs = ws.find(w => w.id === aid);
           const activePane = activeWs?.panes.find(p => paneMatchesSession(p, apid));
+          if (trialEnabled && activeWs) {
+            const owner = livePaneFocusOwner(trialFocus, activeWs);
+            const paneId = owner?.paneId ?? activePane?.id;
+            const tab = paneId ? selectedTrialPaneTab({ workspaceId: activeWs.id, paneId }) : undefined;
+            if (tab) {
+              void closeTrialConversation(tab);
+              return;
+            }
+            if (trialBody || trialFocus?.closest("[data-trial-pane-tabs]")) return;
+          }
           if (activeWs && activePane) {
             const displayed = activePane.tabs.find(tab => tab.id === activePane.activeTabId) ?? activePane.tabs[0];
             if (displayed && (displayed.type === undefined || displayed.type === "terminal")) {

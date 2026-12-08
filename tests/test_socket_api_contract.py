@@ -92,10 +92,25 @@ def test_agent_design_refresh_is_a_broad_realm_rust_command() -> None:
     assert "crate::agent_design::socket_refresh(app.clone(), args).await" in dispatch
     assert "app.emit" not in dispatch
     assert 'snapshot["commands"] = serde_json::json!(RUST_SOCKET_COMMAND_NAMES);' in socket_rs
-    assert 'command == "agent_design.refresh"' in socket_rs
+    restricted = function_slice(socket_rs, "fn hook_realm_forbids", "struct ReloadUiArgs")
+    assert '"agent_design.refresh"' in restricted
     assert "if hook_realm_forbids(&command)" in socket_rs
     assert socket_rs.index("if hook_realm_forbids(&command)") < socket_rs.index(".handle_hook(request_id, hook_cap, command, body)")
     assert socket_rs.index("if !auth.authorize(provided_token.as_deref())") < socket_rs.index('if cmd == "agent_design.refresh"')
+
+
+def test_reload_ui_is_an_authenticated_native_dispatch() -> None:
+    socket_rs = read_repo_text("src-tauri/src/socket.rs")
+    registry = function_slice(socket_rs, "const RUST_SOCKET_COMMAND_NAMES:", '#[cfg(feature = "e2e")]')
+    assert '"app.reload_ui"' in registry
+    restricted = function_slice(socket_rs, "fn hook_realm_forbids", "struct ReloadUiArgs")
+    assert '"app.reload_ui"' in restricted
+    dispatch = function_slice(socket_rs, 'if cmd == "app.reload_ui"', 'if cmd == "launch.issue_hook_cap"')
+    assert "serde_json::from_value::<Option<ReloadUiArgs>>(args)" in dispatch
+    assert "args.unwrap_or_default().window" in dispatch
+    assert "crate::watchdog::reload_ui(window).await" in dispatch
+    assert "app.emit" not in dispatch
+    assert socket_rs.index("if !auth.authorize(provided_token.as_deref())") < socket_rs.index('if cmd == "app.reload_ui"')
 
 
 def test_one_shot_tab_command_is_not_persisted() -> None:

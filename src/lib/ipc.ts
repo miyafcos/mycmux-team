@@ -1,3 +1,4 @@
+import { agentWireTrialBoot, publishTrialWindowFragment } from "./agentWireProduct";
 import { invoke, Channel } from "@tauri-apps/api/core";
 import type { PaneSendDraft } from "../stores/composerStore";
 import { takeTerminalCommandEnv } from "./terminalShellCommand";
@@ -128,6 +129,7 @@ export interface SessionAttachOptions {
   restoreReason?: "saved-codex-pane";
   backgroundOnly?: boolean;
   stillOwned?: () => boolean;
+  beforeAttachmentCommit?: () => void;
   attachment?: SessionAttachmentAttempt;
 }
 
@@ -477,6 +479,7 @@ export async function createSession(
       }
       if (!sameAttachmentContext(response, attachmentContext) || !attachmentAttempt.current()
         || (options.stillOwned && !options.stillOwned())) throw new SessionClosedError(sessionId);
+      options.beforeAttachmentCommit?.();
       const previousChannel = activePtyChannels.get(sessionId);
       activePtyChannels.set(sessionId, { channel, context: attachmentContext });
       attach.commit();
@@ -1419,6 +1422,7 @@ export function layoutPublicationId(): string | undefined {
 
 export async function publishWindowFragment(fragment: WindowFragment): Promise<void> {
   const publicationId = layoutPublicationId();
+  if (agentWireTrialBoot()) return publishTrialWindowFragment(fragment, publicationId);
   return invoke<void>("publish_window_fragment", { fragment, publicationId });
 }
 
@@ -1471,8 +1475,10 @@ export async function releaseWorkspaces(
   return invoke<number>("release_workspaces", { fromLabel, workspaceIds, toLabel, composerSends });
 }
 
-export async function getWindowFragments(): Promise<WindowFragment[]> {
-  return invoke<WindowFragment[]>("get_window_fragments");
+export async function getWindowFragments(currentWindowOnly = false): Promise<WindowFragment[]> {
+  return currentWindowOnly
+    ? invoke<WindowFragment[]>("get_window_fragments", { currentWindowOnly })
+    : invoke<WindowFragment[]>("get_window_fragments");
 }
 
 /** Settings-only hydration for windows that must not load workspaces. */

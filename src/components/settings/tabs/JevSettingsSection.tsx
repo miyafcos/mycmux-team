@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import {
   jevErrorMessage, loadJevSettings, saveJevSettings, testJevConnection, useJevSettingsStore,
 } from "../../../stores/jevSettingsStore";
+import { jevSettingsStrings } from "../settingsStrings";
 import { checkboxLabelStyle, dividerStyle, sectionHeadingStyle } from "../tabStyles";
 
 const field = { width: "100%", maxWidth: 420, padding: "7px 9px", fontSize: 12 } as const;
@@ -24,51 +25,45 @@ export function JevSettingsSection({ aiEnabled }: { aiEnabled: boolean }) {
     try {
       if (action === "test") {
         const ms = await testJevConnection(model, apiKey);
-        setMessage(`Jevに接続できました（${(ms / 1000).toFixed(2)}秒）。`);
+        setMessage(jevSettingsStrings.connectedMessage((ms / 1000).toFixed(2)));
       } else {
         await saveJevSettings(enabled, model, apiKey);
         setApiKey("");
-        setMessage(enabled ? "保存しました。次のタブ再配置からJevを使います。" : "保存しました。タブ再配置は手元の材料だけを使います。");
+        setMessage(enabled ? jevSettingsStrings.savedEnabledMessage : jevSettingsStrings.savedDisabledMessage);
       }
     } catch (caught) { setError(jevErrorMessage(caught)); }
     finally { setBusy(null); }
   };
   return <section aria-labelledby="jev-settings-heading">
     <div style={dividerStyle} />
-    <h3 id="jev-settings-heading" style={sectionHeadingStyle}>タブ再配置 — Jev</h3>
-    <p style={hint}>「役割で見渡す」案の役割判定に使います。3案と表示名は手元の材料から組みます。</p>
+    <h3 id="jev-settings-heading" style={sectionHeadingStyle}>{jevSettingsStrings.heading}</h3>
+    <p style={hint}>{jevSettingsStrings.description}</p>
     <label style={checkboxLabelStyle}>
       <input type="checkbox" checked={enabled} disabled={!aiEnabled || Boolean(busy) || !settings.loaded}
         onChange={(event) => setEnabled(event.target.checked)} />
-      <span>「役割で見渡す」の役割判定にJevを使う</span>
+      <span>{jevSettingsStrings.enableLabel}</span>
     </label>
-    {!aiEnabled ? <p style={hint}>上の「AI機能を有効にする」をオンにすると利用できます。</p> : null}
+    {!aiEnabled ? <p style={hint}>{jevSettingsStrings.aiDisabledHint}</p> : null}
     <div style={{ display: "grid", gap: 12, marginTop: 14 }}>
       <label style={{ display: "grid", gap: 5, fontSize: 12 }}>
-        接続先
-        <select aria-label="Jevの接続先" value="openrouter" disabled style={field}>
-          <option value="openrouter">OpenRouter</option>
-        </select>
-      </label>
-      <label style={{ display: "grid", gap: 5, fontSize: 12 }}>
-        OpenRouter APIキー
+        {jevSettingsStrings.apiKeyLabel}
         <input type="password" value={apiKey} autoComplete="off" spellCheck={false} disabled={Boolean(busy)}
-          placeholder={settings.hasApiKey ? "登録済み（変更するときだけ入力）" : "sk-or-…"}
+          placeholder={settings.hasApiKey ? jevSettingsStrings.apiKeyPlaceholderSaved : jevSettingsStrings.apiKeyPlaceholderEmpty}
           onChange={(event) => setApiKey(event.target.value)} style={field} />
       </label>
-      <div style={hint}>{settings.hasApiKey ? "キーは登録済みです。" : "OpenRouterで発行したキーを入力してください。"} キーはこの端末で保護して保存します。</div>
+      <div style={hint}>{settings.hasApiKey ? jevSettingsStrings.apiKeyHintSaved : jevSettingsStrings.apiKeyHintEmpty}</div>
       <label style={{ display: "grid", gap: 5, fontSize: 12 }}>
-        Jevのモデル
+        {jevSettingsStrings.modelLabel}
         <input value={model} autoComplete="off" spellCheck={false} disabled={Boolean(busy)}
           onChange={(event) => setModel(event.target.value)} style={field} />
       </label>
-      <div style={hint}>役割の判定時に、タブの名前・作業フォルダ・題名・親子関係をOpenRouter経由で送ります。接続テストは短い確認データだけを送り、少額のAPI利用料が発生します。</div>
+      <div style={hint}>{jevSettingsStrings.disclosure}</div>
       <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
         <button type="button" disabled={Boolean(busy) || (!apiKey.trim() && !settings.hasApiKey)}
-          onClick={() => void run("test")}>{busy === "test" ? "接続を確認中…" : "接続テスト"}</button>
+          onClick={() => void run("test")}>{busy === "test" ? jevSettingsStrings.testBusy : jevSettingsStrings.testButton}</button>
         <button type="button" disabled={Boolean(busy) || !settings.loaded || (enabled && !apiKey.trim() && !settings.hasApiKey)}
-          onClick={() => void run("save")}>{busy === "save" ? "保存中…" : "Jev設定を保存"}</button>
-        {!settings.loaded && settings.error ? <button type="button" onClick={() => void loadJevSettings().catch(() => undefined)}>設定を再読み込み</button> : null}
+          onClick={() => void run("save")}>{busy === "save" ? jevSettingsStrings.saveBusy : jevSettingsStrings.saveButton}</button>
+        {!settings.loaded && settings.error ? <button type="button" onClick={() => void loadJevSettings().catch(() => undefined)}>{jevSettingsStrings.reloadButton}</button> : null}
       </div>
       {error || settings.error ? <div role="alert" style={{ ...hint, color: "var(--cmux-usage-warn)" }}>{error || settings.error}</div> : null}
       {message ? <div role="status" style={hint}>{message}</div> : null}

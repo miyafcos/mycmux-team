@@ -10,7 +10,8 @@ import { useSettingsStore } from "../../stores/settingsStore";
 import { useWorkspaceListStore } from "../../stores/workspaceListStore";
 import { confirmPaneClose } from "../../lib/paneCloseConfirmation";
 import { getTabDisplayLabel } from "../../lib/tabDisplayLabel";
-import { closeWindowWorkspacesAndDestroy } from "./SocketListener";
+import { closePreparedTrialWindow, closeWindowWorkspacesAndDestroy, prepareTrialWindowClose } from "./SocketListener";
+import { agentWireTrialBoot, cancelTrialClose, trialClosePresentation } from "../../lib/agentWireProduct";
 import { tearoutStrings } from "./tearoutStrings";
 import { TearoutRecord } from "../../lib/tearout/record";
 import { windowLabel } from "../../lib/windowContext";
@@ -23,6 +24,8 @@ import { DetachedDashboardSurface } from "../dashboard/DetachedDashboardSurface"
 import { useDashboardViewStore } from "../../stores/dashboardViewStore";
 import { mountDetachedDashboardHost } from "../../lib/dashboardHost";
 import { handleDetachedDashboardKey } from "../../lib/detachedDashboardKeys";
+import { reopenClosedTrialWindow } from "../../lib/trialClosedTab";
+import { TAB_RESTORE_CLOSED_EVENT } from "./tabSweep";
 import { localTearoutRefusal, LocalTearoutRefusal } from "../../lib/tearout/operation";
 import { recordTearoutRefusal } from "../../lib/tearout/refusal";
 import { windowsNativeBand } from "../../lib/tearout/windowBehavior";
@@ -52,9 +55,14 @@ export default function NativePaneShell() {
       pinnedChatColumnTabIds: [], previewColumn: null, yourTurnTabId: null, pendingDashboardRequest: null, userTurnRequests: {} });
   }, [tabs.length]);
   useEffect(() => {
-    const keydown = (event: KeyboardEvent) => handleDetachedDashboardKey(event);
+    const reopen = agentWireTrialBoot() ? () => { void reopenClosedTrialWindow(); } : undefined;
+    const keydown = (event: KeyboardEvent) => handleDetachedDashboardKey(event, undefined, reopen);
+    if (reopen) window.addEventListener(TAB_RESTORE_CLOSED_EVENT, reopen);
     window.addEventListener("keydown", keydown);
-    return () => window.removeEventListener("keydown", keydown);
+    return () => {
+      if (reopen) window.removeEventListener(TAB_RESTORE_CLOSED_EVENT, reopen);
+      window.removeEventListener("keydown", keydown);
+    };
   }, []);
   useEffect(() => () => stopBand.current(), []);
   const beginBand = (event: ReactPointerEvent<HTMLElement>) => {
@@ -142,6 +150,21 @@ export default function NativePaneShell() {
         ? new Set((await getWindowFragments()).map((fragment) => fragment.window_label)
           .filter((label) => label && label !== windowLabel())).size
         : 0;
+      if (agentWireTrialBoot()) {
+        const plan = await prepareTrialWindowClose();
+        if (!plan) return;
+        try {
+          const { panes: confirmedPanes, targetLabels } = trialClosePresentation(
+            plan, useWorkspaceListStore.getState().workspaces, { kind: "window" },
+          );
+          if (targetLabels.length && !await confirmPaneClose(confirmedPanes, targetLabels.length === 1 ? "pane" : "window",
+            { peerWindowCount, targetLabels })) return;
+          await closePreparedTrialWindow(plan);
+        } finally {
+          await cancelTrialClose(plan.operation).catch(() => {});
+        }
+        return;
+      }
       if (!await confirmPaneClose(panes, tabs.length === 1 ? "pane" : "window", { peerWindowCount })) return;
       await closeWindowWorkspacesAndDestroy();
     } catch (error) {

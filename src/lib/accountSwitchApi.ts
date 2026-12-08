@@ -1,5 +1,6 @@
 import { listCliAccounts, type SwitchableCliProvider } from "./ipc";
 import { useCliAccountStore } from "../stores/cliAccountStore";
+import { TRIAL_ACCOUNT_DRAFTS_UNCONFIRMED, TRIAL_STOP_UNCONFIRMED } from "./agentWireLifecycle";
 
 export interface AccountTarget {
   provider: SwitchableCliProvider;
@@ -49,6 +50,7 @@ const SWITCH_WARNINGS = new Set([
 
 export function switchErrorCode(error: unknown): string {
   const code = error instanceof Error ? error.message : error;
+  if (code === TRIAL_STOP_UNCONFIRMED || code === TRIAL_ACCOUNT_DRAFTS_UNCONFIRMED) return code;
   return typeof code === "string" && SWITCH_ERRORS.has(code) ? code : "cli_account.error.switch_failed";
 }
 

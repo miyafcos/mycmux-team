@@ -50,7 +50,7 @@ export const launcherStrings = {
   // セクションに登録が無いとき (2026-09-05)。候補の件数は Phase 2 で足す。
   dirEmpty: "登録なし —",
   dirEmptyAction: "設定で登録",
-  dirEmptyTooltip: "設定 → ランチャー を開く",
+  dirEmptyTooltip: "設定 → ランチャーと再開 を開く",
   // 候補があるときだけ件数を添える (Phase 2)。
   dirEmptyCandidates: (n: number) => `(候補 ${n} 件)`,
   // 右端に収まる長さで。日付より「どれくらい前か」の方が探しやすい。

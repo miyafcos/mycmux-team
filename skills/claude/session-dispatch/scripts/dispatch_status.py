@@ -130,6 +130,8 @@ def _record_pin(
             tab_session_id=dispatch.tab_session_id,
             claude_session_id=session_id,
             event=f"pin-session-log:{source}",
+            # 読んだ時の状態が今も同じときだけ書く (読んだあとに親が閉じた便へ重ねない)
+            expect_status=dispatch.status,
         )
     except (ValueError, OSError):
         return
@@ -202,13 +204,19 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--all", action="store_true", help="クローズ済みも表示")
     parser.add_argument("--no-pin", action="store_true", help="台帳へ pin を書かない")
     parser.add_argument("--json", action="store_true", dest="as_json")
-    parser.add_argument("--ledger", default=str(DEFAULT_LEDGER))
+    parser.add_argument(
+        "--ledger", default=None,
+        help="台帳。省略時は環境変数 DISPATCH_LEDGER、それも無ければ既定の場所 (dispatch_ledger.py と同じ順)")
     return parser.parse_args(argv)
 
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
-    ledger = Path(args.ledger)
+    try:
+        ledger = dispatch_ledger.resolve_ledger_path(args.ledger)
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
     result = dispatch_ledger.load_result(ledger)
     if not result.dispatches:
         print(f"台帳が空です: {ledger}")

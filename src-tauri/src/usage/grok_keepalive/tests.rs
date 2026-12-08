@@ -150,7 +150,7 @@ fn auth(issue: i64, refresh: &str) -> String {
     json!({(SLOT): {
         "key": jwt(issue), "oidc_client_id": "fixture-client", "user_id": "fixture-user",
         "expires_at": timestamp(issue + SIX_HOURS), "refresh_token": refresh,
-        "auth_mode": "oauth", "oidc_issuer": "https://auth.x.ai", "extra": "retain",
+        "auth_mode": "oidc", "oidc_issuer": "https://auth.x.ai", "extra": "retain",
     }}).to_string()
 }
 
@@ -421,7 +421,7 @@ async fn lane_fb_auth_preserves_unrelated_bytes() {
     let template = r#"  {
   "z": {"big": 18446744073709551635, "decimal": 0.0100000023456789123000},
   "https://auth.x.ai::fixture" : {
-    "key" : "ACCESS", "auth_mode":"oauth", "user_id":"fixture-user",
+    "key" : "ACCESS", "auth_mode":"oidc", "user_id":"fixture-user",
     "refresh_token" : "REFRESH", "extra": [ 90071992547409931, 2.1e+10 ],
     "oidc_issuer":"https://auth.x.ai/", "expires_at" : "EXPIRY", "oidc_client_id":"fixture-client"
   },

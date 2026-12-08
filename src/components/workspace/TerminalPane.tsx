@@ -24,6 +24,9 @@ import { useRetainedViews } from "../../lib/retainedViews";
 import { hasTearoutSessionAttachment, useTearoutAttachmentRevision, isTearoutSessionDormant, startDormantTearoutSession, tearoutAttachmentGeneration } from "../../lib/tearout/sessionAttachment";
 import { recordPerf } from "../../lib/perfTimeline";
 import PaneTabBar from "./PaneTabBar";
+import { trialUiEnabled, type AgentWireTabProjection } from "../../lib/agentWireProduct";
+import { selectTrialTab, useTrialConversationStore, useTrialPaneTab, useTrialWindow } from "../../stores/trialConversationStore";
+import { TrialConversation } from "../terminal/TrialConversation";
 import { terminalPaneStrings } from "./terminalPaneStrings";
 import { repaintDisplayFromMenu } from "../terminal/manualTerminalDisplay";
 import XTermWrapper, { hasTerminalBuffer } from "../terminal/XTermWrapper";
@@ -246,7 +249,12 @@ const RetainedTerminalSession = memo(function RetainedTerminalSession({
   );
 });
 
-export default memo(function TerminalPane({ pane, workspaceId, onClose, onSplitRight, onSplitDown, retainedTabLimit = 2 }: TerminalPaneProps) {
+const TerminalPane = memo(function TerminalPane({
+  pane, workspaceId, onClose, onSplitRight, onSplitDown, retainedTabLimit = 2, trial,
+}: TerminalPaneProps & { trial?: { tab?: AgentWireTabProjection; error?: string } }) {
+  const trialEnabled = trial !== undefined;
+  const trialTab = trial?.tab;
+  const trialError = trial?.error;
   const [testProfile, setTestProfile] = useState<string | null | undefined>(undefined);
   useEffect(() => {
     void invoke<string | null>("get_test_profile").then(setTestProfile).catch(() => setTestProfile(undefined));
@@ -502,6 +510,7 @@ export default memo(function TerminalPane({ pane, workspaceId, onClose, onSplitR
   }, [activateFocusedPreview]);
 
   const handlePanePointerDownCapture = useCallback((event: ReactPointerEvent<HTMLDivElement>) => {
+    if (trialTab || (trialEnabled && event.target instanceof Element && event.target.closest("[data-trial-pane-tabs]"))) return;
     const ws = useWorkspaceListStore.getState().getWorkspace(workspaceId);
     const p = ws?.panes.find((candidate) => candidate.id === pane.id);
     const tab = p?.tabs.find((candidate) => candidate.id === p.activeTabId) ?? p?.tabs[0];
@@ -545,7 +554,7 @@ export default memo(function TerminalPane({ pane, workspaceId, onClose, onSplitR
       y: event.clientY,
       selectionText: getDocumentSelectionText(),
     };
-  }, [activatePane, workspaceId, pane.id]);
+  }, [activatePane, workspaceId, pane.id, trialEnabled, trialTab]);
 
   const handlePanePointerUpCapture = useCallback((event: ReactPointerEvent<HTMLDivElement>) => {
     const pending = pendingPaneClickActivationRef.current;
@@ -556,7 +565,7 @@ export default memo(function TerminalPane({ pane, workspaceId, onClose, onSplitR
         focusController.request("pointer", { sessionId: pending.sessionId, action: "abort" });
       }
     };
-    if (event.shiftKey || event.altKey || event.ctrlKey || event.metaKey) {
+    if (trialTab || event.shiftKey || event.altKey || event.ctrlKey || event.metaKey) {
       abortPendingActivation();
       return;
     }
@@ -574,7 +583,7 @@ export default memo(function TerminalPane({ pane, workspaceId, onClose, onSplitR
       return;
     }
     activatePane();
-  }, [activatePane]);
+  }, [activatePane, trialTab]);
 
   const handlePanePointerCancelCapture = useCallback(() => {
     const pending = pendingPaneClickActivationRef.current;
@@ -585,6 +594,7 @@ export default memo(function TerminalPane({ pane, workspaceId, onClose, onSplitR
   }, []);
 
   const handlePaneClickCapture = useCallback((event: ReactMouseEvent<HTMLDivElement>) => {
+    if (trialTab || (trialEnabled && event.target instanceof Element && event.target.closest("[data-trial-pane-tabs]"))) return;
     // Keyboard activation has no pointer gesture. Mouse clicks retain the
     // down/up guards, including rejected drags, modifiers and text selection.
     if (event.detail !== 0 || event.button !== 0 || event.shiftKey || event.altKey || event.ctrlKey || event.metaKey) return;
@@ -595,7 +605,7 @@ export default memo(function TerminalPane({ pane, workspaceId, onClose, onSplitR
     if (tab?.type === "browser" || tab?.type === "web" || tab?.type === "online") {
       selectNonTerminalPane();
     }
-  }, [selectNonTerminalPane, workspaceId, pane.id]);
+  }, [selectNonTerminalPane, workspaceId, pane.id, trialEnabled, trialTab]);
 
   const handleAddTab = useCallback((agentId?: string, type?: PaneTab["type"]) => {
     if (isPreparingLayoutQuit()) return;
@@ -611,6 +621,7 @@ export default memo(function TerminalPane({ pane, workspaceId, onClose, onSplitR
 
   const handleSelectTab = useCallback((tabId: string) => {
     if (isPreparingLayoutQuit()) return;
+    if (trialEnabled) selectTrialTab({ workspaceId, paneId: pane.id });
     recordPerf("pane.select.click", tabId);
     const revision = useUiStore.getState().focusRevision;
     setActivePaneTab(workspaceId, pane.id, tabId);
@@ -630,7 +641,7 @@ export default memo(function TerminalPane({ pane, workspaceId, onClose, onSplitR
     if (isTerminalTab(tab)) {
       focusController.request("tab-click", { sessionId: tab.sessionId, focus: true });
     }
-  }, [workspaceId, pane.id, setActivePaneTab]);
+  }, [workspaceId, pane.id, setActivePaneTab, trialEnabled]);
 
   const handleRepaintDisplay = (tab: PaneTab): void => {
     repaintDisplayFromMenu(tab.sessionId, isPaneVisible && activeTab?.id === tab.id
@@ -814,7 +825,7 @@ export default memo(function TerminalPane({ pane, workspaceId, onClose, onSplitR
   useTearoutAttachmentRevision();
   const hoverFocusEnabled = usePaneHoverFocus(hoverContentRef, {
     enabled: !!activeTab && isTerminalTab(activeTab) && isRestorableTab(activeTab) && !!agent
-      && isPaneVisible && !startupSessionPending && !isTearoutSessionDormant(activeTab.sessionId),
+      && isPaneVisible && !trialTab && !startupSessionPending && !isTearoutSessionDormant(activeTab.sessionId),
     workspaceId, paneId: pane.id, tabId: activeTab?.id ?? "", sessionId: activeTab?.sessionId ?? "",
     kind: "terminal", onActivate: (focusGuard, commitHoverSelection, onHoverFocusAborted) => activatePane({ source: "hover", focusGuard, commitHoverSelection, onHoverFocusAborted }),
   });
@@ -914,8 +925,11 @@ export default memo(function TerminalPane({ pane, workspaceId, onClose, onSplitR
         </div>
       )}
 
+      {trialError && <div className="trial-conversation__error" role="alert">{trialError}</div>}
+      {trialTab && <TrialConversation key={trialTab.tabId} tab={trialTab} visible={isPaneVisible} />}
       <div ref={hoverContentRef} data-agent-tab-content="true" data-pane-hover-focus-surface={hoverFocusEnabled ? "terminal" : undefined}
-        style={{ flex: 1, minHeight: 0, overflow: "hidden", position: "relative", background: "transparent" }}>
+        style={{ flex: 1, minHeight: 0, overflow: "hidden", position: "relative", background: "transparent",
+          ...(trialTab ? { display: "none" } : {}) }}>
         {activeTab?.type === "online" ? (
           <ErrorBoundary>
             <OnlinePanel workspaceId={workspaceId} paneId={pane.id} />
@@ -979,8 +993,8 @@ export default memo(function TerminalPane({ pane, workspaceId, onClose, onSplitR
             pane={pane}
             tab={tab}
             workspaceId={workspaceId}
-            visible={tab.id === activeTab?.id}
-            historyVisible={isPaneVisible && tab.id === activeTab?.id}
+            visible={!trialTab && tab.id === activeTab?.id}
+            historyVisible={!trialTab && isPaneVisible && tab.id === activeTab?.id}
             onZoomToggle={handleZoomToggle}
             onUrlClick={handleUrlClick}
             onArtifactLinkClick={handleArtifactLinkClick}
@@ -1014,7 +1028,7 @@ export default memo(function TerminalPane({ pane, workspaceId, onClose, onSplitR
           </div>
         )}
       </div>
-      {showComposer && activeTab && isTerminalTab(activeTab) && isRestorableTab(activeTab) && agent && (
+      {!trialTab && showComposer && activeTab && isTerminalTab(activeTab) && isRestorableTab(activeTab) && agent && (
         <ErrorBoundary>
           <PaneComposer
             sessionId={activeTab.sessionId}
@@ -1080,6 +1094,15 @@ export default memo(function TerminalPane({ pane, workspaceId, onClose, onSplitR
     </div>
   );
 });
+
+const TrialTerminalPane = memo(function TrialTerminalPane(props: TerminalPaneProps) {
+  useTrialWindow();
+  const tab = useTrialPaneTab({ workspaceId: props.workspaceId, paneId: props.pane.id });
+  const error = useTrialConversationStore(state => state.error);
+  return <TerminalPane {...props} trial={{ tab, error }} />;
+});
+
+export default trialUiEnabled ? TrialTerminalPane : TerminalPane;
 
 function ExternalLinkIcon() {
   return (

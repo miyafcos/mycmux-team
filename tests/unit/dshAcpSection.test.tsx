@@ -113,17 +113,55 @@ describe("dsh opt-in settings experiment", () => {
     expect(button("1 件送信").disabled).toBe(true);
   });
   it("close, process stop and saved resume are separate and preserve the conversation reference", async () => {
-    await connected(); await click("会話を閉じる");
+    await connected({ process: "notStarted", run: null });
+    await click("新しい会話に接続");
+    expect(container.textContent).toContain("接続：接続中");
+    await click("会話を閉じる");
     expect(api.closeDshSession).toHaveBeenCalledExactlyOnceWith(run); expect(api.stopDshOwnedProcess).not.toHaveBeenCalled();
     expect(button("1 件送信").disabled).toBe(true); await click("接続プロセスを止める");
     expect(api.stopDshOwnedProcess).toHaveBeenCalledExactlyOnceWith(run);
-    await click("保存した会話を再開"); expect(api.startDshExperiment.mock.calls[0][0].resume).toEqual(run);
+    expect(button("接続プロセスを止める").disabled).toBe(true);
+    await click("保存した会話を再開"); expect(api.startDshExperiment.mock.calls[1][0].resume).toEqual(run);
     expect(useSettingsStore.getState().dshAcpSavedRun?.convId).toBe(run.convId);
   });
   it("stops the owned process when the settings section unmounts", async () => {
-    await connected(); await act(async () => { root.unmount(); unmounted = true; });
+    await connected({ process: "notStarted", run: null });
+    await click("新しい会話に接続");
+    await act(async () => { root.unmount(); unmounted = true; });
     expect(api.stopDshOwnedProcess).toHaveBeenCalledExactlyOnceWith(run);
     expect(useSettingsStore.getState().dshAcpSavedRun).toEqual(run);
+  });
+  it("S1FR-001 / S1F2R-003: shows foreign-window status and disables manual and unmount process stop when this window never started the run", async () => {
+    await connected({ activity: "pending", delivery: delivery() });
+    expect(api.startDshExperiment).not.toHaveBeenCalled();
+    expect(container.textContent).toContain("接続：別のウィンドウで接続中");
+    expect(button("接続プロセスを止める").disabled).toBe(true);
+    await click("接続プロセスを止める");
+    expect(api.stopDshOwnedProcess).not.toHaveBeenCalled();
+    await act(async () => { root.unmount(); unmounted = true; });
+    expect(api.stopDshOwnedProcess).not.toHaveBeenCalled();
+  });
+  it("S1F2R-004: retains ownership and stops once on unmount even when a pre-start status poll resolves after start succeeds", async () => {
+    vi.useFakeTimers();
+    await connected({ process: "notStarted", run: null });
+    let finishStart!: (state: DshState) => void;
+    let finishPoll!: (state: DshState) => void;
+    api.startDshExperiment.mockImplementationOnce(() => new Promise((resolve) => { finishStart = resolve; }));
+    await click("新しい会話に接続");
+    const beforeStart = current;
+    api.getDshExperimentStatus.mockImplementationOnce(() => new Promise((resolve) => { finishPoll = resolve; }));
+    await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
+    expect(typeof finishPoll).toBe("function");
+    current = snapshot({ enabled: true, run, process: "running", activity: "quiescent" });
+    await act(async () => finishStart(current));
+    expect(container.textContent).toContain("接続：接続中");
+    await act(async () => finishPoll(beforeStart));
+    await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
+    expect(container.textContent).toContain("接続：接続中");
+    expect(button("接続プロセスを止める").disabled).toBe(false);
+    await act(async () => { root.unmount(); unmounted = true; });
+    expect(api.startDshExperiment).toHaveBeenCalledTimes(1);
+    expect(api.stopDshOwnedProcess).toHaveBeenCalledExactlyOnceWith(run);
   });
   it("stops a process returned after the settings section closed during startup", async () => {
     await connected({ process: "notStarted", run: null });

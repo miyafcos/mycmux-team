@@ -16,6 +16,8 @@ use crate::cli_accounts::{
     staging, CliAccountProfile, CliAccountsSnapshot, CliProvider, CliSwitchResult,
 };
 use crate::util::task::run_blocking;
+#[cfg(feature = "e2e")]
+use crate::agent_wire::e2e_fixture;
 
 fn app_data_dir(app: &AppHandle) -> Result<std::path::PathBuf, String> {
     let default_dir = app
@@ -44,6 +46,13 @@ pub struct CliLoginSession {
 
 #[tauri::command(async)]
 pub async fn list_cli_accounts(app: AppHandle) -> Result<CliAccountsSnapshot, String> {
+    #[cfg(feature = "e2e")]
+    if let Some(fixture) = e2e_fixture::active().filter(|_| {
+        app.try_state::<crate::AppState>()
+            .is_some_and(|state| state.window_registry.agent_wire().is_some())
+    }) {
+        return Ok(fixture.accounts());
+    }
     cli_accounts::list_resolved(&app_data_dir(&app)?)
 }
 
@@ -240,6 +249,18 @@ pub async fn switch_cli_account(
 async fn switch_cli_account_inner(app: AppHandle, provider: CliProvider, profile_id: String, api_request: bool) -> Result<CliSwitchResult, String> {
     let _activity = cli_accounts::api::switch_activity(provider, api_request)?;
     if crate::test_profile::is_active() {
+        #[cfg(feature = "e2e")]
+        if let Some(fixture) = e2e_fixture::active() {
+            if provider == CliProvider::Codex && profile_id == e2e_fixture::ACCOUNT_ID {
+                let trial_switch = crate::agent_wire::reserve_codex_switch(&app, provider).await?
+                    .ok_or("CLI account switching is disabled while a test profile is active")?;
+                eprintln!("C2C_E2E account_reserved");
+                let result = fixture.switch().map_err(String::from);
+                return trial_switch.finish_switch(result, || {
+                    let _ = app.emit("mycmux://agent-wire-notice", serde_json::json!({ "accountChanged": true }));
+                });
+            }
+        }
         return Err("CLI account switching is disabled while a test profile is active".to_string());
     }
     let base = app_data_dir(&app)?;
@@ -252,6 +273,7 @@ async fn switch_cli_account_inner(app: AppHandle, provider: CliProvider, profile
             prewarm_claude_token(&app, &token).await;
         }
     }
+    let trial_switch = crate::agent_wire::reserve_codex_switch(&app, provider).await?;
     let switch = move || {
         if api_request {
             cli_accounts::api::switch_resolved(&base, provider, &profile_id)
@@ -268,6 +290,11 @@ async fn switch_cli_account_inner(app: AppHandle, provider: CliProvider, profile
         if let Err(error) = &result {
             crate::usage::log_oauth_failure(&app, "switch_cli_account", error);
         }
+    }
+    if let Some(trial_switch) = trial_switch {
+        return trial_switch.finish_switch(result, || {
+            let _ = app.emit("mycmux://agent-wire-notice", serde_json::json!({ "accountChanged": true }));
+        });
     }
     result
 }
@@ -292,6 +319,65 @@ pub async fn rename_cli_account(app: AppHandle, profile_id: String, label: Strin
     let profile = cli_accounts::rename_resolved(&app_data_dir(&app)?, &profile_id, label)?;
     let _ = app.emit("tab-account-evidence-updated", serde_json::json!({ "profile_id": profile.id }));
     Ok(profile)
+}
+
+/// Gemini accounts are agy's one Windows credential saved per account
+/// (`cli_accounts::gemini`). Off Windows the list says it is unsupported.
+fn gemini_store() -> Option<Box<dyn cli_accounts::gemini::CredentialStore>> {
+    cli_accounts::gemini::native_store()
+}
+
+fn gemini_refused_in_test_profile() -> Result<(), String> {
+    if crate::test_profile::blocks_real_gemini() {
+        return Err("Gemini account switching is disabled while a test profile is active".to_string());
+    }
+    Ok(())
+}
+
+#[tauri::command(async)]
+pub async fn list_gemini_accounts(app: AppHandle) -> Result<cli_accounts::gemini::GeminiAccounts, String> {
+    let base = app_data_dir(&app)?;
+    if crate::test_profile::blocks_real_gemini() {
+        return Ok(cli_accounts::gemini::unsupported());
+    }
+    let Some(store) = gemini_store() else { return Ok(cli_accounts::gemini::unsupported()) };
+    run_blocking("gemini account list", move || cli_accounts::gemini::list(&base, store.as_ref())).await
+}
+
+#[tauri::command(async)]
+pub async fn switch_gemini_account(
+    _trusted: crate::ipc_caller::TrustedAppCaller, app: AppHandle, profile_id: String,
+) -> Result<cli_accounts::gemini::GeminiSwitchResult, String> {
+    gemini_refused_in_test_profile()?;
+    let base = app_data_dir(&app)?;
+    let store = gemini_store().ok_or_else(|| cli_accounts::gemini::ERR_GEMINI_UNSUPPORTED.to_string())?;
+    let result = run_blocking("gemini account switch", move || {
+        cli_accounts::gemini::switch(&base, store.as_ref(), &profile_id)
+    }).await;
+    match &result {
+        Ok(_) => crate::diag::log("[cli_accounts] gemini switch ok"),
+        Err(error) => crate::diag::log(&format!("[cli_accounts] gemini switch failed error={error}")),
+    }
+    result
+}
+
+#[tauri::command(async)]
+pub async fn rename_gemini_account(
+    _trusted: crate::ipc_caller::TrustedAppCaller, app: AppHandle, profile_id: String, label: String,
+) -> Result<cli_accounts::gemini::GeminiProfile, String> {
+    gemini_refused_in_test_profile()?;
+    let base = app_data_dir(&app)?;
+    run_blocking("gemini account rename", move || cli_accounts::gemini::rename(&base, &profile_id, &label)).await
+}
+
+#[tauri::command(async)]
+pub async fn remove_gemini_account(
+    _trusted: crate::ipc_caller::TrustedAppCaller, app: AppHandle, profile_id: String,
+) -> Result<(), String> {
+    gemini_refused_in_test_profile()?;
+    let base = app_data_dir(&app)?;
+    let store = gemini_store().ok_or_else(|| cli_accounts::gemini::ERR_GEMINI_UNSUPPORTED.to_string())?;
+    run_blocking("gemini account remove", move || cli_accounts::gemini::remove(&base, store.as_ref(), &profile_id)).await
 }
 
 #[tauri::command(async)]

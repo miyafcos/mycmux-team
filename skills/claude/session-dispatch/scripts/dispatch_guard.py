@@ -16,7 +16,8 @@ import dispatch_status
 from dispatch_send import load_bridge, load_agent_cli
 from guard_classify import Observation, Verdict, classify, current_input_line, input_body, screen_fingerprint, pending_matches
 from guard_actions import (Actions, root_path, read_json, atomic_json, append_json, stamp,
-                           json_rows, pending_by_session, resolve_pending, hidden_kwargs, OPS, append_json_capped)
+                           json_rows, pending_by_session, resolve_pending, hidden_kwargs, OPS, append_json_capped,
+                           STATE_CHANGED)
 
 AGENTS = {"claude", "codex", "grok"}
 
@@ -32,7 +33,12 @@ TERMINAL_TTL_SEC = 1800
 
 
 def has_done_marker(directory):
-    """True when a dispatch left any completion marker in its folder.
+    """Three values, the same rule as the ledger's _done_marker_state (SK-r4-04).
+
+    True: the dispatch left a completion marker in its folder. False: the folder
+    was listed and holds none (a folder that is not there counts as none, as it
+    always did). None: the listing or a marker's file check failed (permissions,
+    I/O): not "none". A caller must not treat None as "unfinished".
 
     The test used to be the literal name DONE.md. Fan-out runs write one marker
     per lane (DONE_01.md ... DONE_99.md), so every lane of such a run looked
@@ -40,11 +46,12 @@ def has_done_marker(directory):
     guard cards ever raised were tab_gone (2026-09-10 queue audit).
     """
     try:
-        if (directory / "DONE.md").is_file():
-            return True
-        return any(path.is_file() for path in directory.glob("DONE*.md"))
-    except OSError:
+        os.stat(directory)
+    except (FileNotFoundError, NotADirectoryError):
         return False
+    except OSError:
+        return None
+    return ledger._done_marker_state(Path(directory))
 
 
 class Singleton:
@@ -252,10 +259,25 @@ class Guard:
         if not isinstance(inventory, dict) or not isinstance(inventory.get("sessions"), list):
             raise RuntimeError("Invalid bridge inventory")
         all_tabs = {r["session_id"]: r for r in inventory["sessions"]}
-        ledger_records = list(json_rows(self.ledger_path))
-        children = {d.tab_session_id: d for d in ledger.load_dispatches(self.ledger_path)
-                    if d.status in ledger.ACTIVE_STATUSES and d.tab_session_id
-                    and not ledger.is_mothership_session(ledger_records, d.tab_session_id)}
+        # 母艦かどうかは、台帳と同じ「便とタブを解いた物理の行順の役割」で決める (SK-r3-18)。タブ ID を省いた
+        # 更新の行で母艦に変えた席を子として扱うと、母艦の質問へ自動で答えてしまう。役割を決められないときは
+        # どの席も子にせず (自動の入力 0)、人へ回す。
+        try:
+            role_rows = ledger.ledger_role_rows(self.ledger_path)
+        except (OSError, ValueError):
+            role_rows = None
+        # 同じタブを持つ閉じていない便が 2 つ以上あり役割が食い違うタブ (母艦の便と子の便が同じタブ) も、
+        # どちらの席か決められないので子にしない (SK-r4-03)。
+        if role_rows is None:
+            children = {}
+        else:
+            loaded = ledger.load_dispatches(self.ledger_path)
+            ambiguous = ledger.role_conflict_tabs(loaded)
+            children = {
+                d.tab_session_id: d for d in loaded
+                if d.status in ledger.ACTIVE_STATUSES and d.tab_session_id
+                and d.tab_session_id not in ambiguous
+                and not ledger.is_mothership_session(role_rows, d.tab_session_id)}
         targets = {sid for sid, tab in all_tabs.items() if tab.get("agent_kind") in AGENTS} | set(children)
         if session:
             targets &= {session}
@@ -323,7 +345,11 @@ class Guard:
                         obs.transcript_age_s, obs.turn_ended = transcript_observation(path)
                     if active and not obs.turn_ended:
                         idle_since = now
-                    obs.done_exists = bool(child.get("dir")) and has_done_marker(Path(child.get("dir")))
+                    marker = has_done_marker(Path(child.get("dir"))) if child.get("dir") else False
+                    # None = could not be verified: neither "done" nor "not done". It is never nudged (SK-r4-04);
+                    # a lost-tab decision keeps treating it as "no marker", as before.
+                    obs.done_exists = marker is True
+                    obs.done_unverified = marker is None
                     # On alert service failure fail closed for idle nudges.
                     obs.pending_ask = asks is None or sid in asks
                 if (obs.pending_send and (not active or obs.turn_ended) and
@@ -361,11 +387,19 @@ class Guard:
                 result = {"action": verdict.action, "suppressed": "terminal"}
             elif verdict.action == "mark_lost" and not tab and sid not in seen_alive:
                 self.actions.session, self.actions.dispatch = sid, child
+                reconciled = True
                 if child:
-                    ledger.update_record(self.ledger_path, slug=child.slug, spawn_ts=child.spawn_ts,
-                        tab_session_id=sid, status="lost", event="guard:reconcile", silent=True)
-                result = {"reconciled": True, "silent": True, "alerts": 0}
-                self.actions.audit("guard:reconcile", silent=True)
+                    try:
+                        # 読んだ時の状態が今も同じときだけ lost にする (親が先に closed を確定させていたら重ねない)
+                        ledger.update_record(self.ledger_path, slug=child.slug, spawn_ts=child.spawn_ts,
+                            tab_session_id=sid, status="lost", event="guard:reconcile", silent=True,
+                            expect_status=child.status)
+                    except ledger.LedgerStateChanged:
+                        reconciled = False
+                result = ({"reconciled": True, "silent": True, "alerts": 0} if reconciled
+                          else {"reconciled": False, "skipped": STATE_CHANGED, "alerts": 0})
+                if reconciled:
+                    self.actions.audit("guard:reconcile", silent=True)
             else:
                 if operate_once and (not child or not child.get("guard_canary")) and self.dry_run:
                     result = {"action": verdict.action, "suppressed": "dry_run_requires_canary"}
@@ -375,7 +409,10 @@ class Guard:
                 counters[verdict.cls] = counters.get(verdict.cls, 0) + 1
                 if verdict.action == "nudge":
                     old["last_nudge_at"] = now
-            if verdict.action in TERMINAL_ACTIONS and not dry_run and not result.get("suppressed"):
+            # A ledger write refused because the run changed meanwhile is "not done": judged again next cycle,
+            # so no terminal state is stored for it (SK-r3-11). A write or notice that did happen stays deduplicated.
+            not_done = result.get("skipped") == STATE_CHANGED
+            if verdict.action in TERMINAL_ACTIONS and not dry_run and not result.get("suppressed") and not not_done:
                 old["terminal"] = {"cls": verdict.cls, "action": verdict.action, "at": now}
             records[sid] = {**old, "slug": obs.slug, "agent_kind": obs.agent_kind,
                 "observed_at": stamp(), "verdict": asdict(verdict), "result": result,

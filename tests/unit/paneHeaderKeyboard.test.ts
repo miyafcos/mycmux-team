@@ -12,7 +12,7 @@ import { KEYBINDING_DEFINITIONS } from "../../src/lib/keybindings";
 const shell = readFileSync(new NodeURL("../../src/components/layout/AppShell.tsx", import.meta.url), "utf8");
 const sourceHelper = shell.slice(shell.indexOf("function livePaneFocusOwner("), shell.indexOf("function isPlainXtermInputEvent("));
 const closeCase = shell.split('case "pane.close": {')[1].split('case "pane.reopen":')[0];
-const handler = new Function("ws", "aid", "apid", "paneMatchesSession", "closePaneOperation", "useWorkspaceListStore", "findPaneInDirection", "focusController", "e",
+const handler = new Function("ws", "aid", "apid", "paneMatchesSession", "closePaneOperation", "useWorkspaceListStore", "findPaneInDirection", "focusController", "e", "trialEnabled",
   ts.transpile(`${sourceHelper}\nconst lastFocusedPaneRef = { current: null };\nswitch ("pane.close") { case "pane.close": {${closeCase}}`));
 const close = vi.fn(async () => ({ status: "closed" }));
 const focus = { focusPaneSoon: vi.fn(), request: vi.fn() };
@@ -24,7 +24,7 @@ async function run(workspace: Workspace, sessionId: string | null = "pty-active"
   const event = new KeyboardEvent("keydown", { key: "w", ctrlKey: true, altKey: true, bubbles: true, cancelable: true });
   document.body.dispatchEvent(event);
   handler([workspace], workspace.id, sessionId, (pane: Pane, id: string) => pane.tabs.some((tab) => tab.sessionId === id),
-    close, useWorkspaceListStore, neighbor, focus, event);
+    close, useWorkspaceListStore, neighbor, focus, event, false);
   await Promise.resolve();
 }
 beforeEach(() => {

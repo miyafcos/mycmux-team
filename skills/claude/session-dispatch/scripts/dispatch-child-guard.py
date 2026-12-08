@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 from datetime import datetime
 from pathlib import Path
@@ -37,11 +38,106 @@ LOG_PATH = Path.home() / ".claude" / "dispatch" / "guard" / "child-guard.jsonl"
 BLOCKED_TOOLS = frozenset({"AskUserQuestion", "EnterPlanMode", "ExitPlanMode"})
 # Ledger keys that carry a child's pane session id (snake and camel spellings).
 CHILD_SESSION_KEYS = ("tab_session_id", "tabSessionId")
+_CAMEL = re.compile(r"(?<=[a-z0-9])([A-Z])")
+_FALLBACK_INACTIVE = frozenset({"closed", "done-verified-closed", "abandoned", "fallback-inline", "lost"})
+_FALLBACK_MOTHERSHIP = frozenset({"bokan"})
+
+
+def _fallback_replay(records: list[dict]) -> tuple[list[dict], list[dict]]:
+    """Role rows and the runs they belong to, resolved the way dispatch_ledger does.
+
+    Returns (role rows in physical order, runs). A run is {"tab", "role", "status"} for one
+    (slug, spawn) launch. Used only when the ledger module cannot be imported; tests keep both
+    equal to dispatch_ledger.role_rows_from_records / role_conflict_tabs (SK-r3-18, SK-r4-03).
+    A row that omits the tab id belongs to the run it names, and the first row that fixes a
+    run's tab carries the run's earlier role with it.
+    """
+    by_tab: dict = {}
+    by_spawn: dict = {}
+    latest: dict = {}
+    runs: list[dict] = []
+    rows: list[dict] = []
+    for raw in records:
+        if not isinstance(raw, dict):
+            continue
+        record: dict = {}
+        for key, value in raw.items():
+            if not isinstance(key, str):
+                continue
+            target_key = _CAMEL.sub(lambda m: "_" + m.group(1).lower(), key).lower()
+            if target_key in record and key != target_key:
+                continue
+            record[target_key] = value
+        tab = record.get("tab_session_id")
+        tab = tab if isinstance(tab, str) and tab else None
+        spawn = record.get("spawn_ts")
+        spawn = spawn if isinstance(spawn, str) and spawn else None
+        kind = record.get("kind")
+        kind = kind if isinstance(kind, str) and kind else None
+        slug = record.get("slug")
+        if not isinstance(slug, str) or not slug:
+            if tab and kind:
+                rows.append({"tab_session_id": tab, "kind": kind})
+            continue
+        run = by_tab.get((slug, tab)) if tab is not None else None
+        if run is None and spawn is not None:
+            same = by_spawn.get((slug, spawn))
+            if same is not None and (tab is None or same["tab"] is None):
+                run = same
+        if run is None and tab is None and spawn is None:
+            run = latest.get(slug)
+        first = False
+        if run is None:
+            stamp = str(record.get("ts") or record.get("dispatched_at") or "")
+            run = {"tab": tab, "spawn": spawn or stamp, "role": None, "status": ""}
+            runs.append(run)
+            by_spawn.setdefault((slug, run["spawn"]), run)
+            if tab is not None:
+                by_tab[(slug, tab)] = run
+        elif tab is not None and run["tab"] is None:
+            run["tab"] = tab
+            by_tab[(slug, tab)] = run
+            first = True
+        role = kind or (run["role"] if first else None)
+        if kind:
+            run["role"] = kind
+        if "status" in record:
+            run["status"] = str(record["status"] or "")
+        latest[slug] = run
+        if run["tab"] and role:
+            rows.append({"tab_session_id": run["tab"], "kind": role})
+    return rows, runs
+
+
+def _fallback_role_rows(records: list[dict]) -> list[dict]:
+    """Role rows only (see _fallback_replay)."""
+    return _fallback_replay(records)[0]
+
+
+def _fallback_role_conflict_tabs(records: list[dict]) -> set:
+    """Tabs held by 2+ not-closed runs whose roles disagree (a mothership run and a run that is not).
+
+    Same rule as dispatch_ledger.role_conflict_tabs (SK-r4-03): who sits in such a tab cannot be
+    decided, so it is not treated as a child (the hook allows; the guard hands it to the person).
+    """
+    by_tab: dict = {}
+    for run in _fallback_replay(records)[1]:
+        if run["tab"] and run["status"] not in _FALLBACK_INACTIVE:
+            by_tab.setdefault(run["tab"], []).append(run["role"] in _FALLBACK_MOTHERSHIP)
+    return {tab for tab, flags in by_tab.items() if len(flags) >= 2 and any(flags) and not all(flags)}
+
+
 try:  # single source of truth when the skill is installed as a whole
     sys.path.insert(0, str(SCRIPTS_DIR))
-    from dispatch_ledger import INACTIVE_STATUSES as _INACTIVE, is_mothership_session  # type: ignore
+    from dispatch_ledger import (  # type: ignore
+        INACTIVE_STATUSES as _INACTIVE, is_mothership_session, role_conflict_tabs_from_records,
+        role_rows_from_records,
+    )
     INACTIVE_STATUSES = frozenset(_INACTIVE)
 except Exception:  # pragma: no cover - hook must never fail on import
+    role_rows_from_records = _fallback_role_rows
+    role_conflict_tabs_from_records = _fallback_role_conflict_tabs
+
     def is_mothership_session(records: list[dict], pane_session_id: str) -> bool:
         """Keep the same last non-empty kind rule when the ledger import fails."""
         mothership_kinds = frozenset({"bokan"})
@@ -124,6 +220,12 @@ def latest_status_for_session(records: list[dict], pane_session_id: str) -> str 
     return status or ""
 
 
+def is_mothership_tab(records: list[dict], pane_session_id: str) -> bool:
+    """Mothership by the same rule as the ledger and the guard: the last role of the
+    runs that held this tab, with each row resolved to its run and the tab at that time."""
+    return is_mothership_session(role_rows_from_records(records), pane_session_id)
+
+
 def is_dispatch_child(pane_session_id: str, path: Path | None = None) -> bool:
     if not pane_session_id:
         return False
@@ -131,8 +233,10 @@ def is_dispatch_child(pane_session_id: str, path: Path | None = None) -> bool:
     status = latest_status_for_session(records, pane_session_id)
     if status is None:
         return False
-    if is_mothership_session(records, pane_session_id):
+    if is_mothership_tab(records, pane_session_id):
         return False  # a mothership seat (kind "bokan"), not a child
+    if pane_session_id in role_conflict_tabs_from_records(records):
+        return False  # a mothership run and a run that is not share this tab: undecidable, never block (SK-r4-03)
     return status not in INACTIVE_STATUSES
 
 

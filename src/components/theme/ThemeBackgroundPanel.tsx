@@ -291,7 +291,7 @@ export function ThemeBackgroundPanel({
         directory: false,
         filters: [
           {
-            name: "Images",
+            name: "画像",
             extensions: ["png", "jpg", "jpeg", "webp", "gif", "bmp"],
           },
         ],
@@ -354,24 +354,6 @@ export function ThemeBackgroundPanel({
               backgroundImage: background.imagePath ? `url("${convertFileSrc(background.imagePath)}")` : "linear-gradient(155deg, #303955 55%, #71838a 56%, #313d53 75%)",
               backgroundSize: "cover", backgroundPosition: "center" }} />
             {isPickingImage ? "選択中..." : "画像を選ぶ"}
-          </button>
-          <button
-            type="button"
-            onClick={() => setThemeBackground(DEFAULT_THEME_BACKGROUND)}
-            disabled={!backgroundChanged}
-            style={{
-              height: 28,
-              border: "1px solid var(--cmux-border)",
-              borderRadius: 7,
-              background: "transparent",
-              color: backgroundChanged ? "var(--cmux-text-secondary)" : "var(--cmux-text-dim)",
-              cursor: backgroundChanged ? "pointer" : "default",
-              padding: "0 10px",
-              fontSize: 11,
-              whiteSpace: "nowrap",
-            }}
-          >
-            リセット
           </button>
         </div>
 

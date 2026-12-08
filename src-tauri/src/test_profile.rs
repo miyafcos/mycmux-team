@@ -51,6 +51,17 @@ pub fn is_active() -> bool {
     name().is_some()
 }
 
+/// agy keeps one login for the whole PC, so on a test machine reading Gemini
+/// usage, saving accounts and switching all touch the live login. They stay
+/// off unless the test machine was started with MYCMUX_TEST_REAL_GEMINI=1.
+pub fn blocks_real_gemini() -> bool {
+    blocks_real_gemini_for(is_active(), std::env::var_os("MYCMUX_TEST_REAL_GEMINI").as_deref())
+}
+
+fn blocks_real_gemini_for(active: bool, opt_in: Option<&std::ffi::OsStr>) -> bool {
+    active && opt_in != Some(std::ffi::OsStr::new("1"))
+}
+
 pub fn runtime_dir_from(home: PathBuf) -> PathBuf {
     runtime_dir_for(name(), home)
 }
@@ -135,6 +146,16 @@ fn activation_policy_for(value: Option<&str>) -> Option<tauri::ActivationPolicy>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn real_gemini_is_blocked_on_a_test_machine_unless_opted_in() {
+        use std::ffi::OsStr;
+        assert!(!blocks_real_gemini_for(false, None));
+        assert!(blocks_real_gemini_for(true, None));
+        assert!(blocks_real_gemini_for(true, Some(OsStr::new("0"))));
+        assert!(blocks_real_gemini_for(true, Some(OsStr::new("true"))));
+        assert!(!blocks_real_gemini_for(true, Some(OsStr::new("1"))));
+    }
 
     #[test]
     fn window_state_file_stays_under_the_profile_dir() {

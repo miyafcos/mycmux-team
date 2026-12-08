@@ -11,11 +11,6 @@ interface SavepointsTabProps {
   onOpen: () => void;
 }
 
-const saveMethods = [
-  [onlineStrings.settingsStepCurrent, onlineStrings.settingsStepCurrentDescription],
-  [onlineStrings.settingsStepFinal, onlineStrings.settingsStepFinalDescription],
-] as const;
-
 export function SavepointsTab({ onOpen }: SavepointsTabProps) {
   const [storageSettings, setStorageSettings] = useState<SavepointStorageSettings | null>(null);
   const [storageLoading, setStorageLoading] = useState(true);
@@ -51,7 +46,6 @@ export function SavepointsTab({ onOpen }: SavepointsTabProps) {
         : onlineStrings.settingsStorageReadyOnFirstSave;
   const currentStatusColor =
     storageLoadError ? "var(--cmux-red)" : "var(--cmux-accent)";
-  // Same status, read as text rather than painted as the status dot.
   const currentStatusTextColor =
     storageLoadError ? "var(--cmux-red)" : "var(--cmux-accent-text)";
 
@@ -61,7 +55,7 @@ export function SavepointsTab({ onOpen }: SavepointsTabProps) {
       <p
         style={{
           maxWidth: "min(900px, 100%)",
-          margin: "0 0 22px",
+          margin: "0 0 18px",
           color: "var(--cmux-text-secondary)",
           fontSize: 12,
           lineHeight: 1.75,
@@ -73,8 +67,8 @@ export function SavepointsTab({ onOpen }: SavepointsTabProps) {
       <section
         aria-labelledby="savepoint-storage-heading"
         style={{
-          marginBottom: 22,
-          paddingBottom: 22,
+          marginBottom: 18,
+          paddingBottom: 18,
           borderBottom: "1px solid var(--cmux-border)",
         }}
       >
@@ -94,23 +88,13 @@ export function SavepointsTab({ onOpen }: SavepointsTabProps) {
         </div>
         <p
           style={{
-            margin: "0 0 6px",
+            margin: "0 0 12px",
             color: "var(--cmux-text-secondary)",
             fontSize: 11,
             lineHeight: 1.7,
           }}
         >
           {onlineStrings.settingsStorageDescription}
-        </p>
-        <p
-          style={{
-            margin: "0 0 14px",
-            color: "var(--cmux-text-dim)",
-            fontSize: 11,
-            lineHeight: 1.7,
-          }}
-        >
-          {onlineStrings.settingsStorageSyncHint}
         </p>
 
         <div style={{ marginBottom: 7, color: "var(--cmux-text-dim)", fontSize: 11 }}>
@@ -210,76 +194,15 @@ export function SavepointsTab({ onOpen }: SavepointsTabProps) {
 
         <div
           style={{
-            marginTop: 14,
+            marginTop: 12,
             color: "var(--cmux-text-dim)",
             fontSize: 11,
             lineHeight: 1.7,
           }}
         >
-          <div>{onlineStrings.settingsStorageMoveNote}</div>
-          <div>{onlineStrings.settingsStorageScopeNote}</div>
+          {onlineStrings.settingsStorageScopeNote}
         </div>
-
       </section>
-
-      <div style={{ marginBottom: 8, fontSize: 11, fontWeight: 700 }}>
-        {onlineStrings.settingsSaveHeading}
-      </div>
-      <ul
-        aria-label={onlineStrings.settingsSaveMethodsAriaLabel}
-        style={{
-          display: "grid",
-          gridTemplateColumns: "repeat(auto-fill, minmax(min(240px, 100%), 1fr))",
-          gap: 18,
-          margin: "0 0 18px",
-          padding: 0,
-          listStyle: "none",
-        }}
-      >
-        {saveMethods.map(([title, description]) => (
-          <li
-            key={title}
-            style={{
-              minWidth: 0,
-              borderTop: "2px solid var(--cmux-accent)",
-              paddingTop: 10,
-            }}
-          >
-            <div style={{ marginBottom: 6, fontSize: 12, fontWeight: 700 }}>{title}</div>
-            <div style={{ color: "var(--cmux-text-secondary)", fontSize: 11, lineHeight: 1.65 }}>
-              {description}
-            </div>
-          </li>
-        ))}
-      </ul>
-
-      <div
-        style={{
-          marginBottom: 18,
-          paddingTop: 12,
-          borderTop: "1px solid var(--cmux-border)",
-        }}
-      >
-        <div style={{ marginBottom: 6, fontSize: 12, fontWeight: 700 }}>
-          {onlineStrings.settingsStepResume}
-        </div>
-        <div style={{ color: "var(--cmux-text-secondary)", fontSize: 11, lineHeight: 1.65 }}>
-          {onlineStrings.settingsStepResumeDescription}
-        </div>
-      </div>
-
-      <div
-        style={{
-          marginBottom: 18,
-          padding: "10px 12px",
-          borderLeft: "2px solid var(--cmux-border)",
-          color: "var(--cmux-text-dim)",
-          fontSize: 11,
-          lineHeight: 1.65,
-        }}
-      >
-        {onlineStrings.settingsSeparationNote}
-      </div>
 
       <button
         type="button"

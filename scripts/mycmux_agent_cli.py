@@ -783,6 +783,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Also list terminal tabs that have no canonical PTY record",
     )
     subparsers.add_parser("version", help="Read the running mycmux version and capabilities")
+    reload_ui = subparsers.add_parser("reload-ui", help="Reload the native mycmux UI while keeping the PTYs alive")
+    reload_ui.add_argument(
+        "--window",
+        help="Window label (by default, reload every window that is visible and not minimized)",
+    )
 
     spawn = subparsers.add_parser(
         "spawn",
@@ -1164,6 +1169,8 @@ def request_for(namespace: argparse.Namespace) -> tuple[str, dict[str, Any]]:
         return "inbox.post", copy_inbox_report(namespace)
     if namespace.subcommand == "workspaces":
         return "workspace.list", {}
+    if namespace.subcommand == "reload-ui":
+        return "app.reload_ui", {} if namespace.window is None else {"window": namespace.window}
     if namespace.subcommand == "workspace-new":
         args: dict[str, Any] = {"name": namespace.name}
         # Same default as spawn: the new workspace is rooted where the caller is.
@@ -1573,6 +1580,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(str(exc), file=sys.stderr)
         return 1
     failed = False
+    if namespace.subcommand == "reload-ui":
+        failed = not isinstance(result, dict) or not result.get("reloaded") or bool(result.get("failed"))
     if namespace.subcommand == "send":
         failed = isinstance(result, dict) and (
             result.get("ok") is False or result.get("sent") is False

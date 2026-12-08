@@ -907,13 +907,24 @@ pub fn handle_app_run_event(app: &AppHandle, event: tauri::RunEvent) {
     // No disk I/O, hook reply wait or ConPTY destruction runs in this callback.
     static CLEANUP: std::sync::OnceLock<crate::shutdown::Cleanup> = std::sync::OnceLock::new();
     let exiting = matches!(&event, tauri::RunEvent::Exit);
+    let _trial_exit;
     let (live_windows, code) = match event {
         tauri::RunEvent::ExitRequested { code, api, .. } => {
+            #[cfg(feature = "e2e")]
+            if app.try_state::<crate::agent_wire_probe::RunLoopTrace>()
+                .is_some_and(|trace| trace.hold_restart(code, &api))
+            {
+                return;
+            }
             let live_windows = all_window_labels(app).len();
             if code.is_none() && live_windows != 0 {
                 api.prevent_exit();
                 return;
             }
+            let Ok(lease) = crate::agent_wire::reserve_native_implicit_exit(app, code, &api) else {
+                return;
+            };
+            _trial_exit = lease;
             (live_windows, code)
         }
         // Native termination (including macOS Cmd+Q) may skip ExitRequested.
@@ -942,6 +953,10 @@ pub fn handle_app_run_event(app: &AppHandle, event: tauri::RunEvent) {
     };
     let state = app.state::<AppState>();
     if state.window_registry.begin_shutdown(live_windows, code) {
+        #[cfg(feature = "e2e")]
+        if let Some(trace) = app.try_state::<crate::agent_wire_probe::RunLoopTrace>() {
+            trace.cleanup_started();
+        }
         state.session_state_store.stop_quiet_worker();
         let worker_app = app.clone();
         match crate::shutdown::Cleanup::start(crate::shutdown::SHUTDOWN_BUDGET, move |deadline| {
@@ -986,6 +1001,7 @@ pub fn quit_app(app: AppHandle) -> Result<(), String> {
     if !all_window_labels(&app).is_empty() {
         return Err("Cannot quit while a window is still alive".to_string());
     }
+    let _trial_exit = crate::agent_wire::reserve_native_quit(&app)?;
     // Cleanup is centralized in the runtime exit hook, including this path.
     app.exit(0);
     Ok(())

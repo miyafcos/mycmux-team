@@ -22,7 +22,8 @@ import { useWorkspaceLayoutStore } from "../../stores/workspaceLayoutStore";
 import { buildLaunchArgs } from "../../lib/terminalLaunchArgs";
 import { buildTerminalPaneLaunch } from "../../lib/terminalPaneLaunch";
 import { buildThemeVars } from "./themeVars";
-import { closeWindowWorkspacesAndDestroy } from "./SocketListener";
+import { closePreparedTrialWindow, closeWindowWorkspacesAndDestroy, prepareTrialWindowClose } from "./SocketListener";
+import { agentWireTrialBoot, cancelTrialClose, trialClosePresentation } from "../../lib/agentWireProduct";
 import { useThemeStore } from "../../stores/themeStore";
 import { useUiStore } from "../../stores/uiStore";
 import { isRecoverablePaneSend, useComposerStore } from "../../stores/composerStore";
@@ -318,6 +319,20 @@ export default function DetachedPaneShell({ workspace }: { workspace: DetachedWo
     if (closing) return;
     setClosing(true);
     try {
+      if (agentWireTrialBoot()) {
+        const plan = await prepareTrialWindowClose();
+        if (!plan) return;
+        try {
+          const { panes, targetLabels } = trialClosePresentation(
+            plan, useWorkspaceListStore.getState().workspaces, { kind: "window" },
+          );
+          if (targetLabels.length && !await confirmPaneClose(panes, "pane", { targetLabels })) return;
+          await closePreparedTrialWindow(plan);
+        } finally {
+          await cancelTrialClose(plan.operation).catch(() => {});
+        }
+        return;
+      }
       if (!await confirmPaneClose([pane], "pane")) return;
       await closeWindowWorkspacesAndDestroy();
     } catch (reason) {

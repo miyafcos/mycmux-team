@@ -284,6 +284,150 @@ describe("real settings stores sharing localStorage", () => {
     expect(typeof migrated.getState().setNotificationsEnabled).toBe("function");
   });
 
+  it("S1R-005: keeps agentServiceVisibility and launcherHiddenIds independent across concurrent windows without dropping Web hidden ids", async () => {
+    const a = await settings(), b = await settings();
+    a.getState().setAgentServiceVisible("codex", false);
+    b.getState().setLauncherHiddenIds(["codex", "web-grok"]);
+    expect(a.getState().launcherHiddenIds).toEqual([]);
+    // Enabling global Codex before storage delivery must only update agentServiceVisibility,
+    // never mutating or partially rewriting another window's launcherHiddenIds.
+    a.getState().setAgentServiceVisible("codex", true);
+    expect(shared.saved()).toMatchObject({
+      version: 7,
+      state: {
+        agentServiceVisibility: { codex: true },
+        launcherHiddenIds: ["codex", "web-grok"],
+      },
+    });
+    shared.deliver();
+    expect(a.getState().agentServiceVisibility.codex).toBe(true);
+    expect(a.getState().launcherHiddenIds).toEqual(["codex", "web-grok"]);
+  });
+
+  it("S1FR-002: preserves both windows' launcherHiddenIds edits in both orders before storage delivery", async () => {
+    // 順1: 窓Aが web-grok を非表示化 → 通知到着前に古い窓Bが codex を表示に戻す
+    shared.data.set("mycmux-settings", JSON.stringify({
+      version: 7,
+      state: { launcherHiddenIds: ["codex"], agentServiceVisibility: { codex: true } },
+    }));
+    const a1 = await settings(), b1 = await settings();
+    expect(a1.getState().launcherHiddenIds).toEqual(["codex"]);
+    expect(b1.getState().launcherHiddenIds).toEqual(["codex"]);
+    a1.getState().setLauncherHiddenIds(["codex", "web-grok"]);
+    b1.getState().setLauncherHiddenIds([]);
+    expect(shared.saved().state.launcherHiddenIds).toEqual(["web-grok"]);
+    shared.deliver();
+    expect(a1.getState().launcherHiddenIds).toEqual(["web-grok"]);
+    expect(b1.getState().launcherHiddenIds).toEqual(["web-grok"]);
+
+    // 順2 (逆順): 窓Bが codex を表示に戻す → 通知到着前に古い窓Aが web-grok を非表示化する
+    shared.data.set("mycmux-settings", JSON.stringify({
+      version: 7,
+      state: { launcherHiddenIds: ["codex"], agentServiceVisibility: { codex: true } },
+    }));
+    shared.events.length = 0;
+    const a2 = await settings(), b2 = await settings();
+    b2.getState().setLauncherHiddenIds([]);
+    a2.getState().setLauncherHiddenIds(["codex", "web-grok"]);
+    expect(shared.saved().state.launcherHiddenIds).toEqual(["web-grok"]);
+    shared.deliver();
+    expect(a2.getState().launcherHiddenIds).toEqual(["web-grok"]);
+    expect(b2.getState().launcherHiddenIds).toEqual(["web-grok"]);
+  });
+
+  it("S1F2R-001: preserves a concurrent window's write committed between this window's sole read and commit (same field and different field)", async () => {
+    // 1. 同じ項目 (launcherHiddenIds): 唯一の読み取り直後に別窓が web-grok 非表示を確定しても両方残る
+    shared.data.set("mycmux-settings", JSON.stringify({
+      version: 7,
+      state: { launcherHiddenIds: ["codex"], agentServiceVisibility: { codex: true }, notificationsEnabled: true },
+    }));
+    const otherSameField = await settings(), actorSameField = await settings();
+    const actorPort1 = shared.windows[1];
+    const rawGet1 = actorPort1.getItem.bind(actorPort1);
+    let injectedSameField = 0;
+    const spy1 = vi.spyOn(actorPort1, "getItem").mockImplementationOnce((key) => {
+      const value = rawGet1(key);
+      injectedSameField++;
+      otherSameField.getState().setLauncherHiddenIds(["codex", "web-grok"]);
+      expect(shared.saved().state.launcherHiddenIds).toEqual(["codex", "web-grok"]);
+      return value;
+    });
+    actorSameField.getState().setLauncherHiddenIds([]);
+    spy1.mockRestore();
+    expect(injectedSameField).toBe(1);
+    expect(shared.saved().state.launcherHiddenIds).toEqual(["web-grok"]);
+    shared.deliver();
+    expect(actorSameField.getState().launcherHiddenIds).toEqual(["web-grok"]);
+    expect(otherSameField.getState().launcherHiddenIds).toEqual(["web-grok"]);
+
+    // 2. 異なる項目 (notificationsEnabled vs agentServiceVisibility): 読み取り直後に別窓が通知オフを確定してもオンへ巻き戻さない
+    shared = new SharedStorage();
+    shared.data.set("mycmux-settings", JSON.stringify({
+      version: 7,
+      state: { launcherHiddenIds: ["codex"], agentServiceVisibility: { codex: true }, notificationsEnabled: true },
+    }));
+    const otherCrossField = await settings(), actorCrossField = await settings();
+    const actorPort2 = shared.windows[1];
+    const rawGet2 = actorPort2.getItem.bind(actorPort2);
+    let injectedCrossField = 0;
+    const spy2 = vi.spyOn(actorPort2, "getItem").mockImplementationOnce((key) => {
+      const value = rawGet2(key);
+      injectedCrossField++;
+      otherCrossField.getState().setNotificationsEnabled(false);
+      expect(shared.saved().state.notificationsEnabled).toBe(false);
+      return value;
+    });
+    actorCrossField.getState().setAgentServiceVisible("codex", false);
+    spy2.mockRestore();
+    expect(injectedCrossField).toBe(1);
+    expect(shared.saved().state.notificationsEnabled).toBe(false);
+    expect(shared.saved().state.agentServiceVisibility).toEqual({ codex: false });
+    shared.deliver();
+    expect(actorCrossField.getState().notificationsEnabled).toBe(false);
+    expect(otherCrossField.getState().agentServiceVisibility).toEqual({ codex: false });
+  });
+
+  it("S1F2R-002: preserves per-ID launcherHiddenIds choices across lagging-cache windows in both orders and after a legacy full-array write", async () => {
+    // 同じ版の2窓で読み取りキャッシュが遅延 (deferReads = true) していても正順・逆順とも両方の選択が残る
+    for (const reverse of [false, true]) {
+      shared = new SharedStorage();
+      shared.deferReads = true;
+      shared.data.set("mycmux-settings", JSON.stringify({
+        version: 7,
+        state: { launcherHiddenIds: ["codex"], agentServiceVisibility: { codex: true } },
+      }));
+      const winWeb = await settings(), winCodex = await settings();
+      if (!reverse) {
+        winWeb.getState().setLauncherHiddenIds(["codex", "web-grok"]);
+        expect(shared.windows[1].getItem("mycmux-settings")).toContain('"launcherHiddenIds":["codex"]');
+        winCodex.getState().setLauncherHiddenIds([]);
+      } else {
+        winCodex.getState().setLauncherHiddenIds([]);
+        expect(shared.windows[0].getItem("mycmux-settings")).toContain('"launcherHiddenIds":["codex"]');
+        winWeb.getState().setLauncherHiddenIds(["codex", "web-grok"]);
+      }
+      expect(shared.saved().state.launcherHiddenIds).toEqual(["web-grok"]);
+      shared.deliver();
+      expect(winWeb.getState().launcherHiddenIds).toEqual(["web-grok"]);
+      expect(winCodex.getState().launcherHiddenIds).toEqual(["web-grok"]);
+    }
+
+    // 旧版の全配列保存 (["codex"] -> []) が先に確定し通知未達の状態で新版が Web 非表示を追加する順序でも両方残る
+    shared = new SharedStorage();
+    shared.data.set("mycmux-settings", JSON.stringify({
+      version: 7,
+      state: { launcherHiddenIds: ["codex"], agentServiceVisibility: { codex: true } },
+    }));
+    const fresh = await settings();
+    shared.data.set("mycmux-settings", JSON.stringify({
+      version: 7,
+      state: { launcherHiddenIds: [], agentServiceVisibility: { codex: true } },
+    }));
+    fresh.getState().setLauncherHiddenIds(["codex", "web-grok"]);
+    expect(shared.saved().version).toBe(7);
+    expect(shared.saved().state.launcherHiddenIds).toEqual(["web-grok"]);
+  });
+
   it("ignores unrelated keys and another storage area", async () => {
     const a = await settings(), b = await settings();
     a.getState().setShowSplitDownButton(true);

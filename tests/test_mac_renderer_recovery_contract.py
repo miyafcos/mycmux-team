@@ -62,7 +62,9 @@ def test_both_platforms_heartbeat_identity_comes_from_the_caller_and_prunes_clos
     assert 'caller: tauri::Webview' in source
     assert 'heartbeat(caller.label(), &heartbeat, renderer_clock_ms())' in command
     assert 'renderers().lock()' in command
-    assert '.poll(renderer_clock_ms(), |label| app.get_webview(label).is_some())' in source
+    assert 'let recovery_now_ms = renderer_clock_ms();' in source
+    assert '.poll(recovery_now_ms, |label| app.get_webview(label).is_some())' in source
+    assert 'failure_receiver.try_iter().chain(silent), recovery_now_ms, &mut lines);' in source
     assert 'self.views.retain(|label, _| exists(label))' in source
     assert '[renderer] heap_used_mib={heap}' in source
     assert 'webview={label}' in body(source,'heartbeat') or 'format!("{line} webview={label}")' in source

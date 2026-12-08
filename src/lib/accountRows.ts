@@ -202,18 +202,35 @@ export function displayWindows(
     (window): window is { key: string; label: string; stat: WindowStat; hint: string } =>
       Boolean(window),
   );
-  const models = row.model_windows.map(({ key, window }) => {
+  const gemini = row.provider === "gemini";
+  const geminiLabels = groupedWindowLabels(row.model_windows.map(({ key }) => key));
+  const models = row.model_windows.map(({ key, window }, index) => {
     const name = key.replace(/^seven_day_/, "");
-    const gemini = row.provider === "gemini";
     const reset = gemini && !window.resets_at ? undefined : resetHint(window);
     return {
       key: `model:${key}`,
-      label: gemini ? name : name.charAt(0).toUpperCase(),
+      label: gemini ? geminiLabels[index] : name.charAt(0).toUpperCase(),
       stat: window,
       hint: reset ? `${name} — ${reset}` : name,
     };
   });
   return [...fixed, ...models];
+}
+
+/**
+ * Gemini's windows come as "Gemini 7d", "Gemini 5h", "Claude 7d", "Claude 5h".
+ * Each group's name is shown once, on its first window:
+ * "Gemini 7d", "5h", "Claude 7d", "5h".
+ */
+export function groupedWindowLabels(keys: string[]): string[] {
+  let previous: string | null = null;
+  return keys.map((key) => {
+    const at = key.lastIndexOf(" ");
+    const group = at > 0 ? key.slice(0, at) : null;
+    const label = group !== null && group === previous ? key.slice(at + 1) : key;
+    previous = group;
+    return label;
+  });
 }
 
 // hour12 is pinned: the meter row is laid out to the character, and a 12-hour
@@ -247,8 +264,6 @@ export function formatResetShort(iso: string, now: Date = new Date()): string {
     ? resetTimeFormatter.format(parsed)
     : resetDayFormatter.format(parsed);
 }
-
-export const GEMINI_ACCOUNT_LIMIT = "Gemini は 1 つのアカウントだけ使えます。切り替えは agy でログインし直します";
 
 export function geminiNeedsLogin(row: ProfileUsage): boolean {
   return row.error_code === "usage.error.gemini_not_signed_in" || row.error_code === "usage.error.gemini_expired";

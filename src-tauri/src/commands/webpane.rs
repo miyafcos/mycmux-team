@@ -1921,6 +1921,60 @@ fn start_evaluation<T: Send + 'static>(
     Ok((guard, receiver))
 }
 
+
+#[cfg(feature = "e2e")]
+pub(crate) fn agent_wire_probe_replies(
+    child: &Webview,
+    parent: &Webview,
+) -> ([(&'static str, serde_json::Value); 4], impl FnOnce() -> serde_json::Value) {
+    use serde_json::json;
+    use tauri::Listener;
+
+    assert_eq!(crate::test_profile::name(), Some("c2b-native-probe"));
+    let label = webview_label("fixture").unwrap();
+    assert_eq!(child.label(), label);
+    assert_eq!(parent.label(), "main");
+    let inert = |_: &str| Ok("void 0".to_owned());
+    let (read, mut read_reply) = start_evaluation(child, &WEB_PANE_READ_RESULTS, "read", inert).unwrap();
+    let (push, mut push_reply) = start_evaluation(child, &WEB_PANE_PUSH_RESULTS, "push", inert).unwrap();
+    let (eval, mut eval_reply) = start_evaluation(child, &WEB_PANE_EVAL_RESULTS, "eval", inert).unwrap();
+
+    let key = input_proof::new_key();
+    let document = uuid::Uuid::new_v4().simple().to_string();
+    let pressed_at = input_activity::unix_millis();
+    let message = format!("{document}\n1\n{pressed_at}\nfixture\nTab\nTab\n0\ntrue\nfalse\nfalse\nfalse\nfalse\nfalse");
+    let mac = preview_links::click_mac(&key, &message);
+    open_presets().insert(label.clone(), "chatgpt");
+    shortcut_registry().insert(label.clone(), vec!["ctrl+tab".into()]);
+    shortcut_proofs().insert(label, Mutex::new(shortcut_proof::ShortcutProofGate::with_key(key)));
+    let (send, receive) = std::sync::mpsc::channel();
+    parent.listen(WEB_PANE_KEYDOWN_EVENT, move |event| {
+        let value = serde_json::from_str::<serde_json::Value>(event.payload()).unwrap();
+        let _ = send.send(value["code"].clone());
+    });
+
+    let commands = [
+        ("webpane_forward_shortcut", json!({"payload":{
+            "tabId":"fixture","key":"Tab","code":"Tab","location":0,
+            "ctrlKey":true,"altKey":false,"shiftKey":false,"metaKey":false,
+            "repeat":false,"isComposing":false,
+            "proof":{"document":document,"sequence":1,"pressedAt":pressed_at,"mac":mac}
+        }})),
+        ("webpane_read_result", json!({"requestId":read.request_id,"error":"synthetic read"})),
+        ("webpane_push_result", json!({"requestId":push.request_id,"ok":false,"error":"synthetic push"})),
+        ("webpane_eval_result", json!({"requestId":eval.request_id,"value":"synthetic evaluation"})),
+    ];
+    (commands, move || {
+        let _pending = (read, push, eval);
+        json!({
+            "shortcut":receive.try_iter().collect::<Vec<_>>(),
+            "read":read_reply.try_recv().ok().and_then(Result::err),
+            "push":push_reply.try_recv().ok().and_then(|reply| reply.error),
+            "eval":eval_reply.try_recv().ok().and_then(Result::ok),
+        })
+    })
+}
+
 fn complete_evaluation<T: Send + 'static>(
     caller: &Webview,
     ipc: &crate::ipc_caller::IpcCaller,

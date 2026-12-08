@@ -4,7 +4,7 @@ use std::ops::ControlFlow;
 use std::path::Path;
 
 fn reader_for(path: &Path) -> Result<Box<dyn Read>, String> {
-    let file = std::fs::File::open(path).map_err(|err| format!("open transcript {path:?}: {err}"))?;
+    let file = crate::transcript_io::TranscriptFile::open("ailog.jsonl", path).map_err(|err| format!("open transcript {path:?}: {err}"))?;
     if path.extension().and_then(|ext| ext.to_str()) == Some("gz") {
         Ok(Box::new(flate2::read::GzDecoder::new(file)))
     } else {

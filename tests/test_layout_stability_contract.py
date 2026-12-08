@@ -404,13 +404,22 @@ def test_terminal_renderer_auto_default_keeps_transparency_safety() -> None:
     ]:
         assert_contains(settings_migration, snippet, "src/stores/settingsMigration.ts")
 
+    appearance_strings = read_repo_text("src/lib/appearanceStrings.ts")
+    for key in [
+        "appearanceStrings.rendererHeading",
+        "appearanceStrings.rendererAuto",
+        "appearanceStrings.rendererDom",
+        "appearanceStrings.rendererWebgl",
+        "appearanceStrings.rendererHint",
+    ]:
+        assert_contains(appearance_tab, key, "src/components/settings/tabs/AppearanceTab.tsx")
     for snippet in [
         "自動（推奨）",
         "標準描画（安定性優先）",
         "GPU描画（高速・環境依存）",
         "自動では、背景メディアがなく不透明度100%のときGPU描画を使い",
     ]:
-        assert_contains(appearance_tab, snippet, "src/components/settings/tabs/AppearanceTab.tsx")
+        assert_contains(appearance_strings, snippet, "src/lib/appearanceStrings.ts")
 
     assert "image-rendering: pixelated;" not in global_css
     assert "image-rendering: -webkit-optimize-contrast;" not in global_css

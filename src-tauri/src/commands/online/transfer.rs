@@ -107,7 +107,7 @@ fn write_zip_file(
     writer
         .start_file(archive_path, options)
         .map_err(|error| format!("Failed to add {archive_path} to transfer: {error}"))?;
-    let mut source = File::open(source_path)
+    let mut source = crate::transcript_io::TranscriptFile::open("online.transfer", source_path)
         .map_err(|error| format!("Failed to open {}: {error}", source_path.display()))?;
     let mut hasher = Sha256::new();
     let mut buffer = [0_u8; 64 * 1024];
@@ -315,7 +315,7 @@ fn validate_existing_payload(
             "Existing imported transfer entry {name} is invalid"
         ));
     }
-    let mut source = File::open(path)
+    let mut source = crate::transcript_io::TranscriptFile::open("online.transfer", path)
         .map_err(|error| format!("Failed to open existing transfer entry {name}: {error}"))?;
     let mut hasher = Sha256::new();
     let mut buffer = [0_u8; 64 * 1024];

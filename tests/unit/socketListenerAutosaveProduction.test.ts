@@ -336,6 +336,44 @@ describe("SocketListener production autosave subscriptions", () => {
     };
   }
 
+  it.each(["main", "mycmux-w1"])("reattaches %s from its published fragment on renderer reload", async label => {
+    productionRaceMocks.windowLabel = label;
+    resetWindowContextCacheForTests();
+    useWorkspaceListStore.setState({ workspaces: [], activeWorkspaceId: null });
+    const { restoreWorkspaceConfigs: restore } =
+      await vi.importActual<typeof import("../../src/lib/workspaceRestore")>("../../src/lib/workspaceRestore");
+    vi.mocked(restoreWorkspaceConfigs).mockImplementationOnce(restore);
+    const saved = {
+      id: "live-workspace", name: "Live", grid_template_id: "1x1", created_at: 1,
+      panes: [{ pane_id: "live-pane", agent_id: "shell", active_tab_id: "live-tab",
+        tabs: [{ tab_id: "live-tab", session_id: "pty-live", agent_id: "shell", type: "terminal" }] }],
+    };
+    productionRaceMocks.getWindowFragments.mockResolvedValue([{
+      window_label: label, workspaces: [saved], active_workspace_id: saved.id,
+      active_pane_id: "live-pane", active_tab_id: "live-tab",
+    }, {
+      window_label: label === "main" ? "mycmux-w1" : "main",
+      workspaces: [{ ...saved, id: "peer-workspace" }],
+    }]);
+    productionRaceMocks.getAppSettings.mockResolvedValue({ schema_version: 1, theme_id: "default" });
+    productionRaceMocks.readAgentSessionMappings.mockResolvedValue({});
+    productionRaceMocks.loadPersistentData.mockResolvedValue({
+      supported: true, schemaVersion: 1,
+      data: { schema_version: 1, settings: { theme_id: "default" }, workspaces: [{ ...saved, id: "old-workspace" }] },
+    });
+
+    const Harness = () => { useWorkspacePersist(); return null; };
+    host = document.body.appendChild(document.createElement("div"));
+    root = createRoot(host);
+    await act(async () => root?.render(createElement(Harness)));
+    const restored = useWorkspaceListStore.getState();
+    expect(productionRaceMocks.getWindowFragments).toHaveBeenCalledWith(true);
+    expect(restored.workspaces.map(row => row.id)).toEqual([saved.id]);
+    expect(restored.workspaces[0].panes[0].tabs[0].sessionId).toBe("pty-live");
+    expect(restored.activeWorkspaceId).toBe(saved.id);
+    expect(productionRaceMocks.killSession).not.toHaveBeenCalled();
+  });
+
   async function mountQuitWindow(label: string, workspace: Workspace) {
     productionRaceMocks.windowLabel = label;
     resetWindowContextCacheForTests();

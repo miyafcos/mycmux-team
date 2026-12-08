@@ -148,7 +148,7 @@ export function AppearanceTab() {
         {appearanceAdvancedOpen && (
           <div id="appearance-advanced">
             <div style={{ marginBottom: 14 }}>
-        <div style={sectionHeadingStyle}>ターミナルの描画方式</div>
+              <div style={sectionHeadingStyle}>{appearanceStrings.rendererHeading}</div>
               <label style={checkboxLabelStyle}>
                 <input
                   type="radio"
@@ -156,7 +156,7 @@ export function AppearanceTab() {
                   checked={terminalRenderer === "auto"}
                   onChange={() => setTerminalRenderer("auto")}
                 />
-          <span>自動（推奨）— 背景を透過させない構成では GPU 描画</span>
+                <span>{appearanceStrings.rendererAuto}</span>
               </label>
               <label style={checkboxLabelStyle}>
                 <input
@@ -165,7 +165,7 @@ export function AppearanceTab() {
                   checked={terminalRenderer === "dom"}
                   onChange={() => setTerminalRenderer("dom")}
                 />
-          <span>標準描画（安定性優先）</span>
+                <span>{appearanceStrings.rendererDom}</span>
               </label>
               <label style={checkboxLabelStyle}>
                 <input
@@ -174,10 +174,10 @@ export function AppearanceTab() {
                   checked={terminalRenderer === "webgl"}
                   onChange={() => setTerminalRenderer("webgl")}
                 />
-          <span>GPU描画（高速・環境依存）</span>
+                <span>{appearanceStrings.rendererWebgl}</span>
               </label>
               <div style={{ marginTop: 4, fontSize: 11, lineHeight: 1.6, color: "var(--cmux-text-dim)" }}>
-          自動では、背景メディアがなく不透明度100%のときGPU描画を使い、それ以外は標準描画へ切り替えます。GPU描画で文字が暗い・崩れる・重い場合は標準描画へ戻してください。
+                {appearanceStrings.rendererHint}
               </div>
             </div>
             <ThemeTweakPanel

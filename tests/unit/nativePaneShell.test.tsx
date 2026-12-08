@@ -14,7 +14,7 @@ const mocks = vi.hoisted(() => ({
   panes: [] as Pane[],
   childHost: [] as boolean[],
   openMainDashboard: vi.fn(async () => true),
-  invoke: vi.fn(async (_command: string, _args?: unknown) => {}),
+  invoke: vi.fn<(command: string, args?: unknown) => Promise<unknown>>(async () => {}),
   fragments: vi.fn<() => Promise<Array<{ window_label: string }>>>(),
   confirm: vi.fn(async (_body: string, _options: Record<string, unknown>) => true),
   close: vi.fn(async () => {}),
@@ -37,7 +37,7 @@ vi.mock("../../src/stores/paneMetadataStore", () => ({
 }));
 vi.mock("../../src/stores/workspaceListStore", () => ({
   useWorkspaceListStore: Object.assign((select: (state: unknown) => unknown) => select({ workspaces: [{ panes: mocks.panes }] }), {
-    getState: () => ({ workspaces: [{ panes: mocks.panes }] }),
+    getState: () => ({ workspaces: [{ id: "sample-workspace", panes: mocks.panes }], activeWorkspaceId: "sample-workspace" }),
   }),
 }));
 vi.mock("../../src/stores/themeStore", () => ({ useThemeStore: () => ({ themeTweaks: { background: "#000" } }) }));
@@ -57,6 +57,8 @@ import { dashboardStrings } from "../../src/components/dashboard/dashboardString
 import { useDashboardViewStore } from "../../src/stores/dashboardViewStore";
 import { useUiStore } from "../../src/stores/uiStore";
 import { isDetachedDashboardHost } from "../../src/lib/dashboardHost";
+import { useTrialConversationStore } from "../../src/stores/trialConversationStore";
+import { TAB_RESTORE_CLOSED_EVENT } from "../../src/components/layout/tabSweep";
 import * as operation from "../../src/lib/tearout/operation";
 const { default: NativePaneShell } = await import("../../src/components/layout/NativePaneShell");
 let root: Root;
@@ -366,4 +368,37 @@ describe("overlapping band presses (E1/E2/E4)", () => {
     expect(container.querySelector("[role=alert]")).not.toBeNull();
     warning.mockRestore();
   });
+});
+
+it.each(["menu", "key"])("C2CR-024 reopens the closed trial tab in the owning native window via its %s", async trigger => {
+  window.__MYCMUX_AGENT_WIRE_BOOT__ = { runningEnabled: true, generation: "boot" };
+  window.__MYCMUX_AGENT_WIRE_DOCUMENT__ = "sample-proof";
+  const place = { workspaceId: "sample-workspace", paneId: "pane" };
+  const closed = { tabId: "stopped-trial-tab", place, order: "7" };
+  useTrialConversationStore.setState({ ready: true, closed });
+  mocks.invoke.mockImplementation(async (command, args) => {
+    if (command !== "agent_wire_status") return;
+    const { request } = args as { request: { action: string } };
+    if (request.action === "placement") return { tabs: [], generation: "boot", revision: "1" };
+    if (request.action === "closedTab") return closed;
+  });
+  try {
+    await act(async () => root.render(null));
+    await act(async () => root.render(<NativePaneShell />));
+    await act(async () => {
+      if (trigger === "menu") window.dispatchEvent(new Event(TAB_RESTORE_CLOSED_EVENT));
+      else document.body.dispatchEvent(new KeyboardEvent("keydown", {
+        key: "T", code: "KeyT", ctrlKey: true, shiftKey: true, bubbles: true, cancelable: true,
+      }));
+    });
+    expect(mocks.invoke).toHaveBeenCalledWith("agent_wire_status", {
+      request: { action: "restoreTab", place, tab: closed.tabId, order: closed.order,
+        document: { proof: "sample-proof" }, publicationId: undefined },
+    });
+  } finally {
+    delete window.__MYCMUX_AGENT_WIRE_BOOT__;
+    delete window.__MYCMUX_AGENT_WIRE_DOCUMENT__;
+    mocks.invoke.mockImplementation(async () => {});
+    useTrialConversationStore.setState({ ready: false, closed: null, selection: {} });
+  }
 });

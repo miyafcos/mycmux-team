@@ -1,14 +1,19 @@
 import { useEffect, useState } from "react";
 import { getVersion } from "@tauri-apps/api/app";
-import { useToastStore } from "../../../stores/toastStore";
-import { runUpdateCheck, type UpdatePhase } from "../../../lib/forcedAutoUpdater";
-import { useUpdateAvailabilityStore } from "../../../stores/updateAvailabilityStore";
-import { UpdateConfirmation } from "../../layout/UpdateConfirmation";
-import { FeedbackDestinationSection } from "../../feedback/FeedbackDestinationSection";
-import { hasWindowRole, useWindowRole } from "../../../lib/windowContext";
 import { invoke } from "@tauri-apps/api/core";
-import { dialogButtonStyle, sectionHeadingStyle } from "../tabStyles";
 import bundledFontLicense from "../../../assets/fonts/OFL.txt?raw";
+import { trialUpdateFixture } from "../../../lib/agentWireProduct";
+import { runUpdateCheck, type UpdatePhase } from "../../../lib/forcedAutoUpdater";
+import { hasWindowRole, useWindowRole } from "../../../lib/windowContext";
+import { useSettingsStore } from "../../../stores/settingsStore";
+import { useToastStore } from "../../../stores/toastStore";
+import { useUpdateAvailabilityStore } from "../../../stores/updateAvailabilityStore";
+import { FeedbackDestinationSection } from "../../feedback/FeedbackDestinationSection";
+import { UpdateConfirmation } from "../../layout/UpdateConfirmation";
+import { appInfoSettingsStrings, notificationSettingsStrings } from "../settingsStrings";
+import { checkboxLabelStyle, dialogButtonStyle, dividerStyle, sectionHeadingStyle } from "../tabStyles";
+import { CodexAppServerSection } from "./CodexAppServerSection";
+import { DshAcpSection } from "./DshAcpSection";
 
 type UpdateStatus = "idle" | "checking" | "latest" | "available" | "downloading" | "ready" | "error";
 
@@ -16,14 +21,17 @@ function toSettingsUpdateStatus(phase: UpdatePhase): UpdateStatus {
   return phase === "skipped" ? "latest" : phase;
 }
 
-// Ported from SettingsMenu.tsx: current version display + manual update check.
 export function AppInfoTab() {
   const hasRole = useWindowRole();
   const updating = useUpdateAvailabilityStore((state) => state.state === "installing" || state.state === "restarting");
   const [updateStatus, setUpdateStatus] = useState<UpdateStatus>("idle");
   const [updateMsg, setUpdateMsg] = useState<string>("");
-  const [currentVersion, setCurrentVersion] = useState<string>("読み込み中…");
+  const [currentVersion, setCurrentVersion] = useState<string>(appInfoSettingsStrings.loadingVersion);
   const [testProfile, setTestProfile] = useState<string | null | undefined>(undefined);
+  const [devTrialsOpen, setDevTrialsOpen] = useState(false);
+  const [devTrialsLoaded, setDevTrialsLoaded] = useState(false);
+  const terminalProgressDiagnosticsEnabled = useSettingsStore((s) => s.terminalProgressDiagnosticsEnabled);
+  const setTerminalProgressDiagnosticsEnabled = useSettingsStore((s) => s.setTerminalProgressDiagnosticsEnabled);
 
   useEffect(() => {
     let cancelled = false;
@@ -37,10 +45,13 @@ export function AppInfoTab() {
       .catch((e) => {
         console.error("Failed to load app version", e);
         if (!cancelled) {
-          setCurrentVersion("不明");
+          setCurrentVersion(appInfoSettingsStrings.unknownVersion);
         }
       });
-    void invoke<string | null>("get_test_profile").then(setTestProfile).catch(() => {});
+    void invoke<string | null>("get_test_profile").then(profile => {
+      // This state gates only the update controls. The isolated fixture is attested by Rust.
+      setTestProfile(import.meta.env.VITE_E2E === "1" && trialUpdateFixture(profile) ? null : profile);
+    }).catch(() => {});
 
     return () => {
       cancelled = true;
@@ -55,7 +66,7 @@ export function AppInfoTab() {
         setUpdateStatus(toSettingsUpdateStatus(status.phase));
         setUpdateMsg(status.message);
         if (status.phase === "error") {
-          useToastStore.getState().pushToast("Update check failed", "error");
+          useToastStore.getState().pushToast(appInfoSettingsStrings.updateCheckFailedToast, "error");
         }
       },
     });
@@ -68,14 +79,14 @@ export function AppInfoTab() {
 
   return (
     <div>
-      <div style={sectionHeadingStyle}>アプリ情報</div>
+      <div style={sectionHeadingStyle}>{appInfoSettingsStrings.heading}</div>
       <div style={{ fontSize: 12, color: "var(--cmux-text)", marginBottom: 14 }}>
-        現在のバージョン: {currentVersion}
+        {appInfoSettingsStrings.currentVersion(currentVersion)}
       </div>
 
       {!canCheckForUpdates && (
         <div style={{ fontSize: 11, color: "var(--cmux-text-dim)" }}>
-          {testProfile ? "TEST モードでは更新を無効化しています。" : "更新の確認はメインウィンドウから行ってください。"}
+          {testProfile ? appInfoSettingsStrings.disabledInTestMode : appInfoSettingsStrings.mainWindowOnly}
         </div>
       )}
 
@@ -89,7 +100,7 @@ export function AppInfoTab() {
             cursor: checking ? "wait" : "pointer",
           }}
         >
-          更新を確認
+          {appInfoSettingsStrings.checkUpdatesButton}
         </button>
       )}
       {updateMsg && (
@@ -113,10 +124,10 @@ export function AppInfoTab() {
       <FeedbackDestinationSection />
 
       <section style={{ marginTop: 20 }}>
-        <div style={sectionHeadingStyle}>同梱フォントのライセンス</div>
+        <div style={sectionHeadingStyle}>{appInfoSettingsStrings.fontLicenseHeading}</div>
         <details style={{ fontSize: 12, color: "var(--cmux-text)" }}>
           <summary style={{ cursor: "pointer" }}>
-            UDEV Gothic NF / HackGen Console NF (SIL Open Font License 1.1)
+            {appInfoSettingsStrings.fontLicenseSummary}
           </summary>
           <pre
             style={{
@@ -136,6 +147,43 @@ export function AppInfoTab() {
           >
             {bundledFontLicense}
           </pre>
+        </details>
+      </section>
+
+      <div style={dividerStyle} />
+      <section>
+        <details
+          open={devTrialsOpen}
+          onToggle={(event) => {
+            const nextOpen = event.currentTarget.open;
+            setDevTrialsOpen(nextOpen);
+            if (nextOpen) setDevTrialsLoaded(true);
+          }}
+          style={{ fontSize: 12, color: "var(--cmux-text)" }}
+        >
+          <summary style={{ cursor: "pointer", fontWeight: 700 }}>
+            {appInfoSettingsStrings.devTrialsSummary}
+          </summary>
+          {devTrialsLoaded && (
+            <div hidden={!devTrialsOpen} style={{ marginTop: 12 }}>
+              <div style={{ color: "var(--cmux-text-dim)", fontSize: 11, lineHeight: 1.6, marginBottom: 10 }}>
+                {appInfoSettingsStrings.devTrialsHint}
+              </div>
+              <label style={checkboxLabelStyle}>
+                <input
+                  type="checkbox"
+                  checked={terminalProgressDiagnosticsEnabled}
+                  onChange={(e) => setTerminalProgressDiagnosticsEnabled(e.target.checked)}
+                />
+                <span>{notificationSettingsStrings.terminalProgressDiagnosticsLabel}</span>
+              </label>
+              <div style={{ color: "var(--cmux-text-dim)", fontSize: 11, lineHeight: 1.6, marginTop: 4 }}>
+                {notificationSettingsStrings.terminalProgressDiagnosticsHint}
+              </div>
+              <CodexAppServerSection />
+              <DshAcpSection />
+            </div>
+          )}
         </details>
       </section>
     </div>

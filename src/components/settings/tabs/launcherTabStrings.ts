@@ -2,11 +2,31 @@
 // LauncherTab.tsx 側は非 ASCII を持たず、文言はここに集約する
 // (launcherStrings.ts / webPaneStrings と同じ方針 — 委譲先の文字化け防止)。
 export const launcherTabStrings = {
+  tabLabel: "ランチャーと再開",
   terminalRow: "ターミナル",
-  launchHeading: "新規に起動",
-  webHeading: "Web",
+  launchHeading: "新規に起動（起動メニューのみ）",
+  launchScopeNote: "新規タブの起動メニューにだけ出す項目を選びます。ここでオフにしても、履歴からの再開や新しいワークスペースの選択肢には残ります。",
+  webHeading: "Web（起動メニューのみ）",
   resumeRow: "続きから",
-  resumeNote: "このPCの履歴から再開する行。中身の絞り込みは「このPCの履歴から再開」タブと共通",
+  resumeNote: "ランチャーにこのPCの履歴から再開する行を出します。対象の絞り込みは下の「履歴から再開」と共通です",
+  resumeSectionHeading: "履歴から再開",
+  openResumePalette: "セッションを再開",
+  resumeFilterHeading: "再開する種類の絞り込み",
+  resumeFilterClaude: "Claude Code",
+  resumeFilterCodex: "Codex",
+  resumeFilterClaudeCodex: "claude-codex",
+  hideEmptySessions: "ユーザー発言のないセッションを隠す",
+  crsmSourceClaudeLive: "記録ファイル",
+  crsmSourceClaudeIndex: "履歴一覧",
+  crsmSourceClaudeCodex: "claude-codex",
+  crsmModifiedFilesAria: (count: number) => `変更ファイル: ${count}件`,
+  crsmIncompleteTasksAria: (count: number) => `未完了タスク: ${count}件`,
+  sharedFolderSectionToggleNote: (sectionLabel: string) =>
+    `フォルダ分類「${sectionLabel}」も一緒に表示・非表示になります`,
+  sharedWithLaunchRowStatus: (rowLabel: string, shown: boolean) =>
+    `上の「${rowLabel}」と表示設定が共通です（現在: ${shown ? "表示" : "非表示"}）`,
+  sharedWithHiddenServiceNote: (serviceLabel: string) =>
+    `起動メニューの「${serviceLabel}」と表示設定が共通です`,
 
   // ── フォルダ (登録済み) ──
   foldersHeading: "フォルダ",
@@ -75,7 +95,7 @@ export const launcherTabStrings = {
   ruleTypeMentions: "セッションで触れた",
   ruleTypeGitNote: "親フォルダ直下の git リポジトリのうち、最近活動があったもの",
   ruleTypeFolderNote: "根の下を歩き、最近ファイル更新があった枝を代表階層で束ねる",
-  ruleTypeSessionCwdNote: "エージェントを動かした作業フォルダ (走査なし・ailog から読む)",
+  ruleTypeSessionCwdNote: "エージェントを動かした作業フォルダ (走査なし・AIログから読む)",
   ruleTypeMentionsNote: "セッション本文で根の配下のパスに触れた回数が多い枝",
   ruleTypeUnknown: "不明な種類 (このバージョンでは走査しない)",
   modeSuggest: "候補にする",

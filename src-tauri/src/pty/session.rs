@@ -283,6 +283,7 @@ struct FrontendFlowState {
     /// every time the window comes back.
     hidden_budget_bytes: usize,
     stale_timeouts: u32,
+    last_ack_at: Option<Instant>,
     dropped_since_send: bool,
     closing: bool,
 }
@@ -315,6 +316,7 @@ struct FrontendFlow {
     diagnostic_drop: FrontendDropSample,
     inner: Mutex<FrontendFlowState>,
     notify: Notify,
+    queued_bytes: AtomicUsize,
 }
 
 enum FlowPermit {
@@ -347,10 +349,12 @@ impl FrontendFlow {
                 visible: true,
                 hidden_budget_bytes: FRONTEND_HIDDEN_BUDGET_BYTES,
                 stale_timeouts: 0,
+                last_ack_at: None,
                 dropped_since_send: false,
                 closing: false,
             }),
             notify: Notify::new(),
+            queued_bytes: AtomicUsize::new(0),
         }
     }
 
@@ -482,6 +486,7 @@ impl FrontendFlow {
         if generation != st.generation || st.closing {
             return;
         }
+        st.last_ack_at = Some(Instant::now());
         st.stale_timeouts = 0;
         let mut acked = false;
         while let Some(front) = st.inflight.front() {
@@ -562,6 +567,7 @@ impl FrontendFlow {
         st.visible = true;
         st.hidden_budget_bytes = FRONTEND_HIDDEN_BUDGET_BYTES;
         st.stale_timeouts = 0;
+        st.last_ack_at = None;
         st.dropped_since_send = false;
         self.notify.notify_waiters();
         Ok((old_channel_id, new_channel_id))
@@ -579,6 +585,7 @@ impl FrontendFlow {
         if st.data_channel.id() != channel_id { return Ok(()); }
         st.generation = st.generation.saturating_add(1);
         st.attached = false;
+        st.last_ack_at = None;
         st.inflight.clear(); st.inflight_bytes = 0; st.dropped_since_send = true;
         self.notify.notify_waiters();
         Ok(())
@@ -939,6 +946,7 @@ impl PtySession {
                 record_flow(&forwarder_sid, FlowStage::Collect, collect_trace, batch_len);
                 let reserve_trace = flow_start();
                 let permit = forwarder_flow.reserve(batch_len).await;
+                forwarder_flow.queued_bytes.fetch_sub(batch_len, Ordering::Relaxed);
                 record_flow(&forwarder_sid, FlowStage::Reserve, reserve_trace, batch_len);
                 if let Some(transition) = drop_log.transition(matches!(&permit, FlowPermit::AutoConsume), Instant::now()) {
                     let fields = match &permit {
@@ -946,6 +954,9 @@ impl PtySession {
                         FlowPermit::Closed => "outcome=closed".to_string(),
                         FlowPermit::Send { .. } => "outcome=resumed".to_string(),
                     };
+                    if transition == "frontend drop enter" && fields == "reason=stale_ack" {
+                        crate::watchdog::note_stale_ack_drop(&forwarder_sid);
+                    }
                     crate::watchdog::log_with_memory(format!("[pty] session={forwarder_sid} {transition} |diag-meta| {fields}"));
                 }
                 match permit {
@@ -1018,6 +1029,7 @@ impl PtySession {
                                 if matches!(sent, Err(FlowSendError::Disconnected)) {
                                     // Keep the bytes even if no further PTY output arrives.
                                     // A fresh reservation carries the resync flag and sequence.
+                                    forwarder_flow.queued_bytes.fetch_add(batch_len, Ordering::Relaxed);
                                     carry.push_front(FrontendChunk {
                                         data: msg.data,
                                         scrollback_start,
@@ -1151,6 +1163,7 @@ impl PtySession {
                             sb_dirty_clone.store(true, Ordering::Release);
                         }
                         if frontend_open {
+                            reader_flow.queued_bytes.fetch_add(n, Ordering::Relaxed);
                             match frontend_tx.try_send(FrontendChunk {
                                 data: chunk.clone(),
                                 scrollback_start,
@@ -1159,6 +1172,7 @@ impl PtySession {
                             }) {
                                 Ok(()) => {}
                                 Err(mpsc::error::TrySendError::Full(rejected)) => {
+                                    reader_flow.queued_bytes.fetch_sub(n, Ordering::Relaxed);
                                     record_flow(
                                         &sid,
                                         FlowStage::QueueDrop,
@@ -1180,6 +1194,7 @@ impl PtySession {
                                     // stdin appear frozen, so display catch-up is best-effort.
                                 }
                                 Err(mpsc::error::TrySendError::Closed(_)) => {
+                                    reader_flow.queued_bytes.fetch_sub(n, Ordering::Relaxed);
                                     metrics_reader.closed_count.fetch_add(1, Ordering::Relaxed);
                                     frontend_open = false;
                                 }
@@ -1257,6 +1272,15 @@ impl PtySession {
     }
 
     pub fn frontend_generation(&self) -> u64 { self.frontend_flow.generation() }
+
+    pub(crate) fn frontend_recovery_diagnostic(&self) -> Option<String> {
+        let flow = self.frontend_flow.inner.lock().ok()?;
+        let last_ack = flow.last_ack_at.map_or_else(|| "unknown".to_string(),
+            |at| at.elapsed().as_millis().to_string());
+        let queued = self.frontend_flow.queued_bytes.load(Ordering::Relaxed);
+        Some(format!("awaiting_ack_bytes={} awaiting_ack_batches={} last_ack_age_ms={last_ack} send_queue_bytes={queued}",
+            flow.inflight_bytes, flow.inflight.len()))
+    }
 
     /// Content-free observation only: never copy the ring or advance flow/ACK.
     pub fn progress_snapshot(&self) -> Option<(u64, u64)> {
@@ -1504,6 +1528,73 @@ impl Drop for PtySession {
         let _ = self.kill();
     }
 }
+
+
+// Used only after the retained native handle proves termination. Drop can
+// still retire flow and observations through its ordinary path; the exited
+// child cannot be signalled again after its PID has been released.
+#[derive(Clone, Debug)]
+struct ConfirmedTrialExit(portable_pty::ExitStatus);
+
+impl portable_pty::ChildKiller for ConfirmedTrialExit {
+    fn kill(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+
+    fn clone_killer(&self) -> Box<dyn portable_pty::ChildKiller + Send + Sync> {
+        Box::new(self.clone())
+    }
+}
+
+impl Child for ConfirmedTrialExit {
+    fn try_wait(&mut self) -> std::io::Result<Option<portable_pty::ExitStatus>> {
+        Ok(Some(self.0.clone()))
+    }
+
+    fn wait(&mut self) -> std::io::Result<portable_pty::ExitStatus> {
+        Ok(self.0.clone())
+    }
+
+    fn process_id(&self) -> Option<u32> {
+        None
+    }
+
+    #[cfg(windows)]
+    fn as_raw_handle(&self) -> Option<std::os::windows::io::RawHandle> {
+        None
+    }
+}
+
+impl PtySession {
+    /// The caller must pin this session and validate its epoch under the
+    /// terminal lifecycle gate. Keep the channel usable on failed stops.
+    pub(crate) fn request_trial_stop(&self) -> Result<(), String> {
+        let mut child = self.child.lock().map_err(|_| "PTY child lock failed")?;
+        if self.confirm_trial_exit(&mut child)? {
+            return Ok(());
+        }
+        child.kill().map_err(|error| format!("PTY stop failed: {error}"))
+    }
+
+    /// A read error or EOF can end output before the owned child exits.
+    pub(crate) fn trial_stop_confirmed(&self) -> Result<bool, String> {
+        let mut child = self.child.lock().map_err(|_| "PTY child lock failed")?;
+        self.confirm_trial_exit(&mut child)
+    }
+
+    fn confirm_trial_exit(&self, child: &mut Box<dyn Child + Send + Sync>) -> Result<bool, String> {
+        let Some(status) = child.try_wait().map_err(|error| format!("PTY exit check failed: {error}"))? else {
+            return Ok(false);
+        };
+        *child = Box::new(ConfirmedTrialExit(status));
+        self.exit_state.mark_exited();
+        Ok(true)
+    }
+}
+
+#[cfg(test)]
+#[path = "session_trial_close_tests.rs"]
+mod trial_close_tests;
 
 #[cfg(test)]
 mod tests {

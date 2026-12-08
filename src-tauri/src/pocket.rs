@@ -41,33 +41,47 @@ pub struct PocketEntry {
 }
 
 /// Resolve the phone entry, probing it so the panel can distinguish
-/// "not published" from "published but not answering".
-pub async fn resolve_entry() -> PocketEntry {
-    let Some(url) = tailscale_serve_status_json()
-        .await
-        .as_deref()
-        .and_then(pocket_url_from_serve)
-    else {
-        return PocketEntry {
+/// lookup failures, "not published", and "published but not answering".
+pub async fn resolve_entry() -> Result<PocketEntry, String> {
+    resolve_entry_from_serve_json(tailscale_serve_status_json().await).await
+}
+
+async fn resolve_entry_from_serve_json(status_json: Option<String>) -> Result<PocketEntry, String> {
+    let json = status_json.ok_or_else(|| "failed to query tailscale serve status".to_string())?;
+    let Some(url) = parse_pocket_url_from_serve(&json)? else {
+        return Ok(PocketEntry {
             url: String::new(),
             qr_svg: String::new(),
             reachable: false,
-        };
+        });
     };
 
     let reachable = probe_reachable(&url).await;
-    PocketEntry {
+    Ok(PocketEntry {
         qr_svg: svg_qr(&url),
         url,
         reachable,
-    }
+    })
 }
 
-/// Parse `tailscale serve status --json` and build the URL of the
-/// `/pocket` handler. Returns `None` when no such handler is published.
-pub fn pocket_url_from_serve(json: &str) -> Option<String> {
-    let value: serde_json::Value = serde_json::from_str(json).ok()?;
-    let web = value.get("Web")?.as_object()?;
+/// Parse `tailscale serve status --json` and build the URL of the `/pocket`
+/// handler. Distinguishes invalid/unparsable JSON (`Err`) from a valid serve
+/// configuration that has no `/pocket` route (`Ok(None)`).
+pub fn parse_pocket_url_from_serve(json: &str) -> Result<Option<String>, String> {
+    let value: serde_json::Value = serde_json::from_str(json)
+        .map_err(|_| "tailscale serve status returned invalid JSON".to_string())?;
+    let root = value
+        .as_object()
+        .ok_or_else(|| "tailscale serve status root must be a JSON object".to_string())?;
+    let Some(web_value) = root.get("Web") else {
+        return Ok(None);
+    };
+    if web_value.is_null() {
+        return Ok(None);
+    }
+    let web = web_value
+        .as_object()
+        .ok_or_else(|| "tailscale serve status Web section must be a JSON object".to_string())?;
 
     for (listen, spec) in web {
         let Some(handlers) = spec.get("Handlers").and_then(|h| h.as_object()) else {
@@ -82,9 +96,15 @@ pub fn pocket_url_from_serve(json: &str) -> Option<String> {
             continue;
         };
         let scheme = scheme_for_port(&value, port);
-        return Some(build_url(scheme, &host, port));
+        return Ok(Some(build_url(scheme, &host, port)));
     }
-    None
+    Ok(None)
+}
+
+/// Parse `tailscale serve status --json` and build the URL of the
+/// `/pocket` handler. Returns `None` when no such handler is published.
+pub fn pocket_url_from_serve(json: &str) -> Option<String> {
+    parse_pocket_url_from_serve(json).ok().flatten()
 }
 
 /// `/pocket` itself, or anything nested under it. `/pocketbook` is a
@@ -262,7 +282,7 @@ async fn run_tailscale_cmd(program: &str, args: &[&str]) -> Option<String> {
 
 #[tauri::command(async)]
 pub async fn get_pocket_entry() -> Result<PocketEntry, String> {
-    Ok(resolve_entry().await)
+    resolve_entry().await
 }
 
 #[cfg(test)]
@@ -416,5 +436,30 @@ mod tests {
         assert!(svg.starts_with("<svg xmlns="));
         assert!(svg.ends_with("</svg>"));
         assert!(svg.contains("<rect"));
+    }
+
+    #[tokio::test]
+    async fn returns_err_when_tailscale_command_fails_or_json_is_unparsable() {
+        assert!(resolve_entry_from_serve_json(None).await.is_err());
+        assert!(resolve_entry_from_serve_json(Some("not json".to_string())).await.is_err());
+        assert!(resolve_entry_from_serve_json(Some("[]".to_string())).await.is_err());
+        assert!(resolve_entry_from_serve_json(Some(r#"{"Web":"corrupt"}"#.to_string())).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn returns_unpublished_entry_only_for_valid_status_without_pocket() {
+        let empty = PocketEntry {
+            url: String::new(),
+            qr_svg: String::new(),
+            reachable: false,
+        };
+        assert_eq!(
+            resolve_entry_from_serve_json(Some("{}".to_string())).await,
+            Ok(empty.clone())
+        );
+        assert_eq!(
+            resolve_entry_from_serve_json(Some(SERVE_WITHOUT_POCKET.to_string())).await,
+            Ok(empty)
+        );
     }
 }

@@ -8,11 +8,11 @@ const plainKeys = shell.slice(shell.indexOf("const TERMINAL_PLAIN_INPUT_KEYS =")
 const helpers = shell.slice(shell.indexOf("function paneMatchesSession("), shell.indexOf("// Compact fallback"));
 const keydown = shell.slice(shell.indexOf("const onKeyDown = (e: KeyboardEvent) =>"), shell.indexOf('window.addEventListener("keydown", onKeyDown)'));
 const factory = new Function("stateRef", "useWorkspaceListStore", "useUiStore", "getActionsForEvent", "isEditableTarget",
-  "closePaneOperation", "focusController", "setActivePaneTab", "findPaneInDirection", "toggleDashboard", "openDashboardForActiveSession", "lastFocusedPaneRef",
-  ts.transpile(`${plainKeys}\n${helpers}\n${keydown}\nreturn onKeyDown;`));
+  "closePaneOperation", "focusController", "setActivePaneTab", "findPaneInDirection", "toggleDashboard", "openDashboardForActiveSession", "lastFocusedPaneRef", "trial",
+  ts.transpile(`${plainKeys}\n${helpers}\nconst { closeTrialConversation, selectedTrialPaneTab } = trial ?? {};\n${keydown}\nreturn onKeyDown;`));
 
 export function makeAppShellKeydown(...dependencies: unknown[]): (event: KeyboardEvent) => void {
-  return factory(...Array.from({ length: 11 }, (_, index) => dependencies[index]), dependencies[11] ?? { current: null });
+  return factory(...Array.from({ length: 11 }, (_, index) => dependencies[index]), dependencies[11] ?? { current: null }, dependencies[12]);
 }
 
 export function trackAppShellPaneFocus(getWorkspace: () => unknown, doc = document) {

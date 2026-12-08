@@ -130,11 +130,13 @@ function highlightedLabel(
   return <>{parts}</>;
 }
 
+import { launcherTabStrings } from "../settings/tabs/launcherTabStrings";
+
 const SOURCE_LABELS: Record<string, string> = {
-  "claude-live": "live",
-  "claude-index": "archive",
+  "claude-live": launcherTabStrings.crsmSourceClaudeLive,
+  "claude-index": launcherTabStrings.crsmSourceClaudeIndex,
   "codex-jsonl": "codex",
-  "claude-codex-jsonl": "hybrid",
+  "claude-codex-jsonl": launcherTabStrings.crsmSourceClaudeCodex,
 };
 
 function sourceShort(source: string): string {
@@ -172,7 +174,7 @@ const SESSION_FILTER_LABELS: Record<SessionFilterKind, string> = {
   "all": "すべて",
   "claude": "Claude Code",
   "codex": "Codex",
-  "claude-codex": "Hybrid",
+  "claude-codex": "claude-codex",
 };
 
 function defaultTargetFor(kind: TargetKind | undefined): OpenTargetKind {
@@ -182,13 +184,13 @@ function defaultTargetFor(kind: TargetKind | undefined): OpenTargetKind {
 function agentTitle(kind: OpenTargetKind): string {
   if (kind === "claude") return "Claude Code";
   if (kind === "codex") return "Codex";
-  return "Claude Codex Hybrid";
+  return "claude-codex";
 }
 
 function agentBadge(kind: TargetKind): string {
   if (kind === "claude") return "Claude";
   if (kind === "codex") return "Codex";
-  return "Hybrid";
+  return "claude-codex";
 }
 
 function agentSubtitle(session: (CrsmSessionEntry & { kind: TargetKind }) | undefined, target: OpenTargetKind): string {
@@ -1184,13 +1186,13 @@ export default function CrsmPalette({ open, onClose }: CrsmPaletteProps) {
                   <span style={styles.itemRow2Sep}>·</span>
                   <span style={styles.itemRow2Source}>{sourceShort(session.source)}</span>
                   {(session.files_modified?.length ?? 0) > 0 ? (
-                    <span style={styles.itemRow2Tag} aria-label={`Modified files: ${session.files_modified.length}`}>
+                    <span style={styles.itemRow2Tag} aria-label={launcherTabStrings.crsmModifiedFilesAria(session.files_modified.length)}>
                       <PencilIcon />
                       <span style={styles.metadataCount}>{session.files_modified.length}</span>
                     </span>
                   ) : null}
                   {(session.incomplete_tasks?.length ?? 0) > 0 ? (
-                    <span style={styles.itemRow2Tag} aria-label={`Incomplete tasks: ${session.incomplete_tasks.length}`}>
+                    <span style={styles.itemRow2Tag} aria-label={launcherTabStrings.crsmIncompleteTasksAria(session.incomplete_tasks.length)}>
                       <TaskIcon />
                       <span style={styles.metadataCount}>{session.incomplete_tasks.length}</span>
                     </span>
