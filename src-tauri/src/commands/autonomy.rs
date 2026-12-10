@@ -4,10 +4,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-use crate::workorder::{
-    autonomy_settings, db_path, set_autonomy_settings, writer, AutonomySettings,
-    AutonomySettingsPatch,
-};
+use crate::workorder::{autonomy_settings, db_path, AutonomySettings, AutonomySettingsPatch};
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -60,10 +57,14 @@ pub async fn autonomy_get_settings() -> Result<AutonomySettingsResponse, String>
 #[tauri::command(async)]
 pub async fn autonomy_set_settings(
     input: AutonomySettingsInput,
+    database: tauri::State<'_, crate::attention::SharedDatabase>,
+    state: tauri::State<'_, crate::AppState>,
 ) -> Result<AutonomySettingsResponse, String> {
-    let path = db_path().map_err(|error| error.to_string())?;
-    let mut conn = writer(&path).map_err(|error| error.to_string())?;
-    set_autonomy_settings(&mut conn, input.into(), now_ms()?)
+    database
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .set_settings(input.into(), now_ms()?, &state.livebrief_service, || {
+            state.status_feed.frontend_snapshot().sessions
+        })
         .map(AutonomySettingsResponse::from)
-        .map_err(|error| error.to_string())
 }

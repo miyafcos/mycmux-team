@@ -22,7 +22,7 @@ import { useAskQuestionStore } from "../../src/stores/askQuestionStore";
 const css = readFileSync(resolve(import.meta.dirname, "../../src/components/terminal/AgentTabConversation.css"), "utf8");
 const descriptor: TranscriptDescriptor = { ptySessionId: "compact-session", tabId: "compact-tab", expectedAgentKind: "codex", expectedAgentSessionId: "compact-agent" };
 const diagnostics = [
-  { field: "notice", code: "readerBusy", label: "ほかの会話を読み取り中です。少し待って再試行できます" },
+  { field: "notice", code: "readerBusy", label: "記録の読み取りが混み合っています。少し待ってからもう一度お試しください" },
   { field: "error", code: "permissionDenied", label: "この会話の記録を読み取れません" },
 ] as const;
 

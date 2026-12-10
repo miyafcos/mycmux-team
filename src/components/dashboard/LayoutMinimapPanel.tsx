@@ -474,7 +474,7 @@ export const LayoutMinimapPanel = memo(function LayoutMinimapPanel({ workspaces,
           : result.reason === "window_closing" ? "ウィンドウを閉じています"
             : result.reason === "window_deadline" ? "実行する前に時間切れになりました"
               : result.reason === "window_target_changed" ? "対象のタブがウィンドウ内に見つかりません"
-                : result.reason === "window_close_failed" ? "ウィンドウでタブの閉鎖結果を確認できませんでした"
+                : result.reason === "window_close_failed" ? "タブが閉じたか確認できませんでした"
                   : "ウィンドウから応答がありません";
         const details = [
           unexecuted.length ? `閉じられなかったタブ ${list(unexecuted)}` : null,

@@ -429,7 +429,7 @@ describe("main dashboard peer windows", () => {
       const before = useWorkspaceListStore.getState();
       if (entry === "enter") await act(async () => container.querySelector(".cmux-dashboard-view")!.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })));
       else if (entry === "list") await act(async () => container.querySelector("[data-dashboard-row='peer-tab']")!.dispatchEvent(new MouseEvent("dblclick", { bubbles: true })));
-      else await act(async () => container.querySelector<HTMLButtonElement>(`[data-dashboard-chat-column='peer-tab'] button[aria-label='別の窓の対象タブへ移動']`)!.click());
+      else await act(async () => container.querySelector<HTMLButtonElement>(`[data-dashboard-chat-column='peer-tab'] button[aria-label='別ウィンドウでこのタブを開く']`)!.click());
       expect(navigate).toHaveBeenCalledWith("mycmux-w2", "peer-session");
       expect(useWorkspaceListStore.getState()).toBe(before);
       expect(useDashboardViewStore.getState().open).toBe(true);
@@ -775,8 +775,8 @@ describe("DashboardView split3 selection", () => {
     usePaneMetadataStore.setState({ metadata: {}, lastLog: { [unavailable.sessionId]: "last terminal output" }, lastLogAt: { [unavailable.sessionId]: NOW } });
     await renderDashboard();
 
-    const fallback = container.querySelector<HTMLElement>("[aria-label='端末から拾える情報']");
-    expect(dashboardText(fallback)).toContain("履歴を読めません");
+    const fallback = container.querySelector<HTMLElement>("[aria-label='端末で確認できた情報']");
+    expect(dashboardText(fallback)).toContain("履歴を読み取れません");
     expect(dashboardText(fallback)).toContain("Check the log");
     expect(dashboardText(fallback)).toContain("last terminal output");
     expect(fallback?.closest("[data-dashboard-center='true']")).not.toBeNull();
@@ -796,7 +796,7 @@ describe("DashboardView split3 selection", () => {
     const empty = container.querySelector<HTMLElement>(".cmux-dashboard-chat-empty")!;
     expect(empty.dataset.dashboardChatEmpty).toBe("unavailable");
     expect(empty.textContent).toContain("会話の記録を読み込めていません");
-    expect(dashboardText(empty)).toContain("履歴を読めません");
+    expect(dashboardText(empty)).toContain("履歴を読み取れません");
     expect(empty.textContent).not.toContain("まだ会話の記録がありません");
 
     await act(async () => root.unmount());
@@ -1438,7 +1438,7 @@ describe("DashboardView minimap resize", () => {
     await renderDashboard();
     const resizer=container.querySelector<HTMLElement>("[data-dashboard-resizer='true']")!;
     expect(resizer.getAttribute("aria-disabled")).toBe("true");
-    expect(resizer.title).toBe("窓を広げると幅を変えられます");
+    expect(resizer.title).toBe("ウィンドウを広げると配置図の幅を変えられます");
     expect(resizer.getAttribute("aria-valuenow")).toBe("208");
     for(const key of ["ArrowLeft","ArrowRight","Home","End"]){
       await act(async()=>resizer.dispatchEvent(new KeyboardEvent("keydown",{key,bubbles:true,cancelable:true})));

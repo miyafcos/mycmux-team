@@ -9,7 +9,9 @@ def test_v2_evidence_is_captured_only_for_a_new_successful_pty():
     source = (ROOT / "src-tauri/src/commands/terminal.rs").read_text(encoding="utf-8")
     create = source[source.index("fn create_session_blocking("):source.index("pub(crate) fn prepare_spawn_command(")]
     assert create.index("TabAccountEvidence::claude(&loaded.status)") < create.index("state.session_manager.create(")
-    assert create.index("created?;") < create.index("tab_evidence::remember(")
+    created = create.index("let created = state.session_manager.create(")
+    success = create.index("pending_conversation.finish(created)?;", created)
+    assert success < create.index("tab_evidence::remember(")
     evidence_notice = 'app_handle.emit("tab-account-evidence-updated", serde_json::json!({ "profile_id": profile_id }))'
     assert create.index("tab_evidence::remember(") < create.index(evidence_notice)
     assert re.search(r"if !reattach \{\s*if let Some\(\(base, evidence\)\) = pending_account_evidence", create)

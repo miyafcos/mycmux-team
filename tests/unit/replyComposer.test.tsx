@@ -306,7 +306,7 @@ describe("ReplyComposer mentions", () => {
     const note = container.querySelector<HTMLElement>(".cmux-dashboard-composer-note");
     expect(note?.getAttribute("role")).toBe("status");
     expect(note?.querySelector("[data-dashboard-status]")?.getAttribute("data-dashboard-status")).toBe("unknown");
-    expect(note?.querySelector("[role=img]")?.getAttribute("aria-label")).toBe("入力をキューに追加しましたが、対象タブが未マウントのため画面で確認できませんでした");
+    expect(note?.querySelector("[role=img]")?.getAttribute("aria-label")).toBe("端末に入力しましたが、送信先の画面を読み取れませんでした");
     expect(note?.querySelector("[role=img]")?.getAttribute("aria-label")).not.toContain("送信を画面で確認しました");
   });
 
@@ -419,7 +419,7 @@ describe("ReplyComposer mentions", () => {
     await act(async () => { retry?.click(); await Promise.resolve(); });
     expect(mocks.handleSocketCommand.mock.calls.filter(([, input]) => input.sessionId === "session-a")).toHaveLength(1);
     expect(mocks.handleSocketCommand.mock.calls.filter(([, input]) => input.sessionId === "session-b")).toHaveLength(2);
-    expect(dashboardText(container)).toContain("書き込み結果は未確認");
+    expect(dashboardText(container)).toContain("届いたか未確認");
   });
 
   it("accepts a minimap-tab drop without changing the layout drag store", async () => {

@@ -740,9 +740,9 @@ function compileGroupingPlanCore(
   for (const group of adopted) {
     const workspaceId = group.destination.kind === "new_workspace" ? allocator.workspaceId(group.groupId) : null;
     if (workspaceId) noteGeneratedId(workspaceId);
-    if (group.layout!.columns.length > 4) errors.push(`グループ ${group.groupId} の列数が4を超えます`);
+    if (group.layout!.columns.length > 4) errors.push(`グループ「${group.title}」で横に並ぶ表示場所が4つを超えます`);
     group.layout!.columns.forEach((column, columnIndex) => {
-      if (column.panes.length > 4) errors.push(`グループ ${group.groupId} で上下に表示するタブ数が4を超えます`);
+      if (column.panes.length > 4) errors.push(`グループ「${group.title}」で上下に並ぶ表示場所が4つを超えます`);
       column.panes.forEach((_itemPane, paneIndex) => {
         if (!_itemPane.existingPaneId) noteGeneratedId(allocator.paneId(group.groupId, columnIndex, paneIndex));
       });
@@ -754,7 +754,7 @@ function compileGroupingPlanCore(
   const moved = new Map<string, PaneTab>();
   for (const id of targetIds) {
     const found = sourceIndex.get(id);
-    if (!found) return { ok: false, errors: [`タブ ${id} が見つかりません`], stale: [] };
+    if (!found) return { ok: false, errors: [`配置案にあるタブが見つかりません。タブの一覧を確認してください`], stale: [] };
     moved.set(id, structuredClone(found.tab));
   }
   const preferredTabId = selectedTabId(current, context.activeSessionId, context.activeWorkspaceId);
@@ -781,7 +781,7 @@ function compileGroupingPlanCore(
           const destId = group.destination.kind === "existing_workspace" ? group.destination.workspaceId : null;
           const destination = next.find(w => w.id === destId);
           const target = destination?.panes.find(p => p.id === spec.existingPaneId);
-          if (!destination || !target) { errors.push("追加先の表示場所が見つかりません: " + spec.existingPaneId); return; }
+          if (!destination || !target) { errors.push(`グループ「${group.title}」の追加先の表示場所が見つかりません`); return; }
           const combined = [...target.tabs, ...tabs];
           const active = preferredTabId && combined.some(t => t.id === preferredTabId) ? preferredTabId : target.activeTabId;
           destination.panes = destination.panes.map(p => p.id === target.id ? {
@@ -830,8 +830,8 @@ function compileGroupingPlanCore(
         if (!anchor) { mergedColumns.push(column); return; }
         const originalColumnIndex = originalColumns.findIndex(candidate => candidate.includes(anchor));
         const target = mergedColumns[originalColumnIndex];
-        if (!target) { errors.push(`既存列の表示場所が見つかりません: ${anchor}`); return; }
-        if (target.length + column.length > 4) { errors.push(`ワークスペース ${destinationWorkspaceId} で上下に表示するタブ数が4を超えます`); return; }
+        if (!target) { errors.push(`ワークスペース「${next[index].name}」に追加先の表示場所が見つかりません`); return; }
+        if (target.length + column.length > 4) { errors.push(`ワークスペース「${next[index].name}」で上下に並ぶ表示場所が4つを超えます`); return; }
         target.push(...column);
       });
       if (errors.length) return { ok: false, errors, stale: [] };
@@ -849,7 +849,7 @@ function compileGroupingPlanCore(
         splitColumns: mergedColumns,
       });
       if ((merged.splitColumns ?? []).length > Math.max(4, current.find(w => w.id === destinationWorkspaceId)?.splitColumns?.length ?? 0)) {
-        return { ok: false, errors: [`ワークスペース ${next[index].id} の列数が4を超えます`], stale: [] };
+        return { ok: false, errors: [`ワークスペース「${next[index].name}」で横に並ぶ表示場所が上限を超えます`], stale: [] };
       }
       next[index] = merged;
       destinationColumnSlots.set(destinationWorkspaceId, mergedColumns);
@@ -1021,11 +1021,11 @@ function expectedResultErrors(
   const sameIds = (left: readonly string[], right: readonly string[]) => (
     [...left].sort().join("\0") === [...right].sort().join("\0")
   );
-  if (!same(transaction.expected.tabs, actualTabs)) errors.push("expected tabs metricsが実レイアウトと一致しません");
-  if (!same(transaction.expected.splitColumns, actualSplitColumns)) errors.push("expected splitColumnsが実レイアウトと一致しません");
-  if (!same(transaction.expected.activeTabs, actualActiveTabs)) errors.push("expected activeTabsが実レイアウトと一致しません");
-  if (!sameIds(transaction.expected.movedTabIds, [...targetIds])) errors.push("moved metricsが再計算値と一致しません");
-  if (!sameIds(transaction.expected.unassignedTabIds, plan.unassignedTabIds)) errors.push("unassigned metricsが再計算値と一致しません");
+  if (!same(transaction.expected.tabs, actualTabs)) errors.push("タブの位置が配置案と一致しません");
+  if (!same(transaction.expected.splitColumns, actualSplitColumns)) errors.push("表示場所の並びが配置案と一致しません");
+  if (!same(transaction.expected.activeTabs, actualActiveTabs)) errors.push("各表示場所で手前に出るタブが配置案と一致しません");
+  if (!sameIds(transaction.expected.movedTabIds, [...targetIds])) errors.push("移動するタブが確認時と一致しません");
+  if (!sameIds(transaction.expected.unassignedTabIds, plan.unassignedTabIds)) errors.push("行き先が未指定のタブが確認時と一致しません");
   const deferred = new Set(plan.groups.filter((group) => !group.adopted || group.disposition === "keep")
     .flatMap((group) => group.tabIds));
   const expectedKept = [...new Set([
@@ -1033,7 +1033,7 @@ function expectedResultErrors(
       .filter((id) => !targetIds.has(id) && !plan.unassignedTabIds.includes(id)),
     ...deferred,
   ])].filter((id) => !targetIds.has(id));
-  if (!sameIds(transaction.expected.keptTabIds, expectedKept)) errors.push("kept metricsが再計算値と一致しません");
+  if (!sameIds(transaction.expected.keptTabIds, expectedKept)) errors.push("今の場所に残すタブが確認時と一致しません");
   const nonEmptyBeforeWorkspaceIds = new Set(before
     .filter((workspace) => workspace.panes.some((pane) => pane.tabs.length > 0))
     .map((workspace) => workspace.id));
@@ -1043,10 +1043,10 @@ function expectedResultErrors(
       && workspace.panes.every((pane) => pane.tabs.length === 0)
     ))
     .map((workspace) => workspace.id);
-  if (!sameIds(transaction.expected.emptyWorkspaceIds, expectedEmpty)) errors.push("empty workspace metricsが再計算値と一致しません");
+  if (!sameIds(transaction.expected.emptyWorkspaceIds, expectedEmpty)) errors.push("空になるワークスペースが確認時と一致しません");
   const beforeIds = new Set(before.map((workspace) => workspace.id));
   const expectedNew = transaction.workspaces.filter((workspace) => !beforeIds.has(workspace.id)).map((workspace) => workspace.id);
-  if (!sameIds(transaction.expected.newWorkspaceIds, expectedNew)) errors.push("new workspace metricsが再計算値と一致しません");
+  if (!sameIds(transaction.expected.newWorkspaceIds, expectedNew)) errors.push("新しく作るワークスペースが確認時と一致しません");
 
   const activeTabId = selectedTabId(before, context.activeSessionId, context.activeWorkspaceId);
   const activeWasMoved = Boolean(activeTabId && targetIds.has(activeTabId));
@@ -1059,7 +1059,7 @@ function expectedResultErrors(
   if (transaction.expected.focusWorkspaceId !== expectedFocus.workspaceId
     || transaction.expected.focusSessionId !== expectedFocus.sessionId
     || transaction.expected.focusTabId !== expectedFocus.tabId) {
-    errors.push("focus metricsが再計算値と一致しません");
+    errors.push("再配置後に選択するタブやワークスペースが確認時と一致しません");
   }
   return errors;
 }
@@ -1290,7 +1290,7 @@ export function createGroupingEngine(): GroupingEngine {
       issuedIdentity = undefined;
     }
     if (!issuedIdentity) {
-      return { ok: false, kind: "invalid_input", errors: ["このエンジンが発行した適用チケットではありません"] };
+      return { ok: false, kind: "invalid_input", errors: ["確認済みの配置案が見つかりません。配置案をもう一度確認してください"] };
     }
     issuedTickets.delete(ticket.issuanceId);
     const attempt = Object.freeze({}) as GroupingCommitAttempt;
@@ -1305,7 +1305,7 @@ export function createGroupingEngine(): GroupingEngine {
     deps: GroupingEngineDependencies,
   ): CommitResult => {
     if (poisoned || poisonedBoundaries.has(deps.boundaryToken)) {
-      return { ok: false, kind: "boundary_poisoned", errors: ["rollback_failed 後は再適用できません"] };
+      return { ok: false, kind: "boundary_poisoned", errors: ["元の配置に戻ったか確認できず、再配置を停止しました。作業内容を確認してからアプリを再起動してください。"] };
     }
 
     let latest: Workspace[];
@@ -1321,14 +1321,14 @@ export function createGroupingEngine(): GroupingEngine {
         || !ticket.transaction.expected
         || typeof ticket.context.allocationSeed !== "string"
         || typeof ticket.context.createdAt !== "number") {
-        return { ok: false, kind: "invalid_input", errors: ["適用チケットの構造が不正です"] };
+        return { ok: false, kind: "invalid_input", errors: ["確認済みの配置案を読み取れません。配置案をもう一度確認してください"] };
       }
       const expectedPreviewId = previewIdFor(ticket.planSignature, ticket.inputSignature, ticket.context.allocationSeed);
       if (ticket.previewId !== expectedPreviewId
         || issuedIdentity.previewId !== ticket.previewId
         || issuedIdentity.schemaEpoch !== ticket.schemaEpoch
         || issuedIdentity.transactionIdentity !== hashCanonical(ticket.transaction)) {
-        return { ok: false, kind: "invalid_input", errors: ["適用チケットのidentityが一致しません"] };
+        return { ok: false, kind: "invalid_input", errors: ["確認した配置案と適用する内容が一致しません。配置案をもう一度確認してください"] };
       }
       if (hashCanonical(canonicalPlan(plan)) !== ticket.planSignature) {
         return { ok: false, kind: "plan_changed", errors: ["確認後に再配置案が変更されています"] };
@@ -1349,14 +1349,14 @@ export function createGroupingEngine(): GroupingEngine {
         };
       }
       if (persistentSignature(ticket.transaction.workspaces) !== ticket.outputSignature) {
-        return { ok: false, kind: "invalid_input", errors: ["適用チケットの内容が一致しません"] };
+        return { ok: false, kind: "invalid_input", errors: ["確認後に配置の内容が変わりました。配置案をもう一度確認してください"] };
       }
       const compiled = compileGroupingPlan(plan, latest, liveContext);
       if (!compiled.ok) {
         return { ok: false, kind: "invalid_input", stale: compiled.stale, errors: compiled.errors };
       }
       if (persistentSignature(compiled.transaction.workspaces) !== ticket.outputSignature) {
-        return { ok: false, kind: "invalid_input", errors: ["確認時と適用時のコンパイル結果が一致しません"] };
+        return { ok: false, kind: "invalid_input", errors: ["配置案を組み直した結果が確認時と一致しません"] };
       }
       const metricErrors = expectedResultErrors(plan, latest, compiled.transaction, liveContext);
       if (metricErrors.length > 0) {
@@ -1437,11 +1437,11 @@ export function createGroupingEngine(): GroupingEngine {
         return rollback(identityIssues.map(identityIssueError));
       }
       if (persistentSignature(actualLayout) !== persistentSignature(intendedState.workspaces)) {
-        return rollback(["永続レイアウトがexpectedResultと一致しません"]);
+        return rollback(["適用後のタブの配置が確認した内容と一致しません"]);
       }
       deps.applySelection(structuredClone(intendedSelection));
       if (!sameState(snapshotFrom(deps), intendedState)) {
-        return rollback(["focusまたはselectionがexpectedResultと一致しません"]);
+        return rollback(["適用後の配置か選択中のタブが確認した内容と一致しません"]);
       }
       const report = buildApplyReport(before.workspaces, recompiled.transaction.expected);
       const appliedAt = Date.now();
@@ -1476,7 +1476,7 @@ export function createGroupingEngine(): GroupingEngine {
   const commitClaimedGrouping: GroupingEngine["commitClaimedGrouping"] = (plan, attempt, deps) => {
     const claimed = claimedTickets.get(attempt);
     if (!claimed) {
-      return { ok: false, kind: "invalid_input", errors: ["適用試行が無効または既に使用されています"] };
+      return { ok: false, kind: "invalid_input", errors: ["この配置案を適用できません。配置案をもう一度確認してください"] };
     }
     claimedTickets.delete(attempt);
     return commitClaimedCore(plan, claimed.ticket, claimed.issuedIdentity, deps);
@@ -1504,7 +1504,7 @@ export function createGroupingEngine(): GroupingEngine {
 
   const restoreGroupingUndo = (deps: GroupingEngineDependencies): UndoResult => {
     if (poisoned || poisonedBoundaries.has(deps.boundaryToken)) {
-      return { ok: false, kind: "boundary_poisoned", reason: "rollback_failed 後は元に戻せません" };
+      return { ok: false, kind: "boundary_poisoned", reason: "元の配置に戻ったか確認できず、取り消しもできません。作業内容を確認してからアプリを再起動してください。" };
     }
     let undo = deps.undo.get();
     if (!undo) return { ok: false, kind: "missing", reason: "戻せる再配置がありません" };

@@ -19,7 +19,10 @@ vi.mock("../../src/stores/launcherDirsStore", () => ({ useLauncherDirsStore: (se
 vi.mock("../../src/stores/workspaceLayoutStore", () => ({ useWorkspaceLayoutStore: (select: (s: typeof mocks.layout) => unknown) => select(mocks.layout) }));
 vi.mock("../../src/stores/workspaceListStore", () => ({ useWorkspaceListStore: (select: (s: { workspaces: never[]; activeWorkspaceId: string }) => unknown) => select({ workspaces: [], activeWorkspaceId: "ws" }) }));
 vi.mock("../../src/stores/uiStore", () => ({ useUiStore: Object.assign((select: (s: typeof mocks.ui) => unknown) => select(mocks.ui), { getState: () => mocks.ui, subscribe: () => () => {} }) }));
-vi.mock("../../src/lib/claudeCodexModels", () => ({ useLaunchModels: (entry?: { models: unknown[] }) => entry?.models ?? [] }));
+vi.mock("../../src/lib/claudeCodexModels", () => ({
+  useLaunchModels: (entry?: { models: unknown[] }) => entry?.models ?? [],
+  useLaunchModelCatalog: (entry?: { models: unknown[] }) => ({ choices: entry?.models ?? [], pending: false }),
+}));
 
 import LauncherPane from "../../src/components/workspace/LauncherPane";
 import { launcherStrings as S } from "../../src/components/workspace/launcherStrings";

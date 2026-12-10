@@ -123,6 +123,8 @@ import { closePaneOperation, type PaneCloseResult } from "../../src/lib/paneClos
 import { PEER_COMMAND_EVENTS } from "../../src/lib/socketCommandWindows";
 import { webPaneCommandContext } from "../../src/components/workspace/webPaneCommandQueue";
 
+const groupingSchemaErrorMessage = /^保存データの形式を確認できないか、対応していない形式のため、タブ再配置を利用できません。$/;
+
 describe("SocketListener production autosave subscriptions", () => {
   let host: HTMLDivElement | null = null;
   let root: Root | null = null;
@@ -335,6 +337,44 @@ describe("SocketListener production autosave subscriptions", () => {
       }],
     };
   }
+
+  it.each(["main", "mycmux-w1"])("reattaches %s from its published fragment on renderer reload", async label => {
+    productionRaceMocks.windowLabel = label;
+    resetWindowContextCacheForTests();
+    useWorkspaceListStore.setState({ workspaces: [], activeWorkspaceId: null });
+    const { restoreWorkspaceConfigs: restore } =
+      await vi.importActual<typeof import("../../src/lib/workspaceRestore")>("../../src/lib/workspaceRestore");
+    vi.mocked(restoreWorkspaceConfigs).mockImplementationOnce(restore);
+    const saved = {
+      id: "live-workspace", name: "Live", grid_template_id: "1x1", created_at: 1,
+      panes: [{ pane_id: "live-pane", agent_id: "shell", active_tab_id: "live-tab",
+        tabs: [{ tab_id: "live-tab", session_id: "pty-live", agent_id: "shell", type: "terminal" }] }],
+    };
+    productionRaceMocks.getWindowFragments.mockResolvedValue([{
+      window_label: label, workspaces: [saved], active_workspace_id: saved.id,
+      active_pane_id: "live-pane", active_tab_id: "live-tab",
+    }, {
+      window_label: label === "main" ? "mycmux-w1" : "main",
+      workspaces: [{ ...saved, id: "peer-workspace" }],
+    }]);
+    productionRaceMocks.getAppSettings.mockResolvedValue({ schema_version: 1, theme_id: "default" });
+    productionRaceMocks.readAgentSessionMappings.mockResolvedValue({});
+    productionRaceMocks.loadPersistentData.mockResolvedValue({
+      supported: true, schemaVersion: 1,
+      data: { schema_version: 1, settings: { theme_id: "default" }, workspaces: [{ ...saved, id: "old-workspace" }] },
+    });
+
+    const Harness = () => { useWorkspacePersist(); return null; };
+    host = document.body.appendChild(document.createElement("div"));
+    root = createRoot(host);
+    await act(async () => root?.render(createElement(Harness)));
+    const restored = useWorkspaceListStore.getState();
+    expect(productionRaceMocks.getWindowFragments).toHaveBeenCalledWith(true);
+    expect(restored.workspaces.map(row => row.id)).toEqual([saved.id]);
+    expect(restored.workspaces[0].panes[0].tabs[0].sessionId).toBe("pty-live");
+    expect(restored.activeWorkspaceId).toBe(saved.id);
+    expect(productionRaceMocks.killSession).not.toHaveBeenCalled();
+  });
 
   async function mountQuitWindow(label: string, workspace: Workspace) {
     productionRaceMocks.windowLabel = label;
@@ -1039,7 +1079,7 @@ describe("SocketListener production autosave subscriptions", () => {
         loadedSchemaVersion: null,
         migrationComplete: false,
       });
-      expect(() => assertGroupingSchemaCompatible()).toThrowError(/schema/);
+      expect(() => assertGroupingSchemaCompatible()).toThrowError(groupingSchemaErrorMessage);
 
       await act(async () => {
         releaseMapping();
@@ -1103,13 +1143,13 @@ describe("SocketListener production autosave subscriptions", () => {
     }), { timeout: 10_000 });
 
     expect(useToastStore.getState().toasts.map((toast) => toast.message)).toContain(
-      "保存データの読み込みに失敗したため、この起動中は保存を停止しました。ワークスペースは保存できていません。",
+      "保存データを読み込めなかったため、今回は保存を停止しました。この起動中のワークスペースの変更は保存されません。",
     );
     expect(useGroupingRuntimeStore.getState().persistentSchema).toMatchObject({
       migrationComplete: false,
       schemaEpoch: initialGroupingSchemaEpoch + 1,
     });
-    expect(() => assertGroupingSchemaCompatible()).toThrowError(/schema/);
+    expect(() => assertGroupingSchemaCompatible()).toThrowError(groupingSchemaErrorMessage);
     const preventDefault = vi.fn();
     await act(async () => productionRaceMocks.closeHandler?.({ preventDefault }));
 
@@ -1131,7 +1171,7 @@ describe("SocketListener production autosave subscriptions", () => {
     [
       { kind: "invalidPayloadSchema", schemaVersion: 999, message: "payload mismatch" },
       "invalidPayloadSchema",
-      "保存しようとした data.json の schema 999 が現在の形式と一致しないため、この起動中は保存を停止しました。元の data.json は変更していません。",
+      "書き込もうとしたデータの形式（バージョン 999）が合いません。この起動中の変更は保存されず、元の data.json はそのままです。",
     ],
   ] as const)(
     "stops retry and close saves for terminal %s failures",
@@ -1183,7 +1223,7 @@ describe("SocketListener production autosave subscriptions", () => {
         migrationComplete: false,
         schemaEpoch: groupingSchemaEpochBeforeFailure + 1,
       });
-      expect(() => assertGroupingSchemaCompatible()).toThrowError(/schema/);
+      expect(() => assertGroupingSchemaCompatible()).toThrowError(groupingSchemaErrorMessage);
       expect(productionRaceMocks.savePersistentData).toHaveBeenCalledOnce();
       expect(useToastStore.getState().toasts.map((toast) => toast.message)).toEqual([diagnostic]);
       await act(async () => productionRaceMocks.closeHandler?.({ preventDefault: vi.fn() }));
@@ -1228,9 +1268,9 @@ describe("SocketListener production autosave subscriptions", () => {
       requiresUnsavedConfirmation: true,
     }), { timeout: 10_000 });
     expect(useToastStore.getState().toasts.map((toast) => toast.message)).toEqual([
-      "保存データの読み込みに失敗したため、この起動中は保存を停止しました。ワークスペースは保存できていません。",
+      "保存データを読み込めなかったため、今回は保存を停止しました。この起動中のワークスペースの変更は保存されません。",
     ]);
-    expect(() => assertGroupingSchemaCompatible()).toThrowError(/schema/);
+    expect(() => assertGroupingSchemaCompatible()).toThrowError(groupingSchemaErrorMessage);
     expect(productionRaceMocks.savePersistentData).not.toHaveBeenCalled();
   });
 
@@ -1258,7 +1298,7 @@ describe("SocketListener production autosave subscriptions", () => {
     expect(useToastStore.getState().toasts.map((toast) => toast.message)).toEqual([
       "この環境では data.json を安全に保存できないため、この起動中は保存を停止しました。元の data.json は変更していません。",
     ]);
-    expect(() => assertGroupingSchemaCompatible()).toThrowError(/schema/);
+    expect(() => assertGroupingSchemaCompatible()).toThrowError(groupingSchemaErrorMessage);
   });
 
   it("requires an unsaved close choice after load-time future-schema quarantine with new workspace tabs", async () => {
@@ -1431,7 +1471,7 @@ describe("SocketListener production autosave subscriptions", () => {
       schemaVersion: 999,
       requiresUnsavedConfirmation: true,
     });
-    expect(() => assertGroupingSchemaCompatible()).toThrowError(/schema/);
+    expect(() => assertGroupingSchemaCompatible()).toThrowError(groupingSchemaErrorMessage);
 
     const rejectedPreventDefault = vi.fn();
     await act(async () => productionRaceMocks.closeHandler?.({

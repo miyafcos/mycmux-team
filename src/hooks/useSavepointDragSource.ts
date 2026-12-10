@@ -4,6 +4,7 @@ import { beginLayoutOperation, isPreparingLayoutQuit } from "../lib/layoutQuit";
 import { cliAccountSessionErrorMessage } from "../lib/cliAccounts";
 import {
   prepareSavepointDropOpen,
+  savepointClaudeEnv,
   resolveSavepointPaneDropIntent,
   resolveSavepointReleaseDisposition,
   type SavepointReleaseDisposition,
@@ -174,7 +175,7 @@ async function commitSavepointDrop(
       return;
     }
     const beforePaneIds = new Set(workspace.panes.map((pane) => pane.id));
-    const paneOptions = prepared.mode === "full"
+    const paneOptions: ReturnType<typeof resolveSpawnPlan>["paneOptions"] & { commandArgv?: string[] } = prepared.mode === "full"
       ? {
           agentId: prepared.joined.agent_kind === "claude" ? "claude-code" : prepared.joined.agent_kind,
           agentKind: prepared.joined.agent_kind,
@@ -189,6 +190,9 @@ async function commitSavepointDrop(
           label: item.label,
           cwd: prepared.joined.resolved_cwd,
         }, prepared.joined.handoff_path).paneOptions;
+    if (prepared.mode === "handoff" && item.sourceAgentKind === "claude") {
+      paneOptions.launchEnv = { ...paneOptions.launchEnv, ...savepointClaudeEnv(prepared.joined.launch_profile) };
+    }
     useWorkspaceListStore.getState().setActiveWorkspace(latestTarget.workspaceId);
     const layoutStore = useWorkspaceLayoutStore.getState();
     layoutStore.addPaneToWorkspaceWithOptions(

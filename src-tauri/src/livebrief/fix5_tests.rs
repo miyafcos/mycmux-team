@@ -112,7 +112,7 @@ fn k1_same_conversation_replay_preserves_ambiguous_handoff_and_settles_later_b()
         let prior = refresh_autonomy(Some(prior), None, BASE + 11_000, None).unwrap();
         assert_output(&prior, case, &steps[5]);
         let replay = bootstrap_transcript_seeded(
-            &path, "claude", &binding(), "fix5", None, None, MAX_BOOTSTRAP_BYTES, Some(&prior),
+            &path, "claude", &binding(), "fix5", &mut TranscriptHistory::default(), MAX_BOOTSTRAP_BYTES, Some(&prior),
         ).unwrap();
         let replay = refresh_autonomy(Some(replay), Some(&prior), BASE + 12_000, None).unwrap();
         assert_output(&replay, case, &steps[5]);
@@ -121,7 +121,7 @@ fn k1_same_conversation_replay_preserves_ambiguous_handoff_and_settles_later_b()
         }
         std::fs::write(&path, body).unwrap();
         let delivered = bootstrap_transcript_seeded(
-            &path, "claude", &binding(), "fix5", None, None, MAX_BOOTSTRAP_BYTES, Some(&replay),
+            &path, "claude", &binding(), "fix5", &mut TranscriptHistory::default(), MAX_BOOTSTRAP_BYTES, Some(&replay),
         ).unwrap();
         let delivered = refresh_autonomy(Some(delivered), Some(&replay), BASE + 13_000, None).unwrap();
         assert_output(&delivered, case, &steps[7]);

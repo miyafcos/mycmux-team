@@ -220,9 +220,9 @@ def test_savepoint_overlay_copy_matches_left_right_full_resume_and_bottom_paste(
     assert 'target?.mode === "spawn"' in overlay
     assert "onlineStrings.dragDropFullResumeSplit(target.direction)" in overlay
     assert "onlineStrings.dragDropFullResumeSplit(savepointDropTarget.direction)" in terminal_pane
-    assert "左・右端: 完全再開" in strings
+    assert "左右で完全再開" in strings
     assert 'direction === "left" ? "左に完全再開" : "右に完全再開"' in strings
-    assert "下: この会話へ引き継ぎ" in strings
+    assert "下端で会話に引き継ぎ文を貼り付け" in strings
     assert ("paneDndStrings.handoff" "Split(savepointDropTarget.direction)") not in terminal_pane
 
 

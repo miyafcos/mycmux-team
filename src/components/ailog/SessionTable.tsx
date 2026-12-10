@@ -140,7 +140,7 @@ export function SessionTable({
       </div>
       <ReportPeriod range={report.range} />
       {draftQuery !== query ? <div role="status" style={noteStyle}>入力中の検索語は0.25秒後に一覧へ反映します。</div> : null}
-      <div role="note" style={noteStyle}>親子を1組として表示しています。ターン・コスト相当は選んだ期間{modelFilterActive ? "・モデル" : ""}に一致する分です。「子を含む」は親と子の合計で、各行を足し直すものではありません。手戻りは会話全体の値です。</div>
+      <div role="note" style={noteStyle}>親子を1組として表示しています。ターン・コスト相当は選んだ期間{modelFilterActive ? "・モデル" : ""}に一致する分です。親の行には子の分も含まれます。子の行を足すと二重に数えてしまいます。手戻りは会話全体の値です。</div>
       {error ? <div role="alert" style={{ ...noteStyle, color: "var(--cmux-red)" }}>指定した条件でセッション一覧を取得できませんでした。{appliedQuery ? `直前の「${appliedQuery}」の一覧を表示しています。` : "直前の一覧を表示しています。"}<button type="button" onClick={onRetry} style={{ ...subtleButtonStyle, marginLeft: 6 }}>同じ条件で再試行</button><div aria-label="技術情報"><strong>技術情報</strong>{error}</div></div> : null}
 
       <div ref={virtual.ref} onScroll={virtual.onScroll} aria-busy={loading} style={{ maxHeight: 420, overflow: "auto", border: "1px solid var(--cmux-border)", borderRadius: 6 }}>
@@ -177,7 +177,7 @@ export function SessionTable({
                       <button type="button" onClick={() => setRowDetailKey(row.kind + ":" + row.sessionId)} style={subtleButtonStyle}>詳細</button>
                     </div>
                     <div style={{ ...noteStyle, overflow: "hidden", textOverflow: "ellipsis" }}>
-                      {row.lineage?.state === "legacy" ? "親子の区別なし（元ログなし）" : row.presentation?.parentMissing ? "親の記録なし" : row.presentation?.cycle ? "親子関係に循環あり" : row.presentation?.contextOnly ? "表示用の親（条件に一致する使用なし）" : row.presentation?.childrenCount ? `子 ${row.presentation.childrenCount}件` : ""}
+                      {row.lineage?.state === "legacy" ? "親子の区別なし（元ログなし）" : row.presentation?.parentMissing ? "親の記録なし" : row.presentation?.cycle ? "親子関係が循環" : row.presentation?.contextOnly ? "親（子だけが該当）" : row.presentation?.childrenCount ? `子 ${row.presentation.childrenCount}件` : ""}
                     </div>
                   </th>
                   <td style={tdClipStyle} title={row.projectLabel ?? undefined}>
@@ -225,7 +225,7 @@ export function SessionTable({
         </button>
         <span style={noteStyle}>
           {report.total === 0
-            ? "該当するセッションはありません (絞り込みや期間を変えると表示されます)"
+            ? "条件に合うセッションがありません。絞り込みや期間を変えてみてください。"
             : `${formatCount(from)}–${formatCount(to)} / ${formatCount(report.total)} 組（${currentPage + 1} / ${pageCount} ページ）${loading ? ` · ${page + 1}ページ目・${sort === appliedSort ? "同じ並び順" : "新しい並び順"}を更新中` : ""}`}
         </span>
       </div>

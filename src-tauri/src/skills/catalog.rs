@@ -260,7 +260,7 @@ fn listing(home: &Path, shared: &Path) -> BTreeMap<String, (String, String)> {
     let mut result: BTreeMap<String, (String, String)> = BTreeMap::new();
     for path in candidates.into_iter().take(10) {
         let mut prefix = Vec::new();
-        if let Ok(f) = fs::File::open(path) {
+        if let Ok(f) = crate::transcript_io::TranscriptFile::open("skills", path) {
             let _ = f.take(4 * 1024 * 1024).read_to_end(&mut prefix);
         }
         for line in prefix.split(|b| *b == b'\n') {

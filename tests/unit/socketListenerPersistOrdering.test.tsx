@@ -1,6 +1,8 @@
 // @vitest-environment jsdom
 
 import { act, createElement } from "react";
+import { listen } from "@tauri-apps/api/event";
+import { useToastStore } from "../../src/stores/toastStore";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -255,6 +257,21 @@ describe("SocketListener persistent write ordering", () => {
     host = null;
     vi.restoreAllMocks();
     vi.useRealTimers();
+  });
+
+  it("shows a profile-only restore failure and preserves the saved Claude identity", async () => {
+    const restored = workspace("profile");
+    const id = "11111111-1111-4111-8111-111111111111";
+    Object.assign(restored.panes[0].tabs[0], { agentKind: "claude", agentSessionId: id, claudeSessionId: id });
+    act(() => useWorkspaceListStore.setState({ workspaces: [restored] }));
+    const callback = vi.mocked(listen).mock.calls.find(([event]) => event === "claude-profile-restore-warning")?.[1];
+    expect(callback).toBeDefined();
+    act(() => callback!({ event: "claude-profile-restore-warning", id: 1,
+      payload: { session_id: "session-ordering", reason: "profiles directory is read-only" } }));
+    expect(useToastStore.getState().toasts.at(-1)?.message).toContain("profiles directory is read-only");
+    expect(useWorkspaceListStore.getState().workspaces[0].panes[0].tabs[0]).toMatchObject({
+      agentKind: "claude", agentSessionId: id, claudeSessionId: id,
+    });
   });
 
   it("serializes a request preflight ahead of a later autosave and preserves the request ACK", async () => {

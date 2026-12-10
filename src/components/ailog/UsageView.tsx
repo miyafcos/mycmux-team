@@ -58,10 +58,10 @@ export const UsageView = memo(function UsageView(props: {
       {failure("概要", p.error, p.onRefresh)}
       {p.overview && p.error ? <ReportPeriod range={p.overview.range} /> : null}
       {p.overview ? <AilogOverview overview={p.overview} metric={p.metric} preset={p.preset} previousTotals={previousTotals} previousTotalsStatus={p.previousTotalsStatus} filtered={Boolean(modelSel)} /> : p.loading ? <SkeletonBlock height={90} label="概要を読み込み中" /> : !p.error ? <ReportNotLoaded label="概要" onLoad={p.onRefresh} /> : null}
-      {!p.overview ? <div style={noteStyle}>セッション総数は未取得です。</div> : null}
+      {!p.overview ? <div style={noteStyle}>セッションの総数はまだ分かりません。</div> : null}
       </section>
     </RefreshingBlock>
-    {p.noData && p.statusPending ? <div style={noteStyle}>インデックス状態を確認中です。</div> : null}
+    {p.noData && p.statusPending ? <div style={noteStyle}>記録の取り込み状況を確認しています。</div> : null}
     {p.noData && !p.statusPending && !p.loading && !p.usageLoading && !independent ? p.selection
       ? <EmptyState kind="no-data" title="絞り込みに一致する記録なし" message="絞り込みを解除するか、期間を広げてください。" onPrimary={() => p.onSelect(null)} primaryLabel="絞り込みを解除" />
       : <EmptyState kind={p.neverIndexed ? "not-indexed" : "no-data"} onPrimary={p.onStartIndex} busy={p.running} /> : null}
@@ -82,7 +82,7 @@ export const UsageView = memo(function UsageView(props: {
         { value: "title", label: "主題" }, { value: "agent", label: "エージェント" }, { value: "work", label: "作業種別" }]} />
       {modelAxis ? <section id="ailog-compare"><RefreshingBlock busy={p.usageLoading}>
         <ButtonGroup ariaLabel="まとめ方" roleLabel="まとめ方" value={p.seriesAxis} onChange={p.onSeriesAxis} options={SERIES_AXES.map(entry => ({ value: entry.value, label: entry.label, title: usageAxisHint(entry, visible) }))} />
-        <label style={{ ...noteStyle, display: "block", margin: "10px 0" }}><input type="checkbox" checked={p.excludeSynthetic} onChange={event => setExcludeSynthetic(event.target.checked)} />内部生成レコードをこの表から除く</label>
+        <label style={{ ...noteStyle, display: "block", margin: "10px 0" }}><input type="checkbox" checked={p.excludeSynthetic} onChange={event => setExcludeSynthetic(event.target.checked)} />自動生成の仮記録をこの表から除く</label>
         {p.series ? <UsageModelTable report={p.series} metric={p.metric} excludeSynthetic={p.excludeSynthetic} selection={p.selection} onSelect={p.onSelect} /> : <SkeletonBlock height={200} label="内訳を読み込み中" />}
       </RefreshingBlock></section> : axis === "work" ? <section id="ailog-purpose"><RefreshingBlock busy={p.modelsLoading}>{failure("作業種別", p.modelsError, p.onRetryModels)}
         {p.models ? <>{breakdownPeriod(p.models.range)}{p.models.byWorkTag.length ? <WorkTagTable report={p.models} /> : <EmptyState kind="no-data" />}</> : p.modelsLoading ? <SkeletonBlock height={160} label="作業種別を読み込み中" /> : !p.modelsError ? <ReportNotLoaded label="作業種別" onLoad={p.onRetryModels} /> : null}
@@ -99,7 +99,7 @@ export const UsageView = memo(function UsageView(props: {
         : p.sessionError ? <ReportFailure label="セッション" error={p.sessionError} onRetry={p.onRetrySessions} /> : p.sessionLoading ? <SkeletonBlock height={240} label="セッションを読み込み中" /> : <ReportNotLoaded label="セッション" onLoad={p.onRetrySessions} />}</RefreshingBlock>
     </Section> : section === "rework" ? <Section id="ailog-learning" title="手戻り"><ReworkRankings />
       {p.overview ? <div style={noteStyle}>ツール実行のまま終了した割合: {p.overview.totals.sessions ? (p.overview.rework.abandonedSessions / p.overview.totals.sessions * 100).toFixed(1) : "0"}%</div> : null}
-    </Section> : section === "handoffs" ? <Section id="ailog-handoffs" title="モデル切替" subtitle="同じセッションで続けて別のモデルに切り替わった回数です。切り替えの良し悪しは判定しません。"><HandoffTable /></Section>
+    </Section> : section === "handoffs" ? <Section id="ailog-handoffs" title="モデル切替" subtitle="モデル名のない記録を除き、同じセッションでモデルが切り替わった回数を数えます。切り替えの良し悪しは判定しません。"><HandoffTable /></Section>
       : <Section id="ailog-activity" title="活動時間"><UsageRhythmDetails /></Section>}
     </AilogTabs>
   </div>;

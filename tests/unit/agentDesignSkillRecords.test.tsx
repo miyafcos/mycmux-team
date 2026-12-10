@@ -31,7 +31,7 @@ it("opens a full skill page and restores the shelf's filter and scroll", async (
   await act(async () => host.querySelector<HTMLButtonElement>(".skills-row")!.click());
   expect(host.querySelector(".skills-full-page h1")?.textContent).toBe("Synthetic");
   expect(host.textContent).toContain("説明を先に読む"); expect(host.textContent).toContain("本文は必要なときに読む");
-  expect(host.textContent).toContain("個別の最近の履歴は未収集");
+  expect(host.textContent).toContain("最近の利用を1件ずつ記録していない");
   await act(async () => host.querySelector<HTMLButtonElement>(".skills-breadcrumb button")!.click());
   expect(host.querySelector<HTMLInputElement>('[aria-label="スキルを探す"]')?.value).toBe("Alpha"); expect(list.scrollTop).toBe(90); expect(host.querySelectorAll("tbody tr")).toHaveLength(1);
 });
@@ -39,7 +39,7 @@ it("distinguishes zero records, collection failures and unavailable sources", as
   const item = row("NoRecord", 0, 0); item.usageRecords!.codex = { status: "failed", count: null, lastAt: null, source: "usage_codex.json" };
   await render({ ...catalog, skills: [item, { ...row("Missing", 0, 0), usageRecords: undefined, codexRecorded: false }] });
   expect(host.textContent).toContain("記録なし（0）"); expect(host.textContent).toContain("集計に失敗"); expect(host.textContent).toContain("記録は未取得");
-  expect(host.textContent).toContain("未取得の本文は検索していません");
+  expect(host.textContent).toContain("この一覧では本文を検索できません。");
 });
 it("keeps missing file metadata distinct from a measured empty file", async () => {
   const missing = { ...row("MissingFile", 0, 0), docPath: null, modifiedAt: 0, fileSize: 0, places: [] };

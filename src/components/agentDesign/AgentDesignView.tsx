@@ -146,7 +146,7 @@ export function AgentDesignView({ onClose, active = true, api = agentDesignApi, 
       {effectiveServiceId === "hermes" && <button className="ad-folder" onClick={() => void chooseFolder(true)}><Folder size={15} /><span>{s.hermesLocation}</span></button>}
       {catalog && <footer>{s.readOnly}<br />{s.refreshedDuration} 約 {(catalog.refreshMs / 1000).toFixed(1)} 秒</footer>}
     </nav>
-    <div className={"ad-content" + (embedded ? " ad-embedded" : "")}>{!catalog || !service ? !reflectionActive && <div className="ad-empty">{visibleServiceIds.length ? s.noData : visibilityStrings.agentDesignNone}</div> : <>
+    <div className={"ad-content" + (embedded ? " ad-embedded" : "")}>{!catalog || !service ? !reflectionActive && <div className="ad-empty">{visibleServiceIds.length ? (busy ? s.loadingCatalog : s.noData) : visibilityStrings.agentDesignNone}</div> : <>
       <div className="ad-page" hidden={Boolean(embedded) || Boolean(selectedItem)}>
         {view === 0 ? <MechanismView catalog={catalog} service={service} layer={layer} setLayer={setLayer} query={query} onOpen={openItem} onSkill={openSkill} onReading={() => switchView(2)} />
           : view === 1 ? <Overview catalog={catalog} service={service} api={api} layer={layer} setLayer={setLayer} selected={null} setSelected={id => id ? openItem(id) : setSelected(null)} onSkill={openSkill} query={query} onMechanism={() => switchView(0)} onReading={() => switchView(2)} />

@@ -81,6 +81,7 @@ def test_refused_connection_is_fast_and_silent(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize(("provider", "event_kind", "extra", "wire_kind"), [
     ("codex", "turn_ended", {}, "turn_ended"),
+    ("claude", "session_start", {"hook_event_name": "SessionStart", "source": "clear"}, "session_start"),
     *[("claude", "pre_tool_use", {"tool_name": "Skill", "agent_id": agent_id}, "turn_active")
       for agent_id in ("agent-1_A", "a" * 128, None, "", " ", "a" * 129, "agent/1", "agent.1", "\u00e9", 42, [], {})],
     *[("claude", "attention_required", {"notification_type": kind}, "attention_required") for kind in (
@@ -159,6 +160,7 @@ def test_health_then_observe_reaches_the_socket(
         "source_event_id": "event-a",
         "provider": provider,
         **agent_body,
+        **({"source": extra["source"]} if event_kind == "session_start" else {}),
     }
 
 
@@ -172,6 +174,7 @@ def test_health_then_observe_reaches_the_socket(
         "Read", "UnknownTool", "", None, ["Bash"],
     )],
     ("pre_tool_use", {"hook_event_name": "PreToolUse"}),
+    ("session_start", {"hook_event_name": "SessionStart", "source": "unrecognized"}),
 ])
 def test_filtered_events_do_not_connect(
     tmp_path: Path, event_kind: str, extra: dict[str, object],

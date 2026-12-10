@@ -231,8 +231,11 @@ fn publish_savepoint_impl(
         closed_at: (record_kind == SavepointRecordKind::Final).then(|| updated_at.clone()),
         closed_reason: closed_reason.clone(),
     };
+    let launch_profile = (agent_kind == SavepointAgentKind::Claude)
+        .then(|| crate::claude_launch::read_session(&crate::test_profile::runtime_dir_from(home.to_path_buf()), &session_id))
+        .transpose()?.flatten();
     let make_manifest = |lifecycle: SavepointLifecycle| {
-        serde_json::json!({
+        let mut manifest = serde_json::json!({
             "schema": SAVEPOINT_SCHEMA,
             "author": author.clone(),
             "machine": machine.clone(),
@@ -251,7 +254,11 @@ fn publish_savepoint_impl(
             "git_branch": digest.git_branch.clone(),
             "warnings": warnings.clone(),
             "lifecycle": lifecycle,
-        })
+        });
+        if let Some(profile) = &launch_profile {
+            manifest["launch_profile"] = serde_json::to_value(profile).expect("serializable launch profile");
+        }
+        manifest
     };
     let manifest = make_manifest(lifecycle.clone());
     let make_tmp_dir = |target: &Path| -> Result<PathBuf, String> {

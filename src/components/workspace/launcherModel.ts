@@ -1,3 +1,4 @@
+import type { ClaudeLaunchProfile, SavedClaudeLaunch } from "../../lib/claudeLaunchProfile";
 /**
  * What the launcher pane lists, and how a query narrows it.
  *
@@ -52,6 +53,7 @@ export interface LauncherResumeItem {
   path: string;
   when: string;
   iconKind: string;
+  profile?: ClaudeLaunchProfile;
 }
 
 export interface LauncherCommandItem {
@@ -59,18 +61,24 @@ export interface LauncherCommandItem {
   command: string;
 }
 
-export type LauncherItem = LauncherLaunchItem | LauncherDirItem | LauncherResumeItem | LauncherCommandItem;
+export type LauncherSavedItem = { kind: "saved"; entry: SavedClaudeLaunch; label: string };
+
+export type LauncherItem = LauncherLaunchItem | LauncherDirItem | LauncherResumeItem | LauncherCommandItem | LauncherSavedItem;
 
 /** Separate from the agent catalog: no service visibility or model choices. */
 export function terminalLaunchItem(): LauncherLaunchItem {
   return { kind: "shell", target: "shell", label: S.terminal, short: S.terminal, iconKind: "shell" };
 }
 
-export type SpecRow = "account" | "model" | "effort" | "launch";
+export type SpecRow = "account" | "model" | "effort" | "subagent" | "collab" | "launch" | "save" | `collab:${string}:model` | `collab:${string}:effort`;
 
-export function specRowsFor(entry: { models: readonly unknown[]; efforts: readonly string[] }, includeAccount = false): SpecRow[] {
-  // Model is always present, either as chips or as a free-text input.
-  return [...(includeAccount ? ["account" as const] : []), "model", ...(entry.efforts.length > 0 ? ["effort" as const] : []), "launch"];
+export function specRowsFor(entry: { target?: string | null; models: readonly unknown[]; efforts: readonly string[] }, includeAccount = false, collaboration: SpecRow[] = []): SpecRow[] {
+  const rows: SpecRow[] = includeAccount ? ["account", "model"] : ["model"];
+  if (entry.efforts.length > 0) rows.push("effort");
+  if (entry.target === "claude") rows.push("subagent", "collab", ...collaboration);
+  rows.push("launch");
+  if (entry.target === "claude") rows.push("save");
+  return rows;
 }
 
 export function moveSpecRow(rows: readonly SpecRow[], current: SpecRow, step: 1 | -1): SpecRow {
@@ -189,6 +197,14 @@ function fuseOptions<T>(): IFuseOptions<T> {
       { name: "preview", weight: 1.5 },
     ],
   };
+}
+
+/**
+ * A history row is the pair (service, id): Claude and Codex can hand out the
+ * same id, so an id alone neither names one row nor works as a React key.
+ */
+export function resumeIdentityKey(kind: string, id: string): string {
+  return `${kind}:${id}`;
 }
 
 export function searchItems<T extends LauncherItem>(items: readonly T[], query: string): T[] {

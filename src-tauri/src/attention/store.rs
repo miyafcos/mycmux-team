@@ -20,135 +20,138 @@ pub struct EvaluationResult {
 }
 
 pub fn open() -> Result<Connection, String> {
-    let path = workorder::db_path().map_err(|error| error.to_string())?;
-    workorder::ensure_initialized(&path).map_err(|error| error.to_string())?;
-    let conn = Connection::open(path).map_err(|error| error.to_string())?;
-    schema::init(&conn).map_err(|error| error.to_string())?;
+    let conn = open_workorders()?;
+    ensure_schema(&conn)?;
     Ok(conn)
 }
 
+pub(super) fn open_workorders() -> Result<Connection, String> {
+    let path = workorder::db_path().map_err(|error| error.to_string())?;
+    workorder::writer(&path).map_err(|error| error.to_string())
+}
+
+pub(super) fn ensure_schema(conn: &Connection) -> Result<(), String> {
+    use std::sync::{LazyLock, Mutex};
+    static READY: LazyLock<Mutex<BTreeSet<String>>> = LazyLock::new(|| Mutex::new(BTreeSet::new()));
+    let Some(path) = conn.path().filter(|path| !path.is_empty()) else {
+        return schema::init(conn).map_err(|error| error.to_string());
+    };
+    let mut ready = READY.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if !ready.contains(path) {
+        schema::init(conn).map_err(|error| error.to_string())?;
+        ready.insert(path.to_owned());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
 pub(crate) fn init_for_test(conn: &Connection) -> Result<(), String> {
     schema::init(conn).map_err(|error| error.to_string())
 }
 
+const OPEN_CARDS: &str = "SELECT * FROM attention_cards WHERE state='open'";
+
 pub fn list_open_cards(conn: &Connection) -> Result<Vec<AttentionCard>, String> {
-    list_cards_by_state(conn, CardState::Open)
+    list_cards(conn, OPEN_CARDS, [])
 }
 
+#[cfg(test)]
 pub(crate) fn list_all_cards(conn: &Connection) -> Result<Vec<AttentionCard>, String> {
-    let mut cards = Vec::new();
-    for state in [
-        CardState::Open,
-        CardState::Resolved,
-        CardState::Superseded,
-        CardState::Bundled,
-    ] {
-        cards.extend(list_cards_by_state(conn, state)?);
+    list_cards(conn, "SELECT * FROM attention_cards", [])
+}
+
+#[cfg(test)]
+pub(super) fn evaluation_read_cost(conn: &Connection) -> (usize, i32) {
+    let mut statement = conn.prepare(&cards_with_evidence_sql(OPEN_CARDS)).unwrap();
+    let mut rows = statement.query([]).unwrap();
+    let mut count = 0;
+    while rows.next().unwrap().is_some() {
+        count += 1;
+    }
+    drop(rows);
+    (count, statement.get_status(rusqlite::StatementStatus::VmStep))
+}
+
+fn cards_with_evidence_sql(selection: &str) -> String {
+    format!("SELECT c.id, c.fingerprint, c.kind, c.waiting, c.severity, c.actor, c.freshness, c.source_rank,
+        c.workorder_id, c.session_json, c.why_now, c.impact, c.primary_action_json, c.reply_route_json,
+        c.resolution_predicate_json, c.state, c.first_seen_at, c.last_seen_at, c.revision, c.resolved_at,
+        e.source, e.kind, e.ref_id, e.detail
+        FROM ({selection}) AS c LEFT JOIN attention_card_evidence AS e ON e.card_id=c.id
+        ORDER BY c.last_seen_at DESC, c.id ASC, e.ordinal ASC")
+}
+
+fn list_cards(conn: &Connection, selection: &str, parameters: impl rusqlite::Params) -> Result<Vec<AttentionCard>, String> {
+    let mut statement = conn.prepare_cached(&cards_with_evidence_sql(selection)).map_err(|error| error.to_string())?;
+    let mut rows = statement.query(parameters).map_err(|error| error.to_string())?;
+    let mut cards: Vec<AttentionCard> = Vec::new();
+    while let Some(row) = rows.next().map_err(|error| error.to_string())? {
+        let id = row.get_ref(0).map_err(|error| error.to_string())?.as_str().map_err(|error| error.to_string())?;
+        if cards.last().is_none_or(|card| card.id != id) {
+            cards.push(read_card(id, row)?);
+        }
+        if let Some(item) = read_evidence(row).map_err(|error| error.to_string())? {
+            cards.last_mut().expect("joined card already read").evidence.push(item);
+        }
     }
     Ok(cards)
 }
 
-fn list_cards_by_state(conn: &Connection, state: CardState) -> Result<Vec<AttentionCard>, String> {
-    let mut statement = conn.prepare(
-        "SELECT id, fingerprint, kind, waiting, severity, actor, freshness, source_rank, workorder_id, session_json, \
-         why_now, impact, primary_action_json, reply_route_json, resolution_predicate_json, state, first_seen_at, \
-         last_seen_at, revision, resolved_at \
-         FROM attention_cards WHERE state=?1 ORDER BY last_seen_at DESC, id ASC",
-    ).map_err(|error| error.to_string())?;
-    let rows = statement
-        .query_map([state.as_str()], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, String>(3)?,
-                row.get::<_, String>(4)?,
-                row.get::<_, Option<String>>(5)?,
-                row.get::<_, Option<String>>(6)?,
-                row.get::<_, Option<u32>>(7)?,
-                row.get::<_, Option<String>>(8)?,
-                row.get::<_, Option<String>>(9)?,
-                row.get::<_, String>(10)?,
-                row.get::<_, String>(11)?,
-                row.get::<_, String>(12)?,
-                row.get::<_, String>(13)?,
-                row.get::<_, String>(14)?,
-                row.get::<_, String>(15)?,
-                row.get::<_, i64>(16)?,
-                row.get::<_, i64>(17)?,
-                row.get::<_, u32>(18)?,
-                row.get::<_, Option<i64>>(19)?,
-            ))
-        })
-        .map_err(|error| error.to_string())?;
-    let mut cards = Vec::new();
-    for row in rows {
-        let (
-            id,
-            fingerprint,
-            kind,
-            waiting,
-            severity,
-            actor,
-            freshness,
-            source_rank,
-            workorder_id,
-            session_json,
-            why_now,
-            impact,
-            action_json,
-            route_json,
-            predicate_json,
-            state,
-            first_seen_at,
-            last_seen_at,
-            revision,
-            resolved_at,
-        ) = row.map_err(|error| error.to_string())?;
-        let evidence = evidence_for(conn, &id)?;
-        cards.push(AttentionCard {
-            id,
-            fingerprint,
-            kind: from_json(&kind)?,
-            waiting: from_json(&waiting)?,
-            severity: from_json(&severity)?,
-            actor: actor.as_deref().map(from_json).transpose()?,
-            freshness: freshness.as_deref().map(from_json).transpose()?,
-            source_rank,
-            workorder_id,
-            session: session_json.as_deref().map(from_json).transpose()?,
-            why_now,
-            impact,
-            evidence,
-            primary_action: from_json(&action_json)?,
-            reply_route: from_json(&route_json)?,
-            resolution_predicate: from_json(&predicate_json)?,
-            state: card_state_from_db(&state)?,
-            first_seen_at,
-            last_seen_at,
-            revision,
-            resolved_at,
-        });
-    }
-    Ok(cards)
+fn read_card(id: &str, row: &rusqlite::Row<'_>) -> Result<AttentionCard, String> {
+    let read = || -> rusqlite::Result<_> {
+        Ok((
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, String>(3)?,
+            row.get::<_, String>(4)?,
+            row.get::<_, Option<String>>(5)?,
+            row.get::<_, Option<String>>(6)?,
+            row.get::<_, Option<u32>>(7)?,
+            row.get::<_, Option<String>>(8)?,
+            row.get::<_, Option<String>>(9)?,
+            row.get::<_, String>(10)?,
+            row.get::<_, String>(11)?,
+            row.get::<_, String>(12)?,
+            row.get::<_, String>(13)?,
+            row.get::<_, String>(14)?,
+            row.get::<_, String>(15)?,
+            row.get::<_, i64>(16)?,
+            row.get::<_, i64>(17)?,
+            row.get::<_, u32>(18)?,
+            row.get::<_, Option<i64>>(19)?,
+        ))
+    };
+    let (fingerprint, kind, waiting, severity, actor, freshness, source_rank, workorder_id, session,
+        why_now, impact, action, route, predicate, state, first_seen_at, last_seen_at, revision, resolved_at) =
+        read().map_err(|error| error.to_string())?;
+    Ok(AttentionCard {
+        id: id.to_owned(),
+        fingerprint,
+        kind: from_json(&kind)?,
+        waiting: from_json(&waiting)?,
+        severity: from_json(&severity)?,
+        actor: actor.as_deref().map(from_json).transpose()?,
+        freshness: freshness.as_deref().map(from_json).transpose()?,
+        source_rank,
+        workorder_id,
+        session: session.as_deref().map(from_json).transpose()?,
+        why_now,
+        impact,
+        evidence: Vec::new(),
+        primary_action: from_json(&action)?,
+        reply_route: from_json(&route)?,
+        resolution_predicate: from_json(&predicate)?,
+        state: card_state_from_db(&state)?,
+        first_seen_at,
+        last_seen_at,
+        revision,
+        resolved_at,
+    })
 }
 
-fn evidence_for(conn: &Connection, card_id: &str) -> Result<Vec<EvidenceRef>, String> {
-    let mut statement = conn.prepare(
-        "SELECT source, kind, ref_id, detail FROM attention_card_evidence WHERE card_id=?1 ORDER BY ordinal",
-    ).map_err(|error| error.to_string())?;
-    let rows = statement
-        .query_map([card_id], |row| {
-            Ok(EvidenceRef {
-                source: row.get(0)?,
-                kind: row.get(1)?,
-                ref_id: row.get(2)?,
-                detail: row.get(3)?,
-            })
-        })
-        .map_err(|error| error.to_string())?;
-    rows.collect::<Result<Vec<_>, _>>()
-        .map_err(|error| error.to_string())
+fn read_evidence(row: &rusqlite::Row<'_>) -> rusqlite::Result<Option<EvidenceRef>> {
+    let Some(source) = row.get::<_, Option<String>>(20)? else { return Ok(None); };
+    Ok(Some(EvidenceRef { source, kind: row.get(21)?, ref_id: row.get(22)?, detail: row.get(23)? }))
 }
 
 pub fn set_tracked(
@@ -189,14 +192,14 @@ pub(crate) fn apply_with_connection(
     input: &AttentionInput,
     attention_cards_enabled: bool,
 ) -> Result<EvaluationResult, String> {
-    #[cfg(test)]
-    init_for_test(conn)?;
     if !attention_cards_enabled {
         return Ok(EvaluationResult {
             changed: false,
-            cards: list_open_cards(conn)?,
+            cards: Vec::new(),
         });
     }
+    #[cfg(test)]
+    init_for_test(conn)?;
     let candidates = evaluate(input);
     let refreshed_fingerprints = candidates
         .iter()

@@ -31,7 +31,7 @@ def test_rust_load_returns_a_tagged_nullable_envelope() -> None:
 
 def test_unsupported_startup_diagnostic_copy() -> None:
     source = read_repo_text("src/lib/persistenceStrings.ts")
-    assert "対応していない保存データ" in source
+    assert "保存データの形式（バージョン ${schemaVersion}）に対応していません。" in source
 
 
 def test_all_frontend_persistence_starts_fail_closed() -> None:
@@ -56,12 +56,12 @@ def test_save_rejection_preserves_typed_error_and_diagnostic() -> None:
     assert "UnsupportedSchema" in storage
     assert "Result<(), storage::PersistentStorageError>" in command
     assert "unsupportedPersistentSchemaVersion" in ipc
-    assert "対応していない保存データ" in listener
+    assert "保存データの形式（バージョン ${schemaVersion}）に対応していません。" in listener
 
 
 def test_child_window_diagnostic_copy() -> None:
     source = read_repo_text("src/lib/persistenceStrings.ts")
-    assert "対応していない保存データ" in source
+    assert "保存データの形式（バージョン ${schemaVersion}）に対応していません。" in source
 
 
 # The former test_remote_setting_is_persisted_before_runtime_side_effects

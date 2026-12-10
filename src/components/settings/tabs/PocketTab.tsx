@@ -1,35 +1,46 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { getPocketEntry, type PocketEntry } from "../../../lib/ipc";
 import { settingsStrings } from "../settingsStrings";
 import { dialogButtonStyle, sectionHeadingStyle } from "../tabStyles";
 
-// Replaces the old Remote tab, which showed a token URL into mycmux's own
-// mobile web UI (removed 2026-09). The phone app is a separate service, so
-// this panel only shows the QR that opens it. Scanning lands in the phone's
-// browser: the iOS app's Universal Links entitlement is written but not
-// signed into the build, so no hand-off happens yet (see pocket.rs).
 export function PocketTab() {
   const [entry, setEntry] = useState<PocketEntry | null>(null);
-  const [loading, setLoading] = useState(false);
+  const [loading, setLoading] = useState(true);
+  const [lookupError, setLookupError] = useState(false);
   const [msg, setMsg] = useState("");
+  const requestSeq = useRef(0);
+  const mounted = useRef(false);
 
   const loadEntry = async () => {
+    const seq = ++requestSeq.current;
     setLoading(true);
     setMsg("");
     try {
-      setEntry(await getPocketEntry());
+      const next = await getPocketEntry();
+      if (!mounted.current || seq !== requestSeq.current) return;
+      setEntry(next);
+      setLookupError(false);
     } catch (e) {
+      if (!mounted.current || seq !== requestSeq.current) return;
       console.error("Failed to resolve the pocket entry", e);
-      setMsg("入口を確認できませんでした");
+      setLookupError(true);
+      setEntry(null);
     } finally {
-      setLoading(false);
+      if (mounted.current && seq === requestSeq.current) {
+        setLoading(false);
+      }
     }
   };
 
   useEffect(() => {
+    mounted.current = true;
     // Load once when this tab becomes active (SettingsDialog only renders
     // the active tab, so mounting is the trigger).
     void loadEntry();
+    return () => {
+      mounted.current = false;
+      requestSeq.current += 1;
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -37,10 +48,10 @@ export function PocketTab() {
     if (!entry?.url) return;
     try {
       await navigator.clipboard.writeText(entry.url);
-      setMsg("URL をコピーしました");
+      setMsg(settingsStrings.pocketCopySuccess);
     } catch (e) {
       console.error("Failed to copy the pocket URL", e);
-      setMsg("URL コピーに失敗しました");
+      setMsg(settingsStrings.pocketCopyError);
     }
   };
 
@@ -61,7 +72,7 @@ export function PocketTab() {
 
       {loading && (
         <div style={{ fontSize: 12, color: "var(--cmux-text-dim)", marginBottom: 10 }}>
-          読み込み中…
+          {settingsStrings.pocketLoading}
         </div>
       )}
       {msg && (
@@ -112,13 +123,32 @@ export function PocketTab() {
           )}
           <div style={{ display: "flex", gap: 8 }}>
             <button onClick={copyUrl} style={dialogButtonStyle}>
-              URLをコピー
+              {settingsStrings.pocketCopyButton}
             </button>
             <button onClick={loadEntry} style={dialogButtonStyle}>
-              更新
+              {settingsStrings.pocketRefreshButton}
             </button>
           </div>
         </>
+      ) : !loading && lookupError ? (
+        <div
+          style={{
+            border: "1px solid var(--cmux-border)",
+            borderRadius: 6,
+            padding: 12,
+            fontSize: 12,
+            lineHeight: 1.65,
+            color: "var(--cmux-text)",
+          }}
+        >
+          <div style={{ marginBottom: 8 }}>{settingsStrings.pocketEntryError}</div>
+          <div style={{ color: "var(--cmux-text-dim)", marginBottom: 10 }}>
+            {settingsStrings.pocketEntryErrorBody}
+          </div>
+          <button onClick={loadEntry} style={dialogButtonStyle}>
+            {settingsStrings.pocketRefreshButton}
+          </button>
+        </div>
       ) : (
         !loading && (
           <div
@@ -136,7 +166,7 @@ export function PocketTab() {
               {settingsStrings.pocketMissingBody}
             </div>
             <button onClick={loadEntry} style={dialogButtonStyle}>
-              更新
+              {settingsStrings.pocketRefreshButton}
             </button>
           </div>
         )

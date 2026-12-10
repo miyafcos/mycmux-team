@@ -230,12 +230,12 @@ export function UsageTotals({
             {currentCostPerRequest === null ? "—" : formatMoney(currentCostPerRequest)}
           </div>
           {costPerRequestDelta !== null ? <div style={{ ...noteStyle, marginTop: 3, color: costPerRequestDelta.startsWith("▲") ? "var(--cmux-usage-warn)" : undefined }}>{`${costPerRequestDelta} 前期間比`}</div> : null}
-          <div style={{ ...noteStyle, marginTop: 3 }}>期間内のコスト相当を、対象セッション全体の依頼数で割った値です。</div>
+          <div style={{ ...noteStyle, marginTop: 3 }}>期間内のコスト相当を、対象セッションの依頼の総数（期間外も含む）で割ります。</div>
         </Card> : null}
 
-        {!turnFilterActive ? <Card label="対象セッションの未帰属時間">
+        {!turnFilterActive ? <Card label="セッションのターン外時間">
           <div style={{ fontSize: "var(--cmux-font-size-md)", fontWeight: 700, marginTop: 3 }}>{`${formatDuration(waitMs)} (実時間の ${waitPct})`}</div>
-          <div style={{ ...noteStyle, marginTop: 3 }}>対象セッション全体の開始から終了までの実時間から、ターン所要時間の合計を引いた残りです。AIの思考と人が離席していた時間のどちらかには断定しません。</div>
+          <div style={{ ...noteStyle, marginTop: 3 }}>セッションの開始から終了までの実時間から、各ターンにかかった時間を引いた値です。その間にAIが考えていたのか、人が席を外していたのかは分かりません。</div>
         </Card> : null}
 
       </div>
@@ -253,7 +253,7 @@ export function UsageTotals({
         </div>
       ) : null}
 
-      {turnFilterActive ? <div style={noteStyle}>モデルで絞り込み中は、トークンとコスト相当が該当モデルのターン、依頼回数と実時間がセッション全体になります。母数が混ざる指標は表示していません。</div> : null}
+      {turnFilterActive ? <div style={noteStyle}>モデルで絞ると、トークンとコスト相当はそのモデルの分だけを数えます。依頼数と実時間はセッション全体の値なので、これらを使う項目は表示しません。</div> : null}
 
       {metric === "costUsd" ? (
         <div style={noteStyle}>{`${costCoverageLabel(data.priceCoverage)}。請求額ではありません。円額は設定レートでの換算です。`}</div>
@@ -262,7 +262,7 @@ export function UsageTotals({
       {metric === "totalTokens" && data.cacheShare > 0 ? (
         <div style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" }}>
           <Chip tone="warn">{`総トークンの ${(data.cacheShare * 100).toFixed(1)}% はキャッシュ読み書き`}</Chip>
-          <span style={noteStyle}>実際に送った・書かせた量は「入出力トークン」で見てください。</span>
+          <span style={noteStyle}>送った文章と生成された文章の量は「入出力トークン」で確認できます。</span>
         </div>
       ) : null}
 

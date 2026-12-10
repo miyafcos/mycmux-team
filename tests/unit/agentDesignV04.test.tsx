@@ -73,7 +73,7 @@ describe("agent design v04", () => {
     expect(end.textContent).toContain("1 処理の登録");
     expect(end.textContent).toContain("実行した回数は未収集");
     expect(host.querySelector(".ad-amount-heading")?.textContent).toContain("148 字");
-    expect(host.textContent).toContain("記録なしを未使用と断定しません");
+    expect(host.textContent).toContain("記録がなくても、使っていないとは限りません");
   });
   it("discards a late conditional trial after the service changes", async () => {
     let resolve!: (scene: { itemIds: string[]; chars: number; evidence: string }) => void;

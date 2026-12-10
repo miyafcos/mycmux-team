@@ -12,5 +12,5 @@ export function uncertainName(meaning: AutoNameMeaning | undefined, previous: st
 /** Existing literal topic/count oracles remain exact; new reason/previous hints have separate tests. */
 export function topicDescription(description: string): string {
   return description.split("\n").filter(line => !line.startsWith("未取得:")
-    && !line.startsWith("前回の作業名") && !line.startsWith("最新の作業内容は未取得")).join("\n");
+    && !line.startsWith("前回の作業名") && !line.startsWith("最新の作業内容を確認できないため、前回の情報を表示しています。")).join("\n");
 }

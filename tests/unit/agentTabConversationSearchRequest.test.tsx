@@ -797,7 +797,7 @@ describe("C1a-B20 notices while real tab search is open", () => {
     await vi.waitFor(() => {
       const notice = host.querySelector<HTMLElement>(".cmux-archive-notice[role=status]");
       expect(notice).not.toBeNull();
-      expect(notice!.querySelector('[role="img"]')?.getAttribute("aria-label")).toContain("ほかの会話を読み取り中です");
+      expect(notice!.querySelector('[role="img"]')?.getAttribute("aria-label")).toContain("記録の読み取りが混み合っています");
       expect(notice!.closest("[hidden]")).toBeNull();
     });
     expect(host.querySelector(".agent-tab-navigation")?.hasAttribute("hidden")).toBe(true);

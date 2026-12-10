@@ -1,6 +1,6 @@
 ---
 name: oracmux
-description: "oracle 型の相談 (引き継ぎ書+添付を投げて回答を回収) を ChatGPT / Gemini / Grok の Web に広げ、mycmux の Web ペイン (呼び出し元と同じタブの裏ペイン) で完結させる入口。単発 ask・三者並列 council・ペインへの push・ペインの会話の collect・前提点検 doctor。最終判定ゲートの裏取り、設計判断の異系統チェック、Web 本家モデルの比較に使う。"
+description: "oracle 型の相談 (引き継ぎ書+添付を投げて回答を回収) を ChatGPT / Gemini / Grok の Web に広げ、mycmux の Web ペインで完結させる。単発 ask・三者並列 council・push・collect・doctor。最終判定の裏取りや設計判断の異系統チェックに使う。"
 metadata:
   triggers:
     - "oracmux"
@@ -12,20 +12,27 @@ metadata:
     - "Web の AI 三つで比べて"
     - "ペインに載せて"
     - "ペインの会話を回収して"
+    - "全部のAIで調べて"
+    - "全部の AI で調べて"
+    - "複数のAIで調べて"
+    - "複数の AI に当てて"
+    - "ChatGPTのディープリサーチ"
+    - "ChatGPT の Deep Research"
+    - "Web 本家モデルを比較して"
+    - "最終判定の裏取りをWebのAIで"
+    - "設計判断を異系統のAIでチェックして"
   exclusions:
     - "CLI 3 系統 (Claude+Codex+agy) の合議=fusion"
-    - "7 系統のディープリサーチ=ultra-deep-research"
+    - "1 系統で Web を深く掘る調査=深い調べ物のスキル"
 ---
 
 # oracmux — oracle を 3 つの Web に広げ、mycmux の裏ペインで完結させる
-
 oracle (steipete・ChatGPT Pro の Last-Resort ゲート) の「引き継ぎ書+添付を投げて回答を回収する」型を、
 ChatGPT / Gemini / Grok の Web 本家へ広げる。実体は決定論スクリプト `scripts/oracmux.py`。
 **既定の経路は pane**: 呼び出し元と同じタブに裏ペイン (非アクティブ) で Web ペインを開き、`web.push` で送り、`web.read` で回収する。
 Chrome も CDP も使わない。利用者は裏ペインを押せばその会話をそのまま見られる。エージェントが読む場所は `~/.mycmux/handoff/oracmux/<run>/`。
 
 ## モード判定 (依頼を受けて 3 秒で)
-
 | 依頼の型 | モード | 詳細 |
 |---|---|---|
 | 1 つの Web モデルに聞いて回答が要る (Oracle 相談・Gemini/Grok の意見) | **ask** | `modes/ask.md` |
@@ -36,10 +43,9 @@ Chrome も CDP も使わない。利用者は裏ペインを押せばその会�
 | 「動くか見て」「ログイン切れ？」 | **doctor** | `modes/doctor.md` |
 | 「本当に動く？」「久しぶりに使う」「セレクタ古びてない？」 | **smoke** | `modes/smoke.md` |
 
-迷ったら `doctor` → `ask`。3 系統の CLI 合議は fusion、調査は ultra-deep-research (本スキルは「回答を 1 つ取る」用)。
+迷ったら `doctor` → `ask`。3 系統の CLI 合議は fusion、深く掘る調査は深い調べ物のスキル (本スキルは「回答を 1 つ取る」用。異系統の AI に同じ問いを当てる突き合わせは council で受ける)。
 
 ## テストは何を守っていないか (2026-09-09・ここを読まずに「テスト緑=動く」と言わない)
-
 pytest (2026-11-10 に 158 件) は **`pane.web_*` を差し替えて回す**。守っているのは待ち受け判定・送る前のガード (語・フォルダ・字数)・整形・分岐だけで、
 **ソケットから先 (mycmux CLI → Rust → 注入 JS → サービスの DOM) は 1 行も通らない**。
 だから **サービス側の画面変更はテストでは絶対に検知できない**。実際 2026-09-09 に、全緑のまま
@@ -58,9 +64,7 @@ ChatGPT が送信を飲み、**Gemini は Flash・Grok は ファスト** に変
 セレクタのズレとモデルの取り違えを 0 円で潰せる。
 
 ## 送信は「入れる」と「入った」を分ける (2026-09-10 の実害と対策)
-
-利用者の初回利用が**質問を送る手前で止まった**。ChatGPT に 7,283 字の引き継ぎ書を `web.push` で入れたところ、
-文字は画面に見えているのに送信ボタンが出ず `pane: ChatGPT submit button was not found` で終わった。
+`references/related-design.md`
 
 - **原因**: ChatGPT の入力欄は ProseMirror で、自分が作っていない DOM を渡されると取り込みを拒むことがある。
   `web.push` は要素へ文字を代入して `input` を 1 発撃つだけなので、拒まれると**画面には出たまま editor の中身は空**になる。
@@ -73,7 +77,6 @@ ChatGPT が送信を飲み、**Gemini は Flash・Grok は ファスト** に変
   **セレクタが全部合っていても composer に入らない**ことがあると分かったので、セレクタ照合だけでは足りない
 
 ## 経路 (`--via`)
-
 | 経路 | 実体 | 位置づけ |
 |---|---|---|
 | **pane** (既定) | mycmux 裏の Web ペイン + `web.push` / `web.read` / `web.upload` (mycmux v0.65 以降・添付は v0.66 以降) | 通常はこれ。3 エンジンとも `--upload` 可。ログインはペイン側 (`web-profiles/google` / `grok`) |
@@ -81,7 +84,6 @@ ChatGPT が送信を飲み、**Gemini は Flash・Grok は ファスト** に変
 | cdp | 自前 Playwright ドライバ → OracleChrome | mycmux 外・`--mode` (思考モード切替) が要るとき。添付は不可 |
 
 ## 共通手順
-
 1. **前提点検**: `python ~/.claude/skills/oracmux/scripts/oracmux.py doctor` (数秒。ソケット・各サービスのペインのログイン状態。`no_tab` は正常)
 2. **材料**: 問い (`-q` か `--question-file`)、経緯 (`--context-file`)、制約、添付。添付は 2 種類 — `--file`
    はテキストを引き継ぎ書の本文に展開する (差分・ログ・md 向き)。`--upload` は実ファイルをサービスへ添付する
@@ -93,7 +95,6 @@ ChatGPT が送信を飲み、**Gemini は Flash・Grok は ファスト** に変
    judge 欄を母艦が埋め、HTML (`quick_html`) のパスと run フォルダを独立行バッククォートで報告する
 
 ## 鉄則
-
 - **送る前のガード (`guard.json`) は、語では止めない** (2026-11-10 利用者「そのガード不要です」)。「社外秘」「NDA」などの印がある素材も、そのまま送ってよい (止める語の一覧 `markers_*` は空)。今も止まるのは、引き継ぎ書が 20 万字を超えたときと、止めるフォルダ (`deny_roots`・今は空) の下のファイルを渡したとき (exit 5・`--allow-markers` では越えられない)。秘密の値 (鍵・トークン・認証) と個人情報は、今までどおり入れない。`guard.json` の `markers_*` のキーは、消さずに空のまま置く (キーを消すとコードの既定の 10 語に戻り、`guard.json` を消すと全部の送り出しが止まる)
 - **1 consult = Web 1 ターン消費** (ChatGPT Pro は週次枠・Grok は Chat/Build 共有プール)。大量バッチに使わない。PING 以外の再試行は原因を直してから
 - **裏ペインは残す** (利用者が見るため)。閉じるのは `--close-tab` を付けたときだけ。フォーカスは奪わない (`web.open background`)
@@ -110,16 +111,9 @@ ChatGPT が送信を飲み、**Gemini は Flash・Grok は ファスト** に変
 - **回答は表示テキスト** (Markdown 記法なし・描画済みターンのみ)。構造が要るときは会話ペイン/URL を開く。セレクタは `scripts/engines.json` と mycmux 側 `webpane.rs` の reader 表 (同値を保つ)
 - OracleChrome 経路 (oracle / cdp) は oracle セッション走行中なら待つ (exit 6)。`--force` は理由を報告に書く
 
-## 出力の置き場と台帳
-
-```
-~/.mycmux/handoff/oracmux/<YYMMDD-HHMM>-<slug>/   brief.md / request.json / council.md / judge.md
-  <engine>/answer.md | partial.md / meta.json (tab_id・URL) / progress.json / citations.txt / transcript.md / _prev/
-~/.mycmux/handoff/oracmux/ledger.jsonl             oracmux.py ledger --recent 20
-```
+`references/output-layout.md`
 
 ## 終了コードと次の一手
-
 | exit | 意味 | 次の一手 |
 |---|---|---|
 | 0 | 回収済 | answer.md を読む |
@@ -131,7 +125,6 @@ ChatGPT が送信を飲み、**Gemini は Flash・Grok は ファスト** に変
 | 7 | 前提不足 (mycmux 不通・引数/設定不正・経路に無い flag) | mycmux 内で実行 / 引数を直す / `--via cdp` |
 
 ## 既知の制約 (2026-09-09 更新)
-
 - pane 経路は mycmux 側の `web.read` / `web.open --url --background` / `web.close` (feat/web-read) が入った版が要る。旧版は exit 4/7 になるので `--via cdp` に落とす。`--upload` はさらに `web.upload` (v0.66.0 以降) が要る
 - **`--upload` の実体**: サービス自身の隠し file input へ直接ファイルを載せる。OS のファイル選択ダイアログは開かない。file input がいつ DOM に生えるかはサービスで違う (2026-09-09 実測) — ChatGPT (`input#upload-files`) と Grok (`input[type=file]`) は読込時点で存在、Gemini は「アップロードとツール」を押すまで存在しない。セレクタは `engines.json` の `upload_input` / `upload_open`。**サービス側のプレビューにファイル名が出るまで待ってから送る** (出なければ送らず exit 3) ので、「添付したつもりで中身が届いていない引き継ぎ書」は送られない
 - ペインのログインはサービスごと (`web-profiles/google` = ChatGPT/Gemini・`web-profiles/grok` = Grok)。本番 mycmux は 2026-09-07 時点で 3 サービスともログイン済み (利用者が確認)。未ログインだと composer が出ず exit 3 になる。Gemini はログインなしでも答えるので、「Gemini が通った」だけではログイン状態の証拠にならない
@@ -142,6 +135,5 @@ ChatGPT が送信を飲み、**Gemini は Flash・Grok は ファスト** に変
 
 ## 関連
 
-oracle 本体の罠 = memory `reference_oracle_gpt55pro_gate` / Work 枠切れ = `reference-oracle-work-weekly-limit` /
-Web ペイン仕様 = `~/cmux-for-linux-dev-master/docs/plans/2026-08-27-web-pane-chatgpt-requirements.md` / app 側の契約 = `references/app-side-web-read-spec.md` / 他ペイン操作 = mycmux-bridge /
+`references/related-design.md`
 **ChatGPT からローカルの sandbox 1 フォルダを read/apply_patch** (局所 MCP・`ask --plugin oracmux-sandbox`・起動は `mcp/stack.py start`) = `references/local-mcp-sandbox.md`

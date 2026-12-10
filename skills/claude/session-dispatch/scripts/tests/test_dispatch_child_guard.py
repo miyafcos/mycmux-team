@@ -76,8 +76,14 @@ def test_inactive_set_matches_ledger_module(guard: ModuleType) -> None:
     assert guard.INACTIVE_STATUSES == dispatch_ledger.INACTIVE_STATUSES
 
 
+def fake_home(ledger: Path) -> Path:
+    """deny の記録 (LOG_PATH = Path.home() 配下) を本物の child-guard.jsonl に書かせない (2026-12-05)。"""
+    return ledger.parent / "home"
+
+
 def run_hook(ledger: Path, session: str, tool: str = "AskUserQuestion") -> subprocess.CompletedProcess:
-    env = dict(os.environ, MYCMUX_PANE_SESSION_ID=session, DISPATCH_LEDGER=str(ledger))
+    home = str(fake_home(ledger))
+    env = dict(os.environ, MYCMUX_PANE_SESSION_ID=session, DISPATCH_LEDGER=str(ledger), USERPROFILE=home, HOME=home)
     payload = json.dumps({"tool_name": tool, "tool_input": {"questions": []}})
     return subprocess.run(
         [sys.executable, "-X", "utf8", str(GUARD_PATH)],
@@ -94,6 +100,7 @@ def test_cli_denies_child_via_stdin_and_env(ledger: Path) -> None:
     assert proc.returncode == 2, proc.stderr.decode("utf-8", "replace")
     assert "AskUserQuestion" in proc.stderr.decode("utf-8", "replace")
     assert proc.stdout == b""
+    assert (fake_home(ledger) / ".claude" / "dispatch" / "guard" / "child-guard.jsonl").is_file()
 
     proc = run_hook(ledger, "pty-closed")
     assert proc.returncode == 0

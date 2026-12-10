@@ -155,14 +155,14 @@ fn decode(raw: &[u8]) -> Result<(String, TextEncoding), String> {
     // as if it were the text is worse than saying so.
     match SHIFT_JIS.decode_without_bom_handling_and_without_replacement(raw) {
         Some(text) => Ok((text.into_owned(), TextEncoding::ShiftJis)),
-        None => Err(format!("{NOT_TEXT} (UTF-8 でも Shift_JIS でもありません)")),
+        None => Err(format!("{NOT_TEXT}。UTF-8 と Shift_JIS のどちらの文字コードでも読み取れませんでした。")),
     }
 }
 
 fn refuse_bytes_with_a_nul(raw: &[u8]) -> Result<(), String> {
     if raw.iter().take(BINARY_SNIFF_BYTES).any(|byte| *byte == 0) {
         return Err(format!(
-            "{NOT_TEXT} (先頭に NUL があるので、テキストではなくバイト列です)"
+            "{NOT_TEXT}。先頭付近に値が 0 のバイト（NUL）があり、テキスト以外のデータと判定しました。"
         ));
     }
     Ok(())
@@ -171,14 +171,14 @@ fn refuse_bytes_with_a_nul(raw: &[u8]) -> Result<(), String> {
 fn utf8(raw: &[u8]) -> Result<String, String> {
     std::str::from_utf8(raw)
         .map(str::to_string)
-        .map_err(|_| format!("{NOT_TEXT} (UTF-8 として壊れています)"))
+        .map_err(|_| format!("{NOT_TEXT}。文字コード UTF-8 で読み取れない部分があります。"))
 }
 
 /// UTF-16 through the standard library rather than through `encoding_rs`: the
 /// pairing of surrogates is the whole of the format, and `decode_utf16` fails
 /// on an unpaired one instead of quietly replacing it.
 fn utf16(raw: &[u8], unit: fn([u8; 2]) -> u16) -> Result<String, String> {
-    let broken = || format!("{NOT_TEXT} (UTF-16 として壊れています)");
+    let broken = || format!("{NOT_TEXT}。文字コード UTF-16 で読み取れない部分があります。");
     if raw.len() % 2 != 0 {
         return Err(broken());
     }

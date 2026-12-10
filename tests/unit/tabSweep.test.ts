@@ -335,12 +335,12 @@ describe("tab sweep UI helpers", () => {
     expect(formatLastOutputAge(NOW - 9_000, NOW)).toBe("最終出力から9秒");
     expect(formatLastOutputAge(NOW - 5 * 60_000, NOW)).toBe("最終出力から5分");
     expect(formatLastOutputAge(NOW - 2 * 60 * 60_000, NOW)).toBe("最終出力から2時間");
-    expect(formatLastOutputAge(null, NOW)).toBe("最終出力時刻不明");
+    expect(formatLastOutputAge(null, NOW)).toBe("最後の出力時刻は不明");
   });
 
   it("keeps the meaningful last line and the end of a long cwd", () => {
     expect(lastMeaningfulTailLine(["build complete", "❯"])).toBe("build complete");
-    expect(lastMeaningfulTailLine(["❯"])).toBe("待機プロンプト");
+    expect(lastMeaningfulTailLine(["❯"])).toBe("表示する出力なし");
     const shortened = shortenCwdFromStart("C:\\Users\\example\\very\\long\\project\\directory", 20);
     expect(shortened.startsWith("…")).toBe(true);
     expect(shortened.endsWith("project\\directory")).toBe(true);

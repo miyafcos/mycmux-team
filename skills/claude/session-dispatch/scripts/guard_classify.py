@@ -62,6 +62,8 @@ class Observation:
     input_line: Any = None
     transcript_age_s: float | None = None
     done_exists: bool = False
+    #: DONE marker could not be verified (listing / file check failed); never a reason to nudge (SK-r4-04)
+    done_unverified: bool = False
     pending_send: dict | None = None
     idle_since_s: float = 0
     counters: dict = field(default_factory=dict)
@@ -152,6 +154,10 @@ def classify(obs: Observation) -> Verdict:
         if obs.done_exists or obs.pending_ask or not obs.is_dispatch_child:
             return verdict("ok_waiting")
         if idle > 180 and (obs.transcript_age_s is None or obs.transcript_age_s > 180):
+            if obs.done_unverified:
+                # The marker may be there: a "continue" sent to a finished child is wrong, so hand it to a person
+                return verdict("idle_no_done", "escalate", "DONE marker could not be verified; not nudging",
+                               escalation="silent_blocker")
             if obs.counters.get("idle_no_done_age_s", 600) < 600:
                 return verdict("idle_no_done", reason="Ten minute reminder cooldown")
             return limited("idle_no_done", "nudge", 2, "silent_blocker")

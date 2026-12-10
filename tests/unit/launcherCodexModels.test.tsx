@@ -349,6 +349,19 @@ describe("Codex cache in the launchers", () => {
     expect(launchedEnv()).toEqual({ MYCMUX_LAUNCH_TARGET: "cursor", MYCMUX_LAUNCH_MODEL: "bespoke/model-id" });
   });
 
+  it.each([
+    ["Cursor", ["\u2190\u2192 \u9078\u3076", "\u2191\u2193 Tab \u884c", "F2 \u624b\u5165\u529b", "Enter \u8d77\u52d5", "Esc \u623b\u308b"]],
+    ["Hermes", ["\u2190\u2192 \u9078\u3076", "\u2191\u2193 Tab \u884c", "Enter \u8d77\u52d5", "Esc \u623b\u308b"]],
+  ] as const)("uses a font-relative gap between the %s key hints", async (tool, labels) => {
+    await renderLauncher();
+    await click(S.specTooltip(tool));
+    const hint = host.querySelector<HTMLElement>("[data-launcher-spec-key-hints]");
+    expect(Array.from(hint?.children ?? [], (child) => child.textContent)).toEqual(labels);
+    expect(hint?.style.display).toBe("flex");
+    expect(hint?.style.columnGap).toBe("1em");
+    expect(hint?.style.whiteSpace).toBe("");
+  });
+
   it("scrolls the model and effort choices separately from the launch controls", async () => {
     const efforts = Array.from({ length: 40 }, (_, i) => `effort-${i + 1}`);
     mocks.codexChoices.mockResolvedValueOnce([{ value: "gpt-many-efforts", label: "Many efforts", efforts }]);
@@ -435,25 +448,37 @@ describe("workspace setup Codex choices", () => {
   });
 });
 
-describe("saved Antigravity launch choices", () => {
+describe("workspace setup Antigravity choices", () => {
   it.each([
-    "claude-opus-5-5-high",
-    "claude-opus-5-5-medium",
-    "claude-opus-5-5-low",
-    "claude-sonnet-5-5-high",
-    "claude-sonnet-5-5-medium",
-    "claude-sonnet-5-5-low",
-  ])("retains the saved %s ID and effort as a typed choice", async (model) => {
-    const value = { target: "agy", model, effort: "high" };
-    const onChange = vi.fn();
-    await act(async () => root.render(
+    "gemini-4-argon-high",
+    "gemini-4-argon-medium",
+    "gemini-4-argon-low",
+    "gemini-3.8-flash-high",
+    "gemini-3.8-flash-medium",
+    "gemini-3.8-flash-low",
+  ])("passes unlisted %s with the selected effort when explicitly typed", async (model) => {
+    const initial = { target: "agy", effort: "high" };
+    const onChange = vi.fn<(spec: PaneLaunchSpec) => void>();
+    const renderChoice = (value: PaneLaunchSpec) => act(async () => root.render(
       <AgentSelector slotIndex={0} value={value} onChange={onChange} />,
     ));
+    await renderChoice(initial);
+
     const ids = [...host.querySelectorAll("datalist option")].map((option) => option.getAttribute("value"));
+    expect(ids).toContain("claude-opus-5-5-high");
     expect(ids).not.toContain(model);
-    expect(host.querySelector("input")?.value).toBe(model);
+    const input = host.querySelector<HTMLInputElement>("input[list]")!;
+    expect(input.value).toBe("");
     expect(onChange).not.toHaveBeenCalled();
-    expect(buildLaunchSpecEnv(value)).toEqual({
+    expect(buildLaunchSpecEnv(initial)).toEqual({ MYCMUX_LAUNCH_TARGET: "agy", MYCMUX_LAUNCH_EFFORT: "high" });
+
+    await typeModel(input, model);
+    expect(onChange).toHaveBeenCalledWith({ ...initial, model });
+    const [typed] = onChange.mock.calls[0];
+    await renderChoice(typed);
+    expect(onChange).toHaveBeenCalledTimes(1);
+    expect(input.value).toBe(model);
+    expect(buildLaunchSpecEnv(typed)).toEqual({
       MYCMUX_LAUNCH_TARGET: "agy",
       MYCMUX_LAUNCH_MODEL: model,
       MYCMUX_LAUNCH_EFFORT: "high",

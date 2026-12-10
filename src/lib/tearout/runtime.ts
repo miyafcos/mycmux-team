@@ -906,7 +906,7 @@ async function dockOutgoing(request: DockRequest): Promise<void> {
       if (ownsOperation || request.requester === windowLabel()) restoringTearoutOperation();
       const name = before.flatMap(workspace => workspace.panes.flatMap(pane => pane.tabs))
         .map(tab => tab.label || tab.displayName || "\u540d\u524d\u306e\u306a\u3044\u30bf\u30d6").join("\u3001") || "\u30bf\u30d6";
-      const location = "\u5207\u308a\u96e2\u3057\u5148\u306e\u7a93";
+      const location = "\u5207\u308a\u96e2\u3057\u6e08\u307f\u306e\u30a6\u30a3\u30f3\u30c9\u30a6";
       const progress = recoveryProgress(name, location);
       rememberTearoutDormantSessions(sessions(configs), liveSessions);
       let attachments: ReturnType<typeof expectTearoutAttachments> | undefined;
@@ -1302,7 +1302,7 @@ export async function regrabTearoutWindow(record?: TearoutRecord, onEnd?: (sampl
       const decision = stage === "resolving_release" ? releaseFailureDecision(error) : null;
       if (decision) record!.decision(decision);
       const name = workspaces[0].name;
-      const location = "\u5207\u308a\u96e2\u3057\u5148\u306e\u7a93";
+      const location = "\u5207\u308a\u96e2\u3057\u6e08\u307f\u306e\u30a6\u30a3\u30f3\u30c9\u30a6";
       const visit = () => visitTearoutLocation(workspaces[0].id, useUiStore.getState().activePaneId);
       const restoreGeometry = () => invoke("tearout_restore_geometry", { label, geometry: payload.original });
       const failedRestore = (restoreError: unknown): void => recoveryFailed(name, location, reasonOf(restoreError), () => {
@@ -1354,7 +1354,7 @@ export async function regrabTearoutWindow(record?: TearoutRecord, onEnd?: (sampl
     try { await invoke("tearout_settle", { label }); }
     finally { await record.finish("failed_restored"); }
     recoveryFinished(panes.flatMap(pane => pane.tabs).map(tab => tab.label || tab.displayName || "\u540d\u524d\u306e\u306a\u3044\u30bf\u30d6").join("\u3001"),
-      "\u5207\u308a\u96e2\u3057\u5148\u306e\u7a93", reasonOf(error), undefined,
+      "\u5207\u308a\u96e2\u3057\u6e08\u307f\u306e\u30a6\u30a3\u30f3\u30c9\u30a6", reasonOf(error), undefined,
       () => visitTearoutLocation(workspaces[0].id, useUiStore.getState().activePaneId));
     throw error;
   }
@@ -1539,7 +1539,7 @@ export async function performNativePaneMove(
       record!.failure(reasonOf(error), stage, error instanceof TransferFailure ? error.sessionIds : liveSessions);
       const failedSessionIds = error instanceof TransferFailure ? error.sessionIds : liveSessions;
       const failedSession = movedTabs.find(tab => failedSessionIds.includes(tab.sessionId))?.sessionId ?? selectedSession;
-      recoveryFailed(paneNames(failedSessionIds) || name, removed && useWorkspaceListStore.getState().workspaces.some(ws => ws.id === source.id) ? location : "\u5207\u308a\u96e2\u3057\u5148\u306e\u7a93",
+      recoveryFailed(paneNames(failedSessionIds) || name, removed && useWorkspaceListStore.getState().workspaces.some(ws => ws.id === source.id) ? location : "\u79fb\u52d5\u5148\u306e\u30a6\u30a3\u30f3\u30c9\u30a6",
         reasonOf(error), () => {
           if (removed && useWorkspaceListStore.getState().workspaces.some(ws => ws.id === source.id)
             && !movedTabs.every(tab => useWorkspaceListStore.getState().workspaces.some(ws => ws.id === source.id && ws.panes.some(pane => pane.tabs.some(now => now.id === tab.id))))) {

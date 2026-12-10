@@ -76,11 +76,11 @@ def test_tab_sweep_ui_contract_covers_all_entry_points_and_safety_copy() -> None
     # that the panel tells the operator the close is undoable.
     assert "閉じたタブの記録は {reopenTabShortcut} で復元できます。会話は再開できます。" in panel
     assert "SWEEP_RESTORE_LIMIT_TEXT" in panel
-    assert "取り消しは記録の復元で、実行状態は戻りません。" in sweep
+    assert "取り消すとタブの記録を復元します。実行中だった処理の状態は戻りません。" in sweep
     # The model is a user setting now, so the disclosure is built in
     # tabSweep.ts. What must not regress is that it still says exactly what
     # leaves the machine.
-    assert "各タブの画面末尾${TAB_SWEEP_TAIL_LINES}行と作業フォルダを ${target} に送って判定します（チェックの提案のみ）" in sweep
+    assert "入力待ちの候補（手動では作業中でも無名タブを含む）のID・名前・作業フォルダ・画面末尾${TAB_SWEEP_TAIL_LINES}行までを ${target} に送ります。" in sweep
     assert 'formatSweepAiNote("judge"' in panel
     assert "掃除できるタブはありません" in panel
 
@@ -94,7 +94,7 @@ def test_tab_sweep_ui_contract_covers_all_entry_points_and_safety_copy() -> None
     assert "③ ロック中" not in panel
     assert "lockedExpanded" not in panel
     assert "タブ名の案: " in panel
-    assert "完了候補にチェックを追加します。今のチェックは外しません。" in panel
+    assert "判定ボタンは完了候補にチェックを足し、タブ名を提案するだけです。今のチェックは外さず、タブも閉じません。" in panel
 
     assert "lastMeaningfulTailLine" in panel
     assert "shortenCwdFromStart" in panel
@@ -207,7 +207,7 @@ def test_auto_display_names_preserve_control_labels_and_do_not_close_tabs() -> N
     assert "autoPaneNamingEnabled" in auto
     assert "autoPaneNamingEnabled" in read("src/stores/settingsStore.ts")
     assert "setAutoPaneNamingEnabled" in read("src/stores/settingsStore.ts")
-    assert "aiSettingsStrings.features.autoPaneNaming.disclosure" in read("src/components/settings/tabs/AiTab.tsx")
+    assert "aiSettingsStrings.features.autoPaneNaming.disclosure" in read("src/components/settings/tabs/TabsAndInputTab.tsx")
 
 
 def test_grouping_mode_is_wired_without_closing_tabs() -> None:

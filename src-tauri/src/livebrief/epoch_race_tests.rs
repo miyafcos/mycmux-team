@@ -41,7 +41,7 @@ fn integ5_held_e1_monitor_and_snapshot_cannot_supply_e2_process_evidence() {
         ).unwrap();
         missing_transcripts().lock().unwrap().paths.insert(("codex".into(), c.clone()), (path.clone(), Instant::now()));
         let mappings = HashMap::from([(p.clone(), AgentSessionMapping { agent_kind: Some("codex".into()), session_id: c.clone(), hook_confirmed: false })]);
-        let prior = service.refresh_one(&p, mappings.get(&p), &mappings, None).unwrap();
+        let prior = service.refresh_one(&p, mappings.get(&p), &mappings, None, &mut HistoryRound::default()).unwrap();
         assert_eq!(prior.brief.autonomy.as_ref().unwrap().open_tool_count, 2);
         assert!(prior.brief.prompt_event_id.is_some(), "fixture must have an actionable E1 question");
         let source_before = std::fs::read(&path).unwrap();
@@ -63,7 +63,7 @@ fn integ5_held_e1_monitor_and_snapshot_cannot_supply_e2_process_evidence() {
         let current_identity = manager.trusted_agent_identity(&p);
         assert_ne!(current_identity.as_ref().map(|value| value.agent_pid), Some(11), "delayed E1 identity was admitted for E2");
         assert_ne!(current_query[&p].agent_started_at, held_query[&p].agent_started_at, "retired metadata supplied the successor birth");
-        let next = service.refresh_one(&p, mappings.get(&p), &mappings, Some(&prior)).unwrap();
+        let next = service.refresh_one(&p, mappings.get(&p), &mappings, Some(&prior), &mut HistoryRound::default()).unwrap();
         assert_eq!(next.brief.binding.pty_generation, e2);
         assert_eq!(next.brief.autonomy.as_ref().unwrap().open_tool_count, 0);
         assert!(next.brief.pending_prompt.is_none() && next.brief.prompt_event_id.is_none() && next.brief.prompt_hash.is_none());

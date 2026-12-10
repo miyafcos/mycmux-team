@@ -110,8 +110,8 @@ function assertResult(expected: ReturnType<typeof oracle>, selected = 0) {
   expect(bar().dataset.transcriptSearchSnapshotEnd).toBe(String(expected.fence));
   expect(bar().dataset.transcriptSearchSourceGeneration).toBe(expected.sourceGeneration);
   expect(bar().dataset.transcriptSearchState).toBe("complete");
-  expect(status()).toContain(expected.matches.length ? `全 ${expected.matches.length.toLocaleString("ja-JP")} 件` : "表示本文に見つかりません");
-  expect(status()).toContain("最初まで検索しました");
+  expect(status()).toContain(expected.matches.length ? `全 ${expected.matches.length.toLocaleString("ja-JP")} 件` : "0 件 · 表示できる本文を最初まで検索");
+  expect(status()).toContain("最初まで検索");
   const active = host.querySelector<HTMLElement>("[data-transcript-search-active]");
   expect(active?.dataset.archiveRow ?? null).toBe(expected.matches[selected]?.occurrenceId ?? null);
   if (expected.matches.length) expect(bar().textContent).toContain(`${selected + 1}/${expected.matches.length} 件目`);
@@ -566,7 +566,7 @@ describe("stage C required state-valid sequences with an independent fixture ora
       ["delay", async () => { delayAll = true; }],
       ["type", async () => { await type("猫"); await advance(200); searchingGeneration = generation(); expect(delayed).toHaveLength(1); }],
       ["activate and focus B", async () => { await act(async () => { useUiStore.setState({ activePaneId: "review-B" }); host.querySelector<HTMLTextAreaElement>("[data-terminal-b]")!.focus(); }); expect(host.querySelector("[data-terminal-transcript-panel]")).toBe(originalPanel!); expect(generation()).toBeGreaterThan(searchingGeneration!); expect(bar().dataset.transcriptSearchState).toBe("unavailable"); }],
-      ["release obsolete A read", async () => { const before = generation(); await act(async () => release()); await advance(1000); expect(generation()).toBe(before); expect(status()).not.toMatch(/全 \d|見つかりません/); expect(host.querySelector("[data-transcript-search-active]")).toBeNull(); }],
+      ["release obsolete A read", async () => { const before = generation(); await act(async () => release()); await advance(1000); expect(generation()).toBe(before); expect(status()).not.toMatch(/全 \d|^0 件 ·/); expect(host.querySelector("[data-transcript-search-active]")).toBeNull(); }],
       ["focus A again", async () => { const before = generation(); await act(async () => input().focus()); expect(generation()).toBeGreaterThan(before); await advance(1000); assertResult(oracle("猫")); expect(useUiStore.getState().activePaneId).toBe("review-B"); }],
       ["next A", async () => { await button("次へ"); await advance(1000); assertResult(oracle("猫"), 1); }],
     ]);
@@ -577,7 +577,7 @@ describe("stage C required state-valid sequences with an independent fixture ora
       ["open", async () => { await open(); originalIds = prepared!.snapshot.items.map(item => item.occurrenceId); }],
       ["delay", async () => { delayAll = true; }],
       ["type", async () => { await type("猫"); await advance(200); waitingGeneration = generation(); expect(delayed).toHaveLength(1); }],
-      ["expire deadline", async () => { await advance(15_001); expect(bar().dataset.transcriptSearchState).toBe("partial"); expect(status()).toContain("ここまでで 0 件"); expect(status()).toContain("待つ時間の上限"); expect(status()).not.toMatch(/全 \d|見つかりません/); expect(host.querySelector("[data-transcript-search-active]")).toBeNull(); }],
+      ["expire deadline", async () => { await advance(15_001); expect(bar().dataset.transcriptSearchState).toBe("partial"); expect(status()).toContain("ここまでで 0 件"); expect(status()).toContain("読み取りに時間がかかり"); expect(status()).not.toMatch(/全 \d|^0 件 ·/); expect(host.querySelector("[data-transcript-search-active]")).toBeNull(); }],
       ["release late result", async () => { await act(async () => release()); await advance(100); expect(generation()).toBe(waitingGeneration!); expect(bar().dataset.transcriptSearchState).toBe("partial"); expect(prepared!.snapshot.items.map(item => item.occurrenceId)).toEqual(originalIds!); }],
       ["replace query", async () => { await type("ありません"); await advance(1000); assertResult(oracle("ありません")); }],
     ]);
@@ -602,7 +602,7 @@ describe("stage C required state-valid sequences with an independent fixture ora
       ["open consumers", open],
       ["delay ordinary page", async () => { delayEnd = 800; }],
       ["ordinary reading starts", async () => { await act(async () => { reading = ordinary.load("older", { navigate: true }); }); await advance(10); expect(ordinary.snapshot.loading).toBe("older"); expect(delayed).toHaveLength(1); }],
-      ["search while ordinary reader busy", async () => { await type("ありません"); await advance(200); expect(status()).not.toMatch(/全 \d|見つかりません/); }],
+      ["search while ordinary reader busy", async () => { await type("ありません"); await advance(200); expect(status()).not.toMatch(/全 \d|^0 件 ·/); }],
       ["instruction jump while both read", async () => { await act(async () => useDashboardViewStore.getState().requestUserTurnByLabel(tab, "説明 600")); await advance(10); expect(prepared!.snapshot.loading).not.toBeNull(); expect(activeReads).toBe(1); }],
       ["release shared read", async () => { await act(async () => release()); await advance(1000); await reading!; assertResult(expected); expect(ordinary.snapshot.items.some(item => item.occurrenceId === records[750].occurrenceId)).toBe(true); expect(host.querySelector(".cmux-dashboard-user-turn-nav-label")?.textContent).toBe("説明 600"); expect(useDashboardViewStore.getState().userTurnRequests[tab]).toBeUndefined(); expect(archiveCacheStats().connections).toBe(1); expect(core.invoke.mock.calls.filter(([command]) => command === "open_transcript_history")).toHaveLength(1); }],
       ["replace query after instruction", async () => { await type("猫"); await advance(1000); assertResult(oracle("猫")); }],
@@ -656,7 +656,7 @@ describe("stage C required state-valid sequences with an independent fixture ora
       ["delay", async () => { delayAll = true; }],
       ["search old conversation", async () => { await type("猫"); await advance(200); searchingGeneration = generation(); expect(delayed).toHaveLength(1); }],
       ["map new conversation", async () => { conversation = `review-rollover-${++sequence}`; sources.add(conversation); seed(10); records[7] = record(7, "猫の新しい会話"); await advance(3100); expect(generation()).toBeGreaterThan(searchingGeneration!); expect(host.querySelector("[data-transcript-search-active]")).toBeNull(); }],
-      ["release old result", async () => { await act(async () => release()); await advance(100); expect(status()).not.toMatch(/全 \d|見つかりません/); expect(host.querySelector("[data-transcript-search-active]")).toBeNull(); }],
+      ["release old result", async () => { await act(async () => release()); await advance(100); expect(status()).not.toMatch(/全 \d|^0 件 ·/); expect(host.querySelector("[data-transcript-search-active]")).toBeNull(); }],
       ["open current conversation", async () => { const before = generation(); await button("現在の会話を開く"); await advance(50); expect(generation()).toBeGreaterThan(before); expect(input().value).toBe(""); }],
       ["search new owner", async () => { await type("猫"); await advance(1000); assertResult(oracle("猫")); }],
     ]);

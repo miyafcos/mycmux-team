@@ -118,16 +118,24 @@ describe("surface opacity floor", () => {
   });
 });
 
-describe("shared segment import contract", () => {
-  it("ThemePicker and ThemeBackgroundPanel use the same BackgroundPresetSegment", () => {
+describe("single background preset segment and tweak reset contract", () => {
+  it("renders BackgroundPresetSegment in ThemeBackgroundPanel without duplicating it in ThemePicker", () => {
     const picker = read("src/components/theme/ThemePicker.tsx");
     const panel = read("src/components/theme/ThemeBackgroundPanel.tsx");
+    const tweak = read("src/components/theme/ThemeTweakPanel.tsx");
     const importLine = 'from "./BackgroundPresetSegment"';
-    expect(picker).toContain(importLine);
+    expect(picker).not.toContain(importLine);
     expect(panel).toContain(importLine);
-    expect(picker).toContain("<BackgroundPresetSegment");
+    expect(picker).not.toContain("<BackgroundPresetSegment");
     expect(panel).toContain("<BackgroundPresetSegment");
     expect(picker).not.toContain("solidSurfacesLabel");
+    // Both background-only reset and full tweak reset live together in ThemeTweakPanel, never duplicated in ThemeBackgroundPanel.
+    expect(tweak).toContain("onClick={() => setThemeBackground(DEFAULT_THEME_BACKGROUND)}");
+    expect(tweak).toContain("onClick={resetThemeTweaks}");
+    expect(tweak).toContain("appearanceStrings.resetBackgroundLabel");
+    expect(tweak).toContain("appearanceStrings.resetAllTweaksLabel");
+    expect(panel).not.toContain("resetThemeTweaks");
+    expect(panel).not.toContain(">リセット<");
     // The scene owns one celebration toggle; surface presets still use the shared segment.
     const checkboxes = panel.match(/<input\s+type="checkbox"[\s\S]*?\/>/g) ?? [];
     expect(checkboxes).toHaveLength(1);

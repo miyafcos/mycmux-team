@@ -64,7 +64,7 @@ export function UsageBucketChart({
   const { ref: widthRef, width: measured } = useElementWidth();
   const [selectedBucket, setSelectedBucket] = useState<number | null>(null);
   if (model.days.length === 0) {
-    return <div style={noteStyle}>この期間に記録がありません。期間を広げるか、再インデックスしてください。</div>;
+    return <div style={noteStyle}>この期間の記録がありません。期間を広げるか、記録を取り込み直してください。</div>;
   }
 
   const activeBucket = selectedDay === undefined ? selectedBucket : selectedDay;
@@ -203,7 +203,7 @@ export function UsageBucketChart({
         {`${model.days[0].label} 〜 ${model.days[model.days.length - 1].label}・記録のある${unit} ${presentCount} / ${model.days.length} ${unit}`}
         {model.foldedCount > 0 ? `・下位 ${model.foldedCount} ${groupByLabel(groupBy)}は「下位まとめ」にまとめています` : ""}
         {costNote ? `・${costNote}` : ""}
-        {slot < 3 ? "・1日1本では細すぎます。単位を「週」にすると読めます。" : ""}
+        {slot < 3 ? "・棒が細いときは、下の日別の表で数値を確認できます。" : ""}
       </div>
     </div>
   );

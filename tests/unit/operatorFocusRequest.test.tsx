@@ -194,7 +194,7 @@ it("reports missing when only a pending fragment has the target tab", async () =
   await mount();
   await send();
   expect(emitTo).not.toHaveBeenCalled();
-  expectStatus("そのタブは見つかりませんでした。閉じたか、別の窓にあります。");
+  expectStatus("タブが見つかりません。すでに閉じたか、別のウィンドウにあります。");
 });
 
 it("reports a tab missing from all windows", async () => {
@@ -203,10 +203,10 @@ it("reports a tab missing from all windows", async () => {
   await mount();
   await send({ ...request, targetTabId: otherWindow.panes[0]!.tabs[0]!.id });
   expect(jumpToPaneTab).not.toHaveBeenCalled();
-  expectStatus("そのタブは見つかりませんでした。閉じたか、別の窓にあります。");
+  expectStatus("タブが見つかりません。すでに閉じたか、別のウィンドウにあります。");
   await send({ ...request, targetTabId: "absent" });
   expect(jumpToPaneTab).not.toHaveBeenCalled();
-  expectStatus("そのタブは見つかりませんでした。閉じたか、別の窓にあります。");
+  expectStatus("タブが見つかりません。すでに閉じたか、別のウィンドウにあります。");
 });
 
 it.each(["web", "browser", "online", "launcher"] as const)("does not activate a %s destination", async type => {
@@ -266,7 +266,7 @@ it("renders the automation refusal in the web pane status strip", async () => {
   await mount();
   await send({ tabId: source.id, refused: "automation" });
   expect(jumpToPaneTab).not.toHaveBeenCalled();
-  expectStatus("AI の道具がこの Web タブを操作したので、このタブのボタンでは前に出しません。タブを閉じて開き直すと、また使えます。");
+  expectStatus("AI の操作後は、この Web タブ内のボタンで端末を表示できません。Web タブを閉じて開き直すと使えます。");
 });
 
 it.each([null, {}, { ...request, targetTabId: "wrong\n" }, { ...request, tabId: "unknown" },
@@ -410,7 +410,7 @@ it("shows the reply-wait message for eight seconds per pane and refreshes that p
     await sendWaiting({ tabId: source.id });
     expect(status()).toHaveLength(0);
     await sendWaiting(source.id);
-    expect(status()[0]?.textContent).toBe("AI の操作の返事を待っているので、mycmux のキーを止めています。");
+    expect(status()[0]?.textContent).toBe("AI の応答待ちのため、この Web タブでは mycmux のショートカットを使えません。");
     await advance(1_000);
     await sendWaiting(service.id);
     expect(shownFor()).toEqual([source.id, service.id]);
@@ -475,7 +475,7 @@ it("L6 shows a correlated peer refusal in the initiating browser pane", async ()
   await act(async () => result?.({ payload: { requestId, fromWindow: "other", reason: "missing" } }));
   expect(container.querySelector('[role="status"]')).toBeNull();
   await act(async () => result?.({ payload: { requestId, fromWindow: "mycmux-w-live", reason: "missing" } }));
-  expectStatus("そのタブは見つかりませんでした。閉じたか、別の窓にあります。");
+  expectStatus("タブが見つかりません。すでに閉じたか、別のウィンドウにあります。");
 });
 
 it("L6 fix2 rejects a focus request delivered after the originating window timed out", async () => {
@@ -493,7 +493,7 @@ it("L6 fix2 rejects a focus request delivered after the originating window timed
     await sendPeer({ ...forwarded, sourceWindow: "mycmux-w-source" });
     expect(jumpToPaneTab).not.toHaveBeenCalled();
     expect(focusWindow).not.toHaveBeenCalled();
-    expectStatus("移動先の窓から応答がありませんでした。もう一度押してください。");
+    expectStatus("移動先のウィンドウから応答がありませんでした。もう一度押してください。");
   } finally {
     vi.useRealTimers();
   }

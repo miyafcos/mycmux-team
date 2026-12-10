@@ -228,6 +228,11 @@ where
     )?;
 
     write_tab_counts(&checkpoint, &current)?;
+    // Native transcripts are still resumable after their tabs have been closed.
+    // Keep their profiles until the conversation itself has also been retired.
+    if let Some(projects) = crate::test_profile::agent_projects_dir("claude") {
+        retain_claude_launch_records(roots, &projects, &live_sessions, &trash_month, now, max_age, &mut summary)?;
+    }
     Ok(summary)
 }
 
@@ -439,6 +444,38 @@ fn retain_directory_records(
             continue;
         }
         move_record(&path, trash_dir, &entry.file_name(), summary)?;
+    }
+    Ok(())
+}
+
+fn retain_claude_launch_records(
+    roots: &RetentionRoots, projects: &Path, live: &LiveSessions, month: &str,
+    now: SystemTime, max_age: Duration, summary: &mut RetentionSummary,
+) -> Result<(), String> {
+    let project_dirs = match fs::read_dir(projects) {
+        Ok(entries) => entries.collect::<Result<Vec<_>, _>>().map_err(|error| error.to_string())?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(error) => return Err(error.to_string()),
+    };
+    for directory in [crate::claude_launch::SESSIONS, crate::claude_launch::REQUIRED, crate::claude_launch::CLAIMS] {
+        let entries = match fs::read_dir(roots.mycmux_dir.join(directory)) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.to_string()),
+        };
+        let trash = roots.mycmux_dir.join(TRASH_DIR).join(month).join(directory);
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(id) = name.to_str().filter(|id| id.len() == 36 && uuid::Uuid::parse_str(id).is_ok()) else { continue; };
+            if !entry.file_type().is_ok_and(|kind| kind.is_file())
+                || is_live_session(id, &live.all_ids, &live.tab_ids) || !is_older_than(&entry.path(), now, max_age)
+            {
+                continue;
+            }
+            let transcript = format!("{id}.jsonl");
+            if project_dirs.iter().any(|dir| dir.path().join(&transcript).try_exists().unwrap_or(true)) { continue; }
+            move_record(&entry.path(), &trash, &name, summary)?;
+        }
     }
     Ok(())
 }
@@ -1013,6 +1050,41 @@ mod tests {
 
         assert!(!scrollback_store::save_if_changed(directory, &session, 0, 6, b"output", &mut written).unwrap());
         assert_eq!(scrollback_store::load(directory, &session).map(|saved| saved.data), Some(b"output".to_vec()));
+    }
+
+    #[test]
+    fn c2bf_off_retains_history_written_during_trial_setting_io() {
+        use crate::pty::scrollback_store;
+        use std::cell::Cell;
+
+        let temp = tempfile::tempdir().unwrap();
+        let mut roots = roots(&temp);
+        let tab = "aaaaaaaa-0000-4000-8000-000000000091";
+        let session = make_session_id("pending", "pane", tab);
+        write_data_json(&roots, APP_DATA_DIR_PREFIX, &[]);
+        let path = scrollback_path(&roots, APP_DATA_DIR_PREFIX, tab);
+        let directory = path.parent().unwrap();
+
+        let acquired = SystemTime::now();
+        let clock = Cell::new(acquired);
+        let (cutoff, trial) = crate::startup_with_cutoff(|| clock.get(), || {
+            let mut written = None;
+            assert!(scrollback_store::save_if_changed(
+                directory, &session, 0, 6, b"output", &mut written,
+            ).unwrap());
+            fs::File::options().write(true).open(&path).unwrap()
+                .set_modified(acquired + Duration::from_secs(1)).unwrap();
+            clock.set(acquired + Duration::from_secs(2));
+            crate::agent_wire::Trial::read_at_startup(Ok(roots.mycmux_dir.clone()))
+        });
+        assert!(!trial.status().running_enabled);
+        roots.scrollback_startup_cutoff = cutoff;
+
+        run_retention_once(&roots, clock.get()).unwrap();
+        assert_eq!(
+            scrollback_store::load(directory, &session).map(|saved| saved.data),
+            Some(b"output".to_vec())
+        );
     }
 
     #[test]

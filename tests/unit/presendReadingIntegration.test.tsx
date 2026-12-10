@@ -186,7 +186,7 @@ it("keeps an unacknowledged pause after the tab becomes visible again", async ()
     await act(async () => { await vi.advanceTimersByTimeAsync(1500); });
     expect(runs()).toHaveLength(0);
     expect(toggle().getAttribute("aria-pressed")).toBe("false");
-    expect(host.querySelector('[role="status"]')?.textContent).toContain("\u505c\u6b62");
+    expect(host.querySelector('[role="status"]')?.textContent).toContain("\u30aa\u30d5\u306e\u4fdd\u5b58\u306b\u5931\u6557");
     acceptPause = true;
     await act(async () => toggle().click());
     expect(nativeEnabled).toBe(false);

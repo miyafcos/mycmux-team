@@ -103,7 +103,7 @@ it("G5 exposes history fallback reasons after a reader failure without trusting 
   expect(result.tabs).toHaveLength(scan.tabs.length);
   expect(sessionHistoryStatusLabel(result.tabs.find(tab => tab.id === "codex")?.historyStatus)).toBe("会話IDを未取得");
   expect(sessionHistoryStatusLabel(result.tabs.find(tab => tab.id === "claude-codex")?.historyStatus)).toBe("会話を未取得");
-  expect(sessionHistoryStatusLabel(result.tabs.find(tab => tab.id === "grok")?.historyStatus)).toBe("会話読取は未対応");
+  expect(sessionHistoryStatusLabel(result.tabs.find(tab => tab.id === "grok")?.historyStatus)).toBe("会話の読み取りに未対応");
   expect(sessionHistoryStatusLabel("available")).toBe("会話を確認済み");
 });
 

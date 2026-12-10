@@ -281,7 +281,7 @@ describe("grouping preset controls", () => {
     localStorage.setItem(GROUPING_PRESET_STORAGE_KEY, "active_watch");
     const prepare = vi.spyOn(groupingBoundary, "prepare");
     await mount();
-    expect(firstPlan()?.textContent).toContain("いま該当なし");
+    expect(firstPlan()?.textContent).toContain("作業中のタブも、返事・承認待ち、エラー、利用上限、未読の完了通知、直近5分の出力があるタブもありません");
     expect(button(tabGroupingStrings.confirmPlan).disabled).toBe(true);
     await click(button(tabGroupingStrings.stepConfirm));
     expect(button(tabGroupingStrings.apply).disabled).toBe(true);
@@ -338,7 +338,7 @@ describe("grouping preset controls", () => {
   it("uses the single spare destination row for approval and keeps working overflow with a capacity explanation", async () => {
     const original = prepareCrowdedPreset([4, 4, 4, 3], "active_watch");
     await mount();
-    expect(firstPlan()?.textContent).toContain("合流先の表示容量のため 2 本は残しました");
+    expect(firstPlan()?.textContent).toContain("移動先に空きがないため、2 本は今の場所に残します");
     await click(button(tabGroupingStrings.confirmPlan));
     expect(useWorkspaceListStore.getState().workspaces).toEqual(original);
     await click(button(tabGroupingStrings.apply));

@@ -30,7 +30,7 @@ export function UsageNote({ service, layer = 5 }: { service: DesignService; laye
   const absent = entries.filter(entry => entry.usageRecorded === false).length;
   return <section className="ad-usage-note"><h3>使われた記録の読み方</h3><p>{usageDefinition(layer)}</p>
     {layer === 5 && entries.some(entry => entry.usageRecorded != null) && <p>{service.session.listing.evidence === "estimated" ? s.currentSettingsEstimate : "採用した一覧"}の中で、記録あり {number(recorded)} 本・記録なし {number(absent)} 本。{service.session.listing.textComplete === false ? "説明の量は未取得です。" : chars(entries.filter(entry => entry.usageRecorded === false).reduce((sum, entry) => sum + entry.chars, 0)) + " は記録なしの説明の量です。"}</p>}
-    <p>今回の本文読取・処理実行・成功の記録は未収集。記録なしは未使用の証明ではありません。集計の開始日・網羅性は未確認です。</p>
+    <p>この記録だけでは、今回どの本文を読んだか、処理を実行したか、その結果は分かりません。集計の開始日や範囲も不明なので、記録がなくても未使用とは限りません。</p>
   </section>;
 }
 export function Glossary() {

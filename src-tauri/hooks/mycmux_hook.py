@@ -162,6 +162,7 @@ def _run() -> None:
     event_kind = _argument("--event-kind")
     if provider not in {"claude", "codex", "grok"} or event_kind not in {
         "turn_active",
+        "session_start",
         "pre_tool_use",
         "attention_required",
         "turn_ended",
@@ -196,6 +197,11 @@ def _run() -> None:
     body = _identity(payload, provider, event_kind)
     if body is None:
         return
+    if event_kind == "session_start":
+        source = payload.get("source")
+        if provider != "claude" or source not in ("startup", "resume", "clear", "compact", "fork"):
+            return
+        body["source"] = source
     port_text = (_runtime_dir() / "mycmux.port").read_text(encoding="utf-8").strip()
     port = int(port_text)
     if not 1 <= port <= 65535:

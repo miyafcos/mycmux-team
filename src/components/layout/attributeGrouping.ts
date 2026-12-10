@@ -188,7 +188,7 @@ export function judgeAttributeGrouping(tabs: readonly AttributeTab[], ai: Record
     let project = stripAttributeParenthesis(text(answer.project));
     if (tab.fixedProject) {
       if (project && normalizeAttributeName(project) !== normalizeAttributeName(tab.fixedProject))
-        note(tab.id, "確定を上書きしかけた", `AI「${project}」→ 確定「${tab.fixedProject}」`);
+        note(tab.id, "確定済みの案件名を優先", `AI「${project}」→ 確定「${tab.fixedProject}」`);
       project = tab.fixedProject;
     }
     return { ...tab, project, source: tab.fixedProject ? "fixed" : "ai",
@@ -205,7 +205,7 @@ export function judgeAttributeGrouping(tabs: readonly AttributeTab[], ai: Record
     if (!attributeNameHasMaterial(items[0].project, items)) {
       for (const tab of items) {
         const rejected = info.get(key);
-        note(tab.id, "名前の材料なし", `「${tab.project}」を題名のテーマへ差し戻し`);
+        note(tab.id, "名前の材料なし", `提案された「${tab.project}」は使わず、題名があれば案件名に使います。`);
         tab.project = tab.title && !tab.title.includes("作業内容未取得") ? stripAttributeParenthesis(tab.title) : "";
         tab.source = "rejected";
         if (rejected) {
@@ -213,7 +213,7 @@ export function judgeAttributeGrouping(tabs: readonly AttributeTab[], ai: Record
           note(tab.id, "差し戻しで属性を引き継ぐ", `AI「${rejected.name}」→「${tab.project || "(不明)"}」: ${rejected.attribute}`);
         }
       }
-    } else if (!info.has(key) && !items.some(tab => tab.fixedProject)) note(items[0].project, "属性なし", "projects に無い案件 → 不明");
+    } else if (!info.has(key) && !items.some(tab => tab.fixedProject)) note(items[0].project, "属性なし", "AI の回答にこの案件の属性がないため「不明」とします。");
   }
   const projects = new Map<string, AttributeProject>();
   for (const tab of judged) {
@@ -234,13 +234,13 @@ export function judgeAttributeGrouping(tabs: readonly AttributeTab[], ai: Record
         if (candidates.length === 1) {
           const inferred = candidates[0][1];
           attribute = inferred.attribute; evidence = inferred.evidence;
-          note(name, "確定案件の属性を補完", `AI名の包含: 「${inferred.name}」→${attribute}`);
+          note(name, "確定案件の属性を補完", `名前が一部一致する「${inferred.name}」の属性「${attribute}」を使います。`);
         } else {
           attribute = judged.filter(member => member.fixedProject && normalizeAttributeName(member.fixedProject) === key)
             .map(member => registeredAttribute(member, registry)).find(value => value !== "不明") ?? "不明";
           note(name, "確定案件の属性を補完", attribute === "不明"
-            ? `不明: AI名の包含候補${candidates.length}件、登録の区分なし`
-            : `登録の区分: ${attribute} (AI名の包含候補${candidates.length}件)`);
+            ? `不明: 名前が一部一致する候補は${candidates.length}件で、登録にも区分がありません。`
+            : `登録の区分「${attribute}」を使います。名前が一部一致する候補は${candidates.length}件です。`);
         }
       }
       project = { name, short, attribute, evidence, tabIds: [] };

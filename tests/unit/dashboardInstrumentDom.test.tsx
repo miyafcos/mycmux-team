@@ -142,12 +142,12 @@ describe("dashboard instrument DOM", () => {
     usePeerWindowTabsStore.getState().acceptIndex(peerIndex("mycmux-w2"));
     receiverMock.fragments.mockResolvedValue([{window_label:"mycmux-w2"}]);
     await act(async()=>root.render(<ChatColumn card={peerCard} events={[]} now={now} active={true} pinned={false} dragging={false} dropPreview={false} motion={null} targetEventId={null} targetEventRequest={0} syntheticSource={null} onActivate={()=>{}} onTogglePin={()=>{}} onClose={()=>{}} onFocusComposer={()=>{}} onJump={jumpAction} onReorderKeyDown={()=>{}}/>));
-    const jump=host.querySelector<HTMLButtonElement>("button[aria-label='別の窓の対象タブへ移動']")!;
+    const jump=host.querySelector<HTMLButtonElement>("button[aria-label='別ウィンドウでこのタブを開く']")!;
     expect(jump.disabled).toBe(false);expect(jump.title).toBe(jump.textContent);
     receiverMock.fragments.mockResolvedValue([]);
     await act(async()=>vi.advanceTimersByTimeAsync(3000));
     expect(usePeerWindowTabsStore.getState().index).toHaveLength(1);
-    expect(jump.disabled).toBe(true);expect(jump.title).toBe("その窓は閉じています");
+    expect(jump.disabled).toBe(true);expect(jump.title).toBe("移動先のウィンドウが見つかりません");
     act(()=>jump.click());expect(jumpAction).not.toHaveBeenCalled();
     receiverMock.fragments.mockRejectedValue(new Error("fictional receiver unavailable"));
     await act(async()=>vi.advanceTimersByTimeAsync(3000));

@@ -45,24 +45,26 @@ REFRESHED_MODELS = {
         ("gpt-5.6-luna", "Luna (5.6)"),
     ],
     "agy": [
+        ("gemini-4-neon-high", "Gemini 4 Neon (High)"),
+        ("gemini-4-neon-xhigh", "Gemini 4 Neon (XHigh)"),
+        ("gemini-4-neon-medium", "Gemini 4 Neon (Medium)"),
+        ("gemini-4-neon-low", "Gemini 4 Neon (Low)"),
         ("gemini-4-carbon-medium", "Gemini 4 Carbon (Medium)"),
         ("gemini-4-carbon-high", "Gemini 4 Carbon (High)"),
         ("gemini-4-carbon-low", "Gemini 4 Carbon (Low)"),
-        ("gemini-4-argon-medium", "Gemini 4 Argon (Medium)"),
-        ("gemini-4-argon-high", "Gemini 4 Argon (High)"),
-        ("gemini-4-argon-low", "Gemini 4 Argon (Low)"),
         ("gemini-4-hydrogen-high", "Gemini 4 Hydrogen (High)"),
         ("gemini-4-hydrogen-xhigh", "Gemini 4 Hydrogen (XHigh)"),
         ("gemini-4-hydrogen-medium", "Gemini 4 Hydrogen (Medium)"),
         ("gemini-4-hydrogen-low", "Gemini 4 Hydrogen (Low)"),
+        ("gemini-pro-orchestrator-neon", "Orchestrator (Neon)"),
         ("gemini-pro-orchestrator", "Orchestrator (Carbon)"),
         ("gemini-pro-orchestrator-argon", "Orchestrator (Argon)"),
-        ("gemini-3.8-flash-high", "Gemini 3.8 Flash (High)"),
-        ("gemini-3.8-flash-medium", "Gemini 3.8 Flash (Medium)"),
-        ("gemini-3.8-flash-low", "Gemini 3.8 Flash (Low)"),
-        ("claude-sonnet-4-6", "Claude Sonnet 4.6 (Thinking)"),
-        ("claude-opus-4-6-thinking", "Claude Opus 4.6 (Thinking)"),
-        ("gpt-oss-120b-medium", "GPT-OSS 120B (Medium)"),
+        ("claude-opus-5-5-low", "Claude Opus 5.5 (Low)"),
+        ("claude-opus-5-5-medium", "Claude Opus 5.5 (Medium)"),
+        ("claude-opus-5-5-high", "Claude Opus 5.5 (High)"),
+        ("claude-sonnet-5-5-low", "Claude Sonnet 5.5 (Low)"),
+        ("claude-sonnet-5-5-medium", "Claude Sonnet 5.5 (Medium)"),
+        ("claude-sonnet-5-5-high", "Claude Sonnet 5.5 (High)"),
     ],
     "omp": [
         ("openai-codex/gpt-5.6-luna", "Luna (5.6)"),
@@ -142,12 +144,17 @@ def catalog_entries() -> list[dict[str, str]]:
 
 @lru_cache(maxsize=1)
 def catalog_model_pairs() -> dict[str, list[tuple[str, str]]]:
-    return {
+    pairs = {
         name: re.findall(r'\{ value: "([^"]*)", label: "([^"]*)" \}', block)
         for name, block in re.findall(
             r"const (\w+): readonly ModelChoice\[\] = \[(.*?)\n\];", read(CATALOG), re.S
         )
     }
+    launch_catalog = json.loads(read(CATALOG.with_name("claudeLaunchCatalog.json")))
+    pairs["CLAUDE_MODELS"] = [(row["value"], row["label"]) for row in launch_catalog["subagentModels"]]
+    for tool in launch_catalog["tools"]:
+        pairs[f"{tool['id'].upper()}_MODELS"] = [(row["value"], row["label"]) for row in tool["models"]]
+    return pairs
 
 
 @lru_cache(maxsize=1)
@@ -159,6 +166,8 @@ def catalog_choice_lists() -> dict[str, tuple[str, ...]]:
         lists[name] = tuple(value for value, _ in choices)
     for name, block in re.findall(r"const (\w+) = \[(.*?)\] as const;", source, re.S):
         lists[name] = tuple(re.findall(r'"([^"]+)"', block))
+    for tool in json.loads(read(CATALOG.with_name("claudeLaunchCatalog.json")))["tools"]:
+        lists[f"{tool['id'].upper()}_EFFORTS"] = tuple(tool["efforts"])
     assert len(lists) > 4, f"AGENT_CATALOG choice lists parsed thin: {sorted(lists)}"
     return lists
 
@@ -176,6 +185,14 @@ def catalog_choices_by_target() -> dict[str, dict[str, tuple[str, ...]]]:
         }
     assert out, "no agent rows carried model/effort lists"
     return out
+
+
+def test_claude_launch_profile_generation_is_owned_by_rust() -> None:
+    for path in (LAUNCHER_SH, LAUNCHER_PS1):
+        source = read(path)
+        assert "settings.json" in source and "prompt.txt" in source
+        assert "Collaboration for this session" not in source
+    assert "Collaboration for this session" in read(ROOT / "src-tauri/src/claude_launch.rs")
 
 
 def powershell_launch_targets() -> set[str]:
@@ -578,8 +595,8 @@ PARITY_CASES = [
     ("claude-codex-terra-61", "claude-codex --backend gpt", "gpt-6.1-terra", "max"),
     ("codex-positional", "codex resume --no-alt-screen --last", "gpt-5.6-sol", "max"),
     ("grok", "grok --no-alt-screen --permission-mode auto", "grok-4.7", "high"),
-    ("agy", "agy", "gemini-4-argon-high", "high"),
-    ("agy-hydrogen-xhigh", "agy", "gemini-4-hydrogen-xhigh", "high"),
+    ("agy-default-model", "agy", "", "high"),
+    ("agy-custom-model", "agy", "custom-agy-model", "high"),
     ("cursor", "cursor-agent", "composer-2.5", "high"),
     ("cursor-cmd", "C:/Tools/cursor-agent.cmd", "grok-4.7-high", "max"),
     ("cursor-default", "cursor-agent", "", ""),
@@ -609,12 +626,7 @@ PARITY_CASES = [
     ("blank", CLAUDE_CMD, "   ", ""),
 ]
 
-RETIRED_AGY_MODELS = tuple(
-    f"claude-{family}-5-5-{effort}"
-    for family in ("opus", "sonnet")
-    for effort in ("high", "medium", "low")
-)
-PARITY_CASES.extend((model, "agy", model, "high") for model in RETIRED_AGY_MODELS)
+PARITY_CASES.extend((model, "agy", model, "high") for model, _ in REFRESHED_MODELS["agy"])
 
 CASE_IDS = [case[0] for case in PARITY_CASES]
 
@@ -743,9 +755,9 @@ def test_a_launch_spec_translates_to_the_flags_each_cli_documents() -> None:
     # the end where `codex resume <id>` would lose its id.
     assert by_id["codex-positional"].endswith("resume --no-alt-screen --last")
     assert "--reasoning-effort high" in by_id["grok"]
-    assert by_id["agy"] == "agy --model gemini-4-argon-high --effort high"
-    assert by_id["agy-hydrogen-xhigh"] == "agy --model gemini-4-hydrogen-xhigh --effort high"
-    for model in RETIRED_AGY_MODELS:
+    assert by_id["agy-default-model"] == "agy --effort high"
+    assert by_id["agy-custom-model"] == "agy --model custom-agy-model --effort high"
+    for model, _ in REFRESHED_MODELS["agy"]:
         assert by_id[model] == f"agy --model {model} --effort high"
     assert by_id["omp"] == "omp --model openai-codex/gpt-6-sol --thinking xhigh --allow-home"
     assert by_id["omp-astra-max"] == "omp --model openai-codex/gpt-6-astra --thinking max --allow-home"
@@ -838,13 +850,13 @@ MENU_CASES = [
     ("grok-45-cap", "grok", "5\\x1b[A\\x1b[A\\n", ["5", "up", "up", "enter"], [], "grok-4.5|high"),
     ("typed-grok-45-cap", "grok", "0grok-4.5\\n\\x1b[A\\x1b[A\\n", ["0", "up", "up", "enter"], ["grok-4.5"], "grok-4.5|high"),
     ("grok-default-xhigh", "grok", "15", ["1", "5"], [], "|xhigh"),
-    ("agy-carbon-max", "agy", "26", ["2", "6"], [], "gemini-4-carbon-medium|max"),
-    ("agy-argon-max", "agy", "66", ["6", "6"], [], "gemini-4-argon-high|max"),
-    ("agy-hydrogen-xhigh", "agy", "94", ["9", "4"], [], "gemini-4-hydrogen-xhigh|high"),
-    ("agy-retired-typed", "agy", "0claude-opus-5-5-high\\n4", ["0", "4"], ["claude-opus-5-5-high"], "claude-opus-5-5-high|high"),
+    ("agy-neon-max", "agy", "26", ["2", "6"], [], "gemini-4-neon-high|max"),
+    ("agy-carbon-max", "agy", "66", ["6", "6"], [], "gemini-4-carbon-medium|max"),
+    ("agy-hydrogen-xhigh", "agy", "\\x1b[B" * 9 + "\\n4", ["down"] * 9 + ["enter", "4"], [], "gemini-4-hydrogen-xhigh|high"),
+    ("agy-custom-typed", "agy", "0custom-agy-model\\n4", ["0", "4"], ["custom-agy-model"], "custom-agy-model|high"),
     ("cursor-default", "cursor", "\\n\\n", ["enter", "enter"], [], "|"),
     ("cursor-last-model", "cursor", "\\x1b[A\\x1b[A\\n\\n", ["up", "up", "enter", "enter"], [], "gemini-3.1-pro|"),
-    ("agy-gptoss-max", "agy", "\\x1b[A\\x1b[A\\n6", ["up", "up", "enter", "6"], [], "gpt-oss-120b-medium|max"),
+    ("agy-sonnet-max", "agy", "\\x1b[A\\x1b[A\\n6", ["up", "up", "enter", "6"], [], "claude-sonnet-5-5-high|max"),
     (
         "typed-trim",
         "codex",

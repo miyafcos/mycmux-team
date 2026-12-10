@@ -73,6 +73,50 @@ describe("detection lifecycle and real settings persistence (T2)", () => {
     expect(useSettingsStore.getState().launcherHiddenIds).toEqual(["web-grok"]);
     expect(useSettingsStore.getState().crsmShowClaude).toBe(false);
   });
+  it("S1FR-003: refreshes detection status for settings viewing without persisting defaults until startup initialization runs", async () => {
+    localStorage.setItem("mycmux-settings", JSON.stringify({ version: 7, state: { agentServiceVisibility: { codex: false }, launcherHiddenIds: ["codex", "web-grok"] } }));
+    const { useSettingsStore } = await import("../../src/stores/settingsStore");
+    const { detectAgentServicesOnStartup, useAgentServiceDetectionStore } = await import("../../src/stores/agentServiceDetectionStore");
+    const write = vi.spyOn(Storage.prototype, "setItem");
+    mocks.invoke.mockResolvedValue({ status: "success", installed });
+
+    await useAgentServiceDetectionStore.getState().refresh();
+    expect(useAgentServiceDetectionStore.getState().detection).toEqual({ status: "success", installed });
+    expect(write).not.toHaveBeenCalled();
+    expect(useSettingsStore.getState().agentServiceVisibility).toEqual({ codex: false });
+    expect(JSON.parse(localStorage.getItem("mycmux-settings")!).state.agentServiceVisibility).toEqual({ codex: false });
+
+    await detectAgentServicesOnStartup();
+    expect(write).toHaveBeenCalledTimes(1);
+    expect(useSettingsStore.getState().agentServiceVisibility).toEqual({ ...installed, claude: true, codex: false });
+    write.mockRestore();
+  });
+
+  it("S1F2R-005: retains the last confirmed detection result across detecting and failed refreshes without writing defaults", async () => {
+    const { useSettingsStore } = await import("../../src/stores/settingsStore");
+    const { useAgentServiceDetectionStore } = await import("../../src/stores/agentServiceDetectionStore");
+    const { isAgentServiceVisible } = await import("../../src/lib/agentServiceVisibility");
+
+    mocks.invoke.mockResolvedValueOnce({ status: "success", installed: { ...installed, hermes: false, cursor: true } });
+    await useAgentServiceDetectionStore.getState().refresh();
+    expect(isAgentServiceVisible("hermes", {}, useAgentServiceDetectionStore.getState().detection)).toBe(false);
+    expect(isAgentServiceVisible("cursor", {}, useAgentServiceDetectionStore.getState().detection)).toBe(true);
+
+    let failSecond!: (reason: Error) => void;
+    mocks.invoke.mockReturnValueOnce(new Promise((_, reject) => { failSecond = reject; }));
+    const retry = useAgentServiceDetectionStore.getState().refresh();
+    expect(useAgentServiceDetectionStore.getState().detection.status).toBe("detecting");
+    expect(isAgentServiceVisible("hermes", {}, useAgentServiceDetectionStore.getState().detection)).toBe(false);
+    expect(isAgentServiceVisible("cursor", {}, useAgentServiceDetectionStore.getState().detection)).toBe(true);
+
+    failSecond(new Error("probe failed"));
+    await retry;
+    expect(useAgentServiceDetectionStore.getState().detection.status).toBe("failed");
+    expect(isAgentServiceVisible("hermes", {}, useAgentServiceDetectionStore.getState().detection)).toBe(false);
+    expect(isAgentServiceVisible("cursor", {}, useAgentServiceDetectionStore.getState().detection)).toBe(true);
+    expect(useSettingsStore.getState().agentServiceVisibility).toEqual({});
+    expect(localStorage.getItem("mycmux-settings")).toBeNull();
+  });
 });
 
 describe("login PATH readiness and startup retry (K2)", () => {

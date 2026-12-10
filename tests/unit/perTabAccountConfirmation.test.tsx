@@ -89,7 +89,7 @@ describe("V2 exact badge confirmation wording, icons, colors", () => {
   it.each([
     ["matched", "check", "var(--cmux-text-secondary)", "確認済み: このタブのログインが owner@example.test のものだと確かめました (最後に確かめた時刻: 09:30)"],
     ["verified", "check", "var(--cmux-text-secondary)", "確認済み: トークンの持ち主が fixture@example.test だとサーバーで確かめました (最後に確かめた時刻: 09:30)"],
-    ["org_matched", "check", "var(--cmux-text-secondary)", "確認済み: トークンの組織が 仕事用 の組織と一致しました (最後に確かめた時刻: 09:30)"],
+    ["org_matched", "check", "var(--cmux-text-secondary)", "このログインの所属組織は 仕事用 と同じです。トークンの持ち主は未確認です (確認時刻: 09:30)"],
     ["org_shared", "warning", "var(--cmux-usage-warn)", "組織だけ一致: 同じ組織のアカウントがほかにも登録されているため、どのアカウントかまでは確かめられていません"],
     ["unverified", "warning", "var(--cmux-usage-warn)", "未確認: トークンの持ち主をサーバーで確かめられませんでした。このタブで作業して、仕事用 の使用量が上がるかで確かめてください"],
     ["stale", "warning", "var(--cmux-usage-warn)", "未確認: このタブは、トークンを登録し直す前に起動しました。タブを開き直すと、今のトークンで動きます"],
@@ -160,14 +160,14 @@ describe("V3 account panel", () => {
     expect(host.querySelector('[role="dialog"]')?.getAttribute("aria-label")).toBe("このタブのアカウント");
     expect(fieldValues()).toEqual([
       ["指定したアカウント", "仕事用 (fixture@example.test)"],
-      ["ログインの渡し方", provider === "claude" ? "登録した長期トークン (このタブだけに渡しています)" : "このアカウント専用のログイン (このタブだけが使います)"],
+      ["このタブのログイン方法", provider === "claude" ? "登録した長期トークン (このタブだけに渡しています)" : "このアカウント専用のログイン (このタブだけが使います)"],
       ["確認", provider === "claude"
         ? "確認済み: トークンの持ち主が fixture@example.test だとサーバーで確かめました (最後に確かめた時刻: 09:30)"
         : "確認済み: このタブのログインが owner@example.test のものだと確かめました (最後に確かめた時刻: 09:30)"],
       ["今の全体のアカウント", "全体用"],
       ["仕事用 の使用量", "5 時間 12%・週 34%"],
     ]);
-    expect(host.textContent).toContain("このタブで作業すると 仕事用 の使用量が上がり、全体のアカウントの使用量は動きません。");
+    expect(host.textContent).toContain("指定どおりに動けば、このタブの使用量は 仕事用 に加算され、今の全体のアカウントには加算されません。");
     expect(host.textContent).not.toContain("99%");
     expect(host.textContent).not.toContain("0123456789");
     expect(calls("get_account_usage")).toHaveLength(0);
@@ -236,7 +236,7 @@ describe("V-FIX1 factual recheck outcomes", () => {
     });
     await act(async () => button("確かめ直す").click());
     const notice = host.querySelector<HTMLElement>('[role="status"]')!;
-    expect(notice.textContent).toBe("確かめ直しました (09:30): サーバーは、このトークンの持ち主を答えませんでした。");
+    expect(notice.textContent).toBe("再確認しました (09:30)。サーバーからはトークンの持ち主を確認できませんでした。");
     expect(notice.style.color).toBe("var(--cmux-usage-warn)");
     expect(host.querySelector('[role="alert"]')).toBeNull();
     expect(host.textContent).not.toContain("確かめられませんでした: サーバーにつながりませんでした。少し待ってから、もう一度押してください。");
@@ -273,10 +273,10 @@ describe("V-FIX1 factual recheck outcomes", () => {
       active: { claude: "selected", codex: "selected", grok: "selected", [provider]: "global" } });
     await mount(<TabAccountPanel tab={tab(provider)} provider={provider} onClose={() => {}} />);
     const footer = host.querySelector('[role="dialog"] p')!;
-    expect(footer.textContent).toBe("このタブで作業すると 仕事用 の使用量が上がり、全体のアカウントの使用量は動きません。");
+    expect(footer.textContent).toBe("指定どおりに動けば、このタブの使用量は 仕事用 に加算され、今の全体のアカウントには加算されません。");
     await act(async () => useCliAccountStore.setState({ active: { claude: null, codex: null, grok: null, [provider]: "selected" } }));
-    expect(footer.textContent).toBe("この指定は、今の全体のアカウントと同じ 仕事用 です。このタブで作業すると 仕事用 の使用量が上がります。");
-    expect(host.textContent).not.toContain("全体のアカウントの使用量は動きません。");
+    expect(footer.textContent).toBe("今の全体のアカウントも 仕事用 です。指定どおりに動けば、このタブの使用量も 仕事用 に加算されます。");
+    expect(host.textContent).not.toContain("今の全体のアカウントには加算されません。");
   });
   it.each([
     ["verified", "claude"], ["org_matched", "claude"], ["org_shared", "claude"], ["stale", "claude"],
@@ -414,7 +414,7 @@ describe("RV-05 factual usage footer", () => {
       active: { claude: null, codex: null, grok: null, [provider]: same ? "selected" : "global" } });
     await mount(<TabAccountPanel tab={tab(provider)} provider={provider} onClose={() => {}} />);
     const confirmed = result === "matched" || result === "verified" || result === "org_matched";
-    expect(host.querySelector('[role="dialog"] p')?.textContent).toBe(confirmed ? (same ? "この指定は、今の全体のアカウントと同じ 仕事用 です。このタブで作業すると 仕事用 の使用量が上がります。" : "このタブで作業すると 仕事用 の使用量が上がり、全体のアカウントの使用量は動きません。") : "指定したアカウントは 仕事用 です。実際にどのアカウントの使用量が上がるかは、上の「確認」と使用量で確かめてください。");
+    expect(host.querySelector('[role="dialog"] p')?.textContent).toBe(confirmed ? (same ? "今の全体のアカウントも 仕事用 です。指定どおりに動けば、このタブの使用量も 仕事用 に加算されます。" : "指定どおりに動けば、このタブの使用量は 仕事用 に加算され、今の全体のアカウントには加算されません。") : "指定したアカウントは 仕事用 です。実際にどのアカウントの使用量が上がるかは、上の「確認」と使用量で確かめてください。");
   });
   it.each(([false, true] as const).flatMap(same => [false, true].map(retain => ({ same, retain }))))(
     "uses C when reading fails, global-same=$same, retains-earlier-verified=$retain", async ({ same, retain }) => {
@@ -435,7 +435,7 @@ describe("RV-05 factual usage footer", () => {
 });
 
 describe("RV-06 last verification time after a recheck", () => {
-  it.each([["matched", "codex", "確認済み: このタブのログインが owner@example.test のものだと確かめました (最後に確かめた時刻: 11:45)"], ["verified", "claude", "確認済み: トークンの持ち主が fixture@example.test だとサーバーで確かめました (最後に確かめた時刻: 11:45)"], ["org_matched", "claude", "確認済み: トークンの組織が 仕事用 の組織と一致しました (最後に確かめた時刻: 11:45)"]] as const)("shows the latest %s check independently of launch time", async (result, provider, expected) => {
+  it.each([["matched", "codex", "確認済み: このタブのログインが owner@example.test のものだと確かめました (最後に確かめた時刻: 11:45)"], ["verified", "claude", "確認済み: トークンの持ち主が fixture@example.test だとサーバーで確かめました (最後に確かめた時刻: 11:45)"], ["org_matched", "claude", "このログインの所属組織は 仕事用 と同じです。トークンの持ち主は未確認です (確認時刻: 11:45)"]] as const)("shows the latest %s check independently of launch time", async (result, provider, expected) => {
     current = evidence(result, provider);
     useCliAccountStore.setState({ profiles: [profile(provider), profile(provider, "global", "Global")],
       active: { claude: null, codex: null, grok: null, [provider]: "global" } });

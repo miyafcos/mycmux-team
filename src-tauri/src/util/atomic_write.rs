@@ -25,7 +25,6 @@ mod windows;
 pub(crate) use windows::simulate_partial_replace;
 
 /// Physical file version carried from the checked original to rollback.
-#[cfg(any(windows, test))]
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct DiskStamp {
     volume: u64,
@@ -34,7 +33,6 @@ pub(crate) struct DiskStamp {
     size: u64,
 }
 
-#[cfg(any(windows, test))]
 impl DiskStamp {
     pub(crate) fn read(file: &File) -> std::io::Result<Self> {
         use std::{io, time::UNIX_EPOCH};

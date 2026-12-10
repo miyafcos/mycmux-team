@@ -49,7 +49,7 @@ fn omissions_locate_same_named_documents_and_count_memory_once() {
     for layers in [ExportOptions::default().layers, vec![3, 4]] {
         let p = book::prepare(&c, &ExportOptions { layers, ..Default::default() }, &[], &[]).unwrap();
         let memory: Vec<_> = p.omissions.iter().filter(|o| o.label == "記憶と記録").collect();
-        assert_eq!(memory.len(), 1); assert_eq!(memory[0].count, 2); assert!(memory[0].reason.starts_with("いつも外す"));
+        assert_eq!(memory.len(), 1); assert_eq!(memory[0].count, 2); assert!(memory[0].reason.starts_with("常に除外します。一覧、本文"));
         let paths: Vec<_> = p.omissions.iter().filter(|o| o.label == "CLAUDE.md").map(|o| o.path.as_deref().unwrap()).collect();
         assert_eq!(paths, vec!["~/.claude/CLAUDE.md", "~/project/CLAUDE.md"]);
         assert!(p.omissions.iter().all(|o| o.path.as_deref().is_none_or(|path| path.starts_with("~/"))));

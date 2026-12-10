@@ -67,12 +67,12 @@ describe("theme picker wiring", () => {
     expect(source).toMatch(/restoreThemeSnapshot/);
   });
 
-  it("ThemePicker uses the shared background-preset segment and keeps recommended cards on one row", () => {
+  it("ThemePicker keeps recommended cards on one row without duplicating BackgroundPresetSegment", () => {
     const source = readFileSync(
       join(__dirname, "../../src/components/theme/ThemePicker.tsx"),
       "utf8",
     );
-    expect(source).toMatch(/BackgroundPresetSegment/);
+    expect(source).not.toMatch(/BackgroundPresetSegment/);
     expect(source).toMatch(/repeat\(3, minmax\(0, 1fr\)\)/);
   });
 });

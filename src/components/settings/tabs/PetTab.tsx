@@ -25,6 +25,39 @@ const radioStyle = {
   fontSize: 12,
 };
 
+function formatPetAtlasWarning(
+  warning: string | null | undefined,
+  atlasWidth?: number | null,
+  atlasHeight?: number | null,
+): string {
+  if (!warning) {
+    return atlasWidth && atlasHeight
+      ? petSettingsStrings.unknownAtlasWithSize(atlasWidth, atlasHeight)
+      : petSettingsStrings.unknownAtlasFormat;
+  }
+  const widthMatch = warning.match(/^Atlas width must be 1536px, got (\d+)px$/);
+  if (widthMatch) return petSettingsStrings.atlasWidthInvalid(widthMatch[1], atlasHeight);
+  const heightMatch = warning.match(/^Atlas height must be divisible by 208px, got (\d+)px$/);
+  if (heightMatch) return petSettingsStrings.atlasHeightInvalid(heightMatch[1], atlasWidth);
+  const rowsMatch = warning.match(/^Atlas must contain 9 to 11 rows, got (\d+)$/);
+  if (rowsMatch) return petSettingsStrings.atlasRowsInvalid(rowsMatch[1], atlasHeight);
+  if (warning === "Missing spritesheet.webp or spritesheet.png") {
+    return petSettingsStrings.atlasMissingFile;
+  }
+  const limitMatch = warning.match(/^Atlas exceeds the (\d+) MiB IPC limit$/);
+  if (limitMatch) return petSettingsStrings.atlasTooLarge(limitMatch[1]);
+  if (warning.startsWith("Could not read atlas dimensions:")) {
+    return petSettingsStrings.atlasDimensionsUnreadable;
+  }
+  if (warning.startsWith("Could not read atlas metadata:")) {
+    return petSettingsStrings.atlasMetadataUnreadable;
+  }
+  if (warning.startsWith("Could not read atlas:")) {
+    return petSettingsStrings.atlasFileUnreadable;
+  }
+  return warning;
+}
+
 export function PetTab() {
   const displayMode = usePetSettingsStore((state) => state.petDisplayMode);
   const newWorkspaceMode = usePetSettingsStore((state) => state.petNewWorkspaceMode);
@@ -229,7 +262,7 @@ export function PetTab() {
           <div style={hintStyle}>{petSettingsStrings.invalidHint}</div>
           <div style={{ display: "grid", gap: 6 }}>
             {invalidPets.map((pet) => <div key={pet.id} style={{ border: "1px solid var(--cmux-border)", borderRadius: 6, padding: "6px 8px", display: "flex", alignItems: "center", gap: 8 }}>
-              <div style={{ minWidth: 0, flex: 1 }}><div style={{ fontSize: 12 }}>{pet.name}</div><div style={{ color: "var(--cmux-text-dim)", fontSize: "var(--cmux-font-size-xs)" }}>{pet.warning ?? "Unknown atlas format"}</div></div>
+              <div style={{ minWidth: 0, flex: 1 }}><div style={{ fontSize: 12 }}>{pet.name}</div><div style={{ color: "var(--cmux-text-dim)", fontSize: "var(--cmux-font-size-xs)" }}>{formatPetAtlasWarning(pet.warning, pet.atlas_width, pet.atlas_height)}</div></div>
               <button type="button" style={dialogButtonStyle} onClick={() => void quarantine(pet.folder)}>{petSettingsStrings.quarantineButton}</button>
             </div>)}
           </div>
@@ -243,7 +276,7 @@ export function PetTab() {
           <div style={hintStyle}>{petSettingsStrings.quarantinedHint}</div>
           <div style={{ display: "grid", gap: 6 }}>
             {quarantinedPets.map((pet) => <div key={pet.folder} style={{ border: "1px solid var(--cmux-border)", borderRadius: 6, padding: "6px 8px", display: "flex", alignItems: "center", gap: 8 }}>
-              <div style={{ minWidth: 0, flex: 1 }}><div style={{ fontSize: 12 }}>{pet.name}</div><div style={{ color: "var(--cmux-text-dim)", fontSize: "var(--cmux-font-size-xs)" }}>{pet.warning ?? (pet.rows ? `8×${pet.rows}` : "Unknown atlas format")}</div></div>
+              <div style={{ minWidth: 0, flex: 1 }}><div style={{ fontSize: 12 }}>{pet.name}</div><div style={{ color: "var(--cmux-text-dim)", fontSize: "var(--cmux-font-size-xs)" }}>{pet.warning ? formatPetAtlasWarning(pet.warning) : pet.rows ? `8×${pet.rows}` : petSettingsStrings.unknownAtlasFormat}</div></div>
               <button type="button" style={dialogButtonStyle} onClick={() => void restore(pet.folder)}>{petSettingsStrings.restoreButton}</button>
             </div>)}
           </div>

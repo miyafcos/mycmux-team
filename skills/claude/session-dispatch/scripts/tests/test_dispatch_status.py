@@ -170,3 +170,64 @@ def test_main_runs_over_a_mixed_ledger(tmp_path: Path, projects: Path, capsys) -
     assert "260813-foo" in out
     assert "260805-bar" in out
     assert "CLOSED" in out
+
+
+# --- 2026-12-07 配布前点検 2 回目 (SK-r2-05 / 07 / 08) -----------------------------
+
+
+def _two_ledgers(tmp_path: Path) -> tuple[Path, Path]:
+    (tmp_path / "default").mkdir()
+    (tmp_path / "other").mkdir()
+    default = make_ledger(tmp_path / "default", slug="260813-alpha")
+    other = make_ledger(tmp_path / "other", slug="260813-beta")
+    return default, other
+
+
+def _slugs(capsys) -> list[str]:
+    return [row["slug"] for row in json.loads(capsys.readouterr().out)]
+
+
+def test_sk_r2_07_the_status_table_follows_the_flag_then_the_variable_then_the_default(
+    tmp_path: Path, projects: Path, monkeypatch: pytest.MonkeyPatch, capsys
+) -> None:
+    default, other = _two_ledgers(tmp_path)
+    monkeypatch.setattr(dispatch_ledger, "DEFAULT_LEDGER", default)
+    monkeypatch.delenv("DISPATCH_LEDGER", raising=False)
+
+    assert dispatch_status.main(["--no-pin", "--json"]) == 0
+    assert _slugs(capsys) == ["260813-alpha"]
+    monkeypatch.setenv("DISPATCH_LEDGER", str(other))
+    assert dispatch_status.main(["--no-pin", "--json"]) == 0
+    assert _slugs(capsys) == ["260813-beta"]
+    assert dispatch_status.main(["--no-pin", "--json", "--ledger", str(default)]) == 0
+    assert _slugs(capsys) == ["260813-alpha"]
+
+
+@pytest.mark.parametrize("how", ["flag", "env"])
+def test_sk_r2_08_an_empty_ledger_selection_does_not_fall_back_to_the_default(
+    tmp_path: Path, projects: Path, monkeypatch: pytest.MonkeyPatch, capsys, how
+) -> None:
+    default, _ = _two_ledgers(tmp_path)
+    monkeypatch.setattr(dispatch_ledger, "DEFAULT_LEDGER", default)
+    monkeypatch.delenv("DISPATCH_LEDGER", raising=False)
+    argv = ["--no-pin", "--json"]
+    if how == "flag":
+        argv += ["--ledger", ""]
+    else:
+        monkeypatch.setenv("DISPATCH_LEDGER", "")
+    assert dispatch_status.main(argv) == 2
+    captured = capsys.readouterr()
+    assert "empty" in captured.err and not captured.out
+
+
+def test_sk_r2_05_a_pin_decided_on_an_old_snapshot_does_not_write_after_the_run_was_closed(
+    tmp_path: Path, projects: Path
+) -> None:
+    touch_log(projects, "child-a")
+    ledger = make_ledger(tmp_path)
+    snapshot = only(ledger)  # 開いている便として読んだ
+    dispatch_ledger.update_record(ledger, slug=snapshot.slug, tab_session_id="pty-tab-1", status="closed")
+    before = ledger.read_bytes()
+    activity = dispatch_status.dispatch_activity(snapshot, ledger=ledger)
+    assert activity.log_name == "child-a.jsonl"  # 判定は返すが、台帳は動かさない
+    assert ledger.read_bytes() == before

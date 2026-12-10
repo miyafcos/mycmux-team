@@ -11,7 +11,7 @@
 //! see `tier1_applies` for the collision that makes it harmful.
 
 use std::collections::HashMap;
-use std::fs::{self, File};
+use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock, TryLockError};
@@ -465,7 +465,7 @@ pub(crate) fn write_metadata_gzip(source: &Path, destination: &Path) -> Result<(
     AtomicWrite::new("ailog metadata mirror", "failed to replace ailog metadata mirror")
         .create_parents()
         .write_with(destination, |file| {
-            let input = File::open(source)
+            let input = crate::transcript_io::TranscriptFile::open("ailog.mirror", source)
                 .map_err(|error| format!("failed to open ailog source {}: {error}", source.display()))?;
             let mut reader = BufReader::new(input);
             let mut encoder = GzEncoder::new(file, Compression::default());
@@ -538,7 +538,7 @@ fn write_full_gzip(source: &Path, destination: &Path) -> Result<(), String> {
     AtomicWrite::new("ailog full mirror", "failed to replace ailog full mirror")
         .create_parents()
         .write_with(destination, |file| {
-            let mut input = File::open(source)
+            let mut input = crate::transcript_io::TranscriptFile::open("ailog.mirror", source)
                 .map_err(|error| format!("failed to open ailog source {}: {error}", source.display()))?;
             let mut encoder = GzEncoder::new(file, Compression::default());
             std::io::copy(&mut input, &mut encoder).map_err(|error| {

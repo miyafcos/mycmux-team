@@ -46,6 +46,6 @@ describe("switchRevertMessage", () => {
   it("names the account and points at running sessions", () => {
     const message = switchRevertMessage("someone@example.com");
     expect(message).toContain("someone@example.com");
-    expect(message).toContain("実行中のセッション");
+    expect(message).toContain("切り替え前から動いていたセッション");
   });
 });

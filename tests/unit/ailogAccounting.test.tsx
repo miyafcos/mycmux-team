@@ -28,15 +28,15 @@ function table(rows: SessionRow[]): string {
 describe("親子の会計表示", () => {
   it("合計に含む旧ログと合計外の3分類を区別する", () => {
     const html = renderToStaticMarkup(<AccountingNote accounting={accounting} />);
-    expect(html).toContain("子の行を開閉しても合計は変わりません");
+    expect(html).toContain("子の会話を表示しても合計は変わりません");
     expect(html).toContain("親子の区別なし（元ログなし）");
     expect(html).toContain("写し・再通知の疑い");
     expect(html).toContain("照合済みの写し");
     expect(html).toContain("未確定");
-    expect(html).toContain("疑いは重複の確定ではありません");
+    expect(html).toContain("「写し・再通知の疑い」は重複と確定できない記録で、実際の使用分も合計から外れる場合があります。");
     const detail = renderToStaticMarkup(<AccountingNote accounting={accounting} sessionOnly />);
-    expect(detail).toContain("この会話自身");
-    expect(detail).not.toContain("合計は親と子の使用を含みます");
+    expect(detail).toContain("選んだ会話だけの使用量");
+    expect(detail).not.toContain("合計には親と子の会話の使用量が含まれます");
   });
 
   it("親子行を表示してもページ件数は1組のまま", () => {
@@ -44,7 +44,7 @@ describe("親子の会計表示", () => {
     const child = row({ sessionId: "child", title: "子の作業", isSidechain: true, presentation: { ...parent.presentation!, depth: 1, childrenCount: 0, ownCostUsd: 0.006, groupCostUsd: 0.006, groupTurns: 1 } });
     const html = table([parent, child]);
     expect(html).toContain("1–1 / 1 組");
-    expect(html).toContain("子を含む");
+    expect(html).toContain("親の行には子の分も含まれます");
     expect(html).toContain("この会話");
     expect(html).toContain("子 · ");
     expect(html).toContain("padding-left:20px");
@@ -53,7 +53,7 @@ describe("親子の会計表示", () => {
   it("元ログなしと表示用の親を区別する", () => {
     expect(table([row({ lineage: { parentKind: null, parentSessionId: null, relationshipType: "unknown", state: "legacy" } })])).toContain("親子の区別なし（元ログなし）");
     const parent = row();
-    expect(table([row({ presentation: { ...parent.presentation!, contextOnly: true } })])).toContain("表示用の親（条件に一致する使用なし）");
+    expect(table([row({ presentation: { ...parent.presentation!, contextOnly: true } })])).toContain("親（子だけが該当）");
   });
 });
 

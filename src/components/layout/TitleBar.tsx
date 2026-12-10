@@ -87,8 +87,10 @@ export default function TitleBar({
   const advancedWorkspaceShortcut = useKeybindingStore((s) => formatShortcutLabel(s.keybindings["workspace.new.advanced"]));
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
   const [settingsTab, setSettingsTab] = useState<SettingsTabId>("appearance");
+  const [settingsTabRevision, setSettingsTabRevision] = useState(0);
   const [accountSection, setAccountSection] = useState<AccountManagementSection>();
   const requestedSettingsTab = useUiStore((state) => state.requestedSettingsTab);
+  const requestedSettingsTabSeq = useUiStore((state) => state.requestedSettingsTabSeq);
   const requestedAccountProvider = useUiStore(state => state.requestedAccountProvider);
   const requestedProfileId = useUiStore(state => state.requestedAccountProfileId);
   const managementRequestId = useUiStore(state => state.requestedAccountManagementId);
@@ -96,6 +98,7 @@ export default function TitleBar({
   useEffect(() => {
     if (!requestedSettingsTab) return;
     setSettingsTab(requestedSettingsTab);
+    setSettingsTabRevision((n) => n + 1);
     setAccountSection(requestedAccountProvider
       ? {
         provider: requestedAccountProvider,
@@ -107,7 +110,7 @@ export default function TitleBar({
       : undefined);
     setIsSettingsOpen(true);
     clearRequestedSettingsTab();
-  }, [requestedSettingsTab, requestedAccountProvider, requestedProfileId, managementRequestId, clearRequestedSettingsTab]);
+  }, [requestedSettingsTab, requestedSettingsTabSeq, requestedAccountProvider, requestedProfileId, managementRequestId, clearRequestedSettingsTab]);
   const { mounted: settingsMounted, closing: settingsClosing } = useDeferredUnmount(
     isSettingsOpen,
     OVERLAY_EXIT_MS,
@@ -306,6 +309,7 @@ export default function TitleBar({
           onOpenUsageSettings={() => {
             setAccountSection(undefined);
             setSettingsTab("usage");
+            setSettingsTabRevision((n) => n + 1);
             setIsSettingsOpen(true);
           }}
         />
@@ -318,6 +322,7 @@ export default function TitleBar({
             onClick={() => {
               setAccountSection(undefined);
               setSettingsTab("appearance");
+              setSettingsTabRevision((n) => n + 1);
               setIsSettingsOpen((v) => !v);
             }}
             title={titleBarStrings.settings}
@@ -339,6 +344,7 @@ export default function TitleBar({
               closing={settingsClosing}
               onClose={() => setIsSettingsOpen(false)}
               initialTab={settingsTab}
+              tabRequestRevision={settingsTabRevision}
               accountSection={accountSection}
               onOpenCrsmPalette={onOpenCrsmPalette}
               onOpenOnlinePanel={onOpenOnlinePanel}

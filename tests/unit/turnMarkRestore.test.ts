@@ -9,6 +9,7 @@ import {
   clearTurnMarks,
   getTurnMarkData,
   noteRestoreBoundaryTurn,
+  __noteTurnSubmitUnverifiedForTests,
   noteTurnSubmit,
   RESTORE_BOUNDARY_LABEL,
 } from "../../src/components/terminal/terminalTurnMarkers";
@@ -276,7 +277,7 @@ describe("turn mark restore — jump-time buffer fallback", () => {
     const sessionId = "jump-scan-existing";
     const term = attach(sessionId);
     await redraw(term, ["❯ 既存の指示"]);
-    noteTurnSubmit(sessionId, "既存の指示", 1_000);
+    __noteTurnSubmitUnverifiedForTests(sessionId, "既存の指示", 1_000);
     const scan = vi.fn(scanTurnBoundaries);
 
     expect(restoreTurnMarksFromBufferOnJump(
@@ -488,7 +489,7 @@ describe("turn mark restore — guards", () => {
     await restoreTurnMarksFromTranscript(sessionId, deps([{ text: "復元される指示", occurredAt: 1 }]));
 
     await write(term, "生ログ\r\n");
-    noteTurnSubmit(sessionId, "あとから打った指示", Date.now() + 10_000);
+    __noteTurnSubmitUnverifiedForTests(sessionId, "あとから打った指示", Date.now() + 10_000);
 
     const marks = getTurnMarkData(sessionId);
     expect(marks[marks.length - 1]?.label).toBe("あとから打った指示");

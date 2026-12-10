@@ -1,4 +1,73 @@
 pub mod ailog;
+
+pub(crate) const EPHEMERAL_LAUNCH_ENV_KEYS: &[&str] = &[
+    "MYCMUX_RESUME",
+    "MYCMUX_SESSION_ID",
+    "MYCMUX_AGENT_KIND",
+    "MYCMUX_RESUME_FORK",
+    "MYCMUX_LAUNCH_TARGET",
+    "MYCMUX_LAUNCH_ACCOUNT",
+    "CLAUDE_CODE_OAUTH_TOKEN",
+    "CODEX_HOME",
+    "GROK_HOME",
+    "CODEX_SQLITE_HOME",
+    "GROK_AUTH_PATH",
+    "MYCMUX_GROK_KEEPALIVE",
+    "GROK_LEADER_SOCKET",
+    "MYCMUX_ACCOUNT_HOME_KIND",
+    "MYCMUX_CLI_LOGIN_ID",
+    "MYCMUX_LAUNCH_COMMAND",
+    "MYCMUX_LAUNCH_MODEL",
+    "MYCMUX_LAUNCH_EFFORT",
+    "MYCMUX_LAUNCH_CODEX_COLLAB",
+    "MYCMUX_LAUNCH_COLLAB",
+    "MYCMUX_LAUNCH_SUBAGENT_MODELS",
+    "MYCMUX_LAUNCH_COLLAB_CODEX_MODELS",
+    "MYCMUX_LAUNCH_COLLAB_CODEX_EFFORT",
+    "MYCMUX_LAUNCH_COLLAB_AGY_MODELS",
+    "MYCMUX_LAUNCH_COLLAB_AGY_EFFORT",
+    "MYCMUX_LAUNCH_COLLAB_GROK_MODELS",
+    "MYCMUX_LAUNCH_COLLAB_GROK_EFFORT",
+    "MYCMUX_LAUNCH_PROFILE",
+    "MYCMUX_LAUNCH_PROFILE_RECORD",
+    "MYCMUX_LAUNCH_CLAUDE_FRESH",
+    "CODEX_COLLAB",
+    "AGY_COLLAB",
+    "GROK_COLLAB",
+    "MYCMUX_COLLAB",
+    "MYCMUX_COLLAB_CODEX_MODELS",
+    "MYCMUX_COLLAB_CODEX_EFFORT",
+    "MYCMUX_COLLAB_AGY_MODELS",
+    "MYCMUX_COLLAB_AGY_EFFORT",
+    "MYCMUX_COLLAB_GROK_MODELS",
+    "MYCMUX_COLLAB_GROK_EFFORT",
+    "MYCMUX_SUBAGENT_MODELS",
+    // Retired single-model keys are still stripped from inherited or persisted env.
+    "MYCMUX_LAUNCH_SUBAGENT_MODEL",
+    "MYCMUX_LAUNCH_COLLAB_CODEX_MODEL",
+    "MYCMUX_LAUNCH_COLLAB_AGY_MODEL",
+    "MYCMUX_LAUNCH_PROFILE_SUBAGENT_MODEL",
+    "MYCMUX_COLLAB_CODEX_MODEL",
+    "MYCMUX_COLLAB_AGY_MODEL",
+    "MYCMUX_HANDOFF",
+    "MYCMUX_HANDOFF_FROM",
+    "MYCMUX_HANDOFF_PROMPT_FILE",
+    "MYCMUX_HANDOFF_FROM_SESSION",
+    "MYCMUX_HANDOFF_LAUNCH_KIND",
+    "MYCMUX_LAUNCH_KIND",
+    "MYCMUX_CODEX_RESTORE_REASON",
+    "MYCMUX_CODEX_RESTORE_GENERATION",
+    "MYCMUX_PANE_SESSION_ID",
+    "MYCMUX_TAB_ID",
+    "MYCMUX_HTML_OUT",
+    "MYCMUX_MARKDOWN_OUT",
+    "MYCMUX_ARTIFACTS_DIR",
+    "MYCMUX_RUNTIME_DIR",
+    "MYCMUX_TEST_PROFILE",
+    "MYCMUX_HOOK_CAP",
+    "__CMUX_LAUNCHER_DONE",
+];
+
 // e2e uses its marked fixture home; unit tests use owned temporary roots.
 // Default builds keep the platform dirs implementation.
 #[cfg(any(test, feature = "e2e"))]
@@ -24,11 +93,16 @@ mod agent_titles;
 mod agent_transcript;
 mod agent_state;
 mod agent_adapters;
+mod agent_wire;
+#[cfg(feature = "e2e")]
+#[doc(hidden)]
+pub mod agent_wire_probe;
 mod codex_app_server;
 mod dsh_acp;
 mod attention;
 mod ai;
 mod cli_accounts;
+mod claude_launch;
 mod claude_skills;
 mod skills;
 mod agent_design;
@@ -36,6 +110,7 @@ mod agent_services;
 mod commands;
 mod db;
 mod diag;
+mod transcript_io;
 mod ipc_caller;
 #[cfg(test)]
 extern crate self as mycmux_lib;
@@ -44,6 +119,7 @@ mod settings_flush;
 #[cfg(target_os = "macos")]
 mod mac_webview;
 mod watchdog;
+mod reload_drafts;
 mod dispatch;
 #[cfg(feature = "e2e")]
 mod e2e;
@@ -403,6 +479,7 @@ app_commands![
             commands::online::list_online_savepoints,
             commands::online::list_trashed_online_savepoints,
             commands::online::get_savepoint_storage_settings,
+            commands::online::inspect_savepoint_launch_profile,
             commands::online::join_savepoint_summary,
             commands::online::join_savepoint_full,
             commands::agent_session_clone::duplicate_agent_session,
@@ -436,6 +513,7 @@ app_commands![
             commands::dispatch::dispatch_claim_watchdog,
             commands::session_mapping::read_agent_session_mappings,
             commands::crsm::crsm_list_sessions,
+            commands::crsm::claude_launch_profile,
             commands::crsm::crsm_create_handoff,
             commands::autonomy::autonomy_get_settings,
             commands::autonomy::autonomy_set_settings,
@@ -518,6 +596,7 @@ app_commands![
             commands::fs::open_with_default,
             commands::fs::open_path_with_default_app,
             commands::window::claim_leader,
+            commands::window::settings_writer_window,
             commands::window::release_leader,
             commands::window::reveal_main_window,
             commands::window::focus_window,
@@ -566,6 +645,8 @@ app_commands![
             commands::window_registry::take_pending_adoption,
             commands::window_registry::release_workspaces,
             commands::window_registry::get_window_fragments,
+            commands::window_registry::reload_drafts_put,
+            commands::window_registry::reload_drafts_load,
             commands::window_registry::get_window_tab_index,
             commands::window_registry::get_app_settings,
             commands::window_registry::set_window_close_intent,
@@ -613,6 +694,10 @@ app_commands![
             commands::cli_accounts::switch_cli_account,
             commands::cli_accounts::remove_cli_account,
             commands::cli_accounts::rename_cli_account,
+            commands::cli_accounts::list_gemini_accounts,
+            commands::cli_accounts::switch_gemini_account,
+            commands::cli_accounts::rename_gemini_account,
+            commands::cli_accounts::remove_gemini_account,
             commands::cli_accounts::list_cli_account_homes,
             commands::cli_accounts::get_cli_account_home_login,
             commands::cli_accounts::unregister_cli_account_home,
@@ -622,7 +707,26 @@ app_commands![
             pocket::get_pocket_entry,
             status_feed::get_session_status_snapshot,
             socket::socket_response,
+            agent_wire::ipc::agent_wire_status,
+            agent_wire::ipc::agent_wire_set_enabled,
+            agent_wire::ipc::agent_wire_start,
+            agent_wire::ipc::agent_wire_send,
+            agent_wire::ipc::agent_wire_steer,
+            agent_wire::ipc::agent_wire_interrupt,
+            agent_wire::ipc::agent_wire_answer,
+            agent_wire::ipc::agent_wire_close,
+            agent_wire::ipc::agent_wire_history,
 ];
+
+fn startup_with_cutoff<T>(
+    clock: impl FnOnce() -> std::time::SystemTime,
+    prepare_trial: impl FnOnce() -> T,
+) -> (std::time::SystemTime, T) {
+    // Match the legacy startup sweep: publications after the instance lock
+    // are newer than the cutoff, even when trial settings take time to read.
+    let cutoff = clock();
+    (cutoff, prepare_trial())
+}
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -668,7 +772,12 @@ pub fn run() {
         }
     };
 
-    let scrollback_startup_cutoff = std::time::SystemTime::now();
+    let (scrollback_startup_cutoff, (agent_wire_trial, agent_wire_runtime)) =
+        startup_with_cutoff(std::time::SystemTime::now, || {
+            let trial = agent_wire::Trial::read_at_startup(test_profile::runtime_dir());
+            let runtime = agent_wire::Coordinator::from_boot(&trial);
+            (trial, runtime)
+        });
     let initial_open_paths = open_with::paths_from_args(
         std::env::args(),
         &std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
@@ -683,43 +792,7 @@ pub fn run() {
 
     // Strip ephemeral env vars inherited from the parent shell so they do not
     // leak into spawned PTY child processes (would auto-resume sessions).
-    for key in [
-        "MYCMUX_RESUME",
-        "MYCMUX_SESSION_ID",
-        "MYCMUX_AGENT_KIND",
-        "MYCMUX_RESUME_FORK",
-        "MYCMUX_LAUNCH_TARGET",
-        "MYCMUX_LAUNCH_ACCOUNT",
-        "CLAUDE_CODE_OAUTH_TOKEN",
-        "CODEX_HOME",
-        "GROK_HOME",
-        "CODEX_SQLITE_HOME",
-        "GROK_AUTH_PATH",
-        "MYCMUX_GROK_KEEPALIVE",
-        "GROK_LEADER_SOCKET",
-        "MYCMUX_ACCOUNT_HOME_KIND",
-        "MYCMUX_CLI_LOGIN_ID",
-        "MYCMUX_LAUNCH_COMMAND",
-        "MYCMUX_LAUNCH_MODEL",
-        "MYCMUX_LAUNCH_EFFORT",
-        "MYCMUX_HANDOFF",
-        "MYCMUX_HANDOFF_FROM",
-        "MYCMUX_HANDOFF_PROMPT_FILE",
-        "MYCMUX_HANDOFF_FROM_SESSION",
-        "MYCMUX_HANDOFF_LAUNCH_KIND",
-        "MYCMUX_LAUNCH_KIND",
-        "MYCMUX_CODEX_RESTORE_REASON",
-        "MYCMUX_CODEX_RESTORE_GENERATION",
-        "MYCMUX_PANE_SESSION_ID",
-        "MYCMUX_TAB_ID",
-        "MYCMUX_HTML_OUT",
-        "MYCMUX_MARKDOWN_OUT",
-        "MYCMUX_ARTIFACTS_DIR",
-        "MYCMUX_RUNTIME_DIR",
-        "MYCMUX_TEST_PROFILE",
-        "MYCMUX_HOOK_CAP",
-        "__CMUX_LAUNCHER_DONE",
-    ] {
+    for &key in EPHEMERAL_LAUNCH_ENV_KEYS {
         std::env::remove_var(key);
         // Unix can carry differently-cased aliases; Windows registry values
         // are separately scrubbed in the PTY CommandBuilder.
@@ -728,13 +801,16 @@ pub fn run() {
         }
     }
 
+    crsm_core::set_transcript_reader(|path| {
+        Ok(Box::new(transcript_io::TranscriptFile::open("crsm", path)?))
+    });
     let metadata_store = pty::monitor::new_metadata_store();
 
     let session_state_store = session_state::SessionStateStore::new();
     let status_feed = status_feed::StatusFeed::new(session_state_store.clone());
     session_state_store.set_change_listener(status_feed.change_listener());
     let session_manager = Arc::new(SessionManager::new());
-    let state = AppState {
+    let mut state = AppState {
         session_manager: session_manager.clone(),
         scrollback_dir: OnceLock::new(),
         session_state_store: session_state_store.clone(),
@@ -748,12 +824,16 @@ pub fn run() {
         hook_service: agent_state::HookService::with_session_manager(session_state_store, session_manager),
         window_registry: window_registry::WindowRegistry::new(),
     };
+    if let Some(runtime) = agent_wire_runtime {
+        state.window_registry = state.window_registry.with_agent_wire(Some(runtime));
+    }
 
-    let application = tauri::Builder::default()
+    let application = agent_wire::advertise_trial(tauri::Builder::default(), &agent_wire_trial)
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_dialog::init())
-        .plugin(tauri_plugin_updater::Builder::new().build())
-        .plugin(tauri_plugin_process::init())
+        .plugin(tauri_plugin_updater::Builder::new().build());
+    let application = agent_wire::register_process_plugin(application, agent_wire_trial);
+    let application = application
         .plugin(
             tauri_plugin_window_state::Builder::default()
                 // A `--profile` run keeps its geometry under profiles/<name>/;
@@ -853,6 +933,7 @@ pub fn run() {
                 manager.upgrade().and_then(|manager| manager.session_observation(id))
             }));
             state.session_state_store.start_quiet_worker();
+            diag::cpu::start();
             state.livebrief_service.start(app_handle.clone());
             attention::start(app_handle.clone(), state.status_feed.clone(), state.livebrief_service.clone());
             if let Err(err) = install_launcher_script() {

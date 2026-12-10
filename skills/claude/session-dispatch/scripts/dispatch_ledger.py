@@ -3,13 +3,15 @@
 台帳 = `~/.claude/dispatch/ledger.jsonl` (append-only / 1行1オブジェクト)。
 
 設計の要点:
-- 書き込みは必ず `append_record` / `update_record` を通す。snake キーのみ・`json.dumps`
-  経由 (生バックスラッシュ混入の根絶)・`ensure_ascii=True` (cp932 環境での破損回避)。
+- 追記は `_write_lines` に統一する。snake キーのみ・`json.dumps` 経由 (生バックスラッシュ
+  混入の根絶)・`ensure_ascii=True` (cp932 環境での破損回避)。
 - slug は `YYMMDD-<名前>` 形式必須。日付なし slug は別日に再利用され、旧 dispatch の
   tab_session_id へ close-tab / send を撃つ事故の温床になるため拒否する。
 - 読み込みは **slug 後勝ちシャローマージを行わない**。dispatch の同一性は
   `(slug, tab_session_id)` で決まり、マージは同一 dispatch 内の行だけに閉じる。
-  tab_session_id を持たない差分行 (status 更新等) は、同じ slug の直近 dispatch へ付く。
+  同じ (slug, spawn_ts) でも、再開などで異なる tab_session_id を名乗る行は別の dispatch に付く。
+  tab_session_id の無い差分行は、spawn_ts を指定すればその (slug, spawn_ts) の最初の dispatch に、
+  どちらも指定しなければ同じ slug の直近の行が属する dispatch に付く。
 - 読み込みは camel/snake 両対応 (過去行の互換)。書き込みは snake のみ。
 """
 
@@ -17,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import errno
+import hashlib
 import json
 import ntpath
 import os
@@ -24,13 +27,14 @@ import posixpath
 import re
 import subprocess
 import sys
+import threading
 import time
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timezone
 from functools import partial
 from math import ceil
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from stat import S_ISDIR, S_ISREG
 from typing import Any, Iterable, Iterator
 from urllib.parse import unquote, urlsplit
@@ -167,11 +171,18 @@ class Dispatch:
         return self.data.get(key, default)
 
 
+#: close-tab の結果が分からない (送る前に記す・送ったあとの時間切れ) タブを便に記す欄。空にすると解ける。
+#: 便の status とは切り離して数える (SK-r3-03): lost や、不在を確かめない別の道の closed では消えない
+CLOSE_UNKNOWN_FIELD = "close_unknown_tab"
+
+
 @dataclass
 class LoadResult:
     dispatches: list[Dispatch] = field(default_factory=list)
     orphan_rows: list[dict[str, Any]] = field(default_factory=list)
     unparsable_lines: list[int] = field(default_factory=list)
+    #: 閉鎖要求の結果が分からないタブ → その印を記した便 (物理の行の順に解いた結果)
+    pending_close: dict[str, Dispatch] = field(default_factory=dict)
 
 
 def _iter_raw_lines(path: Path) -> Iterable[tuple[int, str]]:
@@ -181,15 +192,121 @@ def _iter_raw_lines(path: Path) -> Iterable[tuple[int, str]]:
     return [(i, line) for i, line in enumerate(text.splitlines(), 1) if line.strip()]
 
 
-def load_result(path: Path | str = DEFAULT_LEDGER) -> LoadResult:
-    """台帳を dispatch 単位で読む (後勝ちシャローマージなし)."""
-    path = Path(path)
-    result = LoadResult()
-    by_tab: dict[tuple[str, str], Dispatch] = {}
-    by_spawn: dict[tuple[str, str], Dispatch] = {}
-    latest_for_slug: dict[str, Dispatch] = {}
+def _row_identity(record: dict[str, Any]) -> tuple[str | None, str | None]:
+    tab_session_id = record.get("tab_session_id")
+    tab_session_id = tab_session_id if isinstance(tab_session_id, str) and tab_session_id else None
+    spawn_ts = record.get("spawn_ts")
+    spawn_ts = spawn_ts if isinstance(spawn_ts, str) and spawn_ts else None
+    return tab_session_id, spawn_ts
 
-    for lineno, raw in _iter_raw_lines(path):
+
+class _Replay:
+    """台帳の行を便へ付ける唯一の決まり。load_result・役割の判定・更新の条件が同じ決まりを使う。"""
+
+    def __init__(self) -> None:
+        self.result = LoadResult()
+        self.by_tab: dict[tuple[str, str], Dispatch] = {}
+        self.by_spawn: dict[tuple[str, str], Dispatch] = {}
+        self.latest_for_slug: dict[str, Dispatch] = {}
+        self.pending_close = self.result.pending_close
+        # 便ごとの、既に決まっている最後の役割 (kind)。タブが初めて確定した行へ引き継ぐ (SK-r3-01)
+        self._run_role: dict[int, str] = {}
+        #: 直近の add が「この行の役割」として数える kind (無ければ None)
+        self.row_role: str | None = None
+
+    def locate(self, record: dict[str, Any]) -> Dispatch | None:
+        """この行が付く既存の便 (無ければ None)。何も変えない。"""
+        slug = record["slug"]
+        tab_session_id, spawn_ts = _row_identity(record)
+        target: Dispatch | None = None
+        if tab_session_id is not None:
+            target = self.by_tab.get((slug, tab_session_id))
+        if target is None and spawn_ts is not None:
+            same_spawn = self.by_spawn.get((slug, spawn_ts))
+            if same_spawn is not None and (
+                tab_session_id is None or same_spawn.tab_session_id is None
+            ):
+                target = same_spawn
+        # identity を何も名乗らない差分行 (status 更新等) だけが直近 dispatch へ付く。
+        # tab_session_id / spawn_ts を名乗って不一致なら、それは別 dispatch。
+        if target is None and tab_session_id is None and spawn_ts is None:
+            target = self.latest_for_slug.get(slug)
+        return target
+
+    def add(self, record: dict[str, Any]) -> Dispatch:
+        slug = record["slug"]
+        tab_session_id, spawn_ts = _row_identity(record)
+        row_ts = str(record.get("ts") or record.get("dispatched_at") or "")
+        target = self.locate(record)
+        first_confirmation = False
+        if target is None:
+            target = Dispatch(
+                slug=slug,
+                spawn_ts=spawn_ts or row_ts,
+                tab_session_id=tab_session_id,
+            )
+            self.result.dispatches.append(target)
+            self.by_spawn.setdefault((slug, target.spawn_ts), target)
+            if tab_session_id is not None:
+                self.by_tab[(slug, tab_session_id)] = target
+        elif tab_session_id is not None and target.tab_session_id is None:
+            # 後から spawn 応答が追記された (identity の初回確定)
+            target.tab_session_id = tab_session_id
+            self.by_tab[(slug, tab_session_id)] = target
+            first_confirmation = True
+
+        own_kind = record.get("kind")
+        own_kind = own_kind if isinstance(own_kind, str) and own_kind else None
+        earlier = self._run_role.get(id(target))
+        # 行が自分で役割を名乗ればそれが最後。名乗らない行でも、タブが初めて確定した行は、その便で
+        # 既に決まっている最後の役割を引き継ぐ (タブ未定のあいだの役割の行は、どのタブにも付いていなかった)
+        self.row_role = own_kind or (earlier if first_confirmation else None)
+        if own_kind is not None:
+            self._run_role[id(target)] = own_kind
+
+        if CLOSE_UNKNOWN_FIELD in record:
+            marked = record[CLOSE_UNKNOWN_FIELD]
+            if isinstance(marked, str) and marked:
+                self.pending_close[marked] = target
+            else:
+                # 親の明示の解除、または一覧からの不在を確かめた closed の行。この便が持つ印と、この便のタブの印を解く
+                for tab in [t for t, holder in self.pending_close.items()
+                            if holder is target or t == target.tab_session_id]:
+                    del self.pending_close[tab]
+
+        target.rows.append(record)
+        target.data.update(record)
+        # spawn_ts は最初の行の ts で固定する (差分行の ts で上書きしない)
+        target.data["spawn_ts"] = target.spawn_ts
+        self.latest_for_slug[slug] = target
+        return target
+
+
+def _replay_record(
+    replay: _Replay, record: dict[str, Any],
+    trace: list[tuple[dict[str, Any], str | None, str | None]] | None = None,
+) -> None:
+    """正規化済みの 1 行を便へ付ける。trace には (行, その行を付けた時点の便のタブ ID, その行の役割) を入れる。"""
+    slug = record.get("slug")
+    if not isinstance(slug, str) or not slug:
+        replay.result.orphan_rows.append(record)
+        if trace is not None:
+            kind = record.get("kind")
+            trace.append((record, _row_identity(record)[0], kind if isinstance(kind, str) and kind else None))
+        return
+    target = replay.add(record)
+    if trace is not None:
+        trace.append((record, target.tab_session_id, replay.row_role))
+
+
+def _replay_lines(
+    raw_lines: Iterable[tuple[int, str]],
+    trace: list[tuple[dict[str, Any], str | None, str | None]] | None = None,
+) -> _Replay:
+    """行を物理の順に便へ付ける。trace には (正規化した行, その行を付けた時点の便のタブ ID, その行の役割) を順に入れる。"""
+    replay = _Replay()
+    result = replay.result
+    for lineno, raw in raw_lines:
         try:
             record = json.loads(raw)
         except (json.JSONDecodeError, TypeError):
@@ -198,49 +315,100 @@ def load_result(path: Path | str = DEFAULT_LEDGER) -> LoadResult:
         if not isinstance(record, dict):
             result.unparsable_lines.append(lineno)
             continue
-        record = normalize_record(record)
-        slug = record.get("slug")
-        if not isinstance(slug, str) or not slug:
-            result.orphan_rows.append(record)
+        _replay_record(replay, normalize_record(record), trace)
+    return replay
+
+
+def role_rows_from_records(records: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
+    """役割 (kind) の判定に使う行を、書かれた順のまま (便ごとにまとめずに) 返す。
+
+    タブ ID を省いた更新の行 (--spawn-ts と --set kind=bokan だけ) は、台帳の読み手と同じ決まりで
+    付く便と、その時点のタブへ解いてから並べる。タブが初めて確定した行は、その便で既に決まっている
+    最後の役割を引き継ぐ (SK-r2-01・SK-r3-01)。close・ガード・子の席のフックが同じ判定を使う。
+    """
+    replay = _Replay()
+    trace: list[tuple[dict[str, Any], str | None, str | None]] = []
+    for record in records:
+        if isinstance(record, dict):
+            _replay_record(replay, normalize_record(record), trace)
+    return [{"tab_session_id": tab, "kind": role} for _, tab, role in trace if tab and role]
+
+
+def ledger_role_rows(path: Path | str) -> list[dict[str, Any]]:
+    """台帳のファイルから、役割の判定に使う行を返す (台帳が無ければ空)。"""
+    records = []
+    for _, raw in _iter_raw_lines(Path(path)):
+        try:
+            record = json.loads(raw)
+        except (json.JSONDecodeError, TypeError):
             continue
+        if isinstance(record, dict):
+            records.append(record)
+    return role_rows_from_records(records)
 
-        tab_session_id = record.get("tab_session_id")
-        tab_session_id = tab_session_id if isinstance(tab_session_id, str) and tab_session_id else None
-        spawn_ts = record.get("spawn_ts")
-        spawn_ts = spawn_ts if isinstance(spawn_ts, str) and spawn_ts else None
-        row_ts = str(record.get("ts") or record.get("dispatched_at") or "")
 
-        target: Dispatch | None = None
-        if tab_session_id is not None:
-            target = by_tab.get((slug, tab_session_id))
-        if target is None and spawn_ts is not None:
-            target = by_spawn.get((slug, spawn_ts))
-        # identity を何も名乗らない差分行 (status 更新等) だけが直近 dispatch へ付く。
-        # tab_session_id / spawn_ts を名乗って不一致なら、それは別 dispatch。
-        if target is None and tab_session_id is None and spawn_ts is None:
-            target = latest_for_slug.get(slug)
-        if target is None:
-            target = Dispatch(
-                slug=slug,
-                spawn_ts=spawn_ts or row_ts,
-                tab_session_id=tab_session_id,
-            )
-            result.dispatches.append(target)
-            by_spawn[(slug, target.spawn_ts)] = target
-            if tab_session_id is not None:
-                by_tab[(slug, tab_session_id)] = target
-        elif tab_session_id is not None and target.tab_session_id is None:
-            # 後から spawn 応答が追記された (identity の初回確定)
-            target.tab_session_id = tab_session_id
-            by_tab[(slug, tab_session_id)] = target
+def role_conflict_tabs(dispatches: Iterable[Dispatch]) -> set[str]:
+    """同じタブを持つ「閉じていない便」が 2 つ以上あり、役割が食い違うタブの集合 (SK-r4-03)。
 
-        target.rows.append(record)
-        target.data.update(record)
-        # spawn_ts は最初の行の ts で固定する (差分行の ts で上書きしない)
-        target.data["spawn_ts"] = target.spawn_ts
-        latest_for_slug[slug] = target
+    食い違いとは、母艦の役割 (bokan) の便と、そうでない便 (役割が無い便を含む) が同じタブを持つこと。
+    どちらの席なのか決められないので、ガードは子として扱わず (自動の入力 0・人へ回す)、
+    子の席のフックも止めない。役割の解き方 (`role_rows_from_records`) は変えない。
+    便の役割は、その便の行で最後に名乗られた空でない kind。閉じていない = status が INACTIVE_STATUSES の外。
+    """
+    by_tab: dict[str, list[Dispatch]] = {}
+    for run in dispatches:
+        if run.tab_session_id and run.status not in INACTIVE_STATUSES:
+            by_tab.setdefault(run.tab_session_id, []).append(run)
+    conflicted: set[str] = set()
+    for tab, runs in by_tab.items():
+        if len(runs) < 2:
+            continue
+        mothership = []
+        for run in runs:
+            role = None
+            for row in run.rows:
+                kind = row.get("kind")
+                if isinstance(kind, str) and kind:
+                    role = kind
+            mothership.append(role in MOTHERSHIP_KINDS)
+        if any(mothership) and not all(mothership):
+            conflicted.add(tab)
+    return conflicted
 
-    return result
+
+def mothership_runs_on_tab(dispatches: Iterable[Dispatch], tab_session_id: str) -> list[str]:
+    """このタブを持ち、その便の最後に名乗られた役割が母艦 (bokan) の便の slug (閉じた便も含む・昇順)。
+
+    便の役割は、その便の行で最後に名乗られた空でない kind (`role_conflict_tabs` と同じ決まり)。
+    タブ単位の最後の役割 (`is_mothership_session`) は、同じタブの別の便の行が後に来ると母艦の便を隠すので、
+    close の保護は便ごとの役割でも判定する。
+    """
+    found: set[str] = set()
+    for run in dispatches:
+        if run.tab_session_id != tab_session_id:
+            continue
+        role = None
+        for row in run.rows:
+            kind = row.get("kind")
+            if isinstance(kind, str) and kind:
+                role = kind
+        if role in MOTHERSHIP_KINDS:
+            found.add(run.slug)
+    return sorted(found)
+
+
+def role_conflict_tabs_from_records(records: Iterable[dict[str, Any]]) -> set[str]:
+    """生の行 (台帳の物理の順) から `role_conflict_tabs` を求める。子の席のフックが使う。"""
+    replay = _Replay()
+    for record in records:
+        if isinstance(record, dict):
+            _replay_record(replay, normalize_record(record))
+    return role_conflict_tabs(replay.result.dispatches)
+
+
+def load_result(path: Path | str = DEFAULT_LEDGER) -> LoadResult:
+    """台帳を dispatch 単位で読む (後勝ちシャローマージなし)."""
+    return _replay_lines(_iter_raw_lines(Path(path))).result
 
 
 def load_dispatches(path: Path | str = DEFAULT_LEDGER) -> list[Dispatch]:
@@ -283,11 +451,26 @@ def validate_status(status: str | None) -> str | None:
     return status
 
 
-def _write_line(path: Path, record: dict[str, Any]) -> None:
+def _encode_lines(records: Iterable[dict[str, Any]]) -> bytes:
+    return "".join(json.dumps(record, ensure_ascii=True) + "\n" for record in records).encode("ascii")
+
+
+def _write_lines(
+    path: Path, records: Iterable[dict[str, Any]], *, separate_last_line: bool = False,
+) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    line = json.dumps(record, ensure_ascii=True, sort_keys=False)
-    with path.open("a", encoding="ascii", newline="\n") as stream:
-        stream.write(line + "\n")
+    body = _encode_lines(records)
+    with path.open("a+b" if separate_last_line else "ab") as stream:
+        if separate_last_line and stream.tell():
+            stream.seek(-1, os.SEEK_END)
+            if stream.read(1) != b"\n":
+                body = b"\n" + body
+        stream.write(body)
+
+
+def _write_line(path: Path, record: dict[str, Any]) -> None:
+    # 末尾に改行の無い台帳でも、新しい行は前の行に直結させず、別の行にする (SK-r3-05)
+    _write_lines(path, (record,), separate_last_line=True)
 
 
 def append_record(
@@ -310,7 +493,11 @@ def append_record(
         normalized["parent_tab_id"] = parent_tab_id
         if parent_session_id and "parent_session_id" not in normalized:
             normalized["parent_session_id"] = parent_session_id
-    _write_line(Path(path), normalized)
+    with _append_lock(Path(path)):
+        tab = normalized.get("tab_session_id")
+        if isinstance(tab, str) and tab:
+            _refuse_if_tab_ownership_changes(Path(path), normalized, tab)
+        _write_line(Path(path), normalized)
     return normalized
 
 
@@ -350,6 +537,10 @@ def resolve_run_key(
     return spawn_ts, None
 
 
+class LedgerStateChanged(ValueError):
+    """The run is no longer in the state an automatic writer observed; nothing was written."""
+
+
 def update_record(
     path: Path | str,
     *,
@@ -358,36 +549,84 @@ def update_record(
     tab_session_id: str | None = None,
     status: str | None = None,
     ledger_ts: str | None = None,
+    expect_status: str | None = None,
     **fields: Any,
 ) -> dict[str, Any]:
-    """既存 dispatch への差分行を追記する (slug + spawn_ts で対象を特定)."""
+    """既存 dispatch への差分行を追記する (slug + spawn_ts で対象を特定).
+
+    expect_status は、見張りやガードのような自動の書き手が「読んだ時の状態が今も同じなら」書くための
+    条件。鍵を取ったあとに、この行が付く便の今の status と比べ、違えば LedgerStateChanged で何も書かない
+    (読んだあとに親が closed を確定させた便へ lost などを重ねない)。手で状態を変える update は渡さない。
+    """
     validate_slug(slug)
     validate_status(status)
-    if spawn_ts or tab_session_id:
-        resolved, candidates = resolve_run_key(path, slug, spawn_ts, tab_session_id)
-        if candidates is not None:
-            raise ValueError(
-                "spawn_ts " + str(spawn_ts) + " matches no run of " + slug
-                + "; known runs: " + ", ".join(candidates)
-            )
-        spawn_ts = resolved
-    record: dict[str, Any] = {"ts": ledger_ts or local_timestamp(), "slug": slug}
-    if spawn_ts:
-        record["spawn_ts"] = spawn_ts
-    if tab_session_id:
-        record["tab_session_id"] = tab_session_id
-    if status is not None:
-        record["status"] = status
-    record.update(normalize_record(fields))
-    _write_line(Path(path), record)
+    # 差分行がどの便に付くかの判断から追記までを、close / reconcile / bind と同じ鍵の中で行う
+    with _append_lock(Path(path)):
+        if spawn_ts or tab_session_id:
+            resolved, candidates = resolve_run_key(path, slug, spawn_ts, tab_session_id)
+            if candidates is not None:
+                raise ValueError(
+                    "spawn_ts " + str(spawn_ts) + " matches no run of " + slug
+                    + "; known runs: " + ", ".join(candidates)
+                )
+            spawn_ts = resolved
+        record: dict[str, Any] = {"ts": ledger_ts or local_timestamp(), "slug": slug}
+        if spawn_ts:
+            record["spawn_ts"] = spawn_ts
+        if tab_session_id:
+            record["tab_session_id"] = tab_session_id
+        if status is not None:
+            record["status"] = status
+        record.update(normalize_record(fields))
+        # --set の鍵は大文字・camelCase でも snake に直って行に入る。検査は引数ではなく書く行の値に掛ける
+        # (SK-r4-02)
+        validate_status(record.get("status"))
+        if expect_status is not None:
+            target = _replay_lines(_iter_raw_lines(Path(path))).locate(record)
+            current = target.status if target is not None else None
+            if current != expect_status:
+                raise LedgerStateChanged(
+                    f"{slug} is now {current!r}, not {expect_status!r} as it was when read; not writing"
+                )
+        row_tab = record.get("tab_session_id")
+        if row_tab:
+            # この行でタブの持ち主が新しく付く・変わるなら、閉鎖要求の結果が分からないタブを渡さない (SK-r3-04)。
+            # 照らすのは引数ではなく書く行の値 (--set tabSessionId=T で書く行も同じ・SK-r4-02)
+            _refuse_if_tab_ownership_changes(Path(path), record, row_tab)
+        _write_line(Path(path), record)
     return record
 
 
 # --- bind ---------------------------------------------------------------------
 
 
+def resolve_agent_cli() -> Path | None:
+    import os
+    import sys
+    explicit = os.environ.get("MYCMUX_AGENT_CLI")
+    candidates = [lambda: Path(explicit).expanduser()] if explicit else []
+    candidates.append(lambda: Path.home() / ".mycmux" / "bin" / "mycmux_agent_cli.py")
+    try:
+        parents = list(Path(__file__).resolve().parents)
+    except (OSError, RuntimeError):
+        parents = []
+    candidates.extend(lambda parent=parent: parent / "scripts" / "mycmux_agent_cli.py" for parent in parents)
+    for locate in candidates:
+        try:
+            candidate = locate()
+            if candidate.is_file():
+                return candidate
+        except (OSError, RuntimeError, ValueError):
+            continue  # a path that cannot be expanded or checked is not a candidate
+    return None
+
+
+_MYCMUX_CLI = resolve_agent_cli()
 _MYCMUX_TIMEOUT = 45
 _BIND_LOCK_TIMEOUT = 10
+# close-tab を撃つ間は台帳の鍵を持つ。待つ側 (append・update) が鍵の待ち (上の 10 秒) より先に
+# 諦めないよう、その待ちより短くする
+_CLOSE_TAB_TIMEOUT = 8
 _METADATA_LINE_LIMIT = 1024 * 1024
 _CLAUDE_DISCARD_LIMIT = 4 * _METADATA_LINE_LIMIT
 _INFERENCE_MIN_AGE_SECONDS = 60
@@ -408,42 +647,45 @@ def _session_uuid(value: Any) -> str | None:
     return None
 
 
-def resolve_agent_cli() -> Path:
-    import os
-    import sys
-    explicit = os.environ.get("MYCMUX_AGENT_CLI")
-    candidates = [Path(explicit).expanduser()] if explicit else []
-    candidates.append(Path.home() / ".mycmux" / "bin" / "mycmux_agent_cli.py")
-    candidates.extend(parent / "scripts" / "mycmux_agent_cli.py"
-                      for parent in Path(__file__).resolve().parents)
-    for candidate in candidates:
-        if candidate.is_file():
-            return candidate
-    raise ValueError("mycmux agent CLI not found. Install the bundled CLI first.")
+class _MycmuxTimeout(ValueError):
+    """A mycmux CLI call ran out of time. For a request already sent, the result is unknown."""
 
 
-def _mycmux_tabs() -> tuple[list[dict[str, Any]], str]:
-    fixture = os.environ.get("DISPATCH_BIND_PANES_JSON")
-    cli = None if fixture else resolve_agent_cli()
-    source = f"mycmux panes ({fixture or cli})"
+def _mycmux_json(
+    source: str, *command: str, fixture: str | None = None, timeout: float | None = None,
+) -> Any:
+    timeout = timeout or _MYCMUX_TIMEOUT
+    if not fixture and _MYCMUX_CLI is None:
+        raise ValueError("mycmux agent CLI not found. Install the bundled CLI first.")
     try:
         if fixture:
             output = Path(fixture).read_text(encoding="utf-8-sig")
         else:
             result = subprocess.run(
-                [sys.executable, "-X", "utf8", str(cli), "panes", "--all"],
-                check=True, capture_output=True, encoding="utf-8", timeout=_MYCMUX_TIMEOUT,
+                [sys.executable, "-B", "-X", "utf8", str(_MYCMUX_CLI), *command],
+                check=True, capture_output=True, encoding="utf-8", timeout=timeout,
             )
             output = result.stdout
-        response = json.loads(output)
-    except subprocess.TimeoutExpired as exc:
-        raise ValueError(f"{source} timed out after {_MYCMUX_TIMEOUT} seconds") from exc
-    except subprocess.CalledProcessError as exc:
-        raise ValueError(f"{source} failed with exit code {exc.returncode}") from exc
+        return json.loads(output)
+    except (subprocess.TimeoutExpired, subprocess.CalledProcessError) as exc:
+        if isinstance(exc, subprocess.TimeoutExpired):
+            message = f"{source} timed out after {timeout} seconds"
+        else:
+            message = f"{source} failed with exit code {exc.returncode}"
+        stderr = exc.stderr.decode("utf-8", errors="replace") if isinstance(exc.stderr, bytes) else exc.stderr
+        if stderr and (tail := stderr.strip()[-300:]):
+            message += f": {tail}"
+        raise (_MycmuxTimeout if isinstance(exc, subprocess.TimeoutExpired) else ValueError)(message) from exc
     except OSError as exc:
         raise ValueError(f"could not read {source} ({type(exc).__name__})") from exc
     except (ValueError, RecursionError) as exc:
         raise ValueError(f"{source} returned invalid JSON") from exc
+
+
+def _mycmux_tabs(*, use_bind_fixture: bool = True) -> tuple[list[dict[str, Any]], str]:
+    fixture = os.environ.get("DISPATCH_BIND_PANES_JSON") if use_bind_fixture else None
+    source = f"mycmux panes ({fixture or _MYCMUX_CLI})"
+    response = _mycmux_json(source, "panes", "--all", fixture=fixture)
     panes = response.get("panes") if isinstance(response, dict) else None
     if not isinstance(panes, list):
         raise ValueError(f"{source} returned no pane list")
@@ -899,9 +1141,34 @@ def _choose_session(
     return next(iter(found))
 
 
+_LOCKS = threading.local()
+
+
+@contextmanager
+def _append_lock(ledger: Path) -> Iterator[None]:
+    """append / update が追記する間の鍵。close・reconcile・bind と同じ鍵 (SK-r1-06)。"""
+    ledger.parent.mkdir(parents=True, exist_ok=True)
+    ledger.open("ab").close()  # 鍵は台帳のファイルに掛けるので、最初の追記の前に作っておく
+    with _bind_lock(ledger):
+        yield
+
+
 @contextmanager
 def _bind_lock(ledger: Path) -> Iterator[None]:
-    """Serialize bind commits on the same ledger without a sidecar file."""
+    """Serialize append, update, bind, close and reconcile commits without a sidecar file.
+
+    The lock is re-entrant within one thread (bind and close append through update_record
+    while holding it). Another thread or process still waits.
+    """
+    held = _LOCKS.__dict__.setdefault("held", {})
+    key = os.path.normcase(os.path.abspath(ledger))
+    if held.get(key):
+        held[key] += 1
+        try:
+            yield
+        finally:
+            held[key] -= 1
+        return
     with ledger.open("rb") as stream:
         if os.name == "nt":
             import msvcrt
@@ -916,7 +1183,7 @@ def _bind_lock(ledger: Path) -> Iterator[None]:
             acquire = partial(fcntl.flock, stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
             release = partial(fcntl.flock, stream.fileno(), fcntl.LOCK_UN)
 
-        deadline = time.monotonic() + _BIND_LOCK_TIMEOUT
+        deadline = None  # 待つ必要が出た時だけ時計を読む (鍵が空いている普通の追記は時計に触れない)
         while True:
             try:
                 acquire()
@@ -924,15 +1191,19 @@ def _bind_lock(ledger: Path) -> Iterator[None]:
             except OSError as exc:
                 if exc.errno not in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
                     raise
+                if deadline is None:
+                    deadline = time.monotonic() + _BIND_LOCK_TIMEOUT
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     raise ValueError(
                         f"timed out waiting for the ledger bind lock after {_BIND_LOCK_TIMEOUT} seconds"
                     ) from exc
                 time.sleep(min(0.05, remaining))
+        held[key] = 1
         try:
             yield
         finally:
+            held.pop(key, None)
             release()
 
 
@@ -1089,8 +1360,12 @@ def _run_bind(ledger: Path, args: argparse.Namespace) -> int:
                     discovery_error = str(exc)
 
         with nullcontext() if args.dry_run else _bind_lock(ledger):
-            dispatches = load_dispatches(ledger)
+            loaded = load_result(ledger)
+            dispatches = loaded.dispatches
             target = _bind_target(ledger, args, dispatches)
+            if target.tab_session_id:
+                # 印を持つ便そのものの続きは通す。同じ slug でも別の便の bind は止める (SK-r3-04)
+                _refuse_if_close_unknown(loaded.pending_close, target.tab_session_id, target)
             recorded = _recorded_session_id(target)
             existing_deliverables = target.get("deliverables")
             if existing_deliverables is None:
@@ -1329,11 +1604,22 @@ def _backup_path(path: Path) -> Path:
 
 
 def repair(path: Path | str = DEFAULT_LEDGER, *, dry_run: bool = False) -> RepairStats:
-    """台帳を正規化する (camel→snake / 連結行分割 / エスケープ復元 / slug 日付付与)."""
+    """台帳を正規化する (camel→snake / 連結行分割 / エスケープ復元 / slug 日付付与)。
+
+    書き戻す repair は、読み・控え・書き戻しを append / update / close と同じ鍵の中で続けて行う。
+    鍵の外で読むと、その間に確定した追記を書き戻しで巻き戻す (SK-r2-15)。
+    """
     path = Path(path)
-    stats = RepairStats()
     if not path.is_file():
-        return stats
+        return RepairStats()
+    if dry_run:
+        return _repair_locked(path, dry_run=True)
+    with _bind_lock(path):
+        return _repair_locked(path, dry_run=False)
+
+
+def _repair_locked(path: Path, *, dry_run: bool) -> RepairStats:
+    stats = RepairStats()
 
     stats.dispatches_before = len(load_dispatches(path))
     raw_lines = [
@@ -1398,7 +1684,738 @@ def repair(path: Path | str = DEFAULT_LEDGER, *, dry_run: bool = False) -> Repai
     return stats
 
 
+# --- close / reconcile --------------------------------------------------------
+
+
+def _live_tabs() -> tuple[list[dict[str, Any]], set[str]]:
+    # An absence decision must use the live registry, including stopped tabs.
+    tabs, source = _mycmux_tabs(use_bind_fixture=False)
+    session_ids: set[str] = set()
+    for tab in tabs:
+        session_id = tab.get("sessionId")
+        if (not isinstance(session_id, str) or not session_id
+                or session_id != session_id.strip() or session_id in session_ids):
+            raise ValueError(f"{source} returned an invalid or duplicate tab session ID")
+        session_ids.add(session_id)
+    return tabs, session_ids
+
+
+def _live_tab_session_ids() -> set[str]:
+    return _live_tabs()[1]
+
+
+# これを超える数を reconcile --apply でまとめて閉じるときは --max-candidates の明示が要る (2026-12-05 点検 指摘 1)
+MAX_RECONCILE_CANDIDATES = 20
+_ABSENCE_RECHECK_SECONDS = 3
+
+
+def _registry_problem(live_ids: set[str]) -> str | None:
+    """一覧を「タブが消えた」の判断に使ってよいか。使えないなら理由を返す (2026-12-05 点検 指摘 1)。
+
+    別の mycmux (--profile) の中から撃つと、その mycmux の一覧が返り、本物の台帳の生きた席が全部
+    消えたように見える。mycmux の起動直後は、復元の途中で一覧が欠ける。
+    """
+    if not live_ids:
+        return "mycmux returned no tabs (still starting, or another mycmux)"
+    runtime = os.environ.get("MYCMUX_RUNTIME_DIR")
+    if runtime:
+        # mycmux CLI は値を Path(値) のまま使う (~ を展開せず、相対なら作業フォルダの下を見る)。
+        # 比べるのも CLI が実際に見る場所にする (SK-r2-02)
+        if not Path(runtime).is_absolute():
+            return (f"MYCMUX_RUNTIME_DIR is not an absolute path ({runtime}); the mycmux CLI would read it "
+                    "relative to the working directory")
+        # `..` を含む指定は、字面を畳むとリンクの手前で消えて既定に見えるが、OS はリンクをたどった先を
+        # 開く。畳んで比べる (abspath) ことをせず、止める (SK-r3-02)
+        if ".." in Path(runtime).parts:
+            return (f"MYCMUX_RUNTIME_DIR contains a '..' element ({runtime}); it may name another location "
+                    "than it looks like once links are followed")
+        try:
+            # 両方を実体 (リンクをたどった先) に解いてから比べる。解けなければ、既定と同じとは言えない
+            default_runtime = os.path.normcase(os.path.realpath(Path.home() / ".mycmux"))
+            given_runtime = os.path.normcase(os.path.realpath(runtime))
+        except (OSError, ValueError, RuntimeError):
+            return f"MYCMUX_RUNTIME_DIR could not be resolved to a real location ({runtime})"
+        if given_runtime != default_runtime:
+            return f"MYCMUX_RUNTIME_DIR is not the default mycmux ({runtime})"
+    own = os.environ.get("MYCMUX_PANE_SESSION_ID")
+    if own and own not in live_ids:
+        return "the calling seat's own tab is not in the list (another mycmux, or the list is still loading)"
+    return None
+
+
+def _recheck_tab_session_ids(live_ids: set[str], *, refusal: str) -> set[str]:
+    if problem := _registry_problem(live_ids):
+        raise ValueError(f"{refusal}: {problem}")
+    time.sleep(_ABSENCE_RECHECK_SECONDS)
+    second_ids = _live_tab_session_ids()
+    if problem := _registry_problem(second_ids):
+        raise ValueError(f"{refusal}: {problem} (second listing)")
+    return second_ids
+
+
+def _spawn_datetime(spawn_ts: str) -> datetime:
+    if spawn_ts.endswith("Z"):
+        spawn_ts = spawn_ts[:-1] + "+00:00"
+    return datetime.fromisoformat(spawn_ts).astimezone(timezone.utc)
+
+
+def _newest_open_by_slug(dispatches: Iterable[Dispatch]) -> dict[str, Dispatch]:
+    by_slug: dict[str, list[Dispatch]] = {}
+    for dispatch in dispatches:
+        if not dispatch.closed:
+            by_slug.setdefault(dispatch.slug, []).append(dispatch)
+
+    newest: dict[str, Dispatch] = {}
+    for slug, runs in by_slug.items():
+        try:
+            # For equal instants, max keeps the later dispatch from the ledger.
+            newest[slug] = max(reversed(runs), key=lambda d: _spawn_datetime(d.spawn_ts))
+        except (ValueError, OverflowError, OSError):
+            # One unreadable timestamp makes the whole slug use the ledger's order.
+            newest[slug] = runs[-1]
+    return newest
+
+
+def _listed_open_tabs_by_slug(dispatches: Iterable[Dispatch], live_ids: set[str]) -> dict[str, set[str]]:
+    by_slug: dict[str, set[str]] = {}
+    for dispatch in dispatches:
+        tab = dispatch.tab_session_id
+        if not dispatch.closed and tab is not None and tab in live_ids:
+            by_slug.setdefault(dispatch.slug, set()).add(tab)
+    return by_slug
+
+
+def _dispatch_summary(dispatch: Dispatch) -> dict[str, Any]:
+    return {
+        "slug": dispatch.slug,
+        "spawn_ts": dispatch.spawn_ts,
+        "tab_session_id": dispatch.tab_session_id,
+        "status": dispatch.status,
+    }
+
+
+def _done_marker_state(directory: Path) -> bool | None:
+    """dispatch_guard.has_done_marker と同じ決まり: DONE.md か、レーン別の DONE*.md (DONE_01.md など)。
+
+    見張りは DONE_01.md を完了として拾うので、ここだけ固定名 DONE.md を見ると、レーン別の DONE が
+    ある便を要検収から外して親の確認なしに closed にしてしまう (SK-r1-07)。
+
+    返す値は 3 通り: True=ある、False=列挙できて 0 件、None=列挙・属性の取得に失敗した (権限・存在しない
+    フォルダ・I/O の誤りなど)。None は「無い」ではないので、呼び出し側は未確認として要検収に数える。
+    権限の誤りを吸収する glob は使わない (SK-r3-13)。
+    """
+    lane = os.path.normcase("DONE*.md")
+    failed = False
+    try:
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                name = os.path.normcase(entry.name)
+                if name != os.path.normcase("DONE.md") and not (
+                    name.startswith(lane.split("*")[0]) and name.endswith(lane.split("*")[1])
+                ):
+                    continue
+                try:
+                    if entry.is_file():
+                        return True
+                except OSError:
+                    failed = True
+    except OSError:
+        return None
+    return None if failed else False
+
+
+def _has_done_marker(directory: Path) -> bool:
+    return _done_marker_state(directory) is True
+
+
+def _drive_or_root_only(spec: str) -> bool:
+    """Windows の「ドライブだけ」「ルートだけ」の指定 (ドライブ文字とコロンの直後に名前が続く形、先頭がバックスラッシュ 1 つだけの形)。
+
+    どちらも絶対ではなく、便の基点にも結び付かない (そのドライブの今の位置・今のドライブのルートを指す)。
+    """
+    if Path(spec).is_absolute():
+        return False
+    windows = PureWindowsPath(spec)
+    return bool(windows.drive or windows.root) and not windows.is_absolute()
+
+
+def _closure_summary(dispatch: Dispatch) -> dict[str, Any]:
+    """便の要約と、完了ファイルの有無。調べられなかった物は done_file_unverified を真にする (SK-r2-06)。
+
+    相対の done_path は、記録した絶対の dir を起点に調べる。起点が決まらない指定 (dir が無い・相対)
+    は「未確認」で、要検収に数える。見張りは相対の dir でも DONE を拾えるので、未確認を無いとは扱わない。
+    """
+    done_path = dispatch.get("done_path")
+    directory = dispatch.get("dir")
+    done_file_exists = None
+    unverified = False
+    try:
+        base = Path(directory) if isinstance(directory, str) and directory else None
+        if base is not None and not base.is_absolute():
+            base = None
+        if isinstance(done_path, str) and done_path:
+            # 明示された done_path はそのファイルだけを調べる
+            target = Path(done_path)
+            if _drive_or_root_only(done_path):
+                unverified = True  # 便の基点から対象を決められない (SK-r3-12)
+            elif target.is_absolute():
+                done_file_exists = target.is_file()
+            elif base is not None:
+                done_file_exists = (base / target).is_file()
+            else:
+                unverified = True
+        elif isinstance(directory, str) and directory:
+            if base is not None:
+                done_file_exists = _done_marker_state(base)
+                unverified = done_file_exists is None  # 列挙・属性の取得に失敗した (SK-r3-13)
+            else:
+                unverified = True
+    except (OSError, ValueError):
+        done_file_exists = None
+        unverified = True
+    return {**_dispatch_summary(dispatch), "done_file_exists": done_file_exists,
+            "done_file_unverified": unverified}
+
+
+def _closed_row(summary: dict[str, Any], *, timestamp: str, reason: str) -> dict[str, Any]:
+    return {
+        "ts": timestamp,
+        **summary,
+        "previous_status": summary["status"],
+        "status": STATUS_CLOSED,
+        "reason": reason,
+    }
+
+
+class _AppendVerificationError(ValueError):
+    """The append finished but its position or contents could not be verified."""
+
+
+class _CloseAfterTabError(ValueError):
+    """A ledger error after mycmux confirmed closing the tab."""
+
+
+class _CloseUnknownError(ValueError):
+    """close-tab was sent but timed out: whether the tab closes is unknown (recorded on the run)."""
+
+
+CloseAfterTabError = _CloseAfterTabError
+CloseUnknownError = _CloseUnknownError
+
+def _close_unknown_message(holders: list[Dispatch], tab: str) -> str:
+    runs = ", ".join(sorted({d.slug for d in holders}))
+    return (
+        f"a close-tab request for tab {tab} ({runs}) was sent and its result is unknown (timed out, or not "
+        "recorded); not closing it again or handing it to another run. Wait until the tab is gone from the "
+        "mycmux list (then run `close` to record it), or, once you have checked the tab, clear the mark with "
+        f"`update --slug <slug> --tab-session-id {tab} --set {CLOSE_UNKNOWN_FIELD}=`"
+    )
+
+
+def _refuse_if_close_unknown(pending: dict[str, Dispatch], tab: str, owner: Dispatch | None = None) -> None:
+    """タブ tab の閉鎖要求の結果が分からないまま残っていないことを確かめる (SK-r2-03・SK-r3-03)。
+
+    印を持つ便 (owner) 自身の続きは通す。印は便の status と切り離して数えるので、lost や closed の
+    便が持つ印でも、別の便への引き継ぎは止まる。
+    """
+    holder = pending.get(tab)
+    if holder is not None and holder is not owner:
+        raise ValueError(_close_unknown_message([holder], tab))
+
+
+def _refuse_if_tab_ownership_changes(path: Path, record: dict[str, Any], tab: str) -> None:
+    """この行が、タブ tab の持ち主・結び付きを新しく付ける (または変える) とき、そのタブが閉鎖要求の結果が
+    分からない印を持つ別の便のものでないことを確かめる。鍵の中で、行を便へ解いた結果で判断する (SK-r3-04)。
+
+    タブ ID を省いて起動時刻で便を指す `update` も、この判断を通る (その行で初めてタブが付くとき)。
+    元の便の印を明示で解く行 (close_unknown_tab を含む) は、この確かめの外。
+    """
+    if CLOSE_UNKNOWN_FIELD in record:
+        return
+    replay = _replay_lines(_iter_raw_lines(path))
+    target = replay.locate(record)
+    if target is not None and target.tab_session_id == tab:
+        return
+    _refuse_if_close_unknown(replay.pending_close, tab, target)
+
+
+def _append_closed_rows(ledger: Path, original: bytes, rows: list[dict[str, Any]]) -> None:
+    separator = b"\n" if original and not original.endswith(b"\n") else b""
+    encoded = _encode_lines(rows)
+    expected = original + separator + encoded
+    # append/update and older watchers may write without the bind lock.
+    if ledger.read_bytes() != original:
+        raise ValueError("ledger changed before appending closed rows; rerun the command")
+    _write_lines(ledger, rows, separate_last_line=True)
+
+    message = "ledger append verification failed; inspect the ledger before retrying"
+    try:
+        # Check every serialized JSONL row through its trailing LF. Later appends may follow.
+        with ledger.open("rb") as stream:
+            observed = stream.read(len(expected))
+            if observed == expected:
+                return
+            # Read further only on error, to distinguish intact rows from an incomplete append.
+            boundary = b"" if separator else b"\n"
+            rows_present = observed.startswith(original) and (
+                b"\n" + encoded in boundary + observed[len(original):] + stream.read()
+            )
+    except OSError as exc:
+        raise _AppendVerificationError(f"closed row append completed; {message} ({exc})") from exc
+    progress = "closed rows were written" if rows_present else "closed row append completed; some rows could not be verified"
+    raise _AppendVerificationError(f"{progress}; {message}")
+
+
+def _newer_run_message(newer: Dispatch) -> str:
+    tab = newer.tab_session_id
+    if tab and tab == tab.strip():
+        selector = f"tab_session_id={tab!r}"
+        command = f"`close --slug {newer.slug} --tab-session-id <newer tab_session_id>`"
+    elif newer.spawn_ts:
+        selector = f"spawn_ts={newer.spawn_ts!r}, no usable tab_session_id"
+        command = f"`update --slug {newer.slug} --spawn-ts <newer spawn_ts> --status closed`"
+    else:
+        selector = "no usable tab_session_id or spawn_ts"
+        command = "check the newer run's identity in the ledger"
+    return (
+        f"{newer.slug} has a newer open run ({selector}). Handle that run first; when it is ready to close, {command}. "
+        "If the older tab is already gone and only its ledger entry needs closing, use "
+        f"`update --slug {newer.slug} --tab-session-id <older tab_session_id> --status closed`. "
+        "That update may affect readers that group by slug."
+    )
+
+
+def _close_target(
+    dispatches: list[Dispatch], args: argparse.Namespace, *, tab_session_id: str | None = None,
+) -> Dispatch:
+    runs = find_dispatches(dispatches, args.slug)
+    selected_tab = tab_session_id or args.tab_session_id
+    if selected_tab is not None:
+        matches = [d for d in runs if d.tab_session_id == selected_tab]
+    else:
+        if len(runs) > 1:
+            raise ValueError(f"{args.slug} has multiple runs; specify --tab-session-id")
+        matches = [d for d in runs if args.spawn_ts and d.spawn_ts == args.spawn_ts]
+    if len(matches) != 1:
+        raise ValueError(f"dispatch matches={len(matches)} for {args.slug}; expected 1")
+    dispatch = matches[0]
+    if not dispatch.closed:
+        newest = _newest_open_by_slug(runs)[dispatch.slug]
+        if newest is not dispatch:
+            raise ValueError(_newer_run_message(newest))
+    return dispatch
+
+
+def _already_closed(
+    dispatch: Dispatch, *, tab_closed: bool = False, close_error: ValueError | None = None,
+) -> dict[str, Any]:
+    result = {**_dispatch_summary(dispatch), "wrote": False, "tab_closed": tab_closed, "reason": "already-closed"}
+    if close_error is not None:
+        result["close_tab_error"] = str(close_error)
+    return result
+
+
+def _role_rows(data: bytes) -> list[dict[str, Any]]:
+    """役割 (kind) の判定に使う行を、書かれた順のまま (便ごとにまとめずに) 返す。
+
+    タブ ID を省いた更新の行 (--spawn-ts と --set kind=bokan だけ) は、台帳の読み手と同じ決まりで
+    付く便と、その時点のタブへ解いてから並べる。解かないと、母艦に変えた便の古い「子」の行が残る (SK-r2-01)。
+    """
+    records = []
+    for line in data.decode("utf-8-sig", errors="replace").splitlines():
+        if not line.strip():
+            continue
+        try:
+            record = json.loads(line)
+        except (json.JSONDecodeError, TypeError):
+            continue
+        if isinstance(record, dict):
+            records.append(record)
+    return role_rows_from_records(records)
+
+
+def _calling_seat(tabs: list[dict[str, Any]]) -> tuple[set[str], bool]:
+    """呼び出し元の席のセッション ID と、席を決められたか。
+
+    MYCMUX_PANE_SESSION_ID が引き継がれない子プロセスでも、mycmux の中なら MYCMUX_TAB_ID に当たる
+    タブを自分の席として守る (SK-r1-03)。mycmux の中でどちらでも決められないときは False。
+    """
+    own: set[str] = set()
+    session_id = os.environ.get("MYCMUX_PANE_SESSION_ID")
+    if session_id:
+        own.add(session_id)
+    tab_id = os.environ.get("MYCMUX_TAB_ID")
+    if tab_id:
+        own.update(tab["sessionId"] for tab in tabs if tab.get("id") == tab_id)
+    in_mycmux = os.environ.get("MYCMUX_TERM_PROGRAM") == "mycmux"
+    return own, bool(own) or not in_mycmux
+
+
+def _check_close_tab(
+    dispatches: list[Dispatch], records: list[dict[str, Any]], dispatch: Dispatch, session_id: str,
+    tabs: list[dict[str, Any]],
+) -> None:
+    # close-tab で閉じてはいけないタブ (2026-12-05 点検 指摘 2・4、2026-12-07 点検 SK-r1-01・03)
+    own, identified = _calling_seat(tabs)
+    if session_id in own:
+        raise ValueError("refusing to close the calling seat's own tab")
+    if not identified:
+        raise ValueError(
+            "refusing to close a tab: the calling seat could not be identified "
+            "(MYCMUX_PANE_SESSION_ID is not set and MYCMUX_TAB_ID matches no listed tab)")
+    # 母艦の判定は、台帳の物理の行順を保った記録で行う (便ごとにまとめると、古い便の「子」が最後に残る)
+    if is_mothership_session(records, session_id):
+        raise ValueError("refusing to close a mothership (kind=bokan) seat's tab")
+    # タブ単位の「最後の役割」は、同じタブの別の便の行に隠れる (母艦の便 A の後ろに子の便 B の行が来る・K33)。
+    # 便ごとの最後の役割でも見て、このタブを母艦として名乗った便が (閉じた便も) 1 つでもあれば、
+    # 派遣した席自身のタブではないので、どの便の close でも閉じる要求を出さずに断る。
+    mothers = mothership_runs_on_tab(dispatches, session_id)
+    if mothers:
+        raise ValueError(
+            "refusing to close a mothership (kind=bokan) seat's tab: "
+            f"run(s) {', '.join(mothers)} registered this tab as a mothership, so it is not this run's own seat. "
+            "Close the tab by hand if it really should go, or mark only this run with "
+            "`update --slug <slug> --tab-session-id <id> --status closed`")
+    sharing = sorted({d.slug for d in dispatches
+                      if d is not dispatch and not d.closed and d.tab_session_id == session_id})
+    if sharing:
+        raise ValueError(
+            f"the tab is also used by open run(s) {', '.join(sharing)}; close-tab would end that work too. "
+            "Close the tab by hand, or mark only this run with "
+            "`update --slug <slug> --tab-session-id <id> --status closed`")
+
+
+def close_run(
+    ledger: Path, slug: str, tab_session_id: str, *, extra_fields: dict[str, Any] | None = None,
+    expect_status: str | None = None,
+) -> dict[str, Any]:
+    """slug の便 (tab_session_id) を、台帳の close と同じ道で閉じる。見張りの自動の閉じが使う。
+
+    expect_status は、見張りが観測した便の状態。鍵の中・物理の要求の直前に今の状態と照らし、違えば
+    LedgerStateChanged で、要求も追記もしない (SK-r3-07)。手の `close` は渡さない。
+    """
+    args = argparse.Namespace(slug=slug, tab_session_id=tab_session_id, spawn_ts=None)
+    return _run_close(Path(ledger), args, extra_fields=extra_fields, expect_status=expect_status)
+
+
+def _record_pending_close(ledger: Path, dispatch: Dispatch, tab: str, loaded: LoadResult) -> None:
+    """物理の閉じる要求を送る前に、タブの保留を独立した JSON の 1 行として台帳に保存し、読み戻して照らす。
+
+    保存できない・読み戻して照らせないときは、要求の前に止める (SK-r3-05)。末尾に改行の無い台帳でも
+    保留は前の行に直結しない (`_write_lines` が先に改行を足す)。
+
+    鍵を持つ時間を延ばさない (SK-r4-08): 便は、鍵を取ったときに読んだ結果 (loaded) から決まった物をそのまま
+    使い、行は直接追記し、読み戻しは追記した行の付近 (書く前の末尾から終わりまで) だけを読む。
+    要求の前に台帳の全体を読むのは、鍵を取ったときの 1 回だけ。
+    """
+    problem = None
+    try:
+        if dispatch not in loaded.dispatches:
+            raise ValueError("the run is not in the ledger as it was read under the lock")
+        # update_record が付ける行と同じ形 (ts・slug・spawn_ts・tab_session_id・event・保留の欄)
+        record: dict[str, Any] = {
+            "ts": local_timestamp(), "slug": dispatch.slug, "spawn_ts": dispatch.spawn_ts,
+            "tab_session_id": tab, "event": "close-tab-pending",
+            CLOSE_UNKNOWN_FIELD: tab, "close_unknown_at": local_timestamp(),
+        }
+        size_before = ledger.stat().st_size
+        _write_line(ledger, record)
+        expected = _encode_lines([record])
+        with ledger.open("rb") as stream:
+            stream.seek(max(0, size_before - 1))
+            written = stream.read()
+        # 追記した行が、独立の 1 行 (前の行の改行のあと・自分の改行まで) として、書いた形のまま読める
+        if b"\n" + expected not in b"\n" + written:
+            problem = "the saved mark could not be read back"
+    except (OSError, ValueError) as exc:
+        problem = str(exc) or type(exc).__name__
+    if problem is not None:
+        raise ValueError(
+            f"could not record the pending close of tab {tab} in the ledger ({problem}); "
+            "not sending the close-tab request"
+        )
+
+
+def _clear_pending_close(ledger: Path, dispatch: Dispatch, tab: str, *, event: str) -> None:
+    update_record(
+        ledger, slug=dispatch.slug, spawn_ts=dispatch.spawn_ts, tab_session_id=tab,
+        event=event, **{CLOSE_UNKNOWN_FIELD: ""},
+    )
+
+
+def _run_close(
+    ledger: Path, args: argparse.Namespace, *, extra_fields: dict[str, Any] | None = None,
+    expect_status: str | None = None,
+) -> dict[str, Any]:
+    validate_slug(args.slug)
+    dispatch = _close_target(load_dispatches(ledger), args)
+    session_id = dispatch.tab_session_id
+    if not session_id or session_id != session_id.strip():
+        raise ValueError(f"{args.slug} has no usable tab_session_id in the ledger")
+    if dispatch.closed:
+        return _already_closed(dispatch)
+
+    tabs, live_ids = _live_tabs()
+    listed = session_id in live_ids
+    # 接続先と呼び出し元の確かめは、対象のタブが一覧に載っているかで分ける前に行う (SK-r1-02)。
+    # 別プロファイルに同じレイアウトを復元した一覧には、台帳のタブが載っていることがある。
+    if problem := _registry_problem(live_ids):
+        raise ValueError(f"{'not closing the tab' if listed else 'not writing a tab-gone close'}: {problem}")
+    if not listed:
+        live_ids |= _recheck_tab_session_ids(live_ids, refusal="not writing a tab-gone close")
+        if session_id in live_ids:
+            raise ValueError("not writing a tab-gone close: the tab appeared in the second listing; rerun close")
+
+    reason = "close-tab" if listed else "tab-gone"
+    tab_closed = False
+    sibling_tabs: set[str] = set()
+    unknown_error: _CloseUnknownError | None = None
+    try:
+        # 持ち主の最後の確かめから close-tab の要求と closed の追記までを、鍵を持ったまま続けて行う。
+        # 鍵は append・update と同じなので、その間に別の便がこのタブへ引き継がれない (SK-r1-04)。
+        with _bind_lock(ledger):
+            original = ledger.read_bytes()
+            loaded = load_result(ledger)
+            dispatches = loaded.dispatches
+            dispatch = _close_target(dispatches, args, tab_session_id=session_id)
+            if dispatch.closed:
+                return _already_closed(dispatch)
+            if expect_status is not None and dispatch.status != expect_status:
+                # 見張りが観測した状態から変わっている。要求も追記もしない (SK-r3-07)
+                raise LedgerStateChanged(
+                    f"{dispatch.slug} is now {dispatch.status!r}, not {expect_status!r} as it was when observed; "
+                    "not closing it"
+                )
+            close_error = None
+            clear_mark = session_id in loaded.pending_close
+            if listed:
+                # 前の閉鎖要求の結果が分からないタブへ、続けて要求を出さない (SK-r2-03)
+                _refuse_if_close_unknown(loaded.pending_close, session_id)
+                _check_close_tab(dispatches, _role_rows(original), dispatch, session_id, tabs)
+                # 要求を送る前に、タブの保留を台帳へ独立の 1 行で保存して読み戻す。保存できなければ要求しない。
+                # 送ったあとの時間切れ・記録の誤りでは、この保留が「結果が分からない」を残す (SK-r3-05)
+                _record_pending_close(ledger, dispatch, session_id, loaded)
+                clear_mark = True
+                timed_out = False
+                try:
+                    response = _mycmux_json(
+                        "mycmux close-tab", "close-tab", "--session", session_id, timeout=_CLOSE_TAB_TIMEOUT,
+                    )
+                    # The CLI can exit 0 when mycmux still requires close confirmation.
+                    if not isinstance(response, dict) or response.get("closed") is not True:
+                        effect = response.get("effect") if isinstance(response, dict) else None
+                        detail = " (needs_confirmation)" if effect == "needs_confirmation" else ""
+                        raise ValueError(f"mycmux close-tab did not confirm closure{detail}")
+                    tab_closed = True
+                except _MycmuxTimeout as exc:
+                    close_error, timed_out = exc, True
+                except ValueError as exc:
+                    close_error = exc
+                try:
+                    # 鍵を使わない書き手 (古い見張りなど) が、要求の間に書いたかもしれない
+                    original = ledger.read_bytes()
+                    dispatches = load_dispatches(ledger)
+                    dispatch = _close_target(dispatches, args, tab_session_id=session_id)
+                except (OSError, ValueError) as exc:
+                    if timed_out:
+                        raise _CloseUnknownError(
+                            f"{close_error}; the tab may still close; the ledger could not be read afterwards ({exc}). "
+                            f"{_close_unknown_message([dispatch], session_id)}"
+                        ) from close_error
+                    raise
+                if dispatch.closed:
+                    if not timed_out:
+                        try:  # 結果が確定した要求の保留は解く。解けなければ印を残す (安全側)
+                            _clear_pending_close(ledger, dispatch, session_id, event="close-tab-settled")
+                        except (OSError, ValueError):
+                            pass
+                    return _already_closed(dispatch, tab_closed=tab_closed, close_error=close_error)
+                if timed_out:
+                    # 要求は出したが、結果が分からない。保留は送る前に保存済み (結果が分からないまま残す)
+                    raise _CloseUnknownError(
+                        f"{close_error}; the tab may still close. {_close_unknown_message([dispatch], session_id)}"
+                    ) from close_error
+                if close_error is not None:
+                    # 応答があって閉じていない (確定した失敗)。保留は解く。解けなければ、その旨を添えて印を残す
+                    try:
+                        _clear_pending_close(ledger, dispatch, session_id, event="close-tab-failed")
+                    except (OSError, ValueError) as exc:
+                        raise ValueError(
+                            f"{close_error}; the pending mark for the tab could not be cleared ({exc}); the tab stays "
+                            "blocked until the mark is cleared by hand"
+                        ) from close_error
+                    raise close_error
+            else:
+                sibling_tabs = _listed_open_tabs_by_slug(dispatches, live_ids).get(dispatch.slug, set())
+            written = {
+                **(extra_fields or {}),
+                **_closed_row(_closure_summary(dispatch), timestamp=local_timestamp(), reason=reason),
+            }
+            if clear_mark:
+                # 閉じた (確定の応答)・不在を 2 回の一覧で確かめた、のどちらでも、この closed の行で保留を解く
+                written[CLOSE_UNKNOWN_FIELD] = ""
+            _append_closed_rows(ledger, original, [written])
+    except (OSError, ValueError) as exc:
+        if tab_closed:
+            prefix = "close-tab succeeded"
+            if not isinstance(exc, _AppendVerificationError):
+                prefix += " but the ledger update failed"
+            raise _CloseAfterTabError(f"{prefix}: {exc}") from exc
+        raise
+    result = {**written, "wrote": True, "tab_closed": tab_closed}
+    if sibling_tabs:
+        result["warning"] = (
+            f"Other open tabs of {dispatch.slug} remain listed ({', '.join(sorted(sibling_tabs))}); "
+            "readers that group by slug may show the entire slug as closed."
+        )
+    return result
+
+
+def _needs_review(candidate: dict[str, Any]) -> bool:
+    return bool(
+        candidate["status"] in DONE_STATUSES
+        or (candidate["status"] in ACTIVE_STATUSES | {STATUS_LOST}
+            and (candidate["done_file_exists"] is True or candidate.get("done_file_unverified") is True))
+    )
+
+
+def _candidate_fingerprint(candidates: Iterable[dict[str, Any]]) -> str:
+    """下見の候補の照合値: slug・spawn_ts・タブ ID・要検収の状態の並びの sha256 (SK-r1-05)。
+
+    適用はこの値が今の候補と同じときだけ進む。件数が同じでも候補が入れ替わっていれば変わる。
+    """
+    entries = sorted(
+        ([c["slug"], c["spawn_ts"], c["tab_session_id"], _needs_review(c)] for c in candidates),
+        key=lambda entry: json.dumps(entry, ensure_ascii=True),
+    )
+    body = json.dumps(entries, ensure_ascii=True, separators=(",", ":"))
+    return hashlib.sha256(body.encode("ascii")).hexdigest()
+
+
+def _classify_for_reconcile(
+    dispatches: list[Dispatch], live_ids: set[str],
+) -> tuple[list[dict[str, Any]], dict[str, int]]:
+    newest = _newest_open_by_slug(dispatches)
+    listed_by_slug = _listed_open_tabs_by_slug(dispatches, live_ids)
+    candidates: list[dict[str, Any]] = []
+    counts = {"listed": 0, "no_tab_session_id": 0, "superseded": 0, "sibling_alive": 0}
+    for dispatch in dispatches:
+        if dispatch.closed:
+            continue
+        session_id = dispatch.tab_session_id
+        if not session_id or session_id != session_id.strip():
+            counts["no_tab_session_id"] += 1
+        elif session_id in live_ids:
+            counts["listed"] += 1
+        elif newest[dispatch.slug] is not dispatch:
+            counts["superseded"] += 1
+        elif dispatch.slug in listed_by_slug:
+            counts["sibling_alive"] += 1
+        else:
+            candidates.append(_closure_summary(dispatch))
+    return candidates, counts
+
+
+def _run_reconcile(
+    ledger: Path, *, apply: bool, max_candidates: int = MAX_RECONCILE_CANDIDATES,
+    expect_candidates: int | None = None, allow_needs_review: bool = False,
+    expect_fingerprint: str | None = None,
+) -> dict[str, Any]:
+    if apply and (expect_candidates is None or expect_candidates < 0):
+        raise ValueError("reconcile --apply requires --expect-candidates <non-negative candidate_count from the dry run>")
+    if apply and not expect_fingerprint:
+        raise ValueError("reconcile --apply requires --expect-fingerprint <candidates_fingerprint from the dry run>")
+    original = ledger.read_bytes() if apply else None
+    live_ids = _live_tab_session_ids()
+    if apply:
+        live_ids |= _recheck_tab_session_ids(live_ids, refusal="not applying")
+    problem = _registry_problem(live_ids) if not apply else None
+    checked_at = local_timestamp()
+
+    with (_bind_lock(ledger) if apply else nullcontext()):
+        loaded = load_result(ledger)
+        candidates, counts = _classify_for_reconcile(loaded.dispatches, live_ids)
+        listed_count = counts["listed"]
+        no_tab_session_id_count = counts["no_tab_session_id"]
+        superseded_count = counts["superseded"]
+        sibling_alive_count = counts["sibling_alive"]
+        needs_review_count = sum(_needs_review(candidate) for candidate in candidates)
+        fingerprint = _candidate_fingerprint(candidates)
+
+        if apply and len(candidates) != expect_candidates:
+            raise ValueError(f"not applying: candidate count changed (expected {expect_candidates}, found "
+                             f"{len(candidates)}); rerun the dry run")
+        if apply and fingerprint != expect_fingerprint:
+            raise ValueError("not applying: candidates changed since the dry run (same count, different "
+                             "runs or review state); rerun the dry run and review it again")
+        if apply and needs_review_count and not allow_needs_review:
+            raise ValueError(f"not applying: {needs_review_count} candidate(s) need review; verify them before "
+                             "retrying with --allow-needs-review")
+
+        written_count = 0
+        backup_path = None
+        if original is not None and candidates:
+            if len(candidates) > max_candidates:
+                raise ValueError(f"not applying: {len(candidates)} candidates exceed --max-candidates {max_candidates}; "
+                                 "check the dry run first")
+            # Do not use both listings as evidence about a run added while we were observing.
+            if ledger.read_bytes() != original:
+                raise ValueError("ledger changed while listing tabs; rerun reconcile")
+            rows = [
+                {**_closed_row(candidate, timestamp=checked_at, reason="tab-gone-reconcile"), "checked_at": checked_at,
+                 # 2 回の一覧でタブの不在を確かめた closed の行は、そのタブの閉鎖要求の保留も解く (SK-r3-03)
+                 **({CLOSE_UNKNOWN_FIELD: ""} if candidate["tab_session_id"] in loaded.pending_close else {})}
+                for candidate in candidates
+            ]
+            # 控えの名前は実行した日時にする。BACKUP_SUFFIX (.bak-260813) は repair 用の固定の印で、日付に見えて紛らわしい
+            backup = ledger.with_name(f"{ledger.name}.bak-{datetime.now():%y%m%d-%H%M%S}-reconcile")
+            with backup.open("xb") as stream:
+                stream.write(original)
+            try:
+                _append_closed_rows(ledger, original, rows)
+            except (OSError, ValueError) as exc:
+                raise ValueError(f"{exc}; ledger backup: {backup}") from exc
+            written_count = len(rows)
+            backup_path = str(backup)
+
+    return {
+        "dry_run": not apply,
+        "checked_at": checked_at,
+        "registry_problem": problem,
+        "max_candidates": max_candidates,
+        "observed_tab_count": len(live_ids),
+        "candidate_count": len(candidates),
+        "candidates_fingerprint": fingerprint,
+        "needs_review_count": needs_review_count,
+        "listed_count": listed_count,
+        "no_tab_session_id_count": no_tab_session_id_count,
+        "superseded_count": superseded_count,
+        "sibling_alive_count": sibling_alive_count,
+        "written_count": written_count,
+        "backup_path": backup_path,
+        "candidates": candidates,
+    }
+
+
 # --- CLI ----------------------------------------------------------------------
+
+
+def resolve_ledger_path(explicit: str | None = None) -> Path:
+    """台帳の場所: 引数 (--ledger) → 環境変数 DISPATCH_LEDGER → 既定の場所。
+
+    未指定 (None) と、空の指定は別。明示した空の引数や、空のまま置かれた環境変数は、既定の台帳に
+    化けさせず、操作の前に誤りで止める (SK-r2-08)。
+    """
+    if explicit is not None:
+        if not str(explicit).strip():
+            raise ValueError("--ledger is empty; give the ledger path or leave --ledger out")
+        return Path(explicit).expanduser()
+    from_env = os.environ.get("DISPATCH_LEDGER")
+    if from_env is not None:
+        if not from_env.strip():
+            raise ValueError("DISPATCH_LEDGER is set but empty; unset it or point it at the ledger")
+        return Path(from_env).expanduser()
+    return Path(DEFAULT_LEDGER).expanduser()
 
 
 def _parse_set(values: list[str] | None) -> dict[str, Any]:
@@ -1413,7 +2430,9 @@ def _parse_set(values: list[str] | None) -> dict[str, Any]:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--ledger", default=str(DEFAULT_LEDGER))
+    parser.add_argument(
+        "--ledger", default=None,
+        help="台帳。省略時は環境変数 DISPATCH_LEDGER (見張りと同じ)、それも無ければ既定の場所")
     sub = parser.add_subparsers(dest="command", required=True)
 
     append_cmd = sub.add_parser("append", help="新規 dispatch 行を追記")
@@ -1442,6 +2461,23 @@ def build_parser() -> argparse.ArgumentParser:
     bind_cmd.add_argument("--replace", action="store_true")
     bind_cmd.add_argument("--dry-run", action="store_true")
 
+    close_cmd = sub.add_parser("close", help="席を閉じて台帳に closed を追記")
+    close_cmd.add_argument("--slug", required=True)
+    close_selector = close_cmd.add_mutually_exclusive_group(required=True)
+    close_selector.add_argument("--tab-session-id")
+    close_selector.add_argument("--spawn-ts", help="slug の便が 1 本の場合のみ指定可")
+
+    reconcile_cmd = sub.add_parser("reconcile", help="mycmux 一覧から消えた席を確認")
+    reconcile_cmd.add_argument("--apply", action="store_true", help="控えを取って closed を追記")
+    reconcile_cmd.add_argument("--expect-candidates", type=int,
+                               help="下見の candidate_count (適用時に必須)")
+    reconcile_cmd.add_argument("--expect-fingerprint",
+                               help="下見の candidates_fingerprint (適用時に必須。候補が入れ替わっていれば止まる)")
+    reconcile_cmd.add_argument("--allow-needs-review", action="store_true",
+                               help="要検収の便を適用対象に含める")
+    reconcile_cmd.add_argument("--max-candidates", type=int, default=MAX_RECONCILE_CANDIDATES,
+                               help="--apply で閉じてよい候補の上限 (既定 20。超えたら書かない)")
+
     repair_cmd = sub.add_parser("repair", help="台帳の修復 (バックアップ必須)")
     repair_cmd.add_argument("--dry-run", action="store_true")
 
@@ -1452,7 +2488,11 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
-    ledger = Path(args.ledger)
+    try:
+        ledger = resolve_ledger_path(args.ledger)
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
     if args.command == "append":
         record: dict[str, Any] = {}
         if args.json_blob:
@@ -1488,8 +2528,32 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.command == "bind":
         return _run_bind(ledger, args)
+    if args.command in {"close", "reconcile"}:
+        try:
+            if args.command == "close":
+                result = _run_close(ledger, args)
+            else:
+                result = _run_reconcile(
+                    ledger, apply=args.apply, max_candidates=args.max_candidates,
+                    expect_candidates=args.expect_candidates, allow_needs_review=args.allow_needs_review,
+                    expect_fingerprint=args.expect_fingerprint,
+                )
+        except (OSError, ValueError) as exc:
+            error: dict[str, Any] = {"error": str(exc)}
+            if args.command == "close":
+                error["tab_closed"] = isinstance(exc, _CloseAfterTabError)
+                if isinstance(exc, _CloseUnknownError):
+                    error["close_result"] = "unknown"
+            print(json.dumps(error, ensure_ascii=False), file=sys.stderr)
+            return 2
+        print(json.dumps(result, ensure_ascii=False, indent=2 if args.command == "reconcile" else None))
+        return 0
     if args.command == "repair":
-        stats = repair(ledger, dry_run=args.dry_run)
+        try:
+            stats = repair(ledger, dry_run=args.dry_run)
+        except (OSError, ValueError) as exc:
+            print(str(exc), file=sys.stderr)
+            return 2
         print(json.dumps(stats.as_dict(), ensure_ascii=False, indent=2))
         return 0
     if args.command == "list":

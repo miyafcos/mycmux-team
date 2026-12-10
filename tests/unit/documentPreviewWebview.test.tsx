@@ -116,8 +116,10 @@ describe("webPaneIdentity", () => {
 
 describe("webPaneUrl", () => {
   it("reads a preview's file through the asset protocol", () => {
-    expect(webPaneUrl({ tabId: "t", presetId: DOCUMENT_PREVIEW_PRESET_ID, previewPath: "C:/a/b.html" }))
-      .toBe("http://asset.localhost/C%3A%2Fa%2Fb.html");
+    const url = webPaneUrl({ tabId: "t", presetId: DOCUMENT_PREVIEW_PRESET_ID, previewPath: "C:/a/b.html" });
+    expect(url).toBe("http://asset.localhost/C%3A/a/b.html");
+    // Relative images and videos in the page resolve inside the document's folder.
+    expect(decodeURIComponent(new URL("img/x.png", url).pathname.slice(1))).toBe("C:/a/img/x.png");
   });
 
   it("has no address for a preview with no file", () => {

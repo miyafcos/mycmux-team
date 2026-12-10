@@ -164,7 +164,7 @@ export function CrossTable({
               </tbody>
             </table>
           </VScrollBox>
-          <div style={noteStyle}>上位3項目とその他を表示。各行の合計と全項目は行の「詳細」で確認できます。</div>
+          <div style={noteStyle}>列は上位3項目までを個別に表示し、残りは「下位まとめ」に含めます。行名の下で合計を、その行の「詳細」で全項目の内訳を確認できます。</div>
           {expanded !== null ? <div role="region" aria-label="比較の行詳細" style={{ border: "1px solid var(--cmux-border)", padding: 12 }}>
             <strong>{axisLabel(expanded, rowBy)}の詳細</strong>
             <dl style={{ display: "flex", flexWrap: "wrap", gap: 16 }}>
@@ -177,7 +177,7 @@ export function CrossTable({
           </div> : null}
           {note ? <div style={noteStyle}>{note}</div> : null}
           {!stackable ? (
-            <div style={noteStyle}>1セッションが複数モデルに跨るため合計できません</div>
+            <div style={noteStyle}>同じセッションが複数の項目に入るため、セッション数は足し合わせられません。</div>
           ) : null}
           {isFilterablePivotAxis(rowBy) || isFilterablePivotAxis(colBy) ? (
             <div style={noteStyle}>セルの値を選ぶと期間全体を絞り込みます。セッションの見出しで一覧を確認できます。</div>

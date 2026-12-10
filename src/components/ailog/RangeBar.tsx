@@ -114,16 +114,16 @@ export function RangeBar({
             checked={includeSidechain}
             onChange={(event) => onIncludeSidechain(event.target.checked)}
           />
-          子の会話を表示（合計は変わりません）
+          子の会話を表示する（合計は変わりません）
         </label>
         <UsdJpyRateField value={usdJpyRate} onChange={onUsdJpyRate} />
         {freshness ? (
-          <Chip title="最後にインデックスが完了した時刻">
-            {`記録は ${formatAgo(freshness.lastIndexedAt)}まで`}
+          <Chip title="前回、記録の取り込みが終わった時刻">
+            {`前回の取り込み ${formatAgo(freshness.lastIndexedAt)}`}
           </Chip>
         ) : null}
         {freshness && freshness.staleFiles > 0 ? (
-          <Chip tone="warn" title="前回のインデックス以降に更新されたファイル数">
+          <Chip tone="warn" title="まだ最後まで読み取れていないか、読み取りに失敗したファイルの数">
             {`未取り込み ${formatCount(freshness.staleFiles)} ファイル`}
           </Chip>
         ) : null}

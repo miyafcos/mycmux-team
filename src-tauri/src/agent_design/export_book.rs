@@ -149,15 +149,15 @@ pub(super) fn prepare(catalog: &Catalog, options: &ExportOptions, names: &[Strin
         || options.documents.iter().map(|d| &d.id).collect::<BTreeSet<_>>().len() != options.documents.len() { return Err("exportSelectionInvalid".into()); }
     let includes = |i: &Item| options.services.contains(&i.service) && options.layers.contains(&i.layer);
     let mut omissions = vec![
-        omission("memory", "記憶と記録", "いつも外す。索引・本文・置き場所・読み方の量も含めない。", catalog.items.iter().filter(|i| memory(i)).count()),
-        omission("secret", "秘密", "いつも外す。設定全文・env の値・認証・鍵の詳細・MCP の設定値・hooks の引数。", 0),
-        omission("conversation", "会話の本文・ログ", "いつも外す。会話のファイル名・開始の出力・根拠本文も含めない。", 0),
+        omission("memory", "記憶と記録", "常に除外します。一覧、本文、保存場所、読み込む文字数なども書き出しません。", catalog.items.iter().filter(|i| memory(i)).count()),
+        omission("secret", "秘密", "設定の全文、環境変数の値、認証情報、鍵の詳細、MCP の設定値、フックに渡す引数は常に除外します。", 0),
+        omission("conversation", "会話の本文・ログ", "常に除外します。会話のファイル名、会話を始めたときの出力、点検の根拠に使った文章も書き出しません。", 0),
     ];
     for s in &catalog.services {
-        if !options.services.contains(&s.id) { omissions.push(omission("service", &s.display_name, "サービスを選んでいない。", 1)); }
+        if !options.services.contains(&s.id) { omissions.push(omission("service", &s.display_name, "選んでいないサービスは書き出しません。", 1)); }
     }
     for n in 1..=7 {
-        if n != 4 && !options.layers.contains(&n) { omissions.push(omission("layer", LAYERS[n as usize - 1], "層を選んでいない。", 1)); }
+        if n != 4 && !options.layers.contains(&n) { omissions.push(omission("layer", LAYERS[n as usize - 1], "選んでいない層は中の項目を省きます。", 1)); }
     }
     let available = documents(catalog);
     let mut appendix = Vec::new();
@@ -165,16 +165,16 @@ pub(super) fn prepare(catalog: &Catalog, options: &ExportOptions, names: &[Strin
         let item = catalog.items.iter().find(|i| i.id == choice.id).ok_or("exportDocumentUnavailable")?;
         if !allowed(item) || !includes(item) { return Err("exportDocumentDenied".into()); }
         let (body, omitted) = selected_body(catalog, item, choice)?;
-        if omitted > 0 { omissions.push(located(omission("section", &item.display_name, "選ばなかった見出しの本文。", omitted), item.path.as_deref(), &catalog.home)); }
+        if omitted > 0 { omissions.push(located(omission("section", &item.display_name, "選んでいない見出しの本文は付録に含めません。", omitted), item.path.as_deref(), &catalog.home)); }
         let mut secrets = 0;
         let body = super::redaction::mask(&body, false).body;
         let body = body.lines().map(|line| if secret_line(line) { secrets += 1; "［秘密の値・非公開の場所を除外］".to_owned() } else { line.to_owned() }).collect::<Vec<_>>().join("\n");
-        if secrets > 0 { omissions.push(located(omission("secretBody", &item.display_name, "選んだ本文から秘密の値・非公開の場所を含む行を外した。", secrets), item.path.as_deref(), &catalog.home)); }
+        if secrets > 0 { omissions.push(located(omission("secretBody", &item.display_name, "秘密の値や非公開の場所を含む可能性がある行を、選んだ本文から除きました。", secrets), item.path.as_deref(), &catalog.home)); }
         appendix.push((item, body));
     }
     for doc in &available {
         if !options.documents.iter().any(|c| c.id == doc.id) {
-            omissions.push(located(omission("document", &doc.label, if options.services.contains(&doc.service) && options.layers.contains(&doc.layer) { "本文を選んでいない。" } else { "サービスまたは層を選んでいない。" }, 1), Some(&doc.path), &catalog.home));
+            omissions.push(located(omission("document", &doc.label, if options.services.contains(&doc.service) && options.layers.contains(&doc.layer) { "本文を選んでいないため、付録に含めません。" } else { "サービスまたは層を選んでいないため、本文を付録に含めません。" }, 1), Some(&doc.path), &catalog.home));
         }
     }
     let home = &catalog.home;
@@ -325,7 +325,7 @@ pub(super) fn prepare(catalog: &Catalog, options: &ExportOptions, names: &[Strin
     }
     html.push_str("</section></main>\n<footer>この1ファイルで読めます。外部のCSS・字体・画像・スクリプトは使っていません。</footer>\n</body></html>\n");
     let hits = privacy::scan(&html, names, users);
-    if !hits.is_empty() { omissions.push(omission("name", "名前の検査で当たったもの", "書き出しを止めました。語とHTMLの行は名前の検査に表示します。", hits.len())); }
+    if !hits.is_empty() { omissions.push(omission("name", "名前の検査で見つかった語句", "該当する項目がある間は保存できません。見つかった語句と HTML の行番号を「名前の検査」で確認してください。", hits.len())); }
     Ok(ExportPreview { fingerprint: format!("{:x}", Sha256::digest(html.as_bytes())), omissions, hits, document_count: appendix.len(), bytes: html.len(), html })
 }
 const STYLE: &str = r#"

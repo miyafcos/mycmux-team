@@ -76,7 +76,7 @@ describe("self-driving dashboard acceptance", () => {
     const item = card({ ...complete, armedBackgroundCount: 1 }, { noUpdateMinutes: 45 });
     expect(resolveDisplayState(item)).toBe("running");
     expect(dashboardActivity(item)).toBe(dashboardStrings.backgroundWork(1));
-    expect(dashboardStrings.backgroundWork(1)).toBe("仕掛けた作業 1件");
+    expect(dashboardStrings.backgroundWork(1)).toBe("バックグラウンド作業 1件");
     expect(facts(item)).toEqual([]);
   });
   it("T5 resumes a notification turn then reviews its completion", () => {

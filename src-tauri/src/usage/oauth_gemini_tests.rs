@@ -990,3 +990,117 @@ async fn lane_a_0917_gemini_success_clears_the_denial_for_the_same_email() {
     denied_again.assert_finished();
     source.assert_finished();
 }
+
+/// agy itself reads these two methods on the daily host with the same consumer
+/// login (its own logs: 198 loadCodeAssist and 148 fetchAvailableModels there,
+/// none on cloudcode-pa, 2026-12-02). mycmux asked the production host and was
+/// refused with 403, so the usage row never showed a number.
+#[test]
+fn gemini_quota_methods_use_the_host_agy_uses() {
+    assert_eq!(quota_url(LOAD_PROJECT), "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist");
+    assert_eq!(quota_url(FETCH_MODELS), "https://daily-cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels");
+}
+
+/// With the real login (2026-12-03) the daily host answered 403 to
+/// fetchAvailableModels until the request carried an `antigravity/` User-Agent;
+/// with it, loadCodeAssist returned the project and all three groups had quota.
+#[test]
+fn gemini_quota_requests_identify_as_antigravity() {
+    assert_eq!(client_user_agent("windows", "x86_64"), "antigravity/1.5.22 windows/amd64");
+    assert_eq!(client_user_agent("macos", "aarch64"), "antigravity/1.5.22 darwin/arm64");
+    assert!(client_user_agent(std::env::consts::OS, std::env::consts::ARCH).starts_with("antigravity/"));
+}
+
+/// Real check, run only by name on a Windows PC signed in to agy:
+/// asks the same two methods agy asks with the signed-in login and prints
+/// only the HTTP outcome and the quota group names (never the token,
+/// account or project).
+#[cfg(windows)]
+#[tokio::test]
+#[ignore = "uses the real agy login and network"]
+async fn real_agy_login_reads_quota_from_the_host_agy_uses() {
+    let credentials = Antigravity.credentials().unwrap_or_else(|_| panic!("agy login unreadable"));
+    let windows = fetch_windows(&Antigravity, &credentials.token, &Utc::now).await;
+    match &windows {
+        Ok(rows) => println!("REAL_GEMINI_QUOTA ok groups={:?}", rows.iter().map(|row| row.key.as_str()).collect::<Vec<_>>()),
+        Err(error) => println!("REAL_GEMINI_QUOTA error={error:?}"),
+    }
+    assert!(windows.is_ok_and(|rows| !rows.is_empty()));
+}
+
+/// Shape of `agy usage --json` (agy 1.5.22, 2026-12-03, Google AI Ultra login;
+/// descriptions shortened). agy's /quota shows the same four limits.
+const AGY_USAGE: &str = r#"{
+  "conversation_id": "", "status": "SUCCESS", "response": "text form",
+  "command": {"name": "usage", "data": {"description": "shared limits", "groups": [
+    {"name": "Gemini Models", "description": "Gemini 4", "buckets": [
+      {"id": "gemini-weekly", "name": "Weekly Limit Remaining", "window": "weekly",
+       "remaining_fraction": 0.9011790156364441, "reset_time": "2026-12-09T00:14:26Z"},
+      {"id": "gemini-5h", "name": "Five Hour Limit Remaining", "window": "5h",
+       "remaining_fraction": 1, "reset_time": "2026-12-03T06:06:46Z"}]},
+    {"name": "Claude and GPT models", "description": "Claude", "buckets": [
+      {"id": "3p-weekly", "name": "Weekly Limit Remaining", "window": "weekly",
+       "remaining_fraction": 1, "reset_time": "1970-01-01T00:00:00Z"},
+      {"id": "3p-5h", "name": "Five Hour Limit Remaining", "window": "5h",
+       "remaining_fraction": 0.25, "reset_time": "2026-12-03T07:00:00Z"}]}]}}
+}"#;
+
+struct AgyUsageFixture(Result<&'static str, UsageError>);
+
+impl Source for AgyUsageFixture {
+    fn credentials(&self) -> Result<Credentials, UsageError> {
+        parse_credentials(CREDENTIAL)
+    }
+
+    async fn post(&self, _method: &'static str, _token: &str, _body: Value) -> Result<Value, UsageError> {
+        panic!("with agy installed, usage comes from agy usage, not the per-model quotas");
+    }
+
+    fn usage_program(&self) -> Option<PathBuf> {
+        Some(PathBuf::from("agy-fixture"))
+    }
+
+    async fn usage_report(&self, program: &Path, timeout: Duration) -> Result<Vec<u8>, UsageError> {
+        assert_eq!(program, Path::new("agy-fixture"));
+        assert_eq!(timeout, Duration::from_secs(60));
+        self.0.map(|text| text.as_bytes().to_vec())
+    }
+}
+
+/// The HTTP per-model quotas read 0% for every group on an Ultra login while
+/// agy's /quota showed the Gemini weekly limit 10% used (2026-12-03). The row
+/// now carries agy's own limits, each group week first (as /quota shows them).
+#[tokio::test]
+async fn gemini_row_shows_the_limits_agy_usage_reports() {
+    let row = UsageCache::default().fetch_with(&AgyUsageFixture(Ok(AGY_USAGE)), before_expiry, true).await;
+    assert_eq!(row.state, UsageRowState::Ok);
+    assert_eq!(row.email.as_deref(), Some("agy@example.test"));
+    assert!(row.five_hour.is_none() && row.seven_day.is_none());
+    let windows: Vec<_> = row.model_windows.iter()
+        .map(|named| (named.key.as_str(), (named.window.pct * 1e6).round() / 1e6, named.window.resets_at.as_str()))
+        .collect();
+    assert_eq!(windows, vec![
+        ("Gemini 7d", 9.882098, "2026-12-09T00:14:26+00:00"),
+        ("Gemini 5h", 0.0, "2026-12-03T06:06:46+00:00"),
+        ("Claude 7d", 0.0, ""),
+        ("Claude 5h", 75.0, "2026-12-03T07:00:00+00:00"),
+    ]);
+}
+
+#[test]
+fn agy_usage_groups_read_week_first_whatever_order_agy_lists() {
+    let report = AGY_USAGE.replace("\"window\": \"weekly\"", "\"window\": \"tmp\"")
+        .replace("\"window\": \"5h\"", "\"window\": \"weekly\"")
+        .replace("\"window\": \"tmp\"", "\"window\": \"5h\"");
+    let keys: Vec<_> = parse_agy_usage(report.as_bytes()).unwrap().into_iter().map(|named| named.key).collect();
+    assert_eq!(keys, ["Gemini 7d", "Gemini 5h", "Claude 7d", "Claude 5h"]);
+}
+
+#[tokio::test]
+async fn a_failed_agy_usage_is_a_fetch_error_not_zero_usage() {
+    let row = UsageCache::default().fetch_with(&AgyUsageFixture(Err(UsageError::Fetch)), before_expiry, true).await;
+    assert_eq!(row.error_code.as_deref(), Some("usage.error.gemini_fetch"));
+    assert!(row.model_windows.is_empty());
+    assert_eq!(parse_agy_usage(br#"{"status": "ERROR"}"#).unwrap_err(), UsageError::Fetch);
+    assert_eq!(parse_agy_usage(br#"{"status": "SUCCESS", "command": {"data": {"groups": []}}}"#).unwrap_err(), UsageError::NoUsage);
+}

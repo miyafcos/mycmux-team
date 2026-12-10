@@ -293,8 +293,7 @@ fn f4_replacement_shrink_and_conversation_switch_preserve_current_background() {
             "claude",
             &binding,
             "test",
-            None,
-            None,
+            &mut TranscriptHistory::default(),
             MAX_BOOTSTRAP_BYTES,
             Some(&prior),
         )
@@ -312,8 +311,7 @@ fn f4_replacement_shrink_and_conversation_switch_preserve_current_background() {
                 "claude",
                 &binding(),
                 "test",
-                None,
-                None,
+                &mut TranscriptHistory::default(),
                 MAX_BOOTSTRAP_BYTES,
                 Some(&prior),
             )
@@ -336,8 +334,7 @@ fn f4_replacement_shrink_and_conversation_switch_preserve_current_background() {
                 "claude",
                 &binding(),
                 "test",
-                None,
-                None,
+                &mut TranscriptHistory::default(),
                 MAX_BOOTSTRAP_BYTES,
                 Some(&prior),
             )
@@ -358,7 +355,7 @@ fn f4_bounded_window_cannot_prove_background_empty_from_an_end_marker() {
     let path = dir.path().join("long.jsonl");
     let filler = "x".repeat(4096);
     std::fs::write(&path,format!("{{\"type\":\"future-record\",\"timestamp\":\"2026-10-08T05:20:00Z\",\"padding\":\"{filler}\"}}\n{{\"type\":\"assistant\",\"uuid\":\"end\",\"timestamp\":\"2026-10-08T05:22:00Z\",\"message\":{{\"stop_reason\":\"end_turn\",\"content\":[]}}}}\n")).unwrap();
-    let next = bootstrap_transcript_windowed(&path, "claude", &binding(), "test", None, None, 512)
+    let next = bootstrap_transcript_windowed(&path, "claude", &binding(), "test", 512)
         .unwrap();
     let state = next.brief.autonomy.unwrap();
     assert_eq!(state.turn_state, TurnState::Complete);
@@ -493,8 +490,7 @@ fn g5_rebootstrap_applies_abort_to_inherited_tools_and_notifications_before_a_ne
             &b,
             provider,
             "test",
-            None,
-            None,
+            &mut TranscriptHistory::default(),
             AdvanceFailAction::Bootstrap,
         ) {
             PathApply::Ready(snapshot) => snapshot,
@@ -568,8 +564,7 @@ fn g1_g5_rebootstrap_preserves_current_questions_and_their_evidence_without_old_
                 provider,
                 &b,
                 "test",
-                None,
-                None,
+                &mut TranscriptHistory::default(),
                 MAX_BOOTSTRAP_BYTES,
                 Some(&prior),
             )
@@ -612,8 +607,7 @@ fn g5_reused_byte_range_in_a_replacement_is_not_a_duplicate_abort() {
         "codex",
         &b,
         "test",
-        None,
-        None,
+        &mut TranscriptHistory::default(),
         MAX_BOOTSTRAP_BYTES,
         Some(&prior),
     )
@@ -650,8 +644,7 @@ fn g5_rebootstrap_matches_an_inherited_task_stop_call_to_its_success_result() {
         &binding(),
         "claude",
         "test",
-        None,
-        None,
+        &mut TranscriptHistory::default(),
         AdvanceFailAction::Bootstrap,
     ) {
         PathApply::Ready(snapshot) => snapshot,

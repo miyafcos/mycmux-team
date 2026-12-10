@@ -46,7 +46,7 @@ export function UsageDaily({ report, metric, onPickDay }: { report: SeriesReport
       </div>
     </div>
     <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 8, marginTop: 10 }}>
-      <span style={noteStyle}>棒を選ぶと日の内訳。矢印キーで日付を移動</span>
+      <span style={noteStyle}>棒を選ぶと、その日の内訳が表示されます。左右の矢印キーで日付を移動できます。</span>
       <button type="button" disabled={pinned === null} onClick={() => { if (pinned !== null) onPickDay(pinned); }} style={subtleButtonStyle}>この日に絞り込む</button>
       <button type="button" onClick={() => setSelected(null)} style={subtleButtonStyle}>期間全体に戻す</button>
     </div>

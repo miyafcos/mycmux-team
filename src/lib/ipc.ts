@@ -1,3 +1,5 @@
+import { claudeProfileIssue, type ClaudeLaunchProfile } from "./claudeLaunchProfile";
+import { agentWireTrialBoot, publishTrialWindowFragment } from "./agentWireProduct";
 import { invoke, Channel } from "@tauri-apps/api/core";
 import type { PaneSendDraft } from "../stores/composerStore";
 import { takeTerminalCommandEnv } from "./terminalShellCommand";
@@ -128,6 +130,7 @@ export interface SessionAttachOptions {
   restoreReason?: "saved-codex-pane";
   backgroundOnly?: boolean;
   stillOwned?: () => boolean;
+  beforeAttachmentCommit?: () => void;
   attachment?: SessionAttachmentAttempt;
 }
 
@@ -477,6 +480,7 @@ export async function createSession(
       }
       if (!sameAttachmentContext(response, attachmentContext) || !attachmentAttempt.current()
         || (options.stillOwned && !options.stillOwned())) throw new SessionClosedError(sessionId);
+      options.beforeAttachmentCommit?.();
       const previousChannel = activePtyChannels.get(sessionId);
       activePtyChannels.set(sessionId, { channel, context: attachmentContext });
       attach.commit();
@@ -901,6 +905,7 @@ export interface JoinSavepointSummaryResult {
   handoff_path: string;
   cwd_missing: boolean;
   source_checkpoint_id?: string | null;
+  launch_profile?: ClaudeLaunchProfile;
 }
 
 export interface JoinSavepointFullResult {
@@ -910,6 +915,7 @@ export interface JoinSavepointFullResult {
   command_argv: string[];
   agent_kind: "claude" | "codex" | "claude-codex";
   source_checkpoint_id?: string | null;
+  launch_profile?: ClaudeLaunchProfile;
 }
 
 export interface ToggleSavepointPinResult {
@@ -968,12 +974,22 @@ export async function importSavepointTransfer(
   return invoke<ImportSavepointTransferResult>("import_savepoint_transfer", { sourcePath } satisfies SourcePathArgs);
 }
 
+function validateJoinedProfile(profile?: ClaudeLaunchProfile | null): void {
+  if (!profile) return;
+  const issue = claudeProfileIssue(profile);
+  if (issue) throw new Error(issue);
+}
+
 export async function joinSavepointSummary(bundleDir: string): Promise<JoinSavepointSummaryResult> {
-  return invoke<JoinSavepointSummaryResult>("join_savepoint_summary", { bundleDir } satisfies BundleDirArgs);
+  const summary = await invoke<JoinSavepointSummaryResult>("join_savepoint_summary", { bundleDir } satisfies BundleDirArgs);
+  validateJoinedProfile(summary.launch_profile);
+  return summary;
 }
 
 export async function joinSavepointFull(bundleDir: string): Promise<JoinSavepointFullResult> {
-  return invoke<JoinSavepointFullResult>("join_savepoint_full", { bundleDir } satisfies BundleDirArgs);
+  const expectedProfile = await invoke<ClaudeLaunchProfile | null>("inspect_savepoint_launch_profile", { bundleDir } satisfies BundleDirArgs);
+  validateJoinedProfile(expectedProfile);
+  return invoke<JoinSavepointFullResult>("join_savepoint_full", { bundleDir, expectedProfile });
 }
 
 export interface DuplicateAgentSessionResult {
@@ -1094,6 +1110,7 @@ export interface CrsmSessionEntry {
   files_modified: string[];
   incomplete_tasks: string[];
   has_user_messages?: boolean;
+  launch_profile?: ClaudeLaunchProfile;
 }
 
 export interface CrsmHandoffResult {
@@ -1127,6 +1144,10 @@ export async function crsmListSessions(
     autoRefresh: refresh === "auto",
   } satisfies CrsmListSessionsArgs);
   return Object.assign(sessions, { cache });
+}
+
+export function readClaudeLaunchProfile(sessionId: string): Promise<ClaudeLaunchProfile | null> {
+  return invoke("claude_launch_profile", { sessionId });
 }
 
 export async function crsmCreateHandoff(
@@ -1360,6 +1381,8 @@ export interface OpenWorkspaceWindowOptions extends OpenChildWindowOptions {
   fromLabel: string;
   /** Serialized workspaces — the same shape `save_persistent_data` stores. */
   workspaces: WorkspaceConfig[];
+  /** Startup may meet a native peer that already owns these rows after a reload. */
+  startupRestore?: boolean;
   /** The source retains ownership until an addressed receiver acknowledges. */
   deferredAdoption?: boolean;
   creationId?: string;
@@ -1376,6 +1399,7 @@ export async function openWorkspaceWindow(
   return invoke<string>("open_workspace_window", {
     fromLabel: options.fromLabel,
     workspaces: options.workspaces,
+    ...(options.startupRestore ? { startupRestore: true } : {}),
     ...(options.deferredAdoption ? { deferredAdoption: true } : {}),
     ...(options.creationId ? { creationId: options.creationId } : {}),
     label: options.label ?? null,
@@ -1419,6 +1443,7 @@ export function layoutPublicationId(): string | undefined {
 
 export async function publishWindowFragment(fragment: WindowFragment): Promise<void> {
   const publicationId = layoutPublicationId();
+  if (agentWireTrialBoot()) return publishTrialWindowFragment(fragment, publicationId);
   return invoke<void>("publish_window_fragment", { fragment, publicationId });
 }
 
@@ -1471,8 +1496,30 @@ export async function releaseWorkspaces(
   return invoke<number>("release_workspaces", { fromLabel, workspaceIds, toLabel, composerSends });
 }
 
-export async function getWindowFragments(): Promise<WindowFragment[]> {
-  return invoke<WindowFragment[]>("get_window_fragments");
+export async function getWindowFragments(currentWindowOnly = false): Promise<WindowFragment[]> {
+  return currentWindowOnly
+    ? invoke<WindowFragment[]>("get_window_fragments", { currentWindowOnly })
+    : invoke<WindowFragment[]>("get_window_fragments");
+}
+
+export interface ReloadDraftsLoaded {
+  /** The page continues numbering its writes above this. */
+  nextSeq: number;
+  entries: { tabId: string; payload: string }[];
+}
+
+/**
+ * Keep (or, with `null`, delete) one tab's unsent input-box draft in the app
+ * process's memory for the page that replaces this one after a renderer reload.
+ * Never written to disk or WebView storage. Rejects when the text was not kept
+ * or the write was superseded by a later sequence.
+ */
+export async function putReloadDraft(tabId: string, seq: number, payload: string | null): Promise<void> {
+  return invoke<void>("reload_drafts_put", { tabId, seq, payload });
+}
+
+export async function loadReloadDrafts(): Promise<ReloadDraftsLoaded> {
+  return invoke<ReloadDraftsLoaded>("reload_drafts_load");
 }
 
 /** Settings-only hydration for windows that must not load workspaces. */
@@ -1605,6 +1652,7 @@ export interface AppSettings {
   keybindings?: Record<string, string>;
   ui_density?: string;
   ui_font_scale?: number;
+  ui_font_source?: string | null;
   sidebar_width?: number;
   pet_display_mode?: "ws" | "both" | "none";
   pet_new_ws_mode?: "random" | "random-repeat" | "choose" | "fixed";
@@ -1869,6 +1917,12 @@ export async function getAccountUsage(
   return refreshMetadata
     ? invoke<AccountUsageReport>("get_account_usage", { refreshMetadata: true })
     : invoke<AccountUsageReport>("get_account_usage");
+}
+
+export function getCachedGeminiUsageForApi(): Promise<AccountUsageReport> {
+  return invoke<AccountUsageReport>("get_account_usage", {
+    apiCommand: "account.usage", geminiOnly: true, afterSwitch: true,
+  });
 }
 
 export async function getGeminiUsage(refreshMetadata = false): Promise<AccountUsageReport> {

@@ -287,7 +287,7 @@ describe("font unification DOM contract", () => {
     })));
     const labels = [...container.querySelectorAll("div")].map((element) => element.textContent);
     expect(labels).toContain("フォント");
-    expect(labels).toContain("アプリの文字すべて (端末・会話・サイドバー・メニュー) に使います。3 分類から選べます");
+    expect(labels).toContain("端末、ダッシュボードの会話本文、会話内のコードに使います。画面の部品とタブ内の会話本文の書体は「画面の文字の書体」で選べます。");
     expect(labels).toContain(`端末と会話の文字の大きさ: ${fontSize}px`);
     expect(labels).toContain(`端末と会話の行間: ${lineLabel}`);
   });

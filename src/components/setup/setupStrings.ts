@@ -13,5 +13,5 @@ export const setupStrings = {
   agents: (paneCount: number) => `エージェント (${paneCount} タブ)`,
   modelPlaceholder: "モデル（既定）",
   paneModelLabel: (slot: number) => `タブ ${slot} のモデル`,
-  paneEffortLabel: (slot: number) => `タブ ${slot} の thinking`,
+  paneEffortLabel: (slot: number) => `タブ ${slot} の思考量`,
 } as const;

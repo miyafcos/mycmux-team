@@ -1,4 +1,4 @@
-# mycmux を使うならこの 3 本
+# mycmux を使うならこの 4 本
 
 **session-dispatch** は、指示書を作り、可視ペインへの委譲と完了条件の確認を扱います。「別ペインに任せて」「作業を委譲して」が発火語です。mycmux 内の Claude Code が前提で、送信機能には mycmux-bridge も必要です。
 
@@ -6,9 +6,11 @@
 
 **oracmux** は、引き継ぎ文書を作り、Web ペインで相談し、回答を回収します。「oracmux で相談して」「Web ペインで聞いて」が発火語です。mycmux と Web サービスへのログインが前提です。既定の pane 経路は標準ライブラリで動きます。別経路の oracle / cdp は追加の外部ツールが必要です。
 
+**mycmux-collab** は、Claude Code で codex・agy・grok の役割とモデルを決め、利用枠と実行結果を確かめる手順です。独立した確かめが必要な仕事では、併用での開き直しも案内します。
+
 ## 導入
 
-mycmux の「設定 → AI → Claude Code スキル → 導入」からも、3 スキルと agent CLI を導入できます (git・ZIP 不要)。アプリ更新後は同じカードの「更新」で更新でき、ローカル改変がある場合は「退避して置き換える」で旧フォルダを退避してから置き換えます。
+mycmux の「設定 → AI → Claude Code スキル → 導入」からも、4 スキルと agent CLI を導入できます (git・ZIP 不要)。アプリ更新後は同じカードの「更新」で更新でき、ローカル改変がある場合は「退避して置き換える」で旧フォルダを退避してから置き換えます。
 
 Claude Code、Python 3.10 以上を用意し、リポジトリのルートで次の 3 コマンドを実行します。
 
@@ -30,9 +32,9 @@ Windows のホームは Python が認識する `%USERPROFILE%`、POSIX では `~
 
 `check` は未導入 (`not-installed`)、最新 (`latest`)、古い (`outdated`)、ローカル改変 (`locally-modified`) を表に表示します。すべて最新なら exit 0、それ以外は exit 1 です。
 
-## CLI と設定
+## 4 スキル共通の CLI 解決順
 
-3 スキル共通の CLI 解決順は次のとおりです。存在するファイルを採用します。
+agent CLI の場所を探す場合は、次の順で存在するファイルを確認します。
 
 1. `MYCMUX_AGENT_CLI` 環境変数
 2. `~/.mycmux/bin/mycmux_agent_cli.py`

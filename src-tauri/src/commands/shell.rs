@@ -185,6 +185,12 @@ pub async fn get_default_shell() -> DefaultShellInfo {
     crate::util::task::run_blocking_value("get_default_shell", move || {
         #[cfg(target_os = "windows")]
         {
+            let pwsh = r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe";
+            // Exercise the no-Git-Bash launcher on a Windows test machine that has Git.
+            #[cfg(feature = "e2e")]
+            if crate::test_profile::is_active() && std::env::var("MYCMUX_E2E_DEFAULT_SHELL").as_deref() == Ok("powershell") {
+                return DefaultShellInfo { command: pwsh.into(), args: vec![] };
+            }
             if let Ok(shell) = std::env::var("SHELL") {
                 if std::path::Path::new(&shell).exists() && is_bash_like_shell_path(&shell) {
                     let shell = prefer_wrapper_bash(&shell);
@@ -208,7 +214,6 @@ pub async fn get_default_shell() -> DefaultShellInfo {
                 };
             }
             // PowerShell
-            let pwsh = "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe";
             if std::path::Path::new(pwsh).exists() {
                 return DefaultShellInfo {
                     command: pwsh.to_string(),

@@ -216,6 +216,13 @@ fn seal_fragments(app: &AppHandle, state: &QuitCoordinator, labels: &HashSet<Str
 /// Start the quit. Returns immediately; the app exits from a worker thread once
 /// the windows have answered or their time is up.
 pub fn begin_quit(app: &AppHandle) {
+    let trial_lease = match crate::agent_wire::reserve_native_quit(app) {
+        Ok(lease) => lease,
+        Err(error) => {
+            crate::agent_wire::report_blocked(app, &error);
+            return;
+        }
+    };
     let Some(state) = app.try_state::<QuitCoordinator>() else {
         app.exit(0);
         return;
@@ -230,6 +237,7 @@ pub fn begin_quit(app: &AppHandle) {
     app_state.window_registry.child_window_labels.stop_for_quit();
     let app = app.clone();
     std::thread::spawn(move || {
+        let _trial_lease = trial_lease;
         let state = app.state::<QuitCoordinator>();
         let app_state = app.state::<crate::AppState>();
         let reservations = &app_state.window_registry.child_window_labels;

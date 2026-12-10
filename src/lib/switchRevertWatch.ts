@@ -31,5 +31,5 @@ export function switchWasReverted(
 
 /** Warning shown when the check above says the switch was undone. */
 export function switchRevertMessage(label: string): string {
-  return `「${label}」に切り替えた直後に、別のアカウントのログイン情報で上書きされました。実行中のセッションがトークンを更新した可能性があります。実行中のセッションを終了してから切り替え直してください。`;
+  return `「${label}」への切り替え直後に、別のアカウントのログイン情報で上書きされました。切り替え前から動いていたセッションが更新した可能性があります。mycmuxの外も確認し、該当するセッションを終了してから切り替え直してください。`;
 }

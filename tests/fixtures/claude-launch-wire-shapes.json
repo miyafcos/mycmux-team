@@ -1,0 +1,18 @@
+[
+  {"profile":{"collab":{"grok":{}}},"accepted":true,"models":[]},
+  {"profile":{"subagent_model":null,"collab":{"grok":{}}},"accepted":true,"models":[]},
+  {"profile":{"subagent_model":"","collab":{"grok":{}}},"accepted":true,"models":[]},
+  {"profile":{"subagent_model":"sonnet","collab":{"grok":{}}},"accepted":true,"models":["sonnet"]},
+  {"profile":{"subagent_models":[],"collab":{"grok":{}}},"accepted":true,"models":[]},
+  {"profile":{"subagent_models":["sonnet","haiku"],"collab":{"grok":{}}},"accepted":true,"models":["sonnet","haiku"]},
+  {"profile":{"subagent_models":null,"collab":{"grok":{}}},"accepted":false,"models":[]},
+  {"profile":{"subagent_models":"sonnet","collab":{"grok":{}}},"accepted":false,"models":[]},
+  {"profile":{"subagent_model":["sonnet"],"collab":{"grok":{}}},"accepted":false,"models":[]},
+  {"profile":{"subagent_model":null,"subagent_models":[],"collab":{"grok":{}}},"accepted":false,"models":[]},
+  {"profile":{"subagent_models":[2],"collab":{"grok":{}}},"accepted":false,"models":[]},
+  {"profile":{"collab":{"grok":{"model":null}}},"accepted":true,"models":[]},
+  {"profile":{"collab":{"grok":{"models":null}}},"accepted":false,"models":[]},
+  {"profile":{"collab":{"grok":{"model":["grok-4.7"]}}},"accepted":false,"models":[]},
+  {"profile":{"collab":{"grok":{"models":"grok-4.7"}}},"accepted":false,"models":[]},
+  {"profile":{"collab":{"grok":{"model":"","models":[]}}},"accepted":false,"models":[]}
+]

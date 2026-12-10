@@ -22,6 +22,10 @@ export function loadClaudeCodexModels(): Promise<readonly ModelChoice[]> {
   return loadModelChoices("claude_codex_model_choices");
 }
 
+export function loadCodexModels(): Promise<readonly ModelChoice[]> {
+  return loadModelChoices("codex_model_choices");
+}
+
 const NO_MODELS: readonly ModelChoice[] = [];
 
 function installedModelCommand(entry: AgentCatalogEntry | undefined): ModelChoicesCommand | undefined {
@@ -31,7 +35,7 @@ function installedModelCommand(entry: AgentCatalogEntry | undefined): ModelChoic
 }
 
 /** Re-read the installed list when its picker opens, with the fixed list as fallback. */
-export function useLaunchModels(entry: AgentCatalogEntry | undefined, opening = 0): readonly ModelChoice[] {
+export function useLaunchModelCatalog(entry: AgentCatalogEntry | undefined, opening = 0) {
   const target = entry?.target;
   const command = installedModelCommand(entry);
   const request = useMemo(() => ({ target, command, opening }), [target, command, opening]);
@@ -55,13 +59,17 @@ export function useLaunchModels(entry: AgentCatalogEntry | undefined, opening = 
     };
   }, [request]);
 
-  if (!entry) return NO_MODELS;
+  if (!entry) return { choices: NO_MODELS, pending: false };
   const result = command ? installed[command] : undefined;
   // claude-codex keeps its previous list for the same target during a re-read.
   if (result?.choices.length && (command === "claude_codex_model_choices"
     ? result.request.target === target
     : result.request === request)) {
-    return result.choices;
+    return { choices: result.choices, pending: false };
   }
-  return entry.models;
+  return { choices: entry.models, pending: Boolean(command && result?.request !== request) };
+}
+
+export function useLaunchModels(entry: AgentCatalogEntry | undefined, opening = 0): readonly ModelChoice[] {
+  return useLaunchModelCatalog(entry, opening).choices;
 }

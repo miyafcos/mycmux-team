@@ -7,6 +7,7 @@ import {
   PROVIDER_SHORT,
   formatPct,
   formatUpdatedAt,
+  groupedWindowLabels,
   orderAccountRows,
   rowMessage,
 } from "../../../lib/accountRows";
@@ -136,9 +137,11 @@ function UsageDetailRow({ row }: { row: ProfileUsage }) {
             }}
           >
             <div style={{ display: "flex", flexWrap: "wrap", gap: "6px 14px" }}>
-              {row.model_windows.map((named) => (
+              {row.model_windows.map((named, index) => (
                 <span key={named.key} style={{ whiteSpace: "nowrap" }}>
-                  {row.provider === "grok" ? `${grokAccountStrings.breakdownLabel} ${grokProductName(named.key)}` : named.key} {formatPct(named.window.pct)}
+                  {row.provider === "grok"
+                    ? `${grokAccountStrings.breakdownLabel} ${grokProductName(named.key)}`
+                    : row.provider === "gemini" ? groupedWindowLabels(row.model_windows.map(({ key }) => key))[index] : named.key} {formatPct(named.window.pct)}
                   {named.window.resets_at && (
                     <span> ・リセット {formatUpdatedAt(named.window.resets_at)}</span>
                   )}

@@ -31,7 +31,7 @@ export function AilogOrientation({
   return <div style={{ display: "flex", flexWrap: "wrap", gap: 10, marginBottom: 10 }}>
     {overview.indexFreshness.staleFiles > 0 ? <button type="button" disabled={running} onClick={onStartIndex} style={noteStyle}>記録を更新（未反映 {overview.indexFreshness.staleFiles} ファイル）</button> : null}
     {nextSession && !sessionLoading ? <button type="button" onClick={() => onOpenDetail(nextSession.kind, nextSession.sessionId)} style={{ ...noteStyle, color: "var(--cmux-accent-text)", background: "transparent", border: "1px solid var(--cmux-border)", borderRadius: 4, cursor: "pointer", padding: "4px 8px" }}>
-      会話候補を開く: {nextSession.title?.trim() || "（無題）"}（手戻り {formatScore(nextSession.reworkScore)}）
-    </button> : <span style={noteStyle}>{sessionLoading ? "会話候補を更新中" : sessionError ? "セッション一覧を取得できませんでした" : "会話候補なし"}</span>}
+      会話を開く: {nextSession.title?.trim() || "（無題）"}（この一覧で手戻り最高 {formatScore(nextSession.reworkScore)}）
+    </button> : <span style={noteStyle}>{sessionLoading ? "会話を読み込み中" : sessionError ? "セッション一覧を取得できませんでした" : "開ける会話はありません"}</span>}
   </div>;
 }

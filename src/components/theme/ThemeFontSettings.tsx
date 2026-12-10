@@ -12,10 +12,13 @@ import {
   type TerminalFontPreset,
   type UiDensity,
 } from "../../stores/themeStore";
-import { stackBreaksBoxDrawing, stackFallsBackEntirely } from "../../lib/fontAvailability";
+import { resolveUiFontSource, stackBreaksBoxDrawing, stackFallsBackEntirely } from "../../lib/fontAvailability";
+import { isMacPlatform } from "../../lib/keybindings";
+
+const UI_FONT_SOURCE_LABELS = { system: "システムの書体", terminal: "端末と同じ書体" } as const;
 
 const UI_DENSITY_OPTIONS: Array<{ value: UiDensity; label: string; detail: string }> = [
-  { value: "compact", label: "つめる", detail: "行間と余白を絞って一覧性を上げる" },
+  { value: "compact", label: "つめる", detail: "行間と余白を狭くして、多くの項目を表示する" },
   { value: "standard", label: "標準", detail: "これまでどおりの表示" },
   { value: "relaxed", label: "ゆったり", detail: "文字を一回り大きく、行間と余白を広く" },
 ];
@@ -65,6 +68,9 @@ function UiDensityPicker() {
   const setUiFontScale = useThemeStore((s) => s.setUiFontScale);
   const activeDetail = UI_DENSITY_OPTIONS.find((option) => option.value === uiDensity)?.detail;
   const isUiFontScaleDefault = uiFontScale === UI_FONT_SCALE_DEFAULT;
+  const uiFontSource = useThemeStore((s) => s.uiFontSource);
+  const setUiFontSource = useThemeStore((s) => s.setUiFontSource);
+  const defaultUiFontSource = resolveUiFontSource(null, isMacPlatform());
 
   return (
     <div>
@@ -109,6 +115,21 @@ function UiDensityPicker() {
       {activeDetail ? (
         <div style={{ fontSize: 11, color: "var(--cmux-text-tertiary)" }}>{activeDetail}</div>
       ) : null}
+      <label style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, marginTop: 10, fontSize: 12, color: "var(--cmux-text-secondary)" }}>
+        画面の文字の書体
+        <select
+          value={uiFontSource === "system" || uiFontSource === "terminal" ? uiFontSource : ""}
+          onChange={(event) => {
+            const source = event.target.value;
+            setUiFontSource(source === "system" || source === "terminal" ? source : null);
+          }}
+          style={{ font: "inherit", color: "var(--cmux-text)", background: "var(--cmux-bg)", border: "1px solid var(--cmux-border)", borderRadius: 6, padding: "3px 6px" }}
+        >
+          <option value="">OS の既定（{UI_FONT_SOURCE_LABELS[defaultUiFontSource]}）</option>
+          <option value="system">{UI_FONT_SOURCE_LABELS.system}</option>
+          <option value="terminal">{UI_FONT_SOURCE_LABELS.terminal}</option>
+        </select>
+      </label>
       <div style={{ marginTop: 10 }}>
         <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, marginBottom: 8 }}>
           <label htmlFor="ui-font-scale" style={{ fontSize: 12, color: "var(--cmux-text-secondary)" }}>
@@ -244,7 +265,7 @@ function FontPresetOption({
               lineHeight: 1.25,
             }}
           >
-            この環境に無し
+            PCで未検出
           </span>
         )}
         {breaksRules && (
@@ -407,7 +428,7 @@ export function ThemeFontSettings({
           <div>
             <div style={{ fontSize: 12, color: "var(--cmux-text-secondary)" }}>フォント</div>
             <div style={{ marginTop: 2, fontSize: 11, color: "var(--cmux-text-tertiary)" }}>
-              アプリの文字すべて (端末・会話・サイドバー・メニュー) に使います。3 分類から選べます
+              端末、ダッシュボードの会話本文、会話内のコードに使います。画面の部品とタブ内の会話本文の書体は「画面の文字の書体」で選べます。
             </div>
           </div>
         </div>

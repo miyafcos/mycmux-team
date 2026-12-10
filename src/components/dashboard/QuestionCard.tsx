@@ -166,7 +166,7 @@ function AskScreenCard({
       ? <div className="cmux-dashboard-qcard-result" role="status" aria-label="質問の状態" aria-live="polite"><DashboardStatusMark state="sending" label={dashboardStrings.askQuestionSending} /></div>
       : null}
     {stopReason
-      ? <div className="cmux-dashboard-qcard-result is-error" role="status" aria-label="質問が止まった理由"><DashboardStatusMark state="error" label={dashboardStrings.askQuestionStopReason(stopReason)} /></div>
+      ? <div className="cmux-dashboard-qcard-result is-error" role="status" aria-label="回答の送信が止まった理由"><DashboardStatusMark state="error" label={dashboardStrings.askQuestionStopReason(stopReason)} /></div>
       : null}
   </section>;
 }
@@ -230,7 +230,7 @@ export function QuestionCard({
       data-ask-question-session={resolvedSessionId}
       className={`cmux-dashboard-qcard${compact ? " is-compact" : ""}`}
     >
-      <div className="cmux-dashboard-qcard-result is-error" role="status" aria-label="質問が止まった理由">
+      <div className="cmux-dashboard-qcard-result is-error" role="status" aria-label="回答の送信が止まった理由">
         <DashboardStatusMark state="error" label={dashboardStrings.askQuestionStopReason(askSession.stopReason)} />
       </div>
     </section>;

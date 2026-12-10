@@ -414,7 +414,7 @@ function groupingPreparedStatus(
   requestedStrategy?: GroupingPresetStrategy,
 ): string {
   const time = groupingPreparedTime(generatedAt);
-  if (freshness === "fresh") return `現在の状態・${time}に準備済み`;
+  if (freshness === "fresh") return `${time}に現在の配置から作成`;
   // The local plan is a real, applicable plan -- it is labelled by how it was
   // made, not as a weaker version of the AI one.
   if (freshness === "local") return requestedStrategy ? `${strategyLabel(requestedStrategy)}の案・${time}` : `作業フォルダから組んだ案・${time}`;
@@ -2456,7 +2456,7 @@ export function TabGroupingPanel({ open, visible, closing = false, intent = null
       folder_registry: "作業フォルダ", folder_words: "作業フォルダ", folder_child: "作業フォルダ",
       folder_remainder: "作業フォルダ", task_title: "依頼書", session_title: "会話の題名",
       workspace_name: "ワークスペース名", lineage: "親子", alias: "別名",
-      user_label: "自分で付けた名前", readable_label: "今の名前", tool_label: "道具の識別子",
+      user_label: "自分で付けた名前", readable_label: "今の名前", tool_label: "ツールの識別名",
     };
     for (const tab of scan.tabs) {
       const found = identity.tabs.get(tab.id)!;
@@ -2466,7 +2466,7 @@ export function TabGroupingPanel({ open, visible, closing = false, intent = null
       const name = displayNameForWorkspace(found, destination, identity.homes) ?? getTabDisplayLabel(tab);
       const reason = [found.projectReason, found.subjectReason].flatMap(r => r && reasons[r] ? [reasons[r]] : []);
       reason.push(sessionHistoryStatusLabel(tab.historyStatus));
-      if (tab.livenessUnconfirmed) reason.push("稼働状態を未確認");
+      if (tab.livenessUnconfirmed) reason.push("動作中か未確認");
       cards.set(tab.id, { name, reason: [...new Set(reason)].join(" · ") });
     }
     return cards;

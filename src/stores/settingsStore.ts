@@ -1,7 +1,9 @@
+import { normalizeSavedClaudeLaunches, type SavedClaudeLaunch } from "../lib/claudeLaunchProfile";
 import { create } from "zustand";
 import { normalizePresendProvider, type PresendReadingProvider } from "../lib/presendReading";
 import { normalizeAgentTabContent, type AgentTabContent } from "./agentTabViewStore";
-import { applyAutomaticStoreUpdate, syncedPersist, updateSyncedPersistedField } from "./syncedPersist";
+import { applyAutomaticStoreUpdate, settingsWriterAction, syncedPersist, updateSyncedPersistedField } from "./syncedPersist";
+import { warnUnreadableSettings } from "./unreadableSettingsNotice";
 import {
   migratePersistedSettings,
   resolveDefaultTerminalRenderer,
@@ -98,9 +100,18 @@ interface SettingsState {
    * an id that no longer exists is ignored rather than breaking the list.
    */
   launcherHiddenIds: string[];
+  savedClaudeLaunches: SavedClaudeLaunch[];
+  addSavedClaudeLaunch: (entry: SavedClaudeLaunch) => Promise<boolean>;
+  removeSavedClaudeLaunch: (name: string) => Promise<boolean>;
   agentServiceVisibility: Record<string, boolean>;
   /** Diagram-flight animation shown before a grouping layout commit. */
   groupingApplyAnimationEnabled: boolean;
+  /**
+   * The sidebar's last-lines peek under each workspace ("Live Tail"). Off by
+   * default (owner's decision 2026-12-09): it reads every visible tab's screen
+   * on a timer. While off the sidebar does not read any screen.
+   */
+  sidebarLiveTailEnabled: boolean;
   /** Opt-in compatibility path: close sweep suggestions without human review. */
   autoSweepCloseWithoutConfirmation: boolean;
   dormancyPressureSettings: DormancyPressureSettings;
@@ -153,9 +164,11 @@ interface SettingsState {
   setShowSplitRightButton: (v: boolean) => void;
   setNativePaneTearoutEnabled: (v: boolean) => void;
   setLauncherHiddenIds: (v: string[]) => void;
+  setLauncherItemHidden: (id: string, hidden: boolean) => void;
   setAgentServiceVisible: (target: string, visible: boolean) => void;
   initializeDetectedAgentServices: (detection: AgentServiceDetection) => void;
   setGroupingApplyAnimationEnabled: (v: boolean) => void;
+  setSidebarLiveTailEnabled: (v: boolean) => void;
   setAutoSweepCloseWithoutConfirmation: (v: boolean) => void;
   setDormancyPressureSettings: (v: Partial<DormancyPressureSettings>) => void;
   setDormancyAllowUnreadCompletion: (v: boolean) => void;
@@ -210,8 +223,26 @@ export const useSettingsStore = create<SettingsState>()(
       // on once by the migration (settingsMigration.ts).
       macNativePaneTearoutEnabled: true,
       launcherHiddenIds: [],
+      savedClaudeLaunches: [],
+      addSavedClaudeLaunch: settingsWriterAction(api, "addSavedClaudeLaunch", (entry: SavedClaudeLaunch, confirmed) => {
+        let added = false;
+        updateSyncedPersistedField(api, "savedClaudeLaunches", (stored) => {
+          const entries = normalizeSavedClaudeLaunches(stored ?? _get().savedClaudeLaunches);
+          if (entries.some(({ name }) => name === entry.name)) return null;
+          added = true;
+          return [...entries, entry];
+        }, { item: entry.name, confirmed });
+        return added;
+      }),
+      removeSavedClaudeLaunch: settingsWriterAction(api, "removeSavedClaudeLaunch", (name: string, confirmed) => {
+        updateSyncedPersistedField(api, "savedClaudeLaunches",
+          (stored) => normalizeSavedClaudeLaunches(stored ?? _get().savedClaudeLaunches).filter((entry) => entry.name !== name),
+          { item: name, confirmed });
+        return true;
+      }),
       agentServiceVisibility: {},
       groupingApplyAnimationEnabled: true,
+      sidebarLiveTailEnabled: false,
       autoSweepCloseWithoutConfirmation: false,
       dormancyPressureSettings: { ...DEFAULT_DORMANCY_PRESSURE_SETTINGS },
       dormancyAllowUnreadCompletion: true,
@@ -254,7 +285,39 @@ export const useSettingsStore = create<SettingsState>()(
       setShowSplitRightButton: (v) => set({ showSplitRightButton: v }),
       setNativePaneTearoutEnabled: (v) => set({ nativePaneTearoutEnabled: v,
         ...(typeof navigator !== "undefined" && /^Mac/i.test(navigator.platform) ? { macNativePaneTearoutEnabled: v } : {}) }),
-      setLauncherHiddenIds: (v) => set({ launcherHiddenIds: v }),
+      setLauncherHiddenIds: (v) => {
+        const prev = new Set(_get().launcherHiddenIds);
+        const next = new Set(v);
+        const added = v.filter((id) => !prev.has(id));
+        const removed = new Set([...prev].filter((id) => !next.has(id)));
+        updateSyncedPersistedField(api, "launcherHiddenIds", (stored) => {
+          if (!Array.isArray(stored)) {
+            return added.length === 0 && removed.size === 0 && v.length === 0 ? null : [...v];
+          }
+          if (added.length === 0 && removed.size === 0) return null;
+          const current = stored.filter((entry): entry is string => typeof entry === "string");
+          const kept = current.filter((id) => !removed.has(id));
+          const existing = new Set(kept);
+          for (const id of added) {
+            if (!existing.has(id)) {
+              kept.push(id);
+              existing.add(id);
+            }
+          }
+          return kept;
+        });
+      },
+      setLauncherItemHidden: (id, hidden) => {
+        updateSyncedPersistedField(api, "launcherHiddenIds", (stored) => {
+          const base = Array.isArray(stored)
+            ? stored.filter((entry): entry is string => typeof entry === "string")
+            : _get().launcherHiddenIds;
+          const next = new Set(base);
+          if (hidden) next.add(id);
+          else next.delete(id);
+          return [...next];
+        });
+      },
       setAgentServiceVisible: (target, visible) => updateSyncedPersistedField(api, "agentServiceVisibility",
         (stored) => ({ ...normalizeAgentServiceVisibility(stored), [target]: visible })),
       initializeDetectedAgentServices: (detection) => {
@@ -263,6 +326,7 @@ export const useSettingsStore = create<SettingsState>()(
           (stored) => initializeAgentServiceVisibility(normalizeAgentServiceVisibility(stored), detection, true));
       },
       setGroupingApplyAnimationEnabled: (v) => set({ groupingApplyAnimationEnabled: v }),
+      setSidebarLiveTailEnabled: (v) => set({ sidebarLiveTailEnabled: v === true }),
       setAutoSweepCloseWithoutConfirmation: (v) => set({ autoSweepCloseWithoutConfirmation: v }),
       setDormancyPressureSettings: (v) => set((state) => ({
         dormancyPressureSettings: normalizeDormancyPressureSettings({ ...state.dormancyPressureSettings, ...v }),
@@ -304,6 +368,7 @@ export const useSettingsStore = create<SettingsState>()(
     }),
     {
       name: "mycmux-settings",
+      onUnreadableSaved: warnUnreadableSettings,
       version: SETTINGS_STORE_VERSION,
       merge: (persisted, current) => {
         const merged = { ...current, ...(persisted as Partial<SettingsState> | undefined) };
@@ -311,7 +376,10 @@ export const useSettingsStore = create<SettingsState>()(
         const savedAgentTabContent = (persisted as Partial<SettingsState> | undefined)?.agentTabContent;
         merged.agentTabContent = savedAgentTabContent === undefined ? "terminal" : normalizeAgentTabContent(savedAgentTabContent);
         merged.presendReadingEnabled = merged.presendReadingEnabled === true;
+        // Opt-in: anything but an explicit true (unset, damaged) reads as off.
+        merged.sidebarLiveTailEnabled = merged.sidebarLiveTailEnabled === true;
         merged.presendReadingProvider = normalizePresendProvider(merged.presendReadingProvider);
+        merged.savedClaudeLaunches = normalizeSavedClaudeLaunches(merged.savedClaudeLaunches);
         merged.agentServiceVisibility = normalizeAgentServiceVisibility(merged.agentServiceVisibility);
         merged.paneFocusMode = normalizePaneFocusMode((persisted as Partial<SettingsState> | undefined)?.paneFocusMode);
         merged.dormancyPressureSettings = normalizeDormancyPressureSettings(merged.dormancyPressureSettings ?? {});

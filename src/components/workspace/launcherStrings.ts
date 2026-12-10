@@ -3,11 +3,11 @@
 // (委譲先の文字化け防止・webPaneStrings / terminalPaneStrings と同じ方針)。
 export const launcherStrings = {
   // 打っても打たなくても選べる、が S2 の狙い。
-  searchPlaceholder: "打って探す / そのまま選ぶ",
+  searchPlaceholder: "入力で検索 / 一覧から選択",
   launch: "新規に起動",
-  terminal: "ターミナル",
-  runInTerminal: (command: string) => `ターミナルで実行: ${command}`,
-  commandSingleLine: "改行・制御文字を含まない 1 行だけ流せます",
+  terminal: "端末",
+  runInTerminal: (command: string) => `端末で実行: ${command}`,
+  commandSingleLine: "改行や制御文字は使えません。1 行で入力してください。",
   commandTooLong: "入力は 4,096 文字までにしてください",
   web: "Web",
   dev: "開発",
@@ -15,24 +15,44 @@ export const launcherStrings = {
   showAll: (total: number) => `すべて (${total})`,
   collapse: "たたむ",
   // セクションの壁が消えたことを明示する (S4)。
-  flatCount: (count: number) => `— 横断 ${count} 件 (セクションなし) —`,
+  flatCount: (count: number) => `フォルダと履歴 ${count} 件`,
   noMatch: (query: string) => `「${query}」に一致なし`,
   // model / effort は delegation のティア運用が依存しているので必ず残す (§6.3)。
   specTooltip: (label: string) => `${label} のモデル・effort を選ぶ (Tab / Shift+Enter)`,
-  specKeyHint: (hasModelChoices: boolean) =>
-    `←→ 選ぶ　↑↓ Tab 行　${hasModelChoices ? "F2 手入力　" : ""}Enter 起動　Esc 戻る`,
+  specKeyHint: (hasModelChoices: boolean, multi = false) => [
+    "←→ 選ぶ", "↑↓ Tab 行", ...(multi ? ["Space 選択・解除"] : []), ...(hasModelChoices ? ["F2 手入力"] : []), "Enter 起動", "Esc 戻る",
+  ],
   accountLabel: "アカウント",
   accountLoading: "アカウントの一覧を読み込んでいます…",
   accountReadFailed: "アカウントの一覧を読めませんでした",
-  accountManagement: "タブ用の登録はアカウント管理で",
+  accountManagement: "アカウント管理でタブ用に登録",
   accountManagementFailed: "アカウント管理を開けませんでした。",
   accountClaudeLimitations: "このタブでは Remote Control・Claude in Chrome・ファイルの添付など、claude.ai へのサインインが要る機能は使えません",
   modelLabel: "モデル",
   modelDefault: "モデル (既定)",
   modelManual: "手入力…",
   modelUnavailable: (model: string) => `${model} はモデル候補から外れました。選び直してください。`,
+  restoredAgyModelUnavailable: (model: string) => `保存されていた agy のモデル「${model}」は候補から外れたため、既定のモデルに戻しました。`,
   effortUnavailable: (effort: string) => `effort ${effort} は候補から外れました。選び直してください。`,
   effortLabel: "effort",
+  subagentLabel: "サブエージェントの候補",
+  subagentTooltip: "Claude がサブエージェントを起動するときに、仕事に合わせて選ぶモデルの候補",
+  collabLabel: "併用",
+  collabNone: "なし",
+  collabMissing: (tool: string) => tool + " が見つかりません",
+  saveCombination: "この組み合わせを保存",
+  savedCombinations: "よく使う組み合わせ",
+  saveCombinationHint: "よく使う組み合わせは「この組み合わせを保存」でランチャーに出せます",
+  combinationName: "組み合わせの名前",
+  combinationNameLength: "名前を 1〜24 文字で入力してください",
+  combinationSaveFailed: "メインウィンドウで組み合わせを保存できませんでした",
+  combinationNameDuplicate: "同じ名前が使われています",
+  resetInvalidFields: "読み取れなかった項目を既定に戻す",
+  detectToolsAgain: "併用する道具を再検出",
+  combinationUnavailable: "現在の候補にない項目があります。選び直してください",
+  combinationDelete: (name: string) => "「" + name + "」を削除",
+  hybridLaunchTooltip: "Claude Code の画面で GPT を使う。併用とは別",
+  save: "保存",
   effortDefault: "effort (既定)",
   // チップとして並べるときは「既定」だけで足りる (見出しが直前にある)。
   specDefault: "既定",
@@ -47,10 +67,12 @@ export const launcherStrings = {
   // Mac で一覧が空だったのは履歴が無かったからではなく読めなかったからで、
   // 同じ文言だったので原因にたどり着けなかった。理由は次の行に添える。
   resumeFailed: "履歴を読めませんでした",
+  resumeSettingsUnreadable:
+    "保存済みの設定を読めなかったため、画面に表示中の設定を使います。",
   // セクションに登録が無いとき (2026-09-05)。候補の件数は Phase 2 で足す。
   dirEmpty: "登録なし —",
   dirEmptyAction: "設定で登録",
-  dirEmptyTooltip: "設定 → ランチャー を開く",
+  dirEmptyTooltip: "設定 → ランチャーと再開 を開く",
   // 候補があるときだけ件数を添える (Phase 2)。
   dirEmptyCandidates: (n: number) => `(候補 ${n} 件)`,
   // 右端に収まる長さで。日付より「どれくらい前か」の方が探しやすい。

@@ -159,7 +159,11 @@ export class TerminalHealthMonitor {
   private timer: ReturnType<typeof setInterval> | null = null;
   private polling = false;
   private recovering = false;
+  private reconnectAfter = 0;
   constructor(private readonly snapshot: () => Promise<SessionOutputSnapshot> = getSessionOutputSnapshot) {}
+  deferReconnects(delayMs: number): void {
+    this.reconnectAfter = Math.max(this.reconnectAfter, performance.now() + delayMs);
+  }
   watch(watch: Watch): () => void {
     this.watches.add(watch);
     if (this.timer === null) this.timer = setInterval(() => { void this.poll(); }, TERMINAL_HEALTH_POLL_MS);
@@ -186,6 +190,7 @@ export class TerminalHealthMonitor {
         if (!this.watches.has(watch)) continue;
         const visible = watch.visible();
         if (watch.paint) paintVisibility.set(watch, visible);
+        if (performance.now() < this.reconnectAfter) continue;
         const reason = watch.health.inspect(visible, output[watch.sessionId]);
         if (!reason) continue;
         this.recovering = true;

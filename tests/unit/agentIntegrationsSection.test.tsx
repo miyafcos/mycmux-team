@@ -56,7 +56,7 @@ describe("Agent integrations settings", () => {
   it.each([
     ["duplicate", "同じ hook が 2 つ以上あります"],
     ["missing", "足りない hook があります"],
-    ["helper-path", "hook の呼び先が違います"],
+    ["helper-path", "hook の呼び出し先が正しくありません"],
     ["untrusted", "Codex の側でまだ許可されていません"],
     ["unknown-shape", "設定ファイルの形を読み取れないため、書き換えていません"],
   ] as [RepairReason, string][])("renders the %s reason", async (reason, message) => {

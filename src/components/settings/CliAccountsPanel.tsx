@@ -7,7 +7,9 @@ import { AccountSubscriptionDetails } from "../common/AccountSubscriptionDetails
 import { openGeminiLogin, useCliLoginStore } from "../../stores/cliLoginStore";
 import { useAccountListRefresh, type AccountManagementSection } from "../../lib/tabAccounts";
 import { accountManagementSectionRendered } from "../../lib/mainDashboardRequests";
-import { GEMINI_ACCOUNT_LIMIT, geminiNeedsLogin, rowMessage } from "../../lib/accountRows";
+import { geminiNeedsLogin, rowMessage } from "../../lib/accountRows";
+import { GEMINI_ADD_ACCOUNT, countAgyTabs, geminiAccountMessage, geminiSwitchWarningText, type GeminiProfile } from "../../lib/geminiAccounts";
+import { useGeminiAccountStore } from "../../stores/geminiAccountStore";
 import { useToastStore } from "../../stores/toastStore";
 import { usePaneMetadataStore } from "../../stores/paneMetadataStore";
 import { useWorkspaceListStore } from "../../stores/workspaceListStore";
@@ -123,7 +125,7 @@ export function CliAccountsPanel({ accountSection, onLoginOpened }: {
       await revealInExplorer(target);
     } catch {
       useToastStore.getState().pushToast(
-        `原因: バックアップフォルダーを開けませんでした。次にすること: エクスプローラーで「${target}」を開いてください。`,
+        `バックアップフォルダーを開けませんでした。「${target}」を手動で開いてください。`,
         "warning",
       );
     }
@@ -134,7 +136,7 @@ export function CliAccountsPanel({ accountSection, onLoginOpened }: {
     <div ref={panelRef} style={{ display: "flex", flexDirection: "column", gap: "var(--cmux-space-7)", fontSize: 12 }}>
       <div style={{ display: "grid", gap: "var(--cmux-space-3)" }}>
         <p style={noteStyle}>
-          CLI (claude / codex / grok コマンド) が今どのアカウントでログインしているかを表示し、登録済みアカウントへ切り替えます。切り替えは PC 全体に効きます (新しく起動するセッションから反映)。切り替え前には認証ファイルを自動バックアップします。
+          claude / codex / grok コマンドのログイン状況を確認し、登録済みのアカウントに切り替えられます。認証ファイルは切り替え前に自動でバックアップします。切り替えはPC全体に適用され、新しく起動するセッションから反映されます。
         </p>
         <p style={noteStyle}>{AUTO_SWITCH_INTRO}</p>
       </div>
@@ -299,7 +301,7 @@ function ProviderPanel({ provider, divided, onLoginOpened }: {
               fontWeight: 700,
             }}
           >
-            <span style={{ textAlign: "center" }} title="自動で切り替えるときの切り替え先にするアカウント">候補</span>
+            <span style={{ textAlign: "center" }} title="自動切り替えの候補にするアカウント">候補</span>
             <span>アカウント</span>
             <span />
           </div>
@@ -348,23 +350,98 @@ function ProviderPanel({ provider, divided, onLoginOpened }: {
   );
 }
 
+/**
+ * Gemini: agy's one login, saved per account and switched by writing a saved
+ * copy back. A second account is added by logging in again in agy; listing
+ * registers it. Never part of automatic switching or per-tab accounts.
+ */
 function GeminiManagement({ onLoginOpened }: { onLoginOpened?: () => void }) {
   const row = useUsageStore(state => state.accounts.find(account => account.provider === "gemini"));
-  const [showLimit, setShowLimit] = useState(false);
+  const profiles = useGeminiAccountStore(state => state.profiles);
+  const live = useGeminiAccountStore(state => state.live);
+  const supported = useGeminiAccountStore(state => state.supported);
+  const busy = useGeminiAccountStore(state => state.busy);
+  const error = useGeminiAccountStore(state => state.error);
+  const fetchAccounts = useGeminiAccountStore(state => state.fetch);
+  const dismissError = useGeminiAccountStore(state => state.dismissError);
+  const [showAdd, setShowAdd] = useState(false);
   const needsLogin = row && geminiNeedsLogin(row);
-  return <section aria-label="Gemini" style={{
-    display: "grid", gap: "var(--cmux-space-3)", borderTop: "1px solid var(--cmux-border-hairline)",
+  useEffect(() => {
+    void fetchAccounts();
+    const onFocus = () => void fetchAccounts();
+    window.addEventListener("focus", onFocus);
+    return () => window.removeEventListener("focus", onFocus);
+  }, [fetchAccounts]);
+  const openLogin = async () => {
+    // Save the signed-in account first: logging in again replaces agy's login.
+    if (!await fetchAccounts() && supported) {
+      const ok = await confirm("いまの agy のログインを保存できませんでした。このままログインし直すと、いまのアカウントへは切り替えで戻れなくなることがあります。続けますか？", {
+        title: "Gemini のログイン", kind: "warning", okLabel: "続ける", cancelLabel: "キャンセル",
+      }).catch(() => false);
+      if (!ok) return;
+    }
+    if (await openGeminiLogin()) onLoginOpened?.();
+  };
+  return <section aria-label="Gemini" data-account-provider="gemini" style={{
+    display: "grid", gap: "var(--cmux-space-5)", borderTop: "1px solid var(--cmux-border-hairline)",
     paddingTop: "var(--cmux-space-7)",
   }}>
-    <h4 style={{ margin: 0, fontSize: "inherit" }}>Gemini</h4>
-    {needsLogin && <p style={noteStyle}>{rowMessage(row)}</p>}
-    <div style={{ display: "flex", gap: "var(--cmux-space-3)", flexWrap: "wrap" }}>
-      {needsLogin && <button type="button" style={inlineButtonStyle}
-        onClick={async () => { if (await openGeminiLogin()) onLoginOpened?.(); }}>ログイン</button>}
-      <button type="button" style={inlineButtonStyle} onClick={() => setShowLimit(true)}>+ アカウントを追加</button>
+    <div style={{ display: "flex", alignItems: "baseline", justifyContent: "space-between", gap: "var(--cmux-space-4)" }}>
+      <h4 style={{ margin: 0, fontSize: "inherit", fontWeight: 700 }}>Gemini</h4>
+      {supported && <span style={{ color: "var(--cmux-text-tertiary)", fontSize: "var(--cmux-font-size-xs)" }}>
+        {live?.error ? geminiAccountMessage(live.error, cliAccountMessage)
+          : live?.present ? `ログイン中: ${live.email ?? "(不明)"}` : "未ログイン"}
+      </span>}
     </div>
-    {showLimit && <p role="status" style={noteStyle}>{GEMINI_ACCOUNT_LIMIT}</p>}
+    {needsLogin && <p style={noteStyle}>{rowMessage(row)}</p>}
+    {supported && (profiles.length === 0
+      ? <p style={noteStyle}>登録済みアカウントはありません</p>
+      : <div style={listFrameStyle}>
+        {profiles.map(profile => <GeminiProfileRow key={profile.id} profile={profile}
+          active={live?.matched_profile_id === profile.id} />)}
+      </div>)}
+    <div style={{ display: "flex", gap: "var(--cmux-space-3)", flexWrap: "wrap" }}>
+      <button type="button" style={inlineButtonStyle} onClick={() => void openLogin()}>ログイン</button>
+      <button type="button" style={inlineButtonStyle} onClick={() => setShowAdd(true)}>+ アカウントを追加</button>
+    </div>
+    {showAdd && <p role="status" style={noteStyle}>{GEMINI_ADD_ACCOUNT}</p>}
+    {error != null && <NoticeWithClose text={geminiAccountMessage(error, cliAccountMessage)}
+      color="var(--cmux-usage-danger)" onClose={dismissError} />}
+    {busy && <p role="status" style={noteStyle}>処理中…</p>}
   </section>;
+}
+
+function GeminiProfileRow({ profile, active }: { profile: GeminiProfile; active: boolean }) {
+  const busy = useGeminiAccountStore(state => state.busy);
+  const switchTo = useGeminiAccountStore(state => state.switchTo);
+  const remove = useGeminiAccountStore(state => state.remove);
+  const refreshUsage = useUsageStore(state => state.fetch);
+  const handleSwitch = async () => {
+    if (active || busy) return;
+    const warning = geminiSwitchWarningText(countAgyTabs(useWorkspaceListStore.getState().workspaces), profile.label);
+    const ok = await confirm(warning, { title: "Gemini のアカウントを切り替える", kind: "warning",
+      okLabel: "切り替える", cancelLabel: "キャンセル" }).catch(() => false);
+    if (ok && await switchTo(profile.id)) void refreshUsage(true);
+  };
+  const handleDelete = async () => {
+    if (busy || active) return;
+    const body = `「${profile.label}」の登録を一覧から外します。保存済みのログインはバックアップフォルダーの removed に移し、消しません。agy のいまのログインは変わりません。`;
+    const ok = await confirm(body, { title: "Gemini のアカウントを削除", kind: "warning",
+      okLabel: "削除", cancelLabel: "キャンセル" }).catch(() => false);
+    if (ok) await remove(profile.id);
+  };
+  return <div data-gemini-profile={profile.id} style={{ display: "flex", alignItems: "center",
+    gap: "var(--cmux-space-3)", padding: "var(--cmux-space-3) var(--cmux-space-5)" }}>
+    <span style={{ flex: 1, minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}
+      title={profile.email}>{profile.label}{profile.label !== profile.email ? ` (${profile.email})` : ""}</span>
+    {active
+      ? <span style={{ color: "var(--cmux-text-tertiary)", fontSize: "var(--cmux-font-size-xs)" }}>使用中</span>
+      : <button type="button" disabled={busy !== null} onClick={() => void handleSwitch()}
+        style={{ ...inlineButtonStyle, ...(busy !== null ? disabledButtonStyle : {}) }}>切り替え</button>}
+    <button type="button" disabled={busy !== null || active} onClick={() => void handleDelete()}
+      title={active ? "ログイン中のアカウントは、別のアカウントへ切り替えてから削除できます" : undefined}
+      style={{ ...inlineButtonStyle, ...(busy !== null || active ? disabledButtonStyle : {}) }}>削除</button>
+  </div>;
 }
 
 function ProfileRow({
@@ -415,11 +492,14 @@ function ProfileRow({
 
   const handleDelete = async () => {
     if (providerBusy) return;
+    const tabRemovalNotice = profile.provider === "claude"
+      ? "このPCに保存したタブ用トークンも削除します。トークン自体は有効期限まで使えます。"
+      : "タブ用のログイン登録も解除します。会話と設定ファイルは残ります。";
     const body = active
-      ? `「${profile.label}」は現在ログイン中です。現在のログイン状態は変わりませんが、登録情報と保存済みスナップショットを削除します。別のアカウントへ切り替えた後は、この状態へ戻せません。この操作は取り消せません。`
+      ? `「${profile.label}」の登録と、切り替え用に保存したログイン情報を削除します。${tabRemovalNotice}今のログインは続きますが、別のアカウントに切り替えると、このログイン状態には戻せません。削除は取り消せません。`
       : possiblyActive
-        ? `「${profile.label}」は前回選択されたアカウントですが、現在のログイン状態を確認できません。現在ログイン中の可能性があります。登録情報と保存済みスナップショットを削除すると、この状態へ戻せなくなります。この操作は取り消せません。`
-        : `「${profile.label}」の登録情報と保存済みスナップショットを削除します。削除後はこのアカウントへ切り替えられず、この操作は取り消せません。`;
+        ? `「${profile.label}」は前回選んだアカウントです。現在もログイン中かは確認できません。登録と切り替え用のログイン情報を削除すると、このログイン状態には戻せません。${tabRemovalNotice}削除は取り消せません。`
+        : `「${profile.label}」の登録と、切り替え用に保存したログイン情報を削除します。${tabRemovalNotice}このアカウントには切り替えられなくなり、削除は取り消せません。`;
     const accepted = await confirm(body, {
       title: "CLI アカウントを削除する",
       kind: "warning",
@@ -563,7 +643,7 @@ function OrphanSnapshots({ orphans }: { orphans: CliOrphanSnapshot[] }) {
     <section style={{ display: "grid", gap: "var(--cmux-space-4)" }} aria-label="未登録の保存情報">
       <h4 style={{ margin: 0, fontSize: "inherit", fontWeight: 700 }}>未登録の保存情報</h4>
       <p style={noteStyle}>
-        切り替え前に保護した未登録ログインです。必要なものは登録し、不要なものは破棄してください。
+        アカウントを切り替える前に保存した、未登録のログイン情報です。後で使うものは「登録する」、不要なものは「破棄する」を選んでください。
       </p>
       <div style={listFrameStyle}>
         {orphans.map((orphan, index) => <OrphanRow key={orphan.id} orphan={orphan} first={index === 0} />)}

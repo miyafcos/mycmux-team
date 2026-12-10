@@ -296,7 +296,7 @@ function boundaryPoisonedCommit(): CommitResult {
   return {
     ok: false,
     kind: "boundary_poisoned",
-    errors: ["再配置境界が rollback_failed 後に封印されています"],
+    errors: ["元の配置に戻ったか確認できず、再配置を停止しました。作業内容を確認してからアプリを再起動してください。"],
   };
 }
 
@@ -360,7 +360,7 @@ function boundaryPoisonedUndo(): UndoResult {
   return {
     ok: false,
     kind: "boundary_poisoned",
-    reason: "再配置境界が rollback_failed 後に封印されています",
+    reason: "元の配置に戻ったか確認できず、取り消しもできません。作業内容を確認してからアプリを再起動してください。",
   };
 }
 
@@ -525,7 +525,7 @@ export function commitGroupingAtStoreBoundary(
         previousUndo,
         token,
         "commit_mismatch",
-        ["transition終了通知中に外部レイアウト変更が試行されました"],
+        ["再配置が終わる前に、別の操作で配置を変えようとしたため中断しました"],
       );
     }
     operationEndedByPoison = useGroupingRuntimeStore.getState().operation === null;

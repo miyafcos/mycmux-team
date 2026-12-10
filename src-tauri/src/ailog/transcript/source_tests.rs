@@ -240,7 +240,7 @@ fn round2_007_busy_is_not_timeout_and_retains_stalled_reader_details() {
     let error = reader.acquire().unwrap_err();
     assert_eq!(error.code, "busy");
     assert!(error.retryable);
-    assert_eq!(error.message, "別の会話を読み込み中です。終わってから再試行してください。");
+    assert_eq!(error.message, "前の読み込みがまだ終わっていません。少し待ってから「再試行」を押してください。");
     assert!(!error.technical.contains("exceeded"));
     guard.timeout_marker().store(true, std::sync::atomic::Ordering::Release);
     let stalled = reader.acquire().unwrap_err();

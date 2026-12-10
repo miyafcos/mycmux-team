@@ -358,8 +358,8 @@ export function EmptyState({
     },
     "no-data": {
       title: "この期間の記録なし",
-      body: "期間を広げるか、再インデックスで最新の記録を取り込んでください。",
-      action: "再インデックス",
+      body: "期間を広げるか、最新の記録を取り込んでください。",
+      action: "記録を取り込む",
     },
     error: {
       title: "読み込み失敗",

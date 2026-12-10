@@ -60,7 +60,7 @@ export const KEYBINDING_CATEGORY_LABEL: Record<KeybindingCategory, string> = {
   Global: "全体",
   Workspace: "ワークスペース",
   Pane: "タブ",
-  Terminal: "ターミナル",
+  Terminal: "端末",
 };
 
 export const KEYBINDING_DEFINITIONS: KeybindingDefinition[] = [

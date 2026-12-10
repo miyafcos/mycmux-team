@@ -629,6 +629,13 @@ impl CommandBuilder {
             self.search_path(&self.args[0])
         };
 
+        let extension = std::path::Path::new(&exe)
+            .extension()
+            .and_then(OsStr::to_str);
+        if extension.is_some_and(|ext| ext.eq_ignore_ascii_case("cmd") || ext.eq_ignore_ascii_case("bat")) {
+            return Self::batch_cmdline(&exe, &self.args[1..]);
+        }
+
         Self::append_quoted(&exe, &mut cmdline);
 
         // Ensure that we nul terminate the module name, otherwise we'll
@@ -648,6 +655,64 @@ impl CommandBuilder {
         // Ensure that the command line is nul terminated too!
         cmdline.push(0);
         Ok((exe, cmdline))
+    }
+
+    fn batch_cmdline(script: &OsStr, args: &[OsString]) -> anyhow::Result<(Vec<u16>, Vec<u16>)> {
+        let interpreter = std::env::var_os("COMSPEC")
+            .unwrap_or_else(|| OsString::from(r"C:\Windows\System32\cmd.exe"));
+        let mut line = Vec::new();
+        Self::append_quoted(&interpreter, &mut line);
+        // /s strips this outer pair. The script path and its arguments then
+        // retain their own quotes, even when both groups contain spaces.
+        line.extend(" /d /s /v:off /c \"".encode_utf16());
+        Self::append_batch_arg(script, true, &mut line)?;
+        for arg in args {
+            line.push(b' ' as u16);
+            Self::append_batch_arg(arg, false, &mut line)?;
+        }
+        line.extend([b'"' as u16, 0]);
+        let module = interpreter.encode_wide().chain(std::iter::once(0)).collect();
+        Ok((module, line))
+    }
+
+    fn append_batch_arg(arg: &OsStr, force_quotes: bool, line: &mut Vec<u16>) -> anyhow::Result<()> {
+        const SLASH: u16 = b'\\' as u16;
+        const QUOTE: u16 = b'"' as u16;
+        const PERCENT: u16 = b'%' as u16;
+        let quote = force_quotes || arg.is_empty() || arg.encode_wide().any(|unit| {
+            !matches!(unit, 45..=58 | 65..=90 | 95 | 97..=122)
+        });
+        if quote {
+            line.push(QUOTE);
+        }
+        let mut backslashes = 0;
+        for unit in arg.encode_wide() {
+            anyhow::ensure!(!matches!(unit, 0 | 10 | 13), "invalid Windows batch argument");
+            match unit {
+                SLASH => backslashes += 1,
+                QUOTE => {
+                    line.extend(std::iter::repeat(SLASH).take(backslashes * 2));
+                    line.extend([QUOTE, QUOTE]);
+                    backslashes = 0;
+                }
+                _ => {
+                    line.extend(std::iter::repeat(SLASH).take(backslashes));
+                    if unit == PERCENT {
+                        // Same empty expansion used by Rust's batch launcher
+                        // to preserve a literal percent sign in cmd.exe.
+                        line.extend("%%cd:~,%".encode_utf16());
+                    } else {
+                        line.push(unit);
+                    }
+                    backslashes = 0;
+                }
+            }
+        }
+        line.extend(std::iter::repeat(SLASH).take(if quote { backslashes * 2 } else { backslashes }));
+        if quote {
+            line.push(QUOTE);
+        }
+        Ok(())
     }
 
     // Borrowed from https://github.com/hniksic/rust-subprocess/blob/873dfed165173e52907beb87118b2c0c05d8b8a1/src/popen.rs#L1117

@@ -1,5 +1,7 @@
 // @vitest-environment jsdom
 import { act, createElement } from "react";
+import { readFileSync } from "node:fs";
+import ts from "typescript";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 const mocks = vi.hoisted(() => ({
@@ -17,6 +19,7 @@ const mocks = vi.hoisted(() => ({
   release: vi.fn(async () => 0),
   response: vi.fn(async (_id: string, _result: unknown, _error: string | null) => {}),
   quit: vi.fn(async () => {}),
+  wire: vi.fn(async (_command: string, _args?: unknown): Promise<unknown> => null),
   fragments: [] as Array<Record<string, unknown>>,
   metadata: vi.fn(async () => ({})),
   getFragments: vi.fn(async (): Promise<Array<Record<string, unknown>>> => []),
@@ -40,6 +43,7 @@ vi.mock("@tauri-apps/api/core", async (original) => {
       if (command === "publish_window_fragment" && (args as { readCloseIntentDocument?: boolean })?.readCloseIntentDocument) {
         return Promise.resolve(0);
       }
+      if (command.startsWith("agent_wire_")) return mocks.wire(command, args);
       return command === "set_window_close_intent"
         ? mocks.dispatchIntent(args as { closing: boolean; sequence?: number })
         : actual.invoke(command, args);
@@ -69,13 +73,33 @@ vi.mock("../../src/components/feedback/feedbackApi", () => ({
 }));
 import { FeedbackDialog } from "../../src/components/feedback/FeedbackDialog";
 
-import { useWorkspacePersist, toTransferConfig, __resetWindowCloseStateForTests, WINDOW_CLOSE_TIMEOUT_MS } from "../../src/components/layout/SocketListener";
+import * as socketListener from "../../src/components/layout/SocketListener";
+import { useWorkspacePersist, toConfig, toTransferConfig, __resetWindowCloseStateForTests, WINDOW_CLOSE_TIMEOUT_MS } from "../../src/components/layout/SocketListener";
 import { useWorkspaceListStore } from "../../src/stores/workspaceListStore";
 import { WINDOW_REGISTRY_CHANGED_EVENT, type WindowFragment } from "../../src/lib/ipc";
 import { resetWindowContextCacheForTests, setWindowRole } from "../../src/lib/windowContext";
 import { __resetPersistenceCoordinatorForTests, getPersistentSchemaState } from "../../src/lib/workspacePersistenceCoordinator";
 import { __resetGroupingRuntimeForTests } from "../../src/stores/groupingRuntimeStore";
 import type { Workspace } from "../../src/types";
+import { closePreparedTrialWindow } from "../../src/components/layout/SocketListener";
+import { closePaneOperation } from "../../src/lib/paneCloseOperation";
+import { reopenTrialRecovery } from "../../src/lib/trialClosedTab";
+import { restoreWorkspaceConfigs } from "../../src/lib/workspaceRestore";
+import { publishTrialWindowFragment, trialClosePresentation, wireTabs, type TrialCloseResult } from "../../src/lib/agentWireProduct";
+import { closeWorkspaceAfterConfirmation } from "../../src/lib/workspaceClose";
+import { usePaneMetadataStore } from "../../src/stores/paneMetadataStore";
+import { useToastStore } from "../../src/stores/toastStore";
+
+function trialReceipt(phase: TrialCloseResult["phase"] = "confirm"): TrialCloseResult {
+  const targets = wireTabs(useWorkspaceListStore.getState().workspaces, { kind: "window" });
+  return { operation: "synthetic-close", phase, trialTabs: [], trialTargets: [],
+    targets: targets.map(tab => ({ tab, epoch: "17", result: "untouched", error: null })) };
+}
+
+function bootTrial() {
+  vi.stubGlobal("__MYCMUX_AGENT_WIRE_BOOT__", { runningEnabled: true, generation: "synthetic-generation" });
+  vi.stubGlobal("__MYCMUX_AGENT_WIRE_DOCUMENT__", "synthetic-document");
+}
 
 function workspace(): Workspace {
   const tabs = ["victim-a", "victim-b"].map((sessionId) => ({ id: sessionId, sessionId, agentId: "shell", type: "terminal" as const }));
@@ -90,6 +114,7 @@ describe("native close-request path scopes its victims to the closing window", (
   const alive = new Set<string>();
   beforeEach(() => {
     vi.clearAllMocks(); mocks.close = null; mocks.events.clear();
+    mocks.wire.mockReset().mockResolvedValue(null);
     __resetWindowCloseStateForTests();
     mocks.metadata.mockReset().mockResolvedValue({});
     mocks.getFragments.mockReset().mockImplementation(async () => mocks.fragments);
@@ -117,7 +142,7 @@ describe("native close-request path scopes its victims to the closing window", (
   });
   afterEach(async () => {
     await act(async () => root.unmount()); host.remove();
-    vi.useRealTimers(); vi.restoreAllMocks();
+    vi.useRealTimers(); vi.restoreAllMocks(); vi.unstubAllGlobals();
     useWorkspaceListStore.setState(original, true); setWindowRole(false);
   });
   async function boot(label: string) {
@@ -127,6 +152,269 @@ describe("native close-request path scopes its victims to the closing window", (
     await vi.waitFor(() => expect(getPersistentSchemaState().status).toBe("supported"), { timeout: 10_000 });
     expect(mocks.close).not.toBeNull();
   }
+  it("C2BF confirms the window targets that appeared during close publication", async () => {
+    await boot("mycmux-w2");
+    useWorkspaceListStore.setState({ workspaces: [workspace()], activeWorkspaceId: "victim-ws" });
+    bootTrial();
+    mocks.confirm.mockResolvedValue(false);
+    mocks.publish.mockImplementationOnce(async () => {
+      const current = workspace();
+      current.panes[0].tabs.push({ id: "added", sessionId: "synthetic-added", agentId: "shell", type: "terminal" });
+      useWorkspaceListStore.setState({ workspaces: [current] });
+    });
+    mocks.wire.mockImplementation(async (command, value) => {
+      if (command === "agent_wire_status") return { generation: "synthetic-generation", revision: "layout" };
+      return (value as { request: { action: string } }).request.action === "prepare" ? trialReceipt() : null;
+    });
+    await act(async () => mocks.close!({ preventDefault: vi.fn() }));
+    const panes = (mocks.confirm.mock.lastCall as unknown as [Workspace["panes"], string] | undefined)?.[0];
+    expect(panes?.flatMap(pane => pane.tabs.map(tab => tab.sessionId))).toContain("synthetic-added");
+    expect(mocks.destroy).not.toHaveBeenCalled();
+  });
+
+  it("C2I tells the person why the window stayed open when a trial close is refused", async () => {
+    await boot("mycmux-w2");
+    bootTrial();
+    useToastStore.setState({ toasts: [] });
+    mocks.wire.mockImplementation(async (command, value) => {
+      if (command === "agent_wire_status") return { generation: "synthetic-generation", revision: "layout" };
+      if ((value as { request: { action: string } }).request.action === "prepare") throw new Error("trial_close_conversation_busy");
+      return null;
+    });
+    await act(async () => mocks.close!({ preventDefault: vi.fn() }));
+    expect(mocks.destroy).not.toHaveBeenCalled();
+    expect(useToastStore.getState().toasts.map(toast => [toast.kind, toast.message])).toEqual([[
+      "error", "窓を閉じませんでした。タブの停止を確認できません。会話の状態を確認してから閉じてください。",
+    ]]);
+  });
+
+  it.each([
+    ["NativePaneShell", "const close = async () =>", "  const themeVars", "close"],
+    ["DetachedPaneShell", "const closePane = async () =>", "  return (", "closePane"],
+    ["AppShell", "const handleCloseWorkspace = useCallback(", "  const handleCancelSetup", "handleCloseWorkspace"],
+  ])("C2BF uses the reserved targets in %s even when a target appeared during preparation", async (file, start, end, handler) => {
+    const text = readFileSync("src/components/layout/" + file + ".tsx", "utf8");
+    const body = text.slice(text.indexOf(start), text.indexOf(end, text.indexOf(start)));
+    const confirm = vi.fn(async (_panes: Workspace["panes"]) => true);
+    const finish = vi.fn(async (_plan: TrialCloseResult) => {});
+    const initial = workspace();
+    const prepare = async () => {
+      const current = workspace();
+      current.panes[0].tabs.push({ id: "added", sessionId: "synthetic-added", agentId: "shell", type: "terminal" });
+      useWorkspaceListStore.setState({ workspaces: [current] });
+      return trialReceipt();
+    };
+    const dependencies = {
+      agentWireTrialBoot: () => true, useWorkspaceListStore,
+      prepareTrialWorkspaceClose: prepare, prepareTrialWindowClose: prepare,
+      confirmPaneClose: confirm, closeWorkspaceAfterConfirmation: (_id: string, plan: TrialCloseResult) => finish(plan),
+      closePreparedTrialWindow: finish, closeWindowWorkspacesAndDestroy: vi.fn(),
+      trialClosePresentation, useCallback: (invoke: unknown) => invoke,
+      panes: initial.panes, pane: initial.panes[0], tabs: initial.panes[0].tabs,
+      closing: false, setClosing: vi.fn(), setFailed: vi.fn(), setError: vi.fn(),
+      tearoutStrings: { failed: "synthetic close failure" }, cancelTrialClose: async () => {},
+      getWindowFragments: async () => [], windowLabel: () => "synthetic-window",
+      beginLayoutOperation: () => () => {},
+    };
+    const run = new Function(...Object.keys(dependencies), ts.transpile(
+      body + "\nreturn " + handler + ";",
+    ))(...Object.values(dependencies));
+    await run(initial.id);
+    expect(confirm.mock.calls[0][0].flatMap(pane => pane.tabs.map(tab => tab.sessionId))).toContain("synthetic-added");
+    expect(finish).toHaveBeenCalledWith(expect.objectContaining({ operation: "synthetic-close" }));
+  });
+
+  it.each(["partial", "complete"] as const)("C2BF keeps the replacement after a %s workspace close reply", async phase => {
+    useWorkspaceListStore.setState({ workspaces: [workspace()], activeWorkspaceId: null });
+    usePaneMetadataStore.setState({ metadata: { "replacement-pty": { cwd: "/fixture/replacement" } } });
+    bootTrial();
+    const prepared = trialReceipt();
+    mocks.wire.mockImplementation(async (_command, value) => {
+      const { action } = (value as { request: { action: string } }).request;
+      if (action === "observe") return prepared;
+      if (action === "confirm") {
+        const replacement = workspace();
+        replacement.panes[0].tabs[0] = { ...replacement.panes[0].tabs[0], sessionId: "replacement-pty" };
+        useWorkspaceListStore.setState({ workspaces: [replacement] });
+        return { ...prepared, phase, targets: prepared.targets.map((target, index) => ({
+          ...target, result: index === 0 || phase === "complete" ? "stopped" : "refused",
+        })) };
+      }
+      return prepared;
+    });
+    await closeWorkspaceAfterConfirmation("victim-ws", prepared).catch(() => {});
+    expect(useWorkspaceListStore.getState().getWorkspace("victim-ws")?.panes[0].tabs[0].sessionId).toBe("replacement-pty");
+    expect(usePaneMetadataStore.getState().metadata["replacement-pty"]?.cwd).toBe("/fixture/replacement");
+  });
+
+  it("C2FR-003 retains the declared prompt in a saved workspace after a refused stop", async () => {
+    const live = workspace();
+    const pane = live.panes[0];
+    const prompt = "Send the sample request";
+    pane.tabs.unshift({
+      id: "proposal", sessionId: "proposal-placeholder", agentId: "shell", type: "terminal",
+      lifecycle: "declared", declaredTarget: "codex", declaredPrompt: prompt,
+    }, { id: "document", sessionId: "document-placeholder", agentId: "shell", type: "browser" });
+    useWorkspaceListStore.setState({ workspaces: [live], activeWorkspaceId: null });
+    bootTrial();
+    const prepared = trialReceipt();
+    mocks.wire.mockImplementation(async (_command, value) => {
+      const { action } = (value as { request: { action: string } }).request;
+      if (action !== "confirm") return prepared;
+      return { ...prepared, phase: "partial", targets: prepared.targets.map(target => ({
+        ...target, result: target.tab.id === "victim-a" ? "refused" : "untouched",
+      })) };
+    });
+    await expect(closeWorkspaceAfterConfirmation(live.id, prepared)).rejects.toThrow();
+    const kept = useWorkspaceListStore.getState().getWorkspace(live.id)!;
+    expect(kept.panes[0].tabs.map(tab => tab.id)).toEqual(["proposal", "document", "victim-a", "victim-b"]);
+    const saved = toConfig(kept);
+    expect(saved.panes[0].tabs?.find(tab => tab.tab_id === "proposal")?.declared_prompt).toBe(prompt);
+    useWorkspaceListStore.setState({ workspaces: [], activeWorkspaceId: null });
+    const ids = restoreWorkspaceConfigs([saved]).restoredWorkspaceIds;
+    expect(useWorkspaceListStore.getState().getWorkspace(ids[0]!)?.panes[0].tabs
+      .find(tab => tab.id === "proposal")?.declaredPrompt).toBe(prompt);
+  });
+
+  it("C2FR-004 reopens all 33 confirmed stops in their original tab order", async () => {
+    const current = workspace();
+    const pane = current.panes[0];
+    const place = { workspaceId: current.id, paneId: pane.id };
+    pane.tabs = [33, 34].map(index => ({
+      id: "survivor-" + index, sessionId: "sample-pty-" + index, cwd: "/fixture/work-" + index,
+      type: "terminal" as const, agentId: "shell",
+    }));
+    pane.sessionId = pane.tabs[0]!.sessionId;
+    pane.activeTabId = pane.tabs[0]!.id;
+    useWorkspaceListStore.setState({ workspaces: [current], activeWorkspaceId: current.id });
+    bootTrial();
+    const save = vi.spyOn(socketListener, "saveTrialRecoveredLayout").mockResolvedValue(undefined);
+    const accepted: string[] = [];
+    mocks.wire.mockImplementation(async (_command, value) => {
+      const { request } = value as { request: { action: string; tab?: string } };
+      if (request.action === "acknowledgeRecovery") accepted.push(request.tab!);
+      if (request.action === "placement") return { generation: "synthetic-generation", revision: "layout", tabs: [] };
+      return null;
+    });
+    for (let index = 32; index >= 0; index--) {
+      await reopenTrialRecovery({
+        kind: "recovery", operation: "sample-close", order: "1",
+        snapshot: { place, workspaceName: current.name, paneIndex: 0, tabIndex: index, reopenId: "restored-" + index,
+          insertIndex: 0, tab: { agent_id: "shell", type: "terminal", cwd: "/fixture/work-" + index } },
+      });
+    }
+    expect(accepted).toHaveLength(33);
+    expect(save).toHaveBeenCalledTimes(33);
+    expect(useWorkspaceListStore.getState().getWorkspace(current.id)?.panes[0].tabs.map(tab => tab.cwd))
+      .toEqual(Array.from({ length: 35 }, (_, index) => "/fixture/work-" + index));
+  });
+
+  it("C2FR-008 includes a stopped trial conversation in pane-close confirmation", async () => {
+    const current = workspace();
+    const pane = current.panes[0];
+    const second = { ...pane, id: "keeper-place", sessionId: pane.tabs[1]!.sessionId,
+      tabs: [pane.tabs[1]!], activeTabId: pane.tabs[1]!.id };
+    pane.tabs = [pane.tabs[0]!];
+    current.panes.push(second);
+    current.splitColumns = [[pane.id, second.id]];
+    useWorkspaceListStore.setState({ workspaces: [current], activeWorkspaceId: current.id });
+    bootTrial();
+    const place = { workspaceId: current.id, paneId: pane.id };
+    const trialTab = { tabId: "sample-stopped", allocation: "fixture-allocation", place, activity: "stopped", hasHistory: true };
+    const receipt = { ...trialReceipt(), targets: trialReceipt().targets.slice(0, 1),
+      trialTabs: [trialTab.tabId], trialTargets: [{ ...trialTab, result: "stopped", error: null }] };
+    const actions: string[] = [];
+    mocks.confirm.mockResolvedValue(false);
+    mocks.wire.mockImplementation(async (_command, value) => {
+      const { request } = value as { request: { action: string } };
+      actions.push(request.action);
+      return request.action === "placement" ? { generation: "synthetic-generation", revision: "layout", tabs: [trialTab] } : receipt;
+    });
+    expect(await closePaneOperation({ kind: "pane", workspaceId: current.id, paneId: pane.id }, "ui"))
+      .toMatchObject({ status: "cancelled" });
+    const options = (mocks.confirm.mock.lastCall as unknown as [unknown, string, { targetLabels?: string[] }] | undefined)?.[2];
+    expect(options?.targetLabels).toHaveLength(2);
+    expect(actions).not.toContain("confirm");
+    expect(useWorkspaceListStore.getState().getWorkspace(current.id)?.panes).toHaveLength(2);
+  });
+
+  it("C2FR-014 publishes the same observed cwd for normal save and partial-close recovery", async () => {
+    const current = workspace();
+    current.panes[0].tabs[0]!.cwd = "/example/start";
+    useWorkspaceListStore.setState({ workspaces: [current], activeWorkspaceId: current.id });
+    usePaneMetadataStore.setState({ metadata: { "victim-a": { cwd: "/example/active" } } });
+    bootTrial();
+    mocks.wire.mockResolvedValue(null);
+    const saved = toConfig(current);
+    const ordinary = saved.panes[0].tabs?.[0]?.cwd;
+    expect(ordinary).toBe("/example/active");
+    await publishTrialWindowFragment({ window_label: "main", workspaces: [saved] } as WindowFragment, undefined);
+    const message = mocks.wire.mock.calls.find(([, value]) => (value as { request: { action: string } })
+      ?.request.action === "publish")?.[1] as { request: { layout: WindowFragment } };
+    const snapshot = message.request.layout.workspaces[0]!.panes[0]!.tabs![0]!;
+    expect(snapshot.cwd).toBe(ordinary);
+    const prepared = trialReceipt();
+    mocks.wire.mockImplementation(async (_command, value) => {
+      const { action } = (value as { request: { action: string } }).request;
+      if (action === "placement") return { generation: "synthetic-generation", revision: "layout", tabs: [] };
+      if (action !== "confirm") return prepared;
+      return { ...prepared, phase: "partial", targets: prepared.targets.map((target, index) => ({
+        ...target, result: index === 0 ? "stopped" : "refused",
+      })) };
+    });
+    await expect(closeWorkspaceAfterConfirmation(current.id, prepared)).rejects.toThrow();
+    const pane = () => useWorkspaceListStore.getState().getWorkspace(current.id)!.panes[0]!;
+    expect(pane().tabs.map(tab => tab.id)).toEqual(["victim-b"]);
+    const save = vi.spyOn(socketListener, "saveTrialRecoveredLayout").mockResolvedValue(undefined);
+    await reopenTrialRecovery({
+      kind: "recovery", operation: prepared.operation, order: "1",
+      snapshot: { place: { workspaceId: current.id, paneId: pane().id }, workspaceName: current.name,
+        paneIndex: 0, tabIndex: 0, insertIndex: 0, reopenId: "recovered-cwd", tab: snapshot },
+    });
+    expect(save).toHaveBeenCalledOnce();
+    expect(pane().tabs.find(tab => tab.id === "recovered-cwd")?.cwd).toBe("/example/active");
+  });
+
+  it("C2BF cannot run a prepared window close without an acknowledged save", async () => {
+    bootTrial();
+    const prepared = trialReceipt();
+    mocks.wire.mockImplementation(async (_command, value) => {
+      const { action } = (value as { request: { action: string } }).request;
+      return { ...prepared, phase: action === "confirm" ? "complete" : "confirm" };
+    });
+    await expect(closePreparedTrialWindow(prepared)).rejects.toThrow("trial_close_save_unconfirmed");
+    expect(mocks.wire.mock.calls.some(([, value]) =>
+      (value as { request: { action: string } }).request.action === "confirm")).toBe(false);
+    expect(mocks.destroy).not.toHaveBeenCalled();
+  });
+
+  it.each([true, false])("C2BF only stops a saved window with current save outcome %s", async saved => {
+    await boot("mycmux-w2");
+    useWorkspaceListStore.setState({ workspaces: [workspace()], activeWorkspaceId: "victim-ws" });
+    bootTrial();
+    mocks.publish.mockImplementation(async fragment => {
+      mocks.fragments = [fragment as unknown as Record<string, unknown>];
+    });
+    const steps: string[] = [];
+    mocks.save.mockImplementation(async () => {
+      steps.push("save");
+      if (!saved) throw new Error("synthetic save failed");
+    });
+    const receipt = trialReceipt();
+    mocks.wire.mockImplementation(async (command, value) => {
+      if (command === "agent_wire_status") return { generation: "synthetic-generation", revision: "layout" };
+      const action = (value as { request: { action: string } }).request.action;
+      if (action === "confirm") {
+        steps.push("stop");
+        return { ...receipt, phase: "complete", targets: receipt.targets.map(row => ({ ...row, result: "stopped" })) };
+      }
+      return receipt;
+    });
+    await act(async () => mocks.close!({ preventDefault: vi.fn() }));
+    expect(steps).toEqual(saved ? ["save", "stop"] : ["save"]);
+    expect(mocks.destroy).toHaveBeenCalledTimes(saved ? 1 : 0);
+  });
+
   it.each([false, true])("a new-workspace drop creates a normal peer workspace (existing origin: %s)", async (hasOrigin) => {
     if (!hasOrigin) useWorkspaceListStore.setState({ workspaces: [], activeWorkspaceId: null });
     await boot("mycmux-w2");

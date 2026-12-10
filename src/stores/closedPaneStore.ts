@@ -39,6 +39,22 @@ export interface ClosedPaneEntry {
 }
 
 const closedPanes: ClosedPaneEntry[] = [];
+const closeOrders = new WeakMap<ClosedPaneEntry, string>();
+
+export function closedPaneOrder(entry: ClosedPaneEntry): string | undefined {
+  return closeOrders.get(entry);
+}
+
+export function withClosedPaneOrder<T>(order: string | null | undefined, commit: () => T): T {
+  const previous = new Set(closedPanes);
+  const result = commit();
+  if (order) {
+    for (const entry of closedPanes) {
+      if (!previous.has(entry)) closeOrders.set(entry, order);
+    }
+  }
+  return result;
+}
 
 function pushClosedEntry(entry: ClosedPaneEntry): void {
   closedPanes.push(entry);

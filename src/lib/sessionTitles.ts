@@ -6,7 +6,7 @@ export interface AgentTitleRequest { tab_id: string; agent_kind: string; agent_s
 export type SessionHistoryStatus = "available" | "unavailable" | "missing_identity" | "unsupported";
 export interface AgentSessionTitles { tab_id: string; session_title: string | null; task_title: string | null; history_status?: SessionHistoryStatus }
 export function sessionHistoryStatusLabel(status?: SessionHistoryStatus): string {
-  return status === "available" ? "会話を確認済み" : status === "unsupported" ? "会話読取は未対応"
+  return status === "available" ? "会話を確認済み" : status === "unsupported" ? "会話の読み取りに未対応"
     : status === "missing_identity" ? "会話IDを未取得" : "会話を未取得";
 }
 function fallbackHistoryStatus(tab: GroupingScan["tabs"][number]): SessionHistoryStatus {

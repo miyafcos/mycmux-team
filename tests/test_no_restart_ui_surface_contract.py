@@ -90,7 +90,7 @@ def test_pane_and_workspace_ui_surfaces_remain_wired() -> None:
     assert_snippets(
         "src/components/workspace/terminalPaneStrings.ts",
         [
-            'newTab: "新しいターミナルタブ"',
+            'newTab: "新しいタブを開く"',
             'splitRight: "右にタブを開く"',
             'splitDown: "下にタブを開く"',
             'closePane: (behindCount: number)',
@@ -139,13 +139,14 @@ def test_terminal_search_notifications_and_settings_surfaces_remain_wired() -> N
         "src/components/settings/tabs/PocketTab.tsx",
         [
             "const [entry, setEntry] = useState<PocketEntry | null>(null);",
-            "setEntry(await getPocketEntry());",
+            "await getPocketEntry()",
             "dangerouslySetInnerHTML={{ __html: entry.qr_svg }}",
             "settingsStrings.pocketMissingHeading",
+            "settingsStrings.pocketEntryError",
         ],
     )
     assert_snippets(
-        "src/components/settings/tabs/NotificationsLayoutTab.tsx",
+        "src/components/settings/tabs/NotificationsTab.tsx",
         [
             "const notificationsEnabled = useSettingsStore((s) => s.notificationsEnabled);",
             "const setNotificationSoundEnabled = useSettingsStore((s) => s.setNotificationSoundEnabled);",
@@ -161,7 +162,7 @@ def test_savepoints_and_the_phone_entry_have_separate_settings_destinations() ->
             'import { SavepointsTab } from "./tabs/SavepointsTab";',
             '| "savepoints"',
             '{ id: "savepoints", label: onlineStrings.settingsTabLabel }',
-            'label: "接続"',
+            "label: settingsStrings.sections.integrationsAndSystem",
             '{ id: "pocket", label: settingsStrings.pocketTabLabel }',
             "onOpenOnlinePanel: () => void;",
             'activeTab === "savepoints"',
@@ -170,23 +171,24 @@ def test_savepoints_and_the_phone_entry_have_separate_settings_destinations() ->
         ],
     )
     assert_snippets(
+        "src/components/settings/settingsStrings.ts",
+        [
+            'integrationsAndSystem: "連携とシステム"',
+        ],
+    )
+    assert_snippets(
         "src/components/settings/tabs/SavepointsTab.tsx",
         [
             "getSavepointStorageSettings",
+            "onlineStrings.settingsDescription",
             "onlineStrings.settingsStorageCurrentLabel",
             "storageSettings?.legacy_directory",
             "onlineStrings.settingsLegacyStorageLabel",
             "onlineStrings.settingsLegacyStorageNote",
-            "onlineStrings.settingsStepCurrent",
-            "onlineStrings.settingsStepFinal",
-            "onlineStrings.settingsStepResume",
-            "onlineStrings.settingsSaveMethodsAriaLabel",
-            "onlineStrings.settingsSeparationNote",
             "onlineStrings.openPanelLabel",
-            "<ul",
-            "<li",
         ],
     )
+    assert "<ul" not in read_repo_text("src/components/settings/tabs/SavepointsTab.tsx")
     assert_snippets(
         "src/components/online/onlineStrings.ts",
         [
@@ -195,7 +197,9 @@ def test_savepoints_and_the_phone_entry_have_separate_settings_destinations() ->
             'settingsStorageReadyOnFirstSave: "最初の保存時に作成します"',
             'settingsLegacyStorageLabel: "以前の保存先"',
             "作業フォルダ全体のバックアップではありません",
-            "以前の共有先は変更・削除していません",
+            "人へ渡すのは選んだ1件だけです",
+            "以前の共有先と記録はそのまま残ります",
+            "自動では取り込みません",
         ],
     )
     assert_snippets(
@@ -255,6 +259,18 @@ def test_savepoints_and_the_phone_entry_have_separate_settings_destinations() ->
             "{settingsStrings.pocketDescription}",
         ],
     )
+
+
+def test_pocket_backend_distinguishes_lookup_failure_from_unpublished_route() -> None:
+    pocket_rs = read_repo_text("src-tauri/src/pocket.rs")
+    pocket_tab = read_repo_text("src/components/settings/tabs/PocketTab.tsx")
+    assert "pub async fn resolve_entry() -> Result<PocketEntry, String>" in pocket_rs
+    assert "resolve_entry().await" in pocket_rs
+    assert "Ok(resolve_entry().await)" not in pocket_rs
+    assert "pub fn parse_pocket_url_from_serve(json: &str) -> Result<Option<String>, String>" in pocket_rs
+    assert "setLookupError(true);" in pocket_tab
+    assert "settingsStrings.pocketEntryError" in pocket_tab
+    assert "settingsStrings.pocketMissingHeading" in pocket_tab
 
 
 def test_file_preview_agent_usage_and_fault_surfaces_remain_wired() -> None:

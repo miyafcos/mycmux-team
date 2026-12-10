@@ -261,9 +261,10 @@ describe("アカウント・使用量 tab", () => {
     const quota = [...host.querySelectorAll("table span")].find((span) => span.textContent?.startsWith("Pro "));
     expect(quota?.textContent).toBe("Pro 25%");
     const gemini = block("Gemini");
-    expect([...gemini.querySelectorAll("button")].some(button => button.textContent === "ログイン")).toBe(false);
-    await act(async () => gemini.querySelector("button")!.click());
-    expect(gemini.textContent).toContain("Gemini は 1 つのアカウントだけ使えます。切り替えは agy でログインし直します");
+    const add = [...gemini.querySelectorAll("button")].find(button => button.textContent === "+ アカウントを追加")!;
+    await act(async () => add.click());
+    expect(gemini.textContent).toContain("足したいアカウントにログインし直してください");
+    expect(gemini.textContent).not.toContain("1 つのアカウントだけ");
     expect(host.querySelectorAll('input[role="switch"]')).toHaveLength(toggles);
     await act(async () => useUsageStore.setState({ accounts: [] }));
   });

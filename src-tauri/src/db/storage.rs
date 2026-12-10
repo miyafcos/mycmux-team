@@ -204,7 +204,36 @@ fn is_blocked_launch_env_key(key: &str) -> bool {
     [
         "CLAUDE_CODE_OAUTH_TOKEN", "MYCMUX_LAUNCH_ACCOUNT", "CODEX_HOME", "GROK_HOME",
         "CODEX_SQLITE_HOME", "GROK_AUTH_PATH", "GROK_LEADER_SOCKET", "MYCMUX_ACCOUNT_HOME_KIND",
-        "MYCMUX_CLI_LOGIN_ID", "MYCMUX_GROK_KEEPALIVE",
+        "MYCMUX_CLI_LOGIN_ID", "MYCMUX_GROK_KEEPALIVE", "MYCMUX_LAUNCH_CODEX_COLLAB",
+        "MYCMUX_LAUNCH_COLLAB",
+        "MYCMUX_LAUNCH_SUBAGENT_MODELS",
+        "MYCMUX_LAUNCH_COLLAB_CODEX_MODELS",
+        "MYCMUX_LAUNCH_COLLAB_CODEX_EFFORT",
+        "MYCMUX_LAUNCH_COLLAB_AGY_MODELS",
+        "MYCMUX_LAUNCH_COLLAB_AGY_EFFORT",
+        "MYCMUX_LAUNCH_COLLAB_GROK_MODELS",
+        "MYCMUX_LAUNCH_COLLAB_GROK_EFFORT",
+        "MYCMUX_LAUNCH_PROFILE",
+        "MYCMUX_LAUNCH_PROFILE_RECORD",
+        "MYCMUX_LAUNCH_CLAUDE_FRESH",
+        "CODEX_COLLAB",
+        "AGY_COLLAB",
+        "GROK_COLLAB",
+        "MYCMUX_COLLAB",
+        "MYCMUX_COLLAB_CODEX_MODELS",
+        "MYCMUX_COLLAB_CODEX_EFFORT",
+        "MYCMUX_COLLAB_AGY_MODELS",
+        "MYCMUX_COLLAB_AGY_EFFORT",
+        "MYCMUX_COLLAB_GROK_MODELS",
+        "MYCMUX_COLLAB_GROK_EFFORT",
+        "MYCMUX_SUBAGENT_MODELS",
+        // Retired single-model keys are still stripped from inherited or persisted env.
+        "MYCMUX_LAUNCH_SUBAGENT_MODEL",
+        "MYCMUX_LAUNCH_COLLAB_CODEX_MODEL",
+        "MYCMUX_LAUNCH_COLLAB_AGY_MODEL",
+        "MYCMUX_LAUNCH_PROFILE_SUBAGENT_MODEL",
+        "MYCMUX_COLLAB_CODEX_MODEL",
+        "MYCMUX_COLLAB_AGY_MODEL",
     ]
     .iter()
     .any(|name| key.eq_ignore_ascii_case(name))
@@ -571,7 +600,7 @@ fn default_theme_tweaks() -> serde_json::Value {
 }
 
 fn default_font_family() -> String {
-    "'JetBrainsMono Nerd Font Mono', 'JetBrains Mono', 'Geist Mono', 'SF Mono', 'BIZ UDGothic', 'MS Gothic', monospace".to_string()
+    "'UDEV Gothic NF', 'BIZ UDGothic', ui-monospace, 'MS Gothic', monospace".to_string()
 }
 
 fn default_line_height() -> f32 {
@@ -677,6 +706,9 @@ pub struct AppSettings {
     pub sidebar_width: u32,
     #[serde(default = "default_ui_font_scale")]
     pub ui_font_scale: f32,
+    /// An unset source follows the current platform's frontend default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ui_font_source: Option<String>,
     #[serde(default)]
     pub keybindings: HashMap<String, String>,
     #[serde(default = "default_ai_provider")]
@@ -739,6 +771,7 @@ impl Default for AppSettings {
             ui_density: default_ui_density(),
             sidebar_width: default_sidebar_width(),
             ui_font_scale: default_ui_font_scale(),
+            ui_font_source: None,
             keybindings: HashMap::new(),
             ai_provider: default_ai_provider(),
             ai_model: default_ai_model(),
@@ -2472,6 +2505,35 @@ mod tests {
             serde_json::from_str(r#"{"font_size":14,"theme_id":"yoru-cafe"}"#).unwrap();
 
         assert_eq!(settings.sidebar_width, 280);
+    }
+
+    #[test]
+    fn app_settings_unselected_ui_font_source_is_omitted() {
+        for json in [
+            r#"{"font_size":14,"theme_id":"yoru-cafe"}"#,
+            r#"{"font_size":14,"theme_id":"yoru-cafe","ui_font_source":null}"#,
+        ] {
+            let settings: AppSettings = serde_json::from_str(json).unwrap();
+            assert!(settings.ui_font_source.is_none());
+            assert!(serde_json::to_value(settings).unwrap().get("ui_font_source").is_none());
+        }
+    }
+
+    #[test]
+    fn app_settings_ui_font_source_round_trips_known_and_unknown_values() {
+        for source in ["system", "terminal", "future-source"] {
+            let settings: AppSettings = serde_json::from_value(serde_json::json!({
+                "font_size": 14,
+                "theme_id": "yoru-cafe",
+                "ui_font_source": source,
+            }))
+            .unwrap();
+            assert_eq!(settings.ui_font_source.as_deref(), Some(source));
+            let encoded = serde_json::to_value(settings).unwrap();
+            assert_eq!(encoded["ui_font_source"].as_str(), Some(source));
+            let loaded: AppSettings = serde_json::from_value(encoded).unwrap();
+            assert_eq!(loaded.ui_font_source.as_deref(), Some(source));
+        }
     }
 
     #[test]

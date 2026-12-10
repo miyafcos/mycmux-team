@@ -1032,13 +1032,16 @@ pub async fn get_account_usage(
     refresh_metadata: Option<bool>, api_command: Option<crate::usage::logging::ApiUsageCommand>,
     after_switch: Option<bool>, gemini_only: Option<bool>,
 ) -> Result<AccountUsageReport, String> {
-    if gemini_only == Some(true) && api_command.is_none() {
+    if gemini_only == Some(true) {
         let mut report = AccountUsageReport {
             accounts: Vec::new(), generated_at: String::new(), inventory_error: None, gemini_revision: None,
         };
-        let isolated = crate::test_profile::is_active();
+        let isolated = crate::test_profile::blocks_real_gemini();
+        let now = Utc::now();
         let snapshot = if isolated {
             None
+        } else if api_command.is_some() || after_switch == Some(true) {
+            state.gemini_usage.snapshot().filter(|value| !value.expired_since_fetch(now))
         } else {
             Some(state.gemini_usage.fetch_snapshot_with(
                 &oauth_gemini::Antigravity, Utc::now, refresh_metadata == Some(true),
@@ -1069,7 +1072,7 @@ async fn get_account_usage_command(
     let Some(gemini) = gemini.filter(|_| matches!(api_command, None | Some(ApiUsageCommand::Switch))) else {
         return inventory.await;
     };
-    let isolated = crate::test_profile::is_active();
+    let isolated = crate::test_profile::blocks_real_gemini();
     let now = || gemini.source.now();
     let cache_only = gemini.after_switch || matches!(api_command, Some(ApiUsageCommand::Switch));
     let gemini_snapshot = async {
@@ -3945,7 +3948,7 @@ mod tests {
             let scope = format!("https://auth.x.ai::{user}");
             serde_json::json!({(scope): {
                 "key":format!("e30.{key}.fixture"),"user_id":user,"refresh_token":"synthetic-grok-refresh",
-                "oidc_client_id":"synthetic-grok-client","oidc_issuer":"https://auth.x.ai","auth_mode":"oauth",
+                "oidc_client_id":"synthetic-grok-client","oidc_issuer":"https://auth.x.ai","auth_mode":"oidc",
             }}).to_string()
         }
 
@@ -4100,7 +4103,7 @@ mod tests {
         for entries in [
             serde_json::json!({"aaa": {}, "https://other.example.test::fixture-a": {
                 "oidc_issuer":"https://other.example.test","key":"synthetic-access","user_id":user,
-                "refresh_token":"synthetic-refresh","oidc_client_id":"synthetic-client","auth_mode":"oauth"
+                "refresh_token":"synthetic-refresh","oidc_client_id":"synthetic-client","auth_mode":"oidc"
             }}),
             serde_json::json!({ (scope.clone()): original[&scope], "https://auth.x.ai::duplicate": original[&scope] }),
         ] {

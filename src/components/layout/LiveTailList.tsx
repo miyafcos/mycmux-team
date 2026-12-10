@@ -13,6 +13,7 @@ import { getTabDisplayLabel } from "../../lib/tabDisplayLabel";
 import { acquireLiveTailConsumer, liveTailAttentionChanged, liveTailTargetsForView, statusForLiveTailTarget, useLiveTailStore, type LiveTailEntry, type LiveTailTarget } from "../../stores/liveTailStore";
 import { useSessionAttentionStore } from "../../stores/sessionAttentionStore";
 import { connectLiveBriefStore } from "../../stores/liveBriefStore";
+import { setLiveTailRowVisible } from "../../lib/liveTail/rowVisibility";
 import { useThemeStore } from "../../stores/themeStore";
 import type { PaneMetadata, PaneVolatileMetadata } from "../../stores/paneMetadataStore";
 import type { PaneTab, Workspace } from "../../types";
@@ -89,8 +90,11 @@ function useFittedLine(text: string, fontFamily: string, fontScale: number) {
   return { ref, fitted };
 }
 
-/** This component owns the sidebar's one demand lease, even when kept mounted. */
-export function LiveTailSidebarConsumer({ open }: { open: boolean }) {
+/** This component owns the sidebar's one demand lease, even when kept mounted.
+ * `tailEnabled` is the user's "show last lines in the sidebar" setting: while
+ * it is off no screen is read at all. The brief connection below is separate
+ * (event driven, also feeds naming) and follows only the sidebar being open. */
+export function LiveTailSidebarConsumer({ open, tailEnabled = true }: { open: boolean; tailEnabled?: boolean }) {
   useEffect(() => {
     let releaseTail: (() => void) | undefined;
     let releaseBrief: (() => void) | undefined;
@@ -100,13 +104,14 @@ export function LiveTailSidebarConsumer({ open }: { open: boolean }) {
     };
     const sync = () => {
       if (!open || document.visibilityState === "hidden") { release(); return; }
-      if (!releaseTail) releaseTail = acquireLiveTailConsumer("sidebar");
+      if (tailEnabled && !releaseTail) releaseTail = acquireLiveTailConsumer("sidebar");
+      else if (!tailEnabled && releaseTail) { releaseTail(); releaseTail = undefined; }
       if (!releaseBrief) releaseBrief = connectLiveBriefStore();
     };
     document.addEventListener("visibilitychange", sync);
     sync();
     return () => { document.removeEventListener("visibilitychange", sync); release(); };
-  }, [open]);
+  }, [open, tailEnabled]);
   return null;
 }
 
@@ -213,6 +218,23 @@ function TailRow({ visual, tab, colors }: TailRowProps) {
   const [reducedMotion, setReducedMotion] = useState(() => window.matchMedia?.("(prefers-reduced-motion: reduce)").matches ?? false);
   const popupId = useId();
   const open = (hovered || focused) && !dismissed;
+
+  // Report on-screen rows so the sidebar poll reads only what can be seen.
+  // Without IntersectionObserver (tests) every mounted row counts as visible.
+  useEffect(() => {
+    const anchor = anchorRef.current;
+    if (!anchor) return;
+    if (typeof IntersectionObserver === "undefined") {
+      setLiveTailRowVisible(tabId, true);
+      return () => setLiveTailRowVisible(tabId, false);
+    }
+    const watcher = new IntersectionObserver(records => {
+      const last = records[records.length - 1];
+      if (last) setLiveTailRowVisible(tabId, last.isIntersecting);
+    });
+    watcher.observe(anchor);
+    return () => { watcher.disconnect(); setLiveTailRowVisible(tabId, false); };
+  }, [tabId]);
 
   useEffect(() => {
     setPortal(anchorRef.current?.closest<HTMLElement>("[data-cmux-themed-root]") ?? document.body);

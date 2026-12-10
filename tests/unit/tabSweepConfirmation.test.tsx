@@ -58,7 +58,7 @@ describe("automatic sweep confirmation surface", () => {
   it("lists names, verdicts, reasons and process/restore limits before closing", async () => {
     await openReview();
     const panel = document.getElementById("tab-sweep-panel")!;
-    for (const text of ["作業の確認", "done_waiting", "結果を提出して待機しています", "プロセスを終了", "記録は残ります", "取り消しは記録の復元で、実行状態は戻りません。"])
+    for (const text of ["作業の確認", "done_waiting", "結果を提出して待機しています", "実行中のプログラムを止めて", "記録は残ります", "取り消すとタブの記録を復元します。実行中だった処理の状態は戻りません。"])
       expect(panel.textContent).toContain(text);
     expect(mocks.apply).not.toHaveBeenCalled();
     const confirm = [...panel.querySelectorAll<HTMLButtonElement>("button")].find((button) => button.textContent === "確認して1件を閉じる")!;

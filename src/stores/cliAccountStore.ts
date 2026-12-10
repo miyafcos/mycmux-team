@@ -16,6 +16,7 @@ import {
   type CliSwitchResult,
 } from "../lib/ipc";
 import { cliAccountMessage } from "../lib/cliAccounts";
+import { TRIAL_ACCOUNT_DRAFTS_UNCONFIRMED, TRIAL_STOP_UNCONFIRMED } from "../lib/agentWireLifecycle";
 import {
   SWITCH_REVERT_CHECK_MS,
   switchRevertMessage,
@@ -32,6 +33,7 @@ export type SwitchExecution =
   | { kind: "cancelled" };
 
 const API_REJECTIONS = new Set([
+  TRIAL_STOP_UNCONFIRMED, TRIAL_ACCOUNT_DRAFTS_UNCONFIRMED,
   "cli_account.error.profile_not_found", "cli_account.error.needs_relogin",
   "cli_account.error.switch_busy", "cli_account.error.switch_expired",
 ]);
@@ -143,7 +145,7 @@ export const useCliAccountStore = create<CliAccountStoreState>((set, get) => {
       const metadataNotSaved = result.warnings.includes("cli_account.warning.switch_metadata_not_saved");
       useToastStore.getState().pushToast(
         identityMismatch
-          ? `「${result.profile.label}」への切り替え処理は完了しましたが、ログインの一致を確認できません。警告とバックアップを確認してください。`
+          ? `切り替え後のログイン先が「${result.profile.label}」と一致するか確認できません。別のアカウントの可能性があるため、警告とバックアップを確認してください。`
           : metadataNotSaved
             ? `「${result.profile.label}」のログイン情報は反映されましたが、選択履歴を保存できませんでした。警告とバックアップを確認してください。`
           : `「${result.profile.label}」に切り替えました。新しく起動するセッションから反映されます。`,

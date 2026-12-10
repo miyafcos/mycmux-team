@@ -46,7 +46,7 @@ it("bounds observation-only monitor writes across 40 terminal tabs without reren
   scene.targets = scene.targets.map((target, index) => ({ ...target, paneId: scene.workspace.panes[index].id }));
   usePaneMetadataStore.setState({ metadata: {}, volatileMetadata: {} });
   useSessionAttentionStore.getState().resetForTests();
-  useSettingsStore.setState({ showTerminalHistoryButton: false, paneComposerEnabled: false });
+  useSettingsStore.setState({ showTerminalHistoryButton: false, paneComposerEnabled: false, sidebarLiveTailEnabled: true });
   useUiStore.setState({ activePaneId: scene.targets[0].sessionId, sidebarCollapsed: false, zoomedPaneId: null });
   useWorkspaceListStore.setState({ workspaces: [scene.workspace], activeWorkspaceId: scene.workspace.id });
   sidebar.store.setState({ targets: scene.targets, entries: scene.entries });

@@ -193,14 +193,28 @@ fn configure_connection(conn: &Connection) -> Result<(), StoreError> {
 pub fn autonomy_settings(conn: &Connection) -> Result<AutonomySettings, StoreError> {
     Ok(AutonomySettings {
         auto_advance: read_autonomy_setting(conn, "auto_advance")?.unwrap_or(true),
-        attention_cards: read_autonomy_setting(conn, "attention_cards")?.unwrap_or(true),
+        attention_cards: attention_cards_enabled(conn)?,
     })
 }
 
+pub(crate) fn attention_cards_enabled(conn: &Connection) -> Result<bool, StoreError> {
+    Ok(read_autonomy_setting(conn, "attention_cards")?.unwrap_or(true))
+}
+
+#[cfg(test)]
 pub fn set_autonomy_settings(
     conn: &mut Connection,
     patch: AutonomySettingsPatch,
     now_ms: i64,
+) -> Result<AutonomySettings, StoreError> {
+    set_autonomy_settings_with_reenable(conn, patch, now_ms, |_| Ok(()))
+}
+
+pub(crate) fn set_autonomy_settings_with_reenable(
+    conn: &mut Connection,
+    patch: AutonomySettingsPatch,
+    now_ms: i64,
+    on_reenable: impl FnOnce(&Connection) -> Result<(), StoreError>,
 ) -> Result<AutonomySettings, StoreError> {
     let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let current = autonomy_settings(&transaction)?;
@@ -235,6 +249,9 @@ pub fn set_autonomy_settings(
                 to_json(&serde_json::json!({ "key": key, "value": value }))?,
             ],
         )?;
+    }
+    if !current.attention_cards && next.attention_cards {
+        on_reenable(&transaction)?;
     }
     transaction.commit()?;
     Ok(next)

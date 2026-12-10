@@ -25,6 +25,8 @@ import type { SplitInsertHint } from "../lib/layoutMetrics";
 import { useWorkspaceListStore } from "./workspaceListStore";
 import { usePaneMetadataStore } from "./paneMetadataStore";
 import { useUiStore } from "./uiStore";
+import { useToastStore } from "./toastStore";
+import { launcherStrings } from "../components/workspace/launcherStrings";
 import { rewriteTabAgentSession, type TabAgentSessionRewrite } from "../lib/tabAgentSessionRewrite";
 import { seedTurnMarkSnapshots } from "../components/terminal/terminalTurnMarkers";
 import { applyStructuralActivation } from "../lib/focusController";
@@ -95,6 +97,19 @@ function normalizeRestoredAgentId(
   agentId: string | null | undefined,
 ): string {
   return agentId || getDefaultAgent().id;
+}
+
+// Older layouts may still contain one-shot model choices. Only validate on
+// restore so that a model explicitly typed for a new launch can pass through.
+function restoreLaunchEnv(env: PaneConfig["launch_env"]): Record<string, string> | undefined {
+  if (!env) return undefined;
+  const model = env.MYCMUX_LAUNCH_MODEL?.trim();
+  if (!model || !["agy", "gemini", "antigravity"].includes(env.MYCMUX_LAUNCH_TARGET)) return env;
+  if (getCatalogEntry("agy")?.models.some(choice => choice.value === model)) return env;
+
+  const { MYCMUX_LAUNCH_MODEL: _removed, ...restored } = env;
+  useToastStore.getState().pushToast(launcherStrings.restoredAgyModelUnavailable(model), "info");
+  return restored;
 }
 
 function restoreSuppressedAgentSessions(
@@ -767,7 +782,7 @@ export const useWorkspaceLayoutStore = create<WorkspaceLayoutState>(() => ({
                 suppressedAgentSessions: isDeclaredRestoredTab || isWebRestoredTab
                   ? undefined
                   : restoreSuppressedAgentSessions(tabConfig.suppressed_agent_sessions),
-                launchEnv: isWebRestoredTab ? undefined : tabConfig.launch_env ?? pc.launch_env ?? undefined,
+                launchEnv: isWebRestoredTab ? undefined : restoreLaunchEnv(tabConfig.launch_env ?? pc.launch_env),
                 terminalSnapshot: isDeclaredRestoredTab || isWebRestoredTab ? undefined : tabConfig.terminal_snapshot ?? undefined,
                 turnMarks: isDeclaredRestoredTab || isWebRestoredTab ? undefined : tabConfig.turn_marks ?? undefined,
                 lifecycle: tabConfig.lifecycle ?? undefined,
@@ -796,7 +811,7 @@ export const useWorkspaceLayoutStore = create<WorkspaceLayoutState>(() => ({
         : [makeTab(workspaceId, paneId, normalizeRestoredAgentId(pc.agent_id) || defaultAgentId, "terminal", {
             label: pc.label ?? undefined,
             cwd: pc.cwd ?? undefined,
-            launchEnv: pc.launch_env ?? undefined,
+            launchEnv: restoreLaunchEnv(pc.launch_env),
           })];
       if (!pc.tabs?.length && (pc.agent_kind === "codex"
         || (!pc.agent_kind && !pc.claude_session_id && normalizeRestoredAgentId(pc.agent_id) === "codex"))) {
@@ -836,7 +851,7 @@ export const useWorkspaceLayoutStore = create<WorkspaceLayoutState>(() => ({
         suppressedAgentSessions: activeTabDeclared
           ? undefined
           : activeTab.suppressedAgentSessions,
-        launchEnv: activeTab.launchEnv ?? pc.launch_env ?? undefined,
+        launchEnv: activeTab.launchEnv ?? restoreLaunchEnv(pc.launch_env),
         pinnedTabId: hydratedTabs.some((tab) => tab.id === pc.pinned_tab_id)
           ? pc.pinned_tab_id ?? undefined
           : undefined,

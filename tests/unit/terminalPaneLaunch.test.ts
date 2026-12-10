@@ -35,6 +35,38 @@ describe("shared terminal pane launch builder", () => {
     expect(defaults).toHaveBeenCalledWith(false);
   });
 
+  it.each([false, true])("keeps the PowerShell launcher command for a saved Claude preset (resume=%s)", (resume) => {
+    const args = ["-NoProfile", "-Command", "if ($true) { . $launcher } else { Write-Warning 'missing' }"];
+    const shell = agent("shell-starter", "powershell.exe", args);
+    const choice = tab({ agentId: "claude-code", agentAccountId: "", launchEnv: {
+      MYCMUX_LAUNCH_TARGET: "claude", MYCMUX_LAUNCH_COLLAB: "agy",
+    }, ...(resume ? { agentKind: "claude" as const, agentSessionId: "saved-id" } : {}) });
+    const launch = buildTerminalPaneLaunch(pane, choice, { ...agents, getDefaultAgent: () => shell });
+    expect(launch.launchArgs).toEqual(args);
+    expect(launch.launchCommand).toBe(shell.command);
+    expect(launch.launchEnv?.MYCMUX_RESUME).toBe(resume ? "claude" : undefined);
+  });
+
+  describe.each([
+    agent("shell-starter", "powershell.exe", ["-NoExit", "-Command", ". $env:MYCMUX_RUNTIME_DIR/bin/launcher.ps1"]),
+    agent("shell-starter", "C:/Program Files/Git/bin/bash.exe", ["-i", "-c", 'source "$MYCMUX_RUNTIME_DIR/bin/launcher.sh"']),
+  ])("$command saved launcher tabs", (shell) => {
+    describe.each(["claude", "codex", "grok"] as const)("%s", (kind) => {
+      it.each([false, true])("preserves the launcher script and passes the conversation through env (restored=%s)", (restored) => {
+        const saved = tab({
+          agentId: kind === "claude" ? "claude-code" : kind, agentAccountId: "",
+          launchEnv: { MYCMUX_LAUNCH_TARGET: kind }, initialPrompt: "initial task",
+          ...(restored ? { agentKind: kind, agentSessionId: "chosen-conversation" } : {}),
+        });
+        const result = buildTerminalPaneLaunch(pane, saved, { ...agents, getDefaultAgent: () => shell });
+        expect([result.launchCommand, ...result.launchArgs]).toEqual([shell.command, ...shell.args]);
+        expect(result.launchEnv).toMatchObject({ __CMUX_LAUNCHER_DONE: "1", MYCMUX_LAUNCH_TARGET: kind });
+        expect(result.launchEnv?.MYCMUX_RESUME).toBe(restored ? kind : undefined);
+        expect(result.launchEnv?.MYCMUX_SESSION_ID).toBe(restored ? "chosen-conversation" : undefined);
+      });
+    });
+  });
+
   it("keeps the absent-tab UI result", () => {
     expect(buildTerminalPaneLaunch(pane, undefined, agents)).toEqual({
       paneCwd: "C:/pane", resolvedAgentId: undefined, agent: null,
@@ -85,6 +117,17 @@ describe("shared terminal pane launch builder", () => {
     expect(modern.savedAgentSession).toEqual({ kind: "codex", sessionId: "modern" });
   });
 
+  it("reapplies the tab's collaboration choice on Claude resume without inheriting another tab's choice", () => {
+    const flag = { MYCMUX_LAUNCH_CODEX_COLLAB: "1" };
+    const saved = tab({ agentId: "claude-code", agentKind: "claude", agentSessionId: "saved-claude" });
+    const enabled = buildTerminalPaneLaunch(pane, { ...saved, launchEnv: flag }, agents);
+    expect(enabled.launchEnv).toMatchObject({ ...flag, MYCMUX_RESUME: "claude", MYCMUX_SESSION_ID: "saved-claude" });
+    expect(enabled.launchArgs).toContain("--resume");
+    const legacy = buildTerminalPaneLaunch({ ...pane, launchEnv: flag }, saved, agents);
+    expect(legacy.launchEnv).not.toHaveProperty("MYCMUX_LAUNCH_CODEX_COLLAB");
+    expect(legacy.launchArgs).toContain("--resume");
+  });
+
   it.each(["MYCMUX_LAUNCH_TARGET", "MYCMUX_HANDOFF", "MYCMUX_RESUME"])(
     "keeps launcher dispatch for %s and suppresses resume env during a handoff", (key) => {
       const launch = buildTerminalPaneLaunch(pane, tab({
@@ -93,8 +136,7 @@ describe("shared terminal pane launch builder", () => {
       }), agents);
       expect(launch.agent).toBe(launcher);
       expect(launch.launchCommand).toBe(launcher.command);
-      // Preserve the UI's resolved-agent argument rules for a PowerShell launcher.
-      expect(launch.launchArgs).toEqual(["resume", "--no-alt-screen", "-C", "C:/pane", "own-conversation"]);
+      expect(launch.launchArgs).toEqual(launcher.args);
       expect(launch.launchEnv?.__CMUX_LAUNCHER_DONE).toBe("1");
       if (key === "MYCMUX_HANDOFF") {
         expect(launch.launchEnv).not.toHaveProperty("MYCMUX_RESUME");

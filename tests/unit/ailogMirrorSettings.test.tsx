@@ -12,10 +12,6 @@ vi.mock("@tauri-apps/api/core", async (original) => ({
   ...await original<typeof import("@tauri-apps/api/core")>(), invoke,
 }));
 vi.mock("../../src/components/settings/tabs/JevSettingsSection", () => ({ JevSettingsSection: () => null }));
-vi.mock("../../src/components/settings/tabs/ClaudeSkillsSection", () => ({ ClaudeSkillsSection: () => null }));
-vi.mock("../../src/components/settings/tabs/AgentIntegrationsSection", () => ({ AgentIntegrationsSection: () => null }));
-vi.mock("../../src/components/settings/tabs/CodexAppServerSection", () => ({ CodexAppServerSection: () => null }));
-vi.mock("../../src/components/settings/tabs/DshAcpSection", () => ({ DshAcpSection: () => null }));
 
 import { AiTab } from "../../src/components/settings/tabs/AiTab";
 

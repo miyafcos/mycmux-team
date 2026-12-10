@@ -12,7 +12,7 @@ export function Overview({ catalog, service, api, layer, setLayer, selected, set
   const projected = service.session.listing.evidence === "estimated";
   return <div className="ad-split ad-overview" data-ad-view="overview"><main className="ad-main"><AmountBand service={service} onPart={index => setLayer([3, 4, 5, 6][index])} />
     <div className="ad-actions"><button onClick={onMechanism}>しくみの地図へ</button><button onClick={onReading}>読む順番を確認</button><button onClick={() => onSkill()}>{s.openSkills}</button></div>
-    <h2>7 つの層を見渡す</h2><p className="ad-muted">現在のファイルの量と、採用した会話の初期記録を分けています。{projected && s.projectionAmountNote}今回の本文読取・最後に使った日は未収集です。</p>
+    <h2>7 つの層を見渡す</h2><p className="ad-muted">現在のファイルの量と、採用した会話の初期記録を分けています。{projected && s.projectionAmountNote}今回どの本文を読んだか、最後に使ったのはいつかは記録していません。</p>
     <table className="ad-dense-table ad-layers" role="listbox" aria-label={s.layers} tabIndex={0} aria-activedescendant={"ad-layer-" + layer}><thead><tr><th>層・役割</th><th>現在の項目と量</th><th>{projected ? "初期記録・推定" : "初期記録"}</th><th>読む時機</th><th>点検・記録</th></tr></thead><tbody>
       {[7, 6, 5, 4, 3, 2, 1].filter(n => !query || s.layerNames[n].includes(query) || items.some(i => i.layer === n && matchesItem(i, query))).map(n => {
         const group = items.filter(i => i.layer === n); const amount = sumSize(group); const timings = [...new Set(group.map(i => i.readTiming))];

@@ -543,6 +543,78 @@
     }
 
     #[test]
+    fn a_full_join_needs_only_the_manifest_and_transcript() {
+        let temp = tempdir().unwrap();
+        let home = temp.path();
+        let bundle = home.join("bundle");
+        copy_fixture_bundle(&bundle);
+        fs::remove_file(bundle.join("handoff.md")).unwrap();
+        let config = home.join("savepoint.json");
+        fs::write(&config, serde_json::json!({"local_dir":home}).to_string()).unwrap();
+        let checked = read_bundle_profile(&bundle).unwrap();
+        assert!(join_savepoint_summary_from_config(&bundle, &config, home).is_err());
+        assert!(join_savepoint_full_checked(&bundle, &config, home, &home.join("projects"), &[], Some(&checked)).is_ok());
+    }
+
+    #[test]
+    fn full_join_failed_record_has_no_new_visible_transcript_then_retry_publishes_one() {
+        let temp = tempdir().unwrap();
+        let home = temp.path().join("home");
+        fs::create_dir_all(&home).unwrap();
+        let bundle = temp.path().join("online/fixture-bundle");
+        copy_fixture_bundle(&bundle);
+        let path = bundle.join("manifest.json");
+        let mut manifest: serde_json::Value = read_json(&path).unwrap();
+        manifest["cwd"] = serde_json::json!(home);
+        manifest["launch_profile"] = serde_json::json!({"collab":{"agy":{}}});
+        fs::write(&path,manifest.to_string()).unwrap();
+        let config = temp.path().join("savepoint.json");
+        fs::write(&config,serde_json::json!({"local_dir":bundle.parent().unwrap()}).to_string()).unwrap();
+        let projects = temp.path().join("projects");
+        let runtime = crate::test_profile::runtime_dir_from(home.clone());
+        fs::create_dir_all(&runtime).unwrap(); fs::write(runtime.join("claude-launch"), b"blocked").unwrap();
+        assert!(join_savepoint_full_from_config(&bundle,&config,&home,&projects).is_err());
+        let dir = projects.join(sanitize_project_dir(&home.to_string_lossy()));
+        assert_eq!(fs::read_dir(&dir).unwrap().count(),0);
+        fs::remove_file(runtime.join("claude-launch")).unwrap();
+        let joined = join_savepoint_full_from_config(&bundle,&config,&home,&projects).unwrap();
+        assert!(dir.join(format!("{}.jsonl",joined.resume_session_id.unwrap())).is_file());
+        assert_eq!(fs::read_dir(&dir).unwrap().count(),1);
+    }
+
+    #[test]
+    fn full_and_summary_join_accept_manifests_with_or_without_a_claude_launch_profile() {
+        let temp = tempdir().unwrap();
+        let home = temp.path().join("home");
+        let bundle = temp.path().join("online").join("fixture-bundle");
+        let projects_dir = temp.path().join("claude-projects");
+        fs::create_dir_all(&home).unwrap();
+        copy_fixture_bundle(&bundle);
+        let manifest_path = bundle.join("manifest.json");
+        let mut manifest: serde_json::Value = read_json(&manifest_path).unwrap();
+        manifest["cwd"] = serde_json::Value::String(home.to_string_lossy().into_owned());
+        let config = temp.path().join("savepoint.json");
+        fs::write(&config, serde_json::json!({"local_dir": bundle.parent().unwrap()}).to_string()).unwrap();
+
+        let profile = serde_json::json!({"collab": {"agy": {}}, "subagent_model": "haiku"});
+        for value in [None, Some(profile), Some(serde_json::Value::Null)] {
+            if let Some(value) = &value {
+                manifest["launch_profile"] = value.clone();
+            } else {
+                manifest.as_object_mut().unwrap().remove("launch_profile");
+            }
+            fs::write(&manifest_path, manifest.to_string()).unwrap();
+            let summary = join_savepoint_summary_from_config(&bundle, &config, &home).unwrap();
+            let full = join_savepoint_full_from_config(&bundle, &config, &home, &projects_dir).unwrap();
+            let expected_profile = value.filter(|value| !value.is_null()).map(|value| serde_json::from_value(value).unwrap());
+            assert_eq!(summary.launch_profile, expected_profile);
+            assert_eq!(full.launch_profile, expected_profile);
+            let runtime = crate::test_profile::runtime_dir_from(home.clone());
+            assert_eq!(crate::claude_launch::for_session(&runtime, full.resume_session_id.as_deref().unwrap()), expected_profile);
+        }
+    }
+
+    #[test]
     fn codex_full_join_with_missing_cwd_uses_home_and_imports_a_fresh_session() {
         let temp = tempdir().unwrap();
         let home = temp.path().join("home");

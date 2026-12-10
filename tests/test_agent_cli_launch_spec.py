@@ -120,3 +120,39 @@ def test_the_launch_spec_never_becomes_an_agent_flag() -> None:
         isinstance(value, str) and value.startswith("--")
         for value in args.values()
     )
+
+
+
+@pytest.mark.parametrize("mode", [
+    [], ["--prompt", "hello"], ["--prompt-file", "note.md"],
+    ["--handoff-from-session", "22223333-4444-5555-6666-777788889999"],
+])
+def test_claude_profile_reaches_all_new_conversation_modes(mode):
+    _, args = spawn_tab_request([
+        "--target", "claude", "--collab", "grok,agy,codex", "--subagent-model", "haiku,sonnet",
+        "--collab-codex-model", "gpt-6.2-astra,gpt-6.2-sol", "--collab-codex-effort", "max",
+        "--collab-agy-model", "gemini-4-carbon-high", "--collab-agy-effort", "high",
+        "--collab-grok-model", "grok-4.7,grok-4.6", "--collab-grok-effort", "medium", *mode,
+    ])
+    assert {key: args[key] for key in cli.CLAUDE_LAUNCH_ARGS.values()} == {
+        "collab": "grok,agy,codex", "subagentModel": "haiku,sonnet",
+        "collabCodexModel": "gpt-6.2-astra,gpt-6.2-sol", "collabCodexEffort": "max",
+        "collabAgyModel": "gemini-4-carbon-high", "collabAgyEffort": "high",
+        "collabGrokModel": "grok-4.7,grok-4.6", "collabGrokEffort": "medium",
+    }
+
+
+@pytest.mark.parametrize("route", [
+    ["--target", "codex"],
+    ["--target", "claude", "--resume-session", PANE_SESSION_ID],
+    ["--", "claude"],
+])
+def test_profile_refuses_other_launch_routes(route):
+    with pytest.raises(RuntimeError, match="Claude launch profiles|interactive launch options"):
+        spawn_tab_request(["--collab", "codex", *route])
+
+
+def test_usage_provider_and_brief():
+    namespace = cli.build_parser().parse_args(["usage", "--provider", "gemini", "--brief"])
+    assert cli.request_for(namespace) == ("account.usage", {"provider": "gemini", "brief": True})
+    assert cli.required_capabilities(namespace) == ("account.usage.brief.v1",)

@@ -8,7 +8,7 @@ export const paneDndStrings = {
   // A single pane leaves as a content-only window; a whole tab (or a bundle)
   // keeps the normal shell. Saying which one is coming makes the difference
   // read as a rule instead of a surprise.
-  dropAsDetachedPane: "離すとこのタブだけの窓になります",
+  dropAsDetachedPane: "離すとこのタブだけを別ウィンドウで開きます",
   attachTab: "このタブと同じ場所に追加",
   mergePane: "このタブと同じ場所にまとめる",
   split: {

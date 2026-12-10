@@ -215,7 +215,7 @@ describe("Gate 2 round 10 store boundary hardening", () => {
     expect(result.commit).toMatchObject({
       ok: false,
       kind: "invalid_input",
-      errors: ["適用チケットのidentityが一致しません"],
+      errors: ["確認した配置案と適用する内容が一致しません。配置案をもう一度確認してください"],
     });
     expect(modules.engine.persistentLayoutProjection(
       modules.workspaceStore.useWorkspaceListStore.getState().workspaces,
@@ -226,7 +226,7 @@ describe("Gate 2 round 10 store boundary hardening", () => {
     expect(modules.adapter.commitGroupingAtStoreBoundary(plan, ticket).commit).toMatchObject({
       ok: false,
       kind: "invalid_input",
-      errors: ["このエンジンが発行した適用チケットではありません"],
+      errors: ["確認済みの配置案が見つかりません。配置案をもう一度確認してください"],
     });
   });
 
@@ -248,7 +248,7 @@ describe("Gate 2 round 10 store boundary hardening", () => {
     expect(result.commit).toMatchObject({
       ok: false,
       kind: "invalid_input",
-      errors: ["適用チケットのidentityが一致しません"],
+      errors: ["確認した配置案と適用する内容が一致しません。配置案をもう一度確認してください"],
     });
     expect(modules.engine.persistentLayoutProjection(
       modules.workspaceStore.useWorkspaceListStore.getState().workspaces,
@@ -259,7 +259,7 @@ describe("Gate 2 round 10 store boundary hardening", () => {
     expect(modules.adapter.commitGroupingAtStoreBoundary(plan, ticket).commit).toMatchObject({
       ok: false,
       kind: "invalid_input",
-      errors: ["このエンジンが発行した適用チケットではありません"],
+      errors: ["確認済みの配置案が見つかりません。配置案をもう一度確認してください"],
     });
   });
 

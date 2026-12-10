@@ -60,7 +60,7 @@ fn outcome(result: Result<StartupUpdate, String>) -> StartupUpdate {
     result.unwrap_or_else(|error| {
         StartupUpdate::notice(
             UpdateState::Error,
-            format!("起動時の制御 API の CLI 自動更新を見送りました: {error}"),
+            format!("起動時に agent CLI の自動更新を完了できませんでした（{error}）。"),
         )
     })
 }
@@ -118,7 +118,7 @@ fn attempt_at(home: &Path, manifest: &Manifest) -> Result<StartupUpdate, String>
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             return Ok(StartupUpdate::notice(
                 UpdateState::NotInstalled,
-                "制御 API の CLI の置き場所がないため、起動時の自動更新は行いませんでした。設定の「導入」から導入できます。",
+                "起動時は agent CLI が未導入だったため、自動更新を見送りました。今も一覧で「未導入」なら「導入」を押してください。",
             ));
         }
         Err(error) => return Err(format!("{}: {error}", path.display())),
@@ -133,7 +133,7 @@ fn attempt_at(home: &Path, manifest: &Manifest) -> Result<StartupUpdate, String>
     if !has_install_marker(home, manifest)? {
         return Ok(StartupUpdate::notice(
             UpdateState::Unmanaged,
-            "制御 API の CLI の導入記録がないか壊れているため、起動時の自動更新を見送りました。設定から確認してください。",
+            "起動時はスキルの導入記録を確認できなかったため、agent CLI を更新しませんでした。",
         ));
     }
     let old = fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -147,7 +147,7 @@ fn attempt_at(home: &Path, manifest: &Manifest) -> Result<StartupUpdate, String>
     if !manifest.cli.known_sha256.contains(&hash) {
         return Ok(StartupUpdate::notice(
             UpdateState::LocallyModified,
-            "制御 API の CLI はローカル改変または未確認の版のため、起動時の自動更新を見送りました。設定から確認してください。",
+            "起動時に agent CLI の版を特定できませんでした。手元で変更した可能性があるため、上書きしませんでした。",
         ));
     }
     install::validate_pack(manifest)?;
@@ -161,7 +161,7 @@ fn attempt_at(home: &Path, manifest: &Manifest) -> Result<StartupUpdate, String>
     Ok(StartupUpdate {
         state: UpdateState::Updated,
         message: format!(
-            "起動時に制御 API の CLI を同梱の最新版へ更新しました。旧版の控え: {}",
+            "起動時に agent CLI を同梱の最新版に更新しました。旧版の控えは {} という名前で残しました。",
             backup.file_name().unwrap_or_default().to_string_lossy()
         ),
         backup: Some(backup.to_string_lossy().into_owned()),
@@ -301,7 +301,7 @@ mod tests {
         let cli = managed(home.path(), &m, b"# owner edit\n");
         let result = update(home.path(), &m);
         assert_eq!(result.state, UpdateState::LocallyModified);
-        assert!(result.message.contains("ローカル改変"));
+        assert!(result.message.contains("手元で変更"));
         assert_eq!(fs::read(&cli).unwrap(), b"# owner edit\n");
         assert_eq!(bin_entries(&cli), 1);
     }

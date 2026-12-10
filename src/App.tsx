@@ -12,6 +12,7 @@ import {
 } from "./stores/workspaceStore";
 import { createWorkspaceAtCwd } from "./lib/workspaceBootstrap";
 import { useWorkspacePersist, persistLoaded } from "./components/layout/SocketListener";
+import { retainTrialWindow } from "./stores/trialConversationStore";
 import {
   preloadTerminalConfig,
   onPtyMetadata,
@@ -56,6 +57,7 @@ import { connectDispatchWatchdog } from "./stores/dispatchWatchdogStore";
 import { startAutoPaneNaming, stopAutoPaneNaming } from "./lib/autoPaneNaming";
 import { IS_MAC } from "./lib/keybindings";
 import { handleTerminalPathDrop } from "./components/terminal/terminalPathDrop";
+import { installReloadDraftPersistence } from "./lib/reloadDrafts";
 
 const loadAppShell = () => import("./components/layout/AppShell");
 const AppShell = lazy(loadAppShell);
@@ -162,6 +164,7 @@ async function applyAgentSessionMappings(): Promise<void> {
 }
 
 function App() {
+  useEffect(retainTrialWindow, []);
   const [ready, setReady] = useState(false);
   const [startupMaskVisible, setStartupMaskVisible] = useState(true);
   const [childProbeError, setChildProbeError] = useState<string | null>(null);
@@ -181,6 +184,7 @@ function App() {
   );
   const nativeTearoutEnabled = useSettingsStore((state) => state.nativePaneTearoutEnabled);
 
+  useEffect(() => installReloadDraftPersistence(), []);
   useWorkspacePersist();
   useAgentDormancy(ready && hasRole);
 

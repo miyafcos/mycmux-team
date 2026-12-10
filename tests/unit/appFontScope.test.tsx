@@ -181,6 +181,15 @@ describe("R1: app surfaces outside the shell", () => {
     expect(css).toMatch(/:where\(\[data-cmux-app-font-scope\]\) :where\(code, pre, kbd, samp\)\s*\{\s*font-family: var\(--cmux-font-mono\);\s*\}/);
   });
 
+  it("resolves the unset preference at the Mac font scope and retains the terminal mono stack", async () => {
+    vi.spyOn(navigator, "platform", "get").mockReturnValue("MacIntel");
+    useThemeStore.setState({ fontFamily: '"Fixture Font", monospace' });
+    await act(async () => root.render(<AppFontScope><span>Fixture</span></AppFontScope>));
+    const scope = host.querySelector<HTMLElement>("[data-cmux-app-font-scope]")!;
+    expect(scope.style.getPropertyValue("--cmux-font-ui")).toBe('-apple-system, BlinkMacSystemFont, "Hiragino Sans", sans-serif');
+    expect(scope.style.getPropertyValue("--cmux-font-mono")).toBe(MONO);
+  });
+
   it("uses the store default without needing IPC to render a font scope", async () => {
     await act(async () => root.render(<AppFontScope><span>Default recovery</span></AppFontScope>));
     const scope = host.querySelector<HTMLElement>("[data-cmux-app-font-scope]")!;

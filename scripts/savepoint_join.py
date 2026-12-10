@@ -174,6 +174,8 @@ def join(args: argparse.Namespace) -> dict[str, Any]:
         default_root = home / ".claude-codex" / "config" / "projects" if source_agent_kind == "claude-codex" else home / ".claude" / "projects"
         projects_dir = Path(args.claude_projects_dir).expanduser() if args.claude_projects_dir else default_root
         result = prepare_full(bundle_dir, resolved_cwd, cwd_missing, projects_dir, source_agent_kind)
+    if source_agent_kind == "claude" and "launch_profile" in manifest:
+        result["launch_profile"] = manifest["launch_profile"]
     result["source_agent_kind"] = source_agent_kind
     result["source_session_id"] = source_session_id
     result["source_checkpoint_id"] = lifecycle_from_manifest(manifest)["checkpoint_id"]

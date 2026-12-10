@@ -4,9 +4,10 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({
-  list: vi.fn(), tokens: vi.fn(), homes: vi.fn(), accountSubscription: vi.fn(async () => {}),
+  codexChoices: vi.fn(), list: vi.fn(), tokens: vi.fn(), homes: vi.fn(), accountSubscription: vi.fn(async () => {}),
   accountState: { profiles: [] as Array<{ id: string; label: string }>, loading: false, fetch: vi.fn(async () => {}) },
-  settings: { launcherHiddenIds: [], crsmShowClaude: true, crsmShowCodex: true, crsmShowClaudeCodex: true, hideSessionsWithoutUserMessages: true },
+  settings: { savedClaudeLaunches: [] as Array<import("../../src/lib/claudeLaunchProfile").SavedClaudeLaunch>,
+    addSavedClaudeLaunch: vi.fn(), removeSavedClaudeLaunch: vi.fn(), launcherHiddenIds: [], crsmShowClaude: true, crsmShowCodex: true, crsmShowClaudeCodex: true, hideSessionsWithoutUserMessages: true },
   dirs: { view: null, load: async () => {} },
   layout: { addTabToPaneWithOptions: vi.fn(), addWebTabToPane: vi.fn(), removeTabFromPane: vi.fn() },
   ui: { setActivePaneId: vi.fn(), requestSettingsTab: vi.fn() },
@@ -21,6 +22,11 @@ vi.mock("../../src/stores/workspaceLayoutStore", () => ({ useWorkspaceLayoutStor
 vi.mock("../../src/stores/uiStore", () => ({ useUiStore: Object.assign((select: (s: typeof mocks.ui) => unknown) => select(mocks.ui), { getState: () => mocks.ui, subscribe: () => () => {} }) }));
 vi.mock("../../src/stores/cliAccountStore", () => ({ useCliAccountStore: Object.assign((select: (s: typeof mocks.accountState) => unknown) => select(mocks.accountState), { getState: () => mocks.accountState }) }));
 
+vi.mock("@tauri-apps/api/core", async (importOriginal) => ({
+  ...await importOriginal<typeof import("@tauri-apps/api/core")>(),
+  invoke: (command: string) => command === "codex_model_choices" ? mocks.codexChoices() : Promise.resolve([]),
+}));
+
 const accountChangeListeners = new Set<() => void>();
 vi.mock("@tauri-apps/api/event", () => ({
   listen: vi.fn(async (name: string, listener: () => void) => {
@@ -32,10 +38,13 @@ vi.mock("@tauri-apps/api/event", () => ({
   }),
 }));
 
+import { useAgentServiceDetectionStore } from "../../src/stores/agentServiceDetectionStore";
 import LauncherPane from "../../src/components/workspace/LauncherPane";
 import AgentSelector from "../../src/components/setup/AgentSelector";
+import { normalizeSavedClaudeLaunches } from "../../src/lib/claudeLaunchProfile";
+import { ClaudeLaunchBadge } from "../../src/components/layout/ClaudeLaunchBadge";
 import { TabAccountBadge } from "../../src/components/layout/TabAccountBadge";
-import { getCatalogEntry, type PaneLaunchSpec } from "../../src/lib/agentCatalog";
+import { buildLaunchSpecEnv, getCatalogEntry, LAUNCHABLE_AGENTS, type PaneLaunchSpec } from "../../src/lib/agentCatalog";
 import { launcherStrings as S } from "../../src/components/workspace/launcherStrings";
 import { moveSpecRow, specRowsFor } from "../../src/components/workspace/launcherModel";
 
@@ -58,6 +67,16 @@ const homes = ["codex", "grok"].flatMap(provider => ["ready", "created", "awaiti
 })));
 beforeEach(() => {
   vi.clearAllMocks();
+  mocks.settings.savedClaudeLaunches = [];
+  mocks.settings.addSavedClaudeLaunch.mockImplementation((entry) => {
+    mocks.settings.savedClaudeLaunches = [...mocks.settings.savedClaudeLaunches, entry];
+    return true;
+  });
+  mocks.codexChoices.mockReset().mockResolvedValue([]);
+  useAgentServiceDetectionStore.setState({
+    detection: { status: "success", installed: Object.fromEntries(LAUNCHABLE_AGENTS.map(entry => [entry.target, true])) },
+    refresh: vi.fn(async () => {}),
+  });
   mocks.list.mockResolvedValue(snapshot);
   mocks.tokens.mockReset().mockResolvedValue(tokens);
   mocks.accountSubscription.mockReset().mockResolvedValue(undefined);
@@ -83,12 +102,216 @@ async function open(target: string) {
 const accountRow = () => host.querySelector<HTMLElement>("[data-launch-account-row]")!;
 const env = () => mocks.layout.addTabToPaneWithOptions.mock.calls.at(-1)?.[2]?.launchEnv;
 
+
+describe("Claude Code launch profiles", () => {
+  const flag = "MYCMUX_LAUNCH_COLLAB";
+  const row = () => host.querySelector<HTMLElement>('[data-profile-row="collab"]')!;
+  it("supports both tools and resets the picker on reopen", async () => {
+    await open("claude");
+    expect(button(S.collabNone, row()).getAttribute("aria-pressed")).toBe("true");
+    await click("codex", row());
+    await click("agy", row());
+    await click(S.launchButton);
+    expect(env()?.[flag]).toBe("codex,agy");
+    await click(S.cancel);
+    await click(S.specTooltip(getCatalogEntry("claude")!.label));
+    await click(S.launchButton);
+    expect(env()).not.toHaveProperty(flag);
+  });
+
+  it("moves to collaboration and toggles the current tool with Space", async () => {
+    await open("claude");
+    for (let i = 0; i < 4; i++) await key("ArrowDown");
+    await key("ArrowRight");
+    await key(" ");
+    expect(button("codex", row()).getAttribute("aria-pressed")).toBe("true");
+    await key("Enter");
+    expect(env()?.[flag]).toBe("codex");
+  });
+
+  it("toggles model candidates independently and restricts the shared effort", async () => {
+    useAgentServiceDetectionStore.setState({ detection: { status: "success", installed: { grok: false }, collab: { grok: true } } });
+    await open("claude");
+    await click("grok", row());
+    const sub = host.querySelector<HTMLElement>('[data-profile-row="subagent"]')!;
+    const grok = host.querySelector<HTMLElement>('[data-profile-row="collab:grok:model"]')!;
+    const effort = host.querySelector<HTMLElement>('[data-profile-row="collab:grok:effort"]')!;
+    await click("Haiku", sub);
+    await click("Sonnet", sub);
+    await click("Grok 4.7", grok);
+    await click("xhigh", effort);
+    await click("Grok 4.5", grok);
+    expect(effort.textContent).not.toContain("xhigh");
+    await click(S.launchButton);
+    expect(env()).toMatchObject({ MYCMUX_LAUNCH_SUBAGENT_MODELS: "sonnet,haiku", MYCMUX_LAUNCH_COLLAB_GROK_MODELS: "grok-4.7,grok-4.5" });
+    expect(env()).not.toHaveProperty("MYCMUX_LAUNCH_COLLAB_GROK_EFFORT");
+    await click(S.specDefault, grok);
+    expect(button("Grok 4.7", grok).getAttribute("aria-pressed")).toBe("false");
+    expect(button("Haiku", sub).getAttribute("aria-pressed")).toBe("true");
+  });
+
+  it("hides the picker for Codex", async () => {
+    await open("codex");
+    expect(row()).toBeNull();
+  });
+
+
+  it("saves and starts a named combination, keeping composition keys in the name input", async () => {
+    await open("claude");
+    await click("codex", row());
+    await click(S.saveCombination);
+    const input = host.querySelector<HTMLInputElement>('input[aria-label="' + S.combinationName + '"]')!;
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
+    await act(async () => {
+      setter.call(input, "作業用");
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    const composing = new KeyboardEvent("keydown", { key: "Enter", isComposing: true, bubbles: true, cancelable: true });
+    await act(async () => { input.dispatchEvent(composing); });
+    expect(composing.defaultPrevented).toBe(false);
+    expect(mocks.settings.addSavedClaudeLaunch).not.toHaveBeenCalled();
+    await click(S.save);
+    expect(mocks.settings.addSavedClaudeLaunch).toHaveBeenCalledWith(expect.objectContaining({ name: "作業用" }));
+    await click(S.cancel);
+    const saved = button("作業用");
+    expect(saved.hasAttribute("data-nav")).toBe(true);
+    await click("作業用");
+    expect(env()?.[flag]).toBe("codex");
+  });
+
+  it("reopens a stale combination and disables a missing tool", async () => {
+    useAgentServiceDetectionStore.setState({ detection: { status: "success", installed: { codex: true, agy: false } } });
+    mocks.settings.savedClaudeLaunches.push({
+      name: "旧設定", model: "retired", effort: "", profile: { collab: { agy: {} } },
+    });
+    await act(async () => root.render(<LauncherPane workspaceId="ws" paneId="pane" tabId="tab" sessionId="session" isActive />));
+    await click("旧設定");
+    expect(button("agy", row()).disabled).toBe(true);
+    expect(button(S.launchButton).disabled).toBe(true);
+    expect(mocks.layout.addTabToPaneWithOptions).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    [{ profile: { collab: { codex: false } } }, "profile.collab.codex"],
+    [{ profile: [] }, "profile"],
+    [{ model: ["sonnet"] }, "model"],
+  ] as const)("keeps an invalid saved field in the editor through rehydration: %j", async (value, path) => {
+    mocks.settings.savedClaudeLaunches = normalizeSavedClaudeLaunches(normalizeSavedClaudeLaunches([{ name: "broken", ...value }]));
+    await act(async () => root.render(<LauncherPane workspaceId="ws" paneId="pane" tabId="tab" sessionId="session" isActive />));
+    await click("broken");
+    expect(host.querySelector("[role=status]")?.textContent).toContain(path);
+    expect(button(S.launchButton).disabled).toBe(true);
+    expect(mocks.layout.addTabToPaneWithOptions).not.toHaveBeenCalled();
+    await click(S.resetInvalidFields);
+    expect(button(S.launchButton).disabled).toBe(false);
+  });
+
+  it.each(["idle", "detecting", "waiting-for-path", "failed"] as const)("waits for confirmed tools in %s", async (status) => {
+    useAgentServiceDetectionStore.setState({ detection: { status } });
+    mocks.settings.savedClaudeLaunches.push({ name: "agy saved", model: "", effort: "", profile: { collab: { agy: {} } } });
+    await act(async () => root.render(<LauncherPane workspaceId="ws" paneId="pane" tabId="tab" sessionId="session" isActive />));
+    await click("agy saved");
+    expect(mocks.layout.addTabToPaneWithOptions).not.toHaveBeenCalled();
+    expect(button("agy", row()).disabled).toBe(true);
+    expect(button(S.launchButton).disabled).toBe(true);
+    if (status === "failed" || status === "waiting-for-path") await click(S.detectToolsAgain);
+    await act(async () => useAgentServiceDetectionStore.setState({ detection: { status: "success", installed: { agy: true } } }));
+    expect(button("agy", row()).disabled).toBe(false);
+    expect(button(S.launchButton).disabled).toBe(false);
+  });
+
+  it("uses installed Codex efforts for saved combinations and the picker", async () => {
+    mocks.codexChoices.mockResolvedValue([{ value: "gpt-6.2-sol", label: "Sol", efforts: [] }]);
+    mocks.settings.savedClaudeLaunches.push({ name: "old effort", model: "", effort: "", profile: { collab: { codex: { models: ["gpt-6.2-sol"], effort: "max" } } } });
+    await act(async () => root.render(<LauncherPane workspaceId="ws" paneId="pane" tabId="tab" sessionId="session" isActive />));
+    await click("old effort");
+    expect(mocks.layout.addTabToPaneWithOptions).not.toHaveBeenCalled();
+    expect(button(S.launchButton).disabled).toBe(true);
+    expect(host.querySelector('[data-profile-row="collab:codex:effort"]')).toBeNull();
+    await click("Sol (6.2)", host.querySelector('[data-profile-row="collab:codex:model"]')!);
+    await click("Sol (6.2)", host.querySelector('[data-profile-row="collab:codex:model"]')!);
+    expect(host.querySelector('[data-profile-row="collab:codex:effort"]')).toBeNull();
+    expect(button(S.launchButton).disabled).toBe(false);
+  });
+
+  it("edits a saved Codex model missing from a nonempty local catalog and offers only installed chips", async () => {
+    mocks.codexChoices.mockResolvedValue([{ value: "gpt-6.2-sol", label: "Sol", efforts: [] }]);
+    mocks.settings.savedClaudeLaunches.push({ name: "absent", model: "", effort: "",
+      profile: { collab: { codex: { models: ["gpt-6.2-astra"] } } } });
+    await act(async () => root.render(<LauncherPane workspaceId="ws" paneId="pane" tabId="tab" sessionId="session" isActive />));
+    await click("absent");
+    expect(mocks.layout.addTabToPaneWithOptions).not.toHaveBeenCalled();
+    expect(button(S.launchButton).disabled).toBe(true);
+    const models = host.querySelector('[data-profile-row="collab:codex:model"]')!;
+    expect([...models.querySelectorAll("button")].map(b => b.title)).toEqual(["", "gpt-6.2-sol"]);
+    await click(S.specDefault, models);
+    expect(button(S.launchButton).disabled).toBe(false);
+  });
+
+  it.each(["double click", "closed", "inactive", "replaced"] as const)("guards a pending saved launch on %s", async change => {
+    let finish!: (models: unknown[]) => void;
+    mocks.codexChoices.mockReturnValue(new Promise(resolve => { finish = resolve; }));
+    mocks.settings.savedClaudeLaunches.push({ name: "pending", model: "", effort: "",
+      profile: { collab: { codex: { models: ["gpt-6.2-astra"] } } } });
+    const render = (id: string, active: boolean) => root.render(
+      <LauncherPane workspaceId="ws" paneId="pane" tabId={id} sessionId="session" isActive={active} />);
+    await act(async () => render("tab", true));
+    await click("pending");
+    if (change === "double click") await click("pending");
+    if (change === "closed") await act(async () => root.render(null));
+    if (change === "inactive") await act(async () => render("tab", false));
+    if (change === "replaced") await act(async () => render("next", true));
+    expect(mocks.codexChoices).toHaveBeenCalledTimes(1);
+    await act(async () => finish([]));
+    expect(mocks.layout.addTabToPaneWithOptions).toHaveBeenCalledTimes(change === "double click" ? 1 : 0);
+    if (change === "double click") expect(env()?.MYCMUX_LAUNCH_COLLAB_CODEX_MODELS).toBe("gpt-6.2-astra");
+  });
+
+  it("saves a named combination with only the keyboard", async () => {
+    await open("claude");
+    for (let n = 0; n < 6; n++) await key("Tab");
+    expect(document.activeElement).toBe(button(S.saveCombination));
+    await key("Enter");
+    const input = host.querySelector<HTMLInputElement>('input[aria-label="' + S.combinationName + '"]')!;
+    expect(document.activeElement).toBe(input);
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, "keyboard");
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await act(async () => { input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })); });
+    expect(mocks.settings.addSavedClaudeLaunch).toHaveBeenCalledWith(expect.objectContaining({ name: "keyboard" }));
+    await key("Escape");
+    expect(button("keyboard")).toBeDefined();
+    expect(mocks.layout.addTabToPaneWithOptions).not.toHaveBeenCalled();
+  });
+
+  it("leaves native Enter and Space on the focused save button available", async () => {
+    await open("claude");
+    const save = button(S.saveCombination);
+    await act(async () => save.focus());
+    for (const key of ["Enter", " "]) {
+      const event = new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true });
+      await act(async () => { save.dispatchEvent(event); });
+      expect(event.defaultPrevented).toBe(false);
+    }
+    expect(mocks.layout.addTabToPaneWithOptions).not.toHaveBeenCalled();
+  });
+
+  it("shows the badge from a recorded profile", async () => {
+    await act(async () => root.render(<ClaudeLaunchBadge profile={{ subagent_models: ["sonnet", "haiku"], collab: { codex: {}, agy: {} } }} />));
+    const badge = host.querySelector("[data-claude-launch-badge]");
+    expect(badge?.getAttribute("title")).toContain("codex");
+    expect(badge?.getAttribute("title")).toContain("sonnet, haiku");
+    expect(badge?.querySelectorAll("svg")).toHaveLength(2);
+  });
+});
+
 describe("L12b launcher reads saved registrations", () => {
   it("shows just default and one management link when there are zero registrations", async () => {
     mocks.tokens.mockResolvedValue([]);
     await open("claude");
     expect([...accountRow().querySelectorAll("button")].map(button => button.textContent)).toEqual([
-      S.specDefault, "タブ用の登録はアカウント管理で",
+      S.specDefault, "アカウント管理でタブ用に登録",
     ]);
     expect(accountRow().querySelector("[data-claude-setup-token]")).toBeNull();
   });
@@ -216,7 +439,8 @@ describe("per-tab account launcher", () => {
     await key("ArrowDown");
     await key("Enter");
     expect(env()?.MYCMUX_LAUNCH_ACCOUNT).toBe(target + "-ready");
-    expect(specRowsFor(getCatalogEntry(target)!, true)).toEqual(["account", "model", "effort", "launch"]);
+    expect(specRowsFor(getCatalogEntry(target)!, true)).toEqual(target === "claude"
+      ? ["account", "model", "effort", "subagent", "collab", "launch", "save"] : ["account", "model", "effort", "launch"]);
     expect(moveSpecRow(["account", "model", "effort", "launch"], "model", -1)).toBe("account");
   });
   it.each(["list", "tokens", "homes"] as const)("L-5 handles %s read failure with default and the management link", async failed => {

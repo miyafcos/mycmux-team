@@ -171,7 +171,7 @@ export function DashboardSessionList({
       data-attention-nav="true"
       className={`cmux-dash-attention-nav${attentionOpen ? " is-selected" : ""}`}
       aria-pressed={attentionOpen}
-      aria-label={`${dashboardStrings.attentionTitle} ${needsHuman.length}件`}
+      aria-label={`${dashboardStrings.attentionTitle}（一覧で対応が必要なタブ ${needsHuman.length}件）`}
       title={`${dashboardStrings.attentionTitle} · ${dashboardStrings.attentionNavHint}`}
       onClick={onOpenAttention}
     >

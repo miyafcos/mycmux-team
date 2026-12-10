@@ -37,7 +37,13 @@ fn duplicate_agent_session_in_roots(kind: &str, session_id: &str, resolved_cwd: 
             };
             let source = locate_claude_transcript_exact(&projects, resolved_cwd, session_id)?;
             let new_session_id = uuid::Uuid::new_v4().to_string();
-            copy_claude_transcript(&source, &projects.join(claude_project_key(resolved_cwd)).join(format!("{new_session_id}.jsonl")))?;
+            let target = projects.join(claude_project_key(resolved_cwd)).join(format!("{new_session_id}.jsonl"));
+            if kind == "claude" {
+                let runtime = crate::test_profile::runtime_dir_from(home.to_path_buf());
+                let profile = crate::claude_launch::read_session(&runtime, session_id)?;
+                crate::claude_launch::publish_transcript(&target, &runtime, &new_session_id, profile.as_ref(),
+                    |staged| copy_claude_transcript(&source, staged))?;
+            } else { copy_claude_transcript(&source, &target)?; }
             new_session_id
         }
         "codex" => {
@@ -88,6 +94,40 @@ mod tests {
         claude_source(temp.path(), &id, &format!("{}\n", claude_record()));
         let result = duplicate_agent_session_in_home("claude", &id, cwd, temp.path()).unwrap();
         assert!(temp.path().join(".claude/projects").join(claude_project_key(cwd)).join(format!("{}.jsonl", result.new_session_id)).is_file());
+    }
+    #[test]
+    fn real_clone_keeps_its_profile_and_failed_profile_publication_leaves_no_history() {
+        let temp = tempfile::tempdir().unwrap();
+        let id = uuid::Uuid::new_v4().to_string();
+        let cwd = "clone-profile";
+        let source = claude_source(temp.path(), &id, &format!("{}\n", claude_record()));
+        let destination = temp.path().join(".claude/projects").join(claude_project_key(cwd));
+        fs::create_dir_all(&destination).unwrap();
+        let runtime = crate::test_profile::runtime_dir_from(temp.path().to_path_buf());
+        let profile: crate::claude_launch::Profile = serde_json::from_str(r#"{"collab":{"agy":{}}}"#).unwrap();
+        crate::claude_launch::record(&runtime,&id,&profile).unwrap();
+        // Keep the source readable and make publishing another required marker fail.
+        let required = runtime.join(crate::claude_launch::REQUIRED);
+        let saved = runtime.join("saved-markers");
+        fs::rename(&required,&saved).unwrap(); fs::write(&required,b"blocked").unwrap();
+        assert!(duplicate_agent_session_in_home("claude",&id,cwd,temp.path()).is_err());
+        assert_eq!(fs::read_dir(source.parent().unwrap()).unwrap().count(), 1);
+        assert!(source.is_file());
+        assert_eq!(fs::read_dir(&destination).unwrap().count(), 0);
+        fs::remove_file(&required).unwrap(); fs::rename(&saved,&required).unwrap();
+        let child = duplicate_agent_session_in_home("claude",&id,cwd,temp.path()).unwrap().new_session_id;
+        let copied = crate::claude_launch::read_session(&runtime,&child).unwrap().unwrap();
+        assert_eq!(copied,profile);
+        assert_eq!(crate::claude_launch::read_session(&runtime,&id).unwrap(),Some(profile));
+        let mut args = vec!["--resume".to_string(), child.clone()];
+        let mut env = std::collections::HashMap::new();
+        super::super::terminal::claude_launch::prepare(&runtime, "claude", &mut args, &mut env, None).unwrap();
+        let settings_index = args.iter().position(|arg| arg == "--settings").unwrap() + 1;
+        let value: serde_json::Value = serde_json::from_slice(&fs::read(&args[settings_index]).unwrap()).unwrap();
+        assert_eq!(value["env"]["MYCMUX_COLLAB"], "agy");
+        assert_eq!(fs::read_dir(&destination).unwrap().count(), 1);
+        assert!(destination.join(format!("{child}.jsonl")).is_file());
+        assert_eq!(fs::read_dir(source.parent().unwrap()).unwrap().count(), 1);
     }
     #[test]
     fn claude_clone_leaves_source_unchanged() {

@@ -17,7 +17,7 @@ import { isEditableTarget } from "../../src/lib/keybindings";
 import { focusController } from "../../src/lib/focusController";
 import { makeAppShellKeydown, trackAppShellPaneFocus } from "./fixtures/appShellKeydown";
 
-const frame = { url: "http://asset.localhost/C%3A%2Ffixture.html", documentId: "doc", generation: 1, mutationRevision: 0,
+const frame = { url: "http://asset.localhost/C%3A/fixture.html", documentId: "doc", generation: 1, mutationRevision: 0,
   ref: "r1", fingerprint: "pay", selector: "#pay", rect: { x: 0, y: 0, width: 100, height: 30 },
   scrollX: 0, scrollY: 0, dpr: 1, cssZoom: 1, viewport: { width: 800, height: 600 } };
 const node = { ref: "r1", name: "Pay", tag: "button", role: "button", rect: frame.rect, inViewport: true };
@@ -152,6 +152,13 @@ describe("review draft UI", () => {
     expect(container.querySelector("img")).not.toBeNull();
   });
 
+  it("keeps a draft when a URL event carries the same document's folder-form URL", async () => {
+    await prepareCapture();
+    const handler = mocks.listen.mock.calls[0][1] as (event: { payload: { tabId: string; url: string } }) => void;
+    await act(async () => handler({ payload: { tabId: "preview", url: "http://asset.localhost/C%3A/fixture.html" } }));
+    expect(container.querySelector("img")).not.toBeNull();
+    expect(container.querySelector('[role="alert"]')).toBeNull();
+  });
   it("captures the element chosen on screen and removes the choosing controls", async () => {
     mocks.chooseHtmlReviewElement.mockResolvedValueOnce({ page: frame, node });
     await click(s.open); await click(s.pick);

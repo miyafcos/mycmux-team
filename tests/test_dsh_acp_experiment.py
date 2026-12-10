@@ -15,7 +15,8 @@ def source(path):
 def test_flag_is_off_and_the_trial_is_independent_of_the_pty_kind_allowlist():
     settings = source("src/stores/settingsStore.ts")
     assert "dshAcpExperimentEnabled: false" in settings
-    assert "<DshAcpSection />" in source("src/components/settings/tabs/AiTab.tsx")
+    assert "<DshAcpSection />" in source("src/components/settings/tabs/AppInfoTab.tsx")
+    assert "<DshAcpSection />" not in source("src/components/settings/tabs/AiTab.tsx")
     for path in ["src/types/workspace.ts", "src/components/layout/socketCommands.ts", "src/lib/agents.ts",
                  "src/components/dashboard/dashboardModel.ts", "src-tauri/src/launcher.sh", "src-tauri/src/launcher.ps1"]:
         assert not re.search(r"['\"]dsh['\"]", source(path)), path

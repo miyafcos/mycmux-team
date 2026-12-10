@@ -114,7 +114,7 @@ export function UsageModelTable({
   const costLabel = costCoverageLabel(report.priceCoverage);
 
   if (rows.length === 0) {
-    return <div style={noteStyle}>この期間に記録がありません。期間を広げるか、再インデックスしてください。</div>;
+    return <div style={noteStyle}>この期間の記録がありません。期間を広げるか、記録を取り込み直してください。</div>;
   }
 
   const metricKind = metricUnit(metric);
@@ -152,7 +152,7 @@ export function UsageModelTable({
                   : modelClass === "flat"
                     ? { value: "money", title: "定額プラン — 従量費用なし" }
                     : report.groupBy === "provider" && row.group === "xai"
-                      ? { value: "money", title: "Grok の自己申告コスト" }
+                      ? { value: "money", title: "Grok のログに記録された金額" }
                       : { value: "money", title: undefined };
               return (
                 <Fragment key={row.group}><tr
@@ -178,7 +178,7 @@ export function UsageModelTable({
                       <span aria-hidden="true" style={{ width: 9, height: 9, borderRadius: 2, background: paintSwatchBackground(paint), display: "inline-block" }} />
                       {groupLabel(row.group, report.groupBy)}
                       {isUnknown ? (
-                        <Chip tone="warn" title="Codex の token_count イベントにモデルが無い記録です">
+                        <Chip tone="warn" title="使用量の記録にモデル名がありません。">
                           ログにモデル名なし
                         </Chip>
                       ) : null}

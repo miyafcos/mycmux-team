@@ -53,6 +53,10 @@ def test_recovery_runs_on_watchdog_thread_with_bounded_attempts_and_no_pty_destr
     recovery = function_body(source, "recover_renderers")
     assert "webview.reload()" in recovery
     assert "renderer reload" in recovery and "renderer recovery give up" in recovery
+    for section in source.split("fn recover_renderers(")[1:]:
+        body = section.split("\n}", 1)[0]
+        assert body.index("automatic_preparation(") < body.index(".poll(now_ms)") < body.index(".reload()")
+        assert "Some(false) =>" in body and "continue;" in body
     for forbidden in ["kill_session", "kill_all", "session_manager", "std::fs", ".build("]:
         assert forbidden not in recovery
     start = function_body(source, "start")

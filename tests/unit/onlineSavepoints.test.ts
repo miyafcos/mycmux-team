@@ -12,6 +12,7 @@ import {
   isTrashedSavepoint,
   isSavepointAgentKind,
   savepointAgentKind,
+  savepointPublishSuccessMessage,
   type OnlineSavepointEntry,
 } from "../../src/components/online/onlineSavepoints";
 
@@ -68,6 +69,35 @@ describe("filterAndSortSavepoints", () => {
     expect(isTrashedSavepoint(entries[1])).toBe(true);
     expect(isTrashedSavepoint(entry({ trash_id: "trash-without-date", deleted_at: "" }))).toBe(true);
   });
+});
+
+it("warns when saving another conversation from the same folder", () => {
+  const message = savepointPublishSuccessMessage({
+    bundle_dir: "C:/online/example", session_id: "other-conversation", summary_line: "Example",
+    files_written: 0, files_read: 0, updated: false, record_kind: "current", checkpoint_id: "checkpoint",
+    warnings: ["指定した会話が見つからず、同じ作業フォルダの別の会話を保存しました"],
+  });
+  expect(message).toContain("1件の注意があります。元のセッションの記録がなく、同じ作業フォルダの別の会話を保存しました。");
+});
+
+it.each([
+  ["作業ディレクトリ C:/example/local-work は Dropbox 外", "相手のPCに同じファイルやフォルダがない場合があります。"],
+  ["C:/example/local-work/file.txt は Dropbox 外 (相手側に存在しない可能性)", "相手のPCに同じファイルやフォルダがない場合があります。"],
+  ["タブ記録のセッション old-id に会話ログが無いため、この作業ディレクトリの最新会話 new-id を保存しました", "元のセッションの記録がなく、同じ作業フォルダの別の会話を保存しました。"],
+  ["C:/example/local-work に関する追加の注意", "保存先に記録された注意を確認してください。"],
+])("summarizes save warnings without exposing raw paths or IDs (case %#)", (warning, reason) => {
+  const message = savepointPublishSuccessMessage({
+    bundle_dir: "C:/online/example", session_id: "new-id", summary_line: "Example",
+    files_written: 1, files_read: 0, updated: false, record_kind: "current", checkpoint_id: "checkpoint",
+    warnings: [warning, "C:/example/other.txt は Dropbox 外 (相手側に存在しない可能性)"],
+  });
+
+  expect(message).toContain(reason);
+  expect(message).toContain("ほか1件");
+  expect(message).toContain("詳細を表示");
+  expect(message).not.toContain(warning);
+  expect(message).not.toContain("C:/example");
+  expect(message).not.toContain("new-id");
 });
 
 describe("savepoint record kinds", () => {

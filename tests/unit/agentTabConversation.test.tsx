@@ -553,6 +553,33 @@ describe("reading-view toolbar and attention", () => {
     await render();
     expect(host.querySelector(".agent-tab-live-strip")).toBeNull();
   });
+  it("offers new records when an upward input precedes the legacy tab's native scroll", async () => {
+    await render();
+    const log = host.querySelector<HTMLElement>("[role=log]")!;
+    let height = 2000, top = 1500;
+    Object.defineProperties(log, {
+      scrollHeight: { configurable: true, get: () => height },
+      clientHeight: { configurable: true, value: 500 },
+      scrollTop: { configurable: true, get: () => top, set: (value: number) => { top = Math.min(value, height - 500); } },
+    });
+    const slice = events();
+    const append = async (id: string) => {
+      height += 80;
+      slice.push({ ...slice[1], eventId: id, kind: { type: "agentMessage", text: id } } as typeof slice[number]);
+      await act(async () => useLiveBriefStore.setState({ eventsBySession: { [sessionId]: [...slice] as never } }));
+    };
+    await act(async () => log.dispatchEvent(new WheelEvent("wheel", { deltaY: -6, bubbles: true })));
+    await append("arrives before scroll");
+    expect(log.scrollTop).toBe(1500);
+    const latest = host.querySelector<HTMLButtonElement>(".agent-tab-new-records");
+    expect(latest).not.toBeNull();
+    await act(async () => latest!.click());
+    expect(log.scrollTop).toBe(1580);
+    await append("after returning");
+    expect(log.scrollTop).toBe(1660);
+    expect(host.querySelector(".agent-tab-new-records")).toBeNull();
+  });
+
   it("marks new replies briefly at the bottom and offers new records while reading above it", async () => {
     vi.useFakeTimers();
     await render();

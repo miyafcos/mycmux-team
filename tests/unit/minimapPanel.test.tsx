@@ -215,7 +215,7 @@ describe("LayoutMinimapPanel", () => {
     expect(chip.classList.contains("is-declared")).toBe(true);
     // The declared chip carries "宣言のみ" in the meta row and a plain title: no
     // "＋ …（まだ）" decoration, no status dot, no elapsed value.
-    expect(chip.getAttribute("aria-label")).toContain("宣言のみ");
+    expect(chip.getAttribute("aria-label")).toContain("未起動");
     expect(chip.querySelector(".cmux-minimap-label")?.textContent).toBe("declared");
     expect(chip.textContent).not.toContain("＋");
     expect(chip.querySelector(".cmux-minimap-meta .cmux-minimap-status")).toBeNull();
@@ -238,10 +238,10 @@ describe("LayoutMinimapPanel", () => {
     const chip = container.querySelector<HTMLElement>("[data-minimap-tab='tab']")!;
     const name = container.querySelector<HTMLElement>(".cmux-minimap-workspace-name")!;
     expect(chip.querySelector(".cmux-minimap-label")?.textContent).toBe(longLabel);
-    expect(chip.title).toBe(`${longLabel}\nCodex\n作業中\n休止中・会話は再開できる (プロセスは終了している)`);
+    expect(chip.title).toBe(`${longLabel}\nCodex\n作業中\n休止中のためエージェントは終了しています。会話は続きから再開できます。`);
     expect(chip.getAttribute("aria-label")).toContain(`${longLabel} — `);
-    expect(chip.getAttribute("aria-label")).toContain("ダブルクリックで元の画面に戻る");
-    expect(chip.getAttribute("aria-label")).toContain("Alt+クリックでグループ選択");
+    expect(chip.getAttribute("aria-label")).toContain("ダブルクリックでこのタブへ移動");
+    expect(chip.getAttribute("aria-label")).toContain("Alt+クリックで起動元が共通のタブを選択。親子関係がないタブは同じ作業フォルダでまとめて選択");
     expect(name.textContent).toBe(longName);
     expect(name.title).toBe(longName);
     expect(chip.classList.contains("is-expanded")).toBe(true);
@@ -948,7 +948,7 @@ describe("LayoutMinimapPanel", () => {
     // Waiting remains the primary state; declaration metadata is also retained.
     expect(chipOf("waitdecl").classList.contains("is-waiting")).toBe(true);
     expect(chipOf("waitdecl").classList.contains("is-declared")).toBe(true);
-    expect(chipOf("waitdecl").getAttribute("aria-label")).toContain("宣言のみ");
+    expect(chipOf("waitdecl").getAttribute("aria-label")).toContain("未起動");
     expect(chipOf("waitdecl").querySelector("[data-dashboard-status=needsHuman]")).not.toBeNull();
     expect(chipOf("waitdecl").querySelector("[data-dashboard-status=notStarted]")).not.toBeNull();
     expect(chipOf("waitdecl").querySelector(".cmux-minimap-status")).toBeNull();
@@ -1015,8 +1015,8 @@ describe("LayoutMinimapPanel", () => {
       const chip = () => container.querySelector<HTMLElement>("[data-minimap-tab=waitdecl]")!;
       const verifyDeclaration = () => {
         expect(chip().classList.contains("is-declared")).toBe(true);
-        expect(chip().getAttribute("title")).toContain("宣言のみ");
-        expect(chip().getAttribute("aria-label")).toContain("宣言のみ");
+        expect(chip().getAttribute("title")).toContain("未起動");
+        expect(chip().getAttribute("aria-label")).toContain("未起動");
         expect(chip().querySelector("[data-dashboard-status]")?.getAttribute("data-dashboard-status")).toBe(state);
         const mark = chip().querySelector("[data-dashboard-status]")!;
         expect(mark.getAttribute("title")?.trim()).toBeTruthy();
@@ -1116,7 +1116,7 @@ describe("LayoutMinimapPanel", () => {
     await act(async () => root.render(<LayoutMinimapPanel workspaces={[workspace]} displayStateByTabId={new Map()} selectedTabId={null} activePaneSessionId={null} onSelect={vi.fn()} />));
     const chip = container.querySelector<HTMLElement>("[data-minimap-tab='a']")!;
     expect(chip.querySelector(".cmux-minimap-age")).toBeNull();
-    expect(chip.title).toBe("a\nCodex\n待機\n休止中・会話は再開できる (プロセスは終了している)");
+    expect(chip.title).toBe("a\nCodex\n待機\n休止中のためエージェントは終了しています。会話は続きから再開できます。");
     // The chip names the vendor the same way the tab bar badge does.
     expect(chip.getAttribute("aria-label")).toContain("a — Codex・");
   });

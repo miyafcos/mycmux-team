@@ -1,0 +1,162 @@
+// @vitest-environment jsdom
+import { act } from "react";
+import { invoke } from "@tauri-apps/api/core";
+import { createRoot, type Root } from "react-dom/client";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+// 設定 → アカウント・使用量 の Gemini の欄。Only the Tauri boundary is mocked.
+const ipc = vi.hoisted(() => ({ gemini: null as unknown, switchFails: false }));
+vi.mock("../../src/lib/appConfirmation", () => ({ cancelAppConfirmations: vi.fn(() => false), confirm: vi.fn(async () => true) }));
+vi.mock("@tauri-apps/plugin-shell", () => ({ open: vi.fn(async () => {}) }));
+vi.mock("@tauri-apps/api/path", () => ({ homeDir: vi.fn(async () => "C:\\Users\\test") }));
+vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn(async () => () => {}), emit: vi.fn() }));
+vi.mock("@tauri-apps/api/core", () => ({
+  invoke: vi.fn(async (command: string, args?: { profileId?: string }) => {
+    if (command === "list_gemini_accounts") return structuredClone(ipc.gemini);
+    if (command === "switch_gemini_account") {
+      if (ipc.switchFails) throw "cli_account.error.gemini_identity_invalid";
+      const accounts = ipc.gemini as { profiles: { id: string }[]; live: { matched_profile_id: string | null } };
+      accounts.live.matched_profile_id = args?.profileId ?? null;
+      return { profile: accounts.profiles.find(profile => profile.id === args?.profileId), backup_dir: "C:\\backup\\x" };
+    }
+    if (command === "list_cli_accounts") return null;
+    if (command === "list_cli_account_homes" || command === "crsm_list_sessions" || command === "get_cli_launch_tokens") return [];
+    return null;
+  }),
+  Channel: class {},
+}));
+
+import { UsageTab } from "../../src/components/settings/tabs/UsageTab";
+import { confirm } from "../../src/lib/appConfirmation";
+import { SWITCHABLE_PROVIDERS } from "../../src/lib/cliAccounts";
+import { countAgyTabs, geminiSwitchWarningText } from "../../src/lib/geminiAccounts";
+import { __resetGeminiAccountStoreForTests } from "../../src/stores/geminiAccountStore";
+import { __resetUsageStoreForTests } from "../../src/stores/usageStore";
+import { useWorkspaceListStore } from "../../src/stores/workspaceListStore";
+
+function accounts() {
+  const profile = (id: string, email: string) => ({
+    id, label: email, email, identity_key: email, captured_at: "2026-12-02T00:00:00Z", last_switched_at: null,
+  });
+  return {
+    profiles: [profile("gemini-a", "user-a@example.test"), profile("gemini-b", "user-b@example.test")],
+    live: { present: true, email: "user-a@example.test", matched_profile_id: "gemini-a", error: null },
+    supported: true,
+  };
+}
+
+let host: HTMLDivElement;
+let root: Root;
+
+async function render() {
+  host = document.createElement("div");
+  document.body.appendChild(host);
+  root = createRoot(host);
+  await act(async () => root.render(<UsageTab />));
+  await act(async () => {});
+}
+
+function gemini(): HTMLElement {
+  return host.querySelector<HTMLElement>('section[aria-label="Gemini"]')!;
+}
+
+function button(scope: Element, text: string): HTMLButtonElement | undefined {
+  return [...scope.querySelectorAll<HTMLButtonElement>("button")].find(found => found.textContent === text);
+}
+
+beforeEach(() => {
+  (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+  vi.clearAllMocks();
+  Element.prototype.scrollIntoView = () => {};
+  vi.stubGlobal("matchMedia", () => ({ matches: false, addEventListener: vi.fn(), removeEventListener: vi.fn() }));
+  ipc.gemini = accounts();
+  ipc.switchFails = false;
+  __resetGeminiAccountStoreForTests();
+  __resetUsageStoreForTests();
+  useWorkspaceListStore.setState({ workspaces: [], activeWorkspaceId: null, lastActivePaneByWorkspace: {} });
+});
+
+afterEach(async () => {
+  await act(async () => root.unmount());
+  host.remove();
+  vi.unstubAllGlobals();
+});
+
+describe("Gemini accounts in settings", () => {
+  it("lists saved accounts, marks the signed-in one and switches after confirmation", async () => {
+    await render();
+    const section = gemini();
+    expect(section.textContent).toContain("ログイン中: user-a@example.test");
+    const rowA = section.querySelector('[data-gemini-profile="gemini-a"]')!;
+    const rowB = section.querySelector('[data-gemini-profile="gemini-b"]')!;
+    expect(rowA.textContent).toContain("使用中");
+    expect(button(rowA, "切り替え")).toBeUndefined();
+
+    await act(async () => button(rowB, "切り替え")!.click());
+    expect(vi.mocked(confirm)).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(invoke)).toHaveBeenCalledWith("switch_gemini_account", { profileId: "gemini-b" });
+    expect(gemini().querySelector('[data-gemini-profile="gemini-b"]')!.textContent).toContain("使用中");
+  });
+
+  it("does not offer removing the signed-in account", async () => {
+    await render();
+    const rowA = gemini().querySelector('[data-gemini-profile="gemini-a"]')!;
+    expect(button(rowA, "削除")!.disabled).toBe(true);
+    expect(button(gemini().querySelector('[data-gemini-profile="gemini-b"]')!, "削除")!.disabled).toBe(false);
+  });
+
+  it("lists again after a switch even when a list was already running", async () => {
+    await render();
+    const { useGeminiAccountStore } = await import("../../src/stores/geminiAccountStore");
+    const before = vi.mocked(invoke).mock.calls.filter(([command]) => command === "list_gemini_accounts").length;
+    await act(async () => {
+      const running = useGeminiAccountStore.getState().fetch();
+      await useGeminiAccountStore.getState().switchTo("gemini-b");
+      await running;
+    });
+    const lists = vi.mocked(invoke).mock.calls.filter(([command]) => command === "list_gemini_accounts").length;
+    expect(lists - before).toBe(2);
+    expect(useGeminiAccountStore.getState().live?.matched_profile_id).toBe("gemini-b");
+  });
+
+  it("does not switch when the confirmation is declined", async () => {
+    vi.mocked(confirm).mockResolvedValueOnce(false);
+    await render();
+    await act(async () => button(gemini().querySelector('[data-gemini-profile="gemini-b"]')!, "切り替え")!.click());
+    expect(vi.mocked(invoke).mock.calls.some(([command]) => command === "switch_gemini_account")).toBe(false);
+  });
+
+  it("shows why a switch failed", async () => {
+    ipc.switchFails = true;
+    await render();
+    await act(async () => button(gemini().querySelector('[data-gemini-profile="gemini-b"]')!, "切り替え")!.click());
+    expect(gemini().textContent).toContain("agy でログインし直してください");
+  });
+
+  it("explains how to add an account instead of saying only one is allowed", async () => {
+    await render();
+    await act(async () => button(gemini(), "+ アカウントを追加")!.click());
+    expect(gemini().textContent).toContain("足したいアカウントにログインし直してください");
+    expect(gemini().textContent).not.toContain("1 つのアカウントだけ");
+  });
+
+  it("hides the account list where switching is unsupported", async () => {
+    ipc.gemini = { ...accounts(), profiles: [], supported: false };
+    await render();
+    expect(gemini().querySelector("[data-gemini-profile]")).toBeNull();
+    expect(button(gemini(), "ログイン")).toBeDefined();
+  });
+});
+
+describe("Gemini switching rules", () => {
+  it("never joins automatic switching or per-tab accounts", () => {
+    expect(SWITCHABLE_PROVIDERS).not.toContain("gemini");
+  });
+
+  it("counts the agy tabs mycmux opened and names them in the warning", () => {
+    const tab = (target?: string) => ({ launchEnv: target ? { MYCMUX_LAUNCH_TARGET: target } : undefined });
+    expect(countAgyTabs([{ panes: [{ tabs: [tab("agy"), tab("claude"), tab()] }, { tabs: [tab("agy")] }] }])).toBe(2);
+    expect(geminiSwitchWarningText(2, "北斗学院")).toContain("Gemini (agy) のタブが 2 件開いています");
+    expect(geminiSwitchWarningText(0, "北斗学院")).toContain("「北斗学院」へ切り替えます");
+  });
+});

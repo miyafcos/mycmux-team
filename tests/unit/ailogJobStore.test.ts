@@ -39,7 +39,7 @@ describe("ailog job store auto index", () => {
     vi.mocked(ailogIndexStart).mockResolvedValue({ started: false, alreadyRunning: true });
     await useAilogJobStore.getState().startIndex(false);
     expect(useAilogJobStore.getState().index.autoStarted).toBe(false);
-    expect(useAilogJobStore.getState().index.actionError).toContain("すでに実行中");
+    expect(useAilogJobStore.getState().index.actionError).toContain("記録を取り込み中");
   });
 
   it("invalidates once when an event refresh and a poll observe the same stop", async () => {

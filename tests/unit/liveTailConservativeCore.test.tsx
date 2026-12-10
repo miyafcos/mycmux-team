@@ -8,7 +8,7 @@ import { __resetHeadlessBufferCacheForTests } from "../../src/components/termina
 import { liveTerms, termCache } from "../../src/components/terminal/terminalCache";
 import { __resetPtyReadGenerationsForTests, ptyReadGeneration } from "../../src/lib/ptyReadGeneration";
 import { loadLiveTailTargets } from "../../src/lib/liveTail/targets";
-import { acquireLiveTailConsumer, disposeLiveTailObserver, useLiveTailStore, type LiveTailState, type LiveTailsResponse } from "../../src/stores/liveTailStore";
+import { acquireLiveTailConsumer, disposeLiveTailObserver, LIVE_TAIL_VISIBILITY_NUDGE_MS, useLiveTailStore, type LiveTailState, type LiveTailsResponse } from "../../src/stores/liveTailStore";
 import { useSessionAttentionStore } from "../../src/stores/sessionAttentionStore";
 import { formatLiveTailAgo } from "../../src/lib/liveTail/stateLine";
 import { useWorkspaceListStore } from "../../src/stores/workspaceListStore";
@@ -152,6 +152,9 @@ describe("stage C conservative screen authority, real API and rendered sidebar",
   ] as const)("N7 $initial → same-epoch $attention → $next", async ({ initial, next, attention }) => {
     backend.get("A")!.failed = initial === "unreadable";
     await act(async () => { release = acquireLiveTailConsumer("sidebar"); }); await step();
+    // v0.90.19: a sidebar-only lease reads rows that are on screen; the first rows
+    // appear after discovery and are read after the visibility settle delay.
+    await step(LIVE_TAIL_VISIBILITY_NUDGE_MS + 100);
     expect(state.entries.A.evidence.observation.crop.state).toBe(initial === "error" ? "error" : "unreadable");
     const observedAt = state.entries.A.evidence.observation.observedAt, generation = ptyReadGeneration("A");
     vi.setSystemTime(Date.now() + 2_001);

@@ -379,7 +379,7 @@ describe("Gate 1 CommitTicket OCC", () => {
     const result = createGroupingEngine().compileGroupingPlan(plan, current, contextFor(current, "missing-location"));
     expect(result.ok).toBe(false);
     if (result.ok) throw new Error("Missing container must reject the compile");
-    expect(result.errors).toContain("追加先の表示場所が見つかりません: missing-pane");
+    expect(result.errors).toContain("グループ「案件甲」の追加先の表示場所が見つかりません");
   });
 
   it("rejects plan and ticket tampering before replace", () => {
@@ -674,7 +674,7 @@ describe("Gate 1 deterministic allocation and identity", () => {
     };
     const columns = engine.compileGroupingPlan(columnsPlan, current, contextFor(current, "seed-columns"));
     expect(columns.ok).toBe(false);
-    if (!columns.ok) expect(columns.errors.join(" ")).toContain("列数が4を超えます");
+    if (!columns.ok) expect(columns.errors.join(" ")).toContain("横に並ぶ表示場所が4つを超えます");
 
     const panesPlan = planFor(allIds, allIds);
     panesPlan.groups[0].layout = {
@@ -688,7 +688,7 @@ describe("Gate 1 deterministic allocation and identity", () => {
     };
     const panes = engine.compileGroupingPlan(panesPlan, current, contextFor(current, "seed-panes"));
     expect(panes.ok).toBe(false);
-    if (!panes.ok) expect(panes.errors.join(" ")).toContain("上下に表示するタブ数が4を超えます");
+    if (!panes.ok) expect(panes.errors.join(" ")).toContain("上下に並ぶ表示場所が4つを超えます");
   });
 
   it.each(["five-columns", "five-panes"] as const)(

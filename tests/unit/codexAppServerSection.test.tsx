@@ -147,7 +147,7 @@ describe("Codex app-server opt-in settings trial", () => {
     const interrupt = api.codexExperimentCommand.mock.calls[1][0];
     expect(interrupt.text).toBeUndefined();
     expect(current.delivery?.completedAtMs).toBeNull();
-    expect(container.textContent).toContain("実行結果は出来事で確認");
+    expect(container.textContent).toContain("実行結果は「接続中の記録」で確認");
   });
   it.each(["unknown", "rejected", "completed", "interrupted"])("disables controls for a %s turn", async (status) => {
     await running({ delivery: delivery({ status, completedAtMs: status === "unknown" || status === "rejected" ? null : 4 }) });

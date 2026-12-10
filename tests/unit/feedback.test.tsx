@@ -153,7 +153,7 @@ describe("feedback entry and draft", () => {
     expect(document.querySelector('[role="dialog"]')).not.toBeNull();
     expect(previews()).toHaveLength(1);
     expect(document.body.textContent).toContain("取引先の情報が写っていないか確かめてから送ってください。");
-    expect(document.body.textContent).toContain("一緒に送る物: mycmux の版・OS・送る時刻");
+    expect(document.body.textContent).toContain("要望と添付画像は、設定した Slack の送り先に届きます。mycmux の版、OS、送信日時も一緒に送ります。");
   });
   it.each(["unavailable", "この OS では撮れません"])("opens without an image when capture fails: %s", async reason => {
     mocks.capture.mockRejectedValue(reason);

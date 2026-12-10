@@ -289,7 +289,7 @@ describe("Gate 2 round 10 engine hardening", () => {
     expect(result).toMatchObject({
       ok: false,
       kind: "commit_mismatch",
-      errors: ["focusまたはselectionがexpectedResultと一致しません"],
+      errors: ["適用後の配置か選択中のタブが確認した内容と一致しません"],
     });
     expect(persistentLayoutProjection(store.workspaces())).toEqual(persistentLayoutProjection(current));
     expect(store.state).toEqual({ replaceCalls: 1, restoreCalls: 1, selectionCalls: 1 });

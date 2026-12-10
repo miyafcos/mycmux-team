@@ -104,7 +104,7 @@ describe("attribute judgement and prompt",()=>{
     const judged=judgeAttributeGrouping(tabs,{projects:[{name:"mycmux",short:"mycmux",attribute:"アプリ・開発"}],
       panes:[{id:"p1",project:"別件"},{id:"p1",project:"別件"},{id:"extra",project:"別件"}]});
     expect(judged.tabs[0].project).toBe("mycmux");
-    expect(judged.issues.map(i=>i.kind)).toEqual(expect.arrayContaining(["重複","欠落","存在しないタブ","確定を上書きしかけた"]));
+    expect(judged.issues.map(i=>i.kind)).toEqual(expect.arrayContaining(["重複","欠落","存在しないタブ","確定済みの案件名を優先"]));
   });
   it.each(["", "作業内容未取得・2"])("leaves rejected nameless title %s unknown",title=>{
     const input=scenario([{project:"架空の推測",title,label:""}]);
@@ -154,7 +154,7 @@ describe("attribute bundles and all six invariants",()=>{
     const input=scenario(rows,[{projects:["予算","記録"],reason:"事務の整理"}]),result=build(input);
     const compiled=assertValid(input.scan,result);
     expect(result.groups.find(g=>g.name==="core")?.units.map(u=>u.name)).toEqual(["core","guest","guest2"]);
-    expect(result.plan.rationale).toContain("今の置き場に同居");
+    expect(result.plan.rationale).toContain("今のワークスペースでまとめる");
     const after=compiled.transaction.workspaces;
     for(const id of ["t9","t10","t11"]) {
       const before=input.scan.tabs.find(t=>t.id===id)!;
@@ -182,7 +182,7 @@ describe("attribute bundles and all six invariants",()=>{
     ]);
     const result=build(input);
     expect(result.groups.find(g=>g.units[0].name==="host")?.units).toHaveLength(1);
-    expect(result.issues.filter(i=>i.kind==="AI の組を採らず")).toHaveLength(5);
+    expect(result.issues.filter(i=>i.kind==="AI の組み合わせを見送り")).toHaveLength(5);
     expect(result.groups.filter(g=>g.kind==="まとめ").every(g=>g.tabIds.length<=8)).toBe(true);
     // This source deliberately has more than sixteen visible places; verify proposal constraints separately.
     expect(checkAttributeGrouping(input.scan,result).limits).toEqual([]);
@@ -195,7 +195,7 @@ describe("attribute bundles and all six invariants",()=>{
     ]);
     const result=build(input);
     expect(result.groups.find(g=>g.units[0].name==="host")?.units.map(u=>u.name)).toEqual(["host","a","b"]);
-    expect(result.issues.filter(i=>i.kind==="AI の組を採らず")).toHaveLength(2);
+    expect(result.issues.filter(i=>i.kind==="AI の組み合わせを見送り")).toHaveLength(2);
     assertValid(input.scan,result);
   });
   it("uses a strict unrelated majority and preserves existing names with a rename hint",()=>{
@@ -240,7 +240,7 @@ describe("FIX1 attributes, sparse projects, complete names and folder instructio
     const input=scenario([{project:"ひかりスタ 数学",cwd:"/work/math"}],[],[{section:"anken",label:"ひかりスタ/数学",path:"/work/math"}]);
     const result=buildAttributeGrouping(input.scan,input.registry,JSON.stringify({projects:[{name:"ひかりスタ",short:"ひかり",attribute:"編集・制作"}],panes:[{id:"p1",project:"ひかりスタ"}]}));
     expect(result.projects[0]).toMatchObject({name:"ひかりスタ 数学",attribute:"編集・制作"});
-    expect(result.issues.some(i=>i.kind==="確定案件の属性を補完"&&i.detail.includes("AI名の包含"))).toBe(true);
+    expect(result.issues.some(i=>i.kind==="確定案件の属性を補完"&&i.detail.includes("名前が一部一致する「"))).toBe(true);
   });
   it("F1 rejects ambiguous containing names, uses the registered category, and stays unknown without it",()=>{
     const input=scenario([{project:"ひかりスタ",cwd:"/work/math"}],[],[{section:"anken",label:"ひかりスタ",path:"/work/math"}]);
@@ -263,7 +263,7 @@ describe("FIX1 attributes, sparse projects, complete names and folder instructio
     expect(exact.issues.some(i=>i.kind==="確定案件の属性を補完")).toBe(false);
     const longer=judgeAttributeGrouping(tabs,{projects:[{name:"ひかりスタ 制作",short:"制作",attribute:"編集・制作"}],panes:[]},input.registry);
     expect(longer.projects[0].attribute).toBe("編集・制作");
-    expect(longer.issues.some(i=>i.detail.includes("AI名の包含"))).toBe(true);
+    expect(longer.issues.some(i=>i.detail.includes("名前が一部一致する「"))).toBe(true);
   });
   it("F3 hosts an isolated small project at its current owner before a larger remote owner",()=>{
     const input=scenario([...repeated("home",4,{workspace:"home"}),...repeated("remote",7,{workspace:"remote"}),{project:"guest",workspace:"home"}]);
@@ -358,7 +358,7 @@ describe("FIX2 anchors, strict receiver votes and rejected-name attributes",()=>
     expect(result.groups[0].keepsWorkspaceId).toBe("灯台");
     expect(result.groups[0].units.map(unit=>unit.name)).toEqual(["灯台","星図"]);
     expect(result.moves.map(move=>move.id)).toEqual(["p6"]);
-    expect(result.issues.some(issue=>issue.id==="小舟"&&issue.kind==="錨の案件を今の場所に残す")).toBe(true);
+    expect(result.issues.some(issue=>issue.id==="小舟"&&issue.kind==="案件を今のワークスペースに残す")).toBe(true);
     assertValid(input.scan,result);
   });
   it("G1 breaks equal anchor votes by scan order, independently of AI member order",()=>{
@@ -376,7 +376,7 @@ describe("FIX2 anchors, strict receiver votes and rejected-name attributes",()=>
     const result=build(input);
     expect(result.groups.map(group=>group.units.map(unit=>unit.name))).toEqual([["core"]]);
     expect(result.moves).toEqual([]);
-    expect(result.issues.some(issue=>issue.id==="anchor"&&issue.kind==="錨の案件を今の場所に残す")).toBe(true);
+    expect(result.issues.some(issue=>issue.id==="anchor"&&issue.kind==="案件を今のワークスペースに残す")).toBe(true);
     assertValid(input.scan,result);
   });
   it("G1 rejects a remote host that would evict its guest from a named home",()=>{
@@ -385,7 +385,7 @@ describe("FIX2 anchors, strict receiver votes and rejected-name attributes",()=>
     const result=build(input);
     expect(result.groups[0].units.map(unit=>unit.name)).toEqual(["core"]);
     expect(result.moves).toEqual([]);
-    expect(result.issues.some(issue=>issue.kind==="AI の組を採らず")).toBe(true);
+    expect(result.issues.some(issue=>issue.kind==="AI の組み合わせを見送り")).toBe(true);
     assertValid(input.scan,result);
   });
   it("G1 does not treat unrelated workspace names as anchors",()=>{
@@ -394,7 +394,7 @@ describe("FIX2 anchors, strict receiver votes and rejected-name attributes",()=>
     const result=build(input);
     expect(result.groups[0]).toMatchObject({keepsWorkspaceId:null,name:"灯台・星図"});
     expect(result.moves).toHaveLength(2);
-    expect(result.issues.some(issue=>issue.kind==="錨の案件を今の場所に残す")).toBe(false);
+    expect(result.issues.some(issue=>issue.kind==="案件を今のワークスペースに残す")).toBe(false);
     assertValid(input.scan,result);
   });
   it.each([2,3])("G2 requires a strict majority for an unrelated receiver (%i of four)",count=>{
@@ -464,7 +464,7 @@ describe("FIX3 host anchors and incoming-only guest slots",()=>{
     expect(actual.moves).toHaveLength(6);
     expect(actual.moves.every(move=>move.to==="(新) 北斗学院")).toBe(true);
     expect(actual.moves.some(move=>move.id==="p7")).toBe(false);
-    expect(actual.issues.filter(issue=>issue.kind==="AI の組を採らず")).toHaveLength(1);
+    expect(actual.issues.filter(issue=>issue.kind==="AI の組み合わせを見送り")).toHaveLength(1);
     assertValid(a.scan,actual);assertValid(b.scan,control);
   });
   it("H1 admits a small anchor only into its already selected matching host workspace",()=>{
@@ -484,7 +484,7 @@ describe("FIX3 host anchors and incoming-only guest slots",()=>{
     expect(result.groups[0]).toMatchObject({kind:"同居",keepsWorkspaceId:null});
     expect(result.groups[0].units.map(unit=>unit.name)).toEqual(["北斗学院","サンプル企画"]);
     expect(result.moves).toHaveLength(7);
-    expect(result.issues.some(issue=>issue.kind==="AI の組を採らず")).toBe(false);
+    expect(result.issues.some(issue=>issue.kind==="AI の組み合わせを見送り")).toBe(false);
     assertValid(input.scan,result);
   });
   it("H2 admits an incoming project beside two resident guest projects",()=>{
@@ -515,7 +515,7 @@ describe("FIX3 host anchors and incoming-only guest slots",()=>{
     const result=build(input);
     expect(result.groups[0].units.map(unit=>unit.name)).toEqual(["core","split","second"]);
     expect(result.moves.map(move=>move.id)).toEqual(["p7","p8"]);
-    expect(result.issues.some(issue=>issue.kind==="AI の組を採らず")).toBe(true);
+    expect(result.issues.some(issue=>issue.kind==="AI の組み合わせを見送り")).toBe(true);
     assertValid(input.scan,result);
   });
   it("H2 counts all guest projects while the host receiver remains undecided",()=>{
@@ -528,7 +528,7 @@ describe("FIX3 host anchors and incoming-only guest slots",()=>{
     expect(result.groups[0].units.map(unit=>unit.name)).toEqual(["北斗学院","小舟","星図"]);
     expect(result.moves).toHaveLength(8);
     expect(result.moves.some(move=>move.id==="p9")).toBe(false);
-    expect(result.issues.some(issue=>issue.kind==="AI の組を採らず")).toBe(true);
+    expect(result.issues.some(issue=>issue.kind==="AI の組み合わせを見送り")).toBe(true);
     assertValid(input.scan,result);
   });
   it("H2 recounts resident guests after a late receiver selection before admitting a leftover project",()=>{

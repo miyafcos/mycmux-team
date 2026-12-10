@@ -196,7 +196,7 @@ describe.each(strategies)("%s anchor-resident editing", strategy => {
       const result = compile(plan, context);
       expect(result.ok).toBe(false);
       if (result.ok) throw new Error("Missing anchor accepted");
-      expect(result.errors).toContain("既存列の表示場所が見つかりません: p-r0");
+      expect(result.errors).toContain(`ワークスペース「${changed.workspaces[1].name}」に追加先の表示場所が見つかりません`);
     }
     expect(liveSnapshot()).toEqual(changed);
   });
@@ -216,7 +216,7 @@ describe.each(strategies)("%s anchor-resident editing", strategy => {
       const result = compile(plan, context);
       expect(result.ok).toBe(false);
       if (result.ok) throw new Error("Moved live anchor accepted");
-      expect(result.errors).toContain("既存列の表示場所が見つかりません: p-r0");
+      expect(result.errors).toContain(`ワークスペース「${changed.workspaces[1].name}」に追加先の表示場所が見つかりません`);
     }
     expect(liveSnapshot()).toEqual(changed);
   });
@@ -233,7 +233,7 @@ describe.each(strategies)("%s anchor-resident editing", strategy => {
       const result = compile(plan, context);
       expect(result.ok).toBe(false);
       if (result.ok) throw new Error("Overfull anchor column accepted");
-      expect(result.errors).toContain("ワークスペース destination で上下に表示するタブ数が4を超えます");
+      expect(result.errors).toContain(`ワークスペース「${changed.workspaces[1].name}」で上下に並ぶ表示場所が4つを超えます`);
     }
     expect(liveSnapshot()).toEqual(changed);
   });

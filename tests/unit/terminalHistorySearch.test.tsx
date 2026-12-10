@@ -126,7 +126,7 @@ describe("L29 history search regressions through the real panel and reader", () 
       await act(async () => input().focus());
       await type("\u732b"); await advance();
       expect(status()).toContain("\u5168 2 \u4ef6");
-      expect(status()).toContain("\u6700\u521d\u307e\u3067\u691c\u7d22\u3057\u307e\u3057\u305f");
+      expect(status()).toContain("\u6700\u521d\u307e\u3067\u691c\u7d22");
       expect(mutationCalls()).toHaveLength(0);
     } finally { release(); }
   });
@@ -135,12 +135,12 @@ describe("L29 history search regressions through the real panel and reader", () 
     expect(host.querySelectorAll("[data-terminal-magnifier]")).toHaveLength(1);
     expect(host.querySelector("[data-terminal-history-entry]")).toBeNull();
     expect(input()).not.toBeNull(); expect(document.activeElement).toBe(input());
-    expect(host.textContent).toContain("長い本文の続きは対象外");
+    expect(host.textContent).toContain("長い発言は表示できる部分だけを検索します");
     expect(mutationCalls()).toHaveLength(0);
   });
   it("counts matching utterances across older pages, excludes tools, and navigates", async () => {
     await open(); await type("猫"); await advance();
-    expect(status()).toContain("全 2 件"); expect(status()).toContain("最初まで検索しました");
+    expect(status()).toContain("全 2 件"); expect(status()).toContain("最初まで検索");
     await button("次へ"); await advance();
     expect(host.querySelector("[data-transcript-search-active]")?.textContent).toContain("猫の発言");
     expect(mutationCalls()).toHaveLength(0);
@@ -208,7 +208,7 @@ describe("L29 history search regressions through the real panel and reader", () 
   it("keeps the search snapshot stable when new records arrive and samples them on restart", async () => {
     await open(); await type("説明"); await advance(205);
     total += 20; await advance(1_600);
-    expect(status()).toContain("全 237 件"); expect(host.textContent).toContain("新しい記録は、もう一度検索すると探せます");
+    expect(status()).toContain("全 237 件"); expect(host.textContent).toContain("その後の記録も探すには「もう一度検索」を押してください");
     await button("もう一度検索"); await advance(1_000);
     expect(status()).toContain("全 257 件");
   });
@@ -314,7 +314,7 @@ describe("generated 5–7-event traces with only the Tauri core boundary mocked"
       expect(archiveCacheStats().bytes).toBeLessThanOrEqual(12 * 1024 * 1024); expect(archiveCacheStats().connections).toBeLessThanOrEqual(2);
       // HINV5: only the actual completion state may claim an exhaustive count/no-match.
       const searchState = bar?.getAttribute("data-transcript-search-state");
-      if (searchState !== "complete") expect(status()).not.toMatch(/全 \d|見つかりません/);
+      if (searchState !== "complete") expect(status()).not.toMatch(/全 \d|^0 件 ·/);
       if (searchState === "stopped" || searchState === "partial") expect(status()).toContain("ここまでで");
       // HINV6: toggling the stored preference updates the real magnifier's routing.
       const magnifier = host.querySelector("[data-terminal-magnifier]");

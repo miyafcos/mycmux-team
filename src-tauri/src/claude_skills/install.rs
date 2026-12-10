@@ -380,8 +380,8 @@ mod tests {
     #[test]
     fn fresh_install_then_second_install_is_noop() {
         let home = tempfile::tempdir().unwrap();
-        assert_eq!(install(home.path()).installed.len(), 4);
         let m = manifest().unwrap();
+        assert_eq!(install(home.path()).installed.len(), m.skills.len() + 1);
         let mut before = Vec::new();
         for entry in &m.skills {
             let dest = home.path().join(".claude/skills").join(&entry.name);
@@ -406,7 +406,7 @@ mod tests {
             }
         }
         let result = install(home.path());
-        assert_eq!(result.skipped.len(), 4);
+        assert_eq!(result.skipped.len(), m.skills.len() + 1);
         assert!(result.installed.is_empty() && result.backups.is_empty());
         for (path, bytes, modified) in before {
             assert_eq!(read(&path).unwrap(), bytes);
@@ -499,7 +499,7 @@ mod tests {
         }
         assert_eq!(state(&dest, entry, &m.pack_version), "latest");
         assert_eq!(cli_state(home.path(), &m).unwrap(), "latest");
-        assert_eq!(install(home.path()).skipped.len(), 4);
+        assert_eq!(install(home.path()).skipped.len(), m.skills.len() + 1);
         for path in [
             dest.join("SKILL.md"),
             dest.join(MARKER),

@@ -28,7 +28,7 @@ export function bundleAttributeGrouping(scan: GroupingScan, judgement: Attribute
   });
   const groups: AttributeBundle[] = [], small: AttributeUnit[] = [];
   const makeGroup = (unit: AttributeUnit, big: boolean): AttributeBundle => ({
-    kind: "単独", attribute: unit.attribute, units: [unit], how: big ? "大きな案件" : "近い相手なし",
+    kind: "単独", attribute: unit.attribute, units: [unit], how: big ? "大きな案件" : "一緒にまとめる案件なし",
     keepsWorkspaceId: null, name: "", renameHint: null, tabIds: [],
   });
   for (const unit of [...units].sort((a, b) => b.movable.length - a.movable.length || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))) {
@@ -93,14 +93,14 @@ export function bundleAttributeGrouping(scan: GroupingScan, judgement: Attribute
   for (const group of groups) if (group.keepsWorkspaceId) {
     const guests = small.filter(unit => unit.attribute === group.attribute && home(unit) === group.keepsWorkspaceId)
       .sort((a, b) => b.movable.length - a.movable.length);
-    for (const unit of guests) admit(group, unit, "今の置き場に同居");
+    for (const unit of guests) admit(group, unit, "今のワークスペースでまとめる");
   }
   const all = new Map(units.map(unit => [normalizeAttributeName(unit.name), unit]));
   const big = new Map(groups.map(group => [normalizeAttributeName(group.units[0].name), group]));
   for (const bundle of bundles) {
     const keys = bundle.projects.map(name => normalizeAttributeName(stripAttributeParenthesis(name)));
     const reject = (detail = bundle.reason || "条件に合わない") => issues.push({
-      id: bundle.projects.join("・"), kind: "AI の組を採らず", detail,
+      id: bundle.projects.join("・"), kind: "AI の組み合わせを見送り", detail,
     });
     if (keys.length < 2 || keys.length > ATTRIBUTE_BUNDLE_MAX_PROJECTS || new Set(keys).size !== keys.length || keys.some(key => !all.has(key))) {
       reject(); continue;
@@ -113,7 +113,7 @@ export function bundleAttributeGrouping(scan: GroupingScan, judgement: Attribute
         if (unit === hosts[0].units[0]) continue;
         if (!admit(hosts[0], unit, `AI: ${bundle.reason}`)) rejected = true;
       }
-      if (rejected) reject("同居の属性・上限・重複の条件に合わない");
+      if (rejected) reject("案件の属性や件数、重複などの条件を満たしていません");
       continue;
     }
     const members = keys.map(key => all.get(key)!);
@@ -127,7 +127,7 @@ export function bundleAttributeGrouping(scan: GroupingScan, judgement: Attribute
       && group.units.length < ATTRIBUTE_BUNDLE_MAX_PROJECTS && size(group) + unit.movable.length <= ATTRIBUTE_BUNDLE_MAX_TABS);
     if (target) {
       target.units.push(unit); target.kind = "まとめ";
-      target.how = target.how.startsWith("AI:") ? target.how + `／同じ属性で「${unit.short}」を追加` : "同じ属性で詰めた";
+      target.how = target.how.startsWith("AI:") ? target.how + `／同じ属性で「${unit.short}」を追加` : "同じ属性の案件をまとめる";
     } else groups.push(makeGroup(unit, false));
   }
   // Reserve named homes before any unrelated receiver can claim them.
@@ -142,11 +142,11 @@ export function bundleAttributeGrouping(scan: GroupingScan, judgement: Attribute
       heldAnchors.add(unit);
       const index = small.indexOf(unit);
       if (index >= 0) small.splice(index, 1);
-      issues.push({ id: unit.name, kind: "錨の案件を今の場所に残す",
-        detail: "錨の受け皿が別の組に使われているか、組内の別の錨と競合するため組から外す" });
+      issues.push({ id: unit.name, kind: "案件を今のワークスペースに残す",
+        detail: "今のワークスペースを別のグループが使うか、このグループの行き先がすでに決まっているためです。" });
     } else {
       group.keepsWorkspaceId = workspaceId; group.renameHint = null; claimed.add(workspaceId);
-      group.how += "／錨のワークスペースを引き継ぐ";
+      group.how += "／案件名に合う今のワークスペースを使う";
     }
   }
   for (let index = groups.length - 1; index >= 0; index -= 1) {
@@ -163,8 +163,8 @@ export function bundleAttributeGrouping(scan: GroupingScan, judgement: Attribute
     const hosts = [...big.values()].filter(host => host.keepsWorkspaceId && host.attribute === unit.attribute)
       .sort((a, b) => Number(b.keepsWorkspaceId === current) - Number(a.keepsWorkspaceId === current)
         || b.units[0].movable.length - a.units[0].movable.length);
-    if (!hosts.some(host => admit(host, unit, "同じ属性の空きへ同居"))) issues.push({
-      id: unit.name, kind: "小さい案件を今の場所に残す", detail: "近い相手と同居の空きがないため新規ワークスペースは作らない",
+    if (!hosts.some(host => admit(host, unit, "同じ属性の案件があるワークスペースに追加"))) issues.push({
+      id: unit.name, kind: "小さい案件を今の場所に残す", detail: "一緒にまとめる案件や空きがないため、新しいワークスペースは作りません。",
     });
   }
   const taken = new Set(scan.workspaces.map(workspace => workspace.name));
@@ -204,7 +204,7 @@ export function bundleAttributeGrouping(scan: GroupingScan, judgement: Attribute
   const rationale = accepted.map(group => `${group.name} / ${group.attribute}: ${group.units.map(unit => `${unit.name} (${unit.movable.length})`).join("・")}。 ${group.how}`
     + (group.renameHint ? `。付け直すなら候補「${group.renameHint}」(名前は変えません)` : "")).join("\n");
   const plan: GroupingPlan = { nameSource: "evidence", planId: "attribute-grouping", title: "属性でまとめる", strategy: "attribute",
-    rationale: (fallbackReason ? `AI の判定なし (${fallbackReason})。\n` : "") + (rationale || "確定できる組がないため、すべてのタブを今の場所に残します。"),
+    rationale: (fallbackReason ? `AI の判定なし (${fallbackReason})。\n` : "") + (rationale || "まとめられるグループがないため、すべてのタブを今の場所に残します。"),
     groups: applicable, unassignedTabIds: [], warnings: [] };
   return { tabs, projects, issues, groups: accepted, moves, plan, ...(fallbackReason ? { fallbackReason } : {}) };
 }

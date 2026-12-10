@@ -1,10 +1,12 @@
-import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent } from "react";
+import { TrialTranscript, type TrialTranscriptProps } from "./TrialTranscript";
+import { memo, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent, type Ref } from "react";
 import { createPortal } from "react-dom";
 import { ChevronDown, ChevronUp } from "lucide-react";
 import { DashboardStatusLabel, DashboardUiScope } from "./DashboardUi";
 import type { SemanticEventEnvelope, TranscriptDescriptor } from "../../lib/livebrief";
 import type { TranscriptHistoryReader } from "../../stores/transcriptHistoryStore";
 import { ArchiveTranscript, type ArchiveTranscriptProps } from "./ArchiveTranscript";
+import { atTranscriptBottom, useTranscriptScrollIntent } from "./useTranscriptScrollIntent";
 import { labelsMatch } from "../terminal/terminalTurnChipState";
 import { useDashboardViewStore } from "../../stores/dashboardViewStore";
 import { DashboardLinkedText, type DashboardLinkContext } from "./DashboardLinkedText";
@@ -26,7 +28,6 @@ import type { DashboardAgentKind, DashboardDisplayState } from "./dashboardModel
 import { dashboardStrings } from "./dashboardStrings";
 import { stateLabels } from "./stateLabels";
 
-const FOLLOW_SLACK_PX = 24;
 const MAX_EXPANDED_TOOL_GROUPS = 256;
 
 function clockLabel(at: number): string {
@@ -34,8 +35,7 @@ function clockLabel(at: number): string {
   return `${String(date.getHours()).padStart(2, "0")}:${String(date.getMinutes()).padStart(2, "0")}`;
 }
 
-const ChatBubble = memo(function ChatBubble({ message, context, highlighted, compact, registerEventElement }: {
-  message: ChatMessage;
+const ChatBubble = memo(function ChatBubble({ context, highlighted, compact, registerEventElement, ...message }: ChatMessage & {
   context: DashboardLinkContext | null;
   highlighted: boolean;
   compact: boolean;
@@ -116,7 +116,7 @@ function previewText(text: string): { preview: string; hasMore: boolean } {
   return { preview: lines.slice(0, 3).join("\n"), hasMore: lines.length > 3 };
 }
 
-function ToolDetails({ tool, context }: { tool: ToolTranscriptItem; context: DashboardLinkContext | null }) {
+const ToolDetails = memo(function ToolDetails({ context, ...tool }: ToolTranscriptItem & { context: DashboardLinkContext | null }) {
   const summary = useMemo(() => tool.summary ? tidyToolOutput(tool.summary) : null, [tool.summary]);
   const output = summary ? previewText(summary.text) : null;
   return <div className="cmux-dashboard-toolfold-item">
@@ -128,7 +128,7 @@ function ToolDetails({ tool, context }: { tool: ToolTranscriptItem; context: Das
       <div><DashboardLinkedText text={summary?.text ?? ""} context={context} /></div>
     </details> : null}
   </div>;
-}
+});
 
 function agentLabel(kind: DashboardAgentKind): string {
   if (kind === "claude") return "Claude Code";
@@ -189,7 +189,7 @@ function ChatActivityFooter({ displayState, agentKind, lastOutputAt }: {
   </div>;
 }
 
-export function ChatTranscript(props: Parameters<typeof LegacyChatTranscript>[0] & {
+export function ChatTranscript(props: { trial: TrialTranscriptProps } | (Parameters<typeof LegacyChatTranscript>[0] & {
   archiveEnabled?: boolean;
   archiveVisible?: boolean;
   archiveDescriptor?: TranscriptDescriptor | null;
@@ -198,7 +198,8 @@ export function ChatTranscript(props: Parameters<typeof LegacyChatTranscript>[0]
   onArchiveUserMessages?: (messages:readonly {text:string;occurredAt:number}[]) => void;
   transcriptSearch?: ArchiveTranscriptProps["transcriptSearch"];
   onSearchNavigation?: ArchiveTranscriptProps["onSearchNavigation"];
-}) {
+})) {
+  if ("trial" in props) return <TrialTranscript {...props.trial} />;
   const transcript = props.archiveEnabled || props.archiveReader || props.archiveDescriptor ? <ArchiveTranscript
     descriptor={props.archiveDescriptor ?? null} prepared={props.archiveReader} visible={props.archiveVisible} retainedState={props.archiveRetainedState}
     tabId={props.tabId} context={props.linkContext} targetEventId={props.targetEventId} targetEventRequest={props.targetEventRequest} onUserMessages={props.onArchiveUserMessages}
@@ -212,6 +213,8 @@ export function ChatTranscript(props: Parameters<typeof LegacyChatTranscript>[0]
 
 function LegacyChatTranscript({
   events: incomingEvents,
+  onFollowingChange,
+  scrollToBottomRef,
   compact = false,
   sessionId = null,
   navigationTarget = null,
@@ -227,6 +230,8 @@ function LegacyChatTranscript({
   detailLoaded = false,
 }: {
   events: readonly SemanticEventEnvelope[];
+  onFollowingChange?: (following: boolean) => void;
+  scrollToBottomRef?: Ref<() => void>;
   compact?: boolean;
   sessionId?: string | null;
   navigationTarget?: HTMLElement | null;
@@ -284,12 +289,6 @@ function LegacyChatTranscript({
   }, [evictions, evictedToolGroups]);
   const rows = useMemo(() => toChatTranscriptRows(events, agentKind), [events, agentKind]);
   const userTurns = useMemo(() => userTurnsFromRows(rows), [rows]);
-  const lastRow = rows.length ? rows[rows.length - 1] : undefined;
-  const lastId = lastRow?.kind === "message" ? lastRow.message.id : lastRow?.id;
-  // A new event can grow the last row without adding one (a second agent
-  // message merged into the last bubble, another tool folded into the last
-  // group), so following the bottom keys on the newest event, not the row count.
-  const lastEventId = events.length ? events[events.length - 1].eventId : undefined;
   const [userTurnNav, setUserTurnNav] = useState<UserTurnNavState | null>(() => {
     if (!userTurns.length) return null;
     const index = userTurns.length - 1;
@@ -339,22 +338,41 @@ function LegacyChatTranscript({
     });
   }, [findEventElement, userTurns]);
 
-  const onScroll = useCallback(() => {
+  const setFollowing = useCallback((following: boolean) => {
+    if (followRef.current === following) return;
+    followRef.current = following;
+    onFollowingChange?.(following);
+    refreshUserTurnNav();
+  }, [onFollowingChange, refreshUserTurnNav]);
+  const { rememberPosition, readScroll, inputProps } = useTranscriptScrollIntent(setFollowing);
+  useLayoutEffect(() => { onFollowingChange?.(followRef.current); }, [onFollowingChange]);
+
+  const scrollToBottom = useCallback(() => {
     const node = scrollRef.current;
     if (!node) return;
-    followRef.current = node.scrollHeight - node.scrollTop - node.clientHeight <= FOLLOW_SLACK_PX;
-    refreshUserTurnNav();
-  }, [refreshUserTurnNav]);
-
-  useEffect(() => {
-    const node = scrollRef.current;
-    if (!node || !followRef.current) {
-      refreshUserTurnNav();
-      return;
-    }
+    setFollowing(true);
     node.scrollTop = node.scrollHeight;
+    rememberPosition(node);
     refreshUserTurnNav();
-  }, [lastEventId, lastId, refreshUserTurnNav, rows.length]);
+  }, [setFollowing, rememberPosition, refreshUserTurnNav]);
+  useImperativeHandle(scrollToBottomRef, () => scrollToBottom, [scrollToBottom]);
+
+  useLayoutEffect(() => {
+    const node = scrollRef.current;
+    if (!node) { refreshUserTurnNav(); return; }
+    const align = () => {
+      if (followRef.current && node.clientHeight && !atTranscriptBottom(node)) node.scrollTop = node.scrollHeight;
+      rememberPosition(node);
+      refreshUserTurnNav();
+    };
+    align();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(align);
+    observer.observe(node);
+    // The scrollport can stay the same size while Markdown or a disclosure grows.
+    for (const row of node.children) observer.observe(row, { box: "border-box" });
+    return () => observer.disconnect();
+  }, [rows, syntheticSourceId, compact, refreshUserTurnNav, rememberPosition]);
 
   // Cancel a pending measurement when its turn list is replaced.
   useLayoutEffect(() => () => {
@@ -362,7 +380,7 @@ function LegacyChatTranscript({
     navRafRef.current = null;
   }, [refreshUserTurnNav]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!targetEventId || !targetMessageId) {
       lastSourceRequestRef.current = null;
       return;
@@ -372,9 +390,11 @@ function LegacyChatTranscript({
     const node = findEventElement(targetMessageId);
     if (!node) return; // The deeper event slice may still be on its way.
     lastSourceRequestRef.current = requestKey;
-    followRef.current = false;
+    setFollowing(false);
     node.scrollIntoView({ block: "nearest" });
-  }, [findEventElement, sessionId, targetEventId, targetMessageId, targetEventRequest, rows, syntheticSourceId]);
+    if (scrollRef.current) rememberPosition(scrollRef.current);
+    refreshUserTurnNav();
+  }, [findEventElement, setFollowing, rememberPosition, refreshUserTurnNav, sessionId, targetEventId, targetMessageId, targetEventRequest, rows, syntheticSourceId]);
 
   const onToolGroupToggle = useCallback((key: string, open: boolean) => {
     setToolDisclosures(current => {
@@ -394,28 +414,23 @@ function LegacyChatTranscript({
   }, []);
 
   const scrollToUserTurn = useCallback((target: ChatMessage) => {
-    followRef.current = false;
+    setFollowing(false);
     findEventElement(target.id)?.scrollIntoView({ block: "start" });
+    if (scrollRef.current) rememberPosition(scrollRef.current);
     refreshUserTurnNav();
-  }, [findEventElement, refreshUserTurnNav]);
+  }, [findEventElement, setFollowing, rememberPosition, refreshUserTurnNav]);
 
   const jumpUserTurn = useCallback((direction: -1 | 1) => {
     const currentIndex = lastNavRef.current?.index ?? userTurnNav?.index ?? 0;
     if (direction === 1 && currentIndex >= userTurns.length - 1) {
-      const node = scrollRef.current;
-      if (node) {
-        followRef.current = true;
-        node.scrollTop = node.scrollHeight;
-      }
-      refreshUserTurnNav();
+      scrollToBottom();
       return;
     }
     const nextIndex = currentIndex + direction;
     const target = userTurns[nextIndex];
     if (!target) return;
-    findEventElement(target.id)?.scrollIntoView({ block: "start" });
-    refreshUserTurnNav();
-  }, [findEventElement, refreshUserTurnNav, userTurnNav?.index, userTurns]);
+    scrollToUserTurn(target);
+  }, [scrollToBottom, scrollToUserTurn, userTurnNav?.index, userTurns]);
 
   const userTurnRequest = useDashboardViewStore((state) => (
     tabId ? state.userTurnRequests[tabId] ?? null : null
@@ -457,7 +472,7 @@ function LegacyChatTranscript({
       if (row.message.role === "question") return null;
       return <ChatBubble
         key={row.message.id}
-        message={row.message}
+        {...row.message}
         compact={compact}
         context={linkContext}
         registerEventElement={registerEventElement}
@@ -466,7 +481,7 @@ function LegacyChatTranscript({
     }
     const disclosureKey = `${sessionId ?? "none"}:${row.id}`;
     const open = expandedToolGroups.has(disclosureKey);
-    const tools = row.tools.map((tool) => <ToolDetails key={tool.id} tool={tool} context={linkContext} />);
+    const tools = row.tools.map((tool) => <ToolDetails key={tool.id} {...tool} context={linkContext} />);
     return <details
       key={row.id}
       className="cmux-dashboard-toolfold"
@@ -508,7 +523,10 @@ function LegacyChatTranscript({
     /> : null;
   return <div className="cmux-dashboard-chat-transcript">
     {compact && navigationTarget ? createPortal(navigation, navigationTarget) : navigation}
-    <div ref={scrollRef} onScroll={onScroll} role="log" aria-label={dashboardStrings.chatAriaLabel} className="cmux-dashboard-chat">
+    <div ref={scrollRef} tabIndex={0} {...inputProps} onScroll={event => {
+      readScroll(event.currentTarget);
+      refreshUserTurnNav();
+    }} role="log" aria-label={dashboardStrings.chatAriaLabel} className="cmux-dashboard-chat">
     {syntheticSource ? <div ref={syntheticSourceElement} id={`dashboard-event-${syntheticSource.eventId}`} data-dashboard-event={syntheticSource.eventId} className={`cmux-dashboard-msg is-agent is-status-source${syntheticSource.eventId === targetEventId ? " is-source-highlighted" : ""}`}>
       <div className="cmux-dashboard-msg-who"><span>状態イベント</span><span>{clockLabel(syntheticSource.at)}</span></div>
       <div className="cmux-dashboard-msg-plain">{syntheticSource.text}</div>

@@ -1,6 +1,16 @@
 import type { AgentSessionKind, Pane, PaneTab } from "../types";
 import { applyTabAccountToLaunchEnv } from "../components/terminal/terminalLaunchParams";
 
+/** Pane defaults may supply shell settings, but collaboration belongs to a tab. */
+export function tabScopedLaunchEnv(tab: Pick<PaneTab, "launchEnv">, pane: Pick<Pane, "launchEnv">): Record<string, string> {
+  if (tab.launchEnv) return { ...tab.launchEnv };
+  const env = { ...pane.launchEnv };
+  for (const key of Object.keys(env)) {
+    if (/^MYCMUX_LAUNCH_(?:COLLAB(?:_|$)|SUBAGENT_MODELS?$|CODEX_COLLAB$)/i.test(key)) delete env[key];
+  }
+  return env;
+}
+
 export function buildTerminalPaneLaunchEnv(
   pane: Pick<Pane, "launchEnv">,
   activeTab: PaneTab | undefined,
@@ -9,7 +19,7 @@ export function buildTerminalPaneLaunchEnv(
 ): Record<string, string> | undefined {
   if (!activeTab) return undefined;
   const env: Record<string, string> = {
-    ...(activeTab.launchEnv ?? pane.launchEnv ?? {}),
+    ...tabScopedLaunchEnv(activeTab, pane),
     MYCMUX_PANE_SESSION_ID: activeTab.sessionId,
     MYCMUX_TAB_ID: activeTab.id,
   };

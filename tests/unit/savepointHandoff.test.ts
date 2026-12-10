@@ -174,6 +174,14 @@ describe("savepoint handoff draft", () => {
 });
 
 describe("savepoint handoff launch", () => {
+  it("carries collaboration from an opted-in Claude savepoint to Claude", () => {
+    const env = (target: "claude" | "codex", source: "claude" | "codex", profile?: Parameters<typeof buildSavepointHandoffLaunchEnv>[4]) =>
+      buildSavepointHandoffLaunchEnv(target, "saved", "handoff.md", source, profile);
+    expect(env("claude", "claude", { collab: { codex: {} } }).MYCMUX_LAUNCH_COLLAB).toBe("codex");
+    expect(env("claude", "claude").MYCMUX_LAUNCH_COLLAB).toBe("none");
+    expect(env("codex", "claude", { collab: { codex: {} } })).not.toHaveProperty("MYCMUX_LAUNCH_COLLAB");
+    expect(env("claude", "codex", { collab: { codex: {} } })).not.toHaveProperty("MYCMUX_LAUNCH_COLLAB");
+  });
   it("builds the existing launcher contract for Codex", () => {
     expect(buildSavepointHandoffLaunchEnv("codex", "source-session", "C:/shared/handoff.md"))
       .toEqual({
@@ -182,6 +190,7 @@ describe("savepoint handoff launch", () => {
         MYCMUX_HANDOFF_FROM: "claude",
         MYCMUX_HANDOFF_PROMPT_FILE: "C:/shared/handoff.md",
         MYCMUX_HANDOFF_FROM_SESSION: "source-session",
+        MYCMUX_HANDOFF_LAUNCH_KIND: "handoff",
       });
   });
 
@@ -197,6 +206,7 @@ describe("savepoint handoff launch", () => {
       MYCMUX_HANDOFF_FROM: "codex",
       MYCMUX_HANDOFF_PROMPT_FILE: "C:/shared/handoff.md",
       MYCMUX_HANDOFF_FROM_SESSION: "source-session",
+      MYCMUX_HANDOFF_LAUNCH_KIND: "handoff",
     });
   });
 

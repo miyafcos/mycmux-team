@@ -206,7 +206,7 @@ export default function OnlinePanel({ workspaceId, paneId }: OnlinePanelProps) {
       try {
         const cleanup = await cleanupOnlineSavepoints();
         if (generation === loadGenerationRef.current && cleanup.deleted_count > 0) {
-          setCleanupNotice(onlineStrings.cleanupDone);
+          setCleanupNotice(cleanup.expired_count > 0 ? onlineStrings.cleanupExpired : onlineStrings.cleanupDone);
         }
       } catch (cleanupError) {
         console.warn("[mycmux] failed to clean online savepoints", cleanupError);
@@ -329,11 +329,12 @@ export default function OnlinePanel({ workspaceId, paneId }: OnlinePanelProps) {
           savepointSessionId(entry),
           target.handoff_path,
           savepointAgentKind(entry),
+          target.launch_profile,
         ),
       });
     } catch (joinError) {
       console.error("[mycmux] failed to join online savepoint", joinError);
-      setError(cliAccountSessionErrorMessage(joinError) ?? onlineStrings.loadError);
+      setError(cliAccountSessionErrorMessage(joinError) ?? onlineStrings.joinError);
     } finally {
       finish();
     }
@@ -360,7 +361,7 @@ export default function OnlinePanel({ workspaceId, paneId }: OnlinePanelProps) {
     } catch (joinError) {
       console.error("[mycmux] failed to fully join online savepoint", joinError);
       setJoinNotice(null);
-      setError(cliAccountSessionErrorMessage(joinError) ?? onlineStrings.loadError);
+      setError(cliAccountSessionErrorMessage(joinError) ?? onlineStrings.joinError);
     } finally {
       finish();
     }
@@ -377,7 +378,7 @@ export default function OnlinePanel({ workspaceId, paneId }: OnlinePanelProps) {
       ));
     } catch (toggleError) {
       console.error("[mycmux] failed to toggle online savepoint pin", toggleError);
-      setError(onlineStrings.loadError);
+      setError(onlineStrings.pinError);
     }
   }, []);
 
@@ -666,7 +667,7 @@ export default function OnlinePanel({ workspaceId, paneId }: OnlinePanelProps) {
                     <span style={styles.receivedBadge}>{onlineStrings.receivedBadge}</span>
                   )}
                   {entry.warnings_count > 0 && (
-                    <span style={styles.warningBadge}>
+                    <span style={styles.warningBadge} title={onlineStrings.warningCardHint}>
                       {onlineStrings.warningBadge} {entry.warnings_count}
                     </span>
                   )}
@@ -755,6 +756,12 @@ export default function OnlinePanel({ workspaceId, paneId }: OnlinePanelProps) {
                       {entry.files_written_count} {onlineStrings.filesSuffix}
                     </span>
                   </div>
+                  {entry.warnings_count > 0 && (
+                    <p>
+                      {onlineStrings.warningDetailsFile}<br />
+                      {onlineStrings.publishResultLocationLabel} <code style={{ overflowWrap: "anywhere" }}>{entry.bundle_dir}</code>
+                    </p>
+                  )}
                   {trashed ? (
                     <div style={styles.trashActions}>
                       <button

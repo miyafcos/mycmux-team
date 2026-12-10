@@ -182,6 +182,8 @@ struct SavepointManifest {
     #[serde(default)]
     claude_session_id: Option<String>,
     #[serde(default)]
+    launch_profile: Option<crate::claude_launch::Profile>,
+    #[serde(default)]
     files_written: Vec<String>,
     #[serde(default)]
     warnings: Vec<String>,
@@ -265,6 +267,8 @@ pub struct JoinSavepointSummary {
     handoff_path: String,
     cwd_missing: bool,
     source_checkpoint_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    launch_profile: Option<crate::claude_launch::Profile>,
 }
 
 #[derive(Debug, Serialize, PartialEq, Eq)]
@@ -275,6 +279,8 @@ pub struct JoinSavepointFull {
     command_argv: Vec<String>,
     agent_kind: SavepointAgentKind,
     source_checkpoint_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    launch_profile: Option<crate::claude_launch::Profile>,
 }
 
 #[derive(Debug, Serialize, PartialEq, Eq)]
@@ -740,6 +746,13 @@ pub async fn get_savepoint_storage_settings() -> Result<SavepointStorageSettings
 }
 
 #[tauri::command(async)]
+pub(crate) async fn inspect_savepoint_launch_profile(bundle_dir: String) -> Result<Option<crate::claude_launch::Profile>, String> {
+    crate::util::task::run_blocking("inspect_savepoint_launch_profile", move || {
+        read_bundle_profile(&absolute_path(PathBuf::from(bundle_dir))?)
+    }).await
+}
+
+#[tauri::command(async)]
 pub async fn join_savepoint_summary(bundle_dir: String) -> Result<JoinSavepointSummary, String> {
     crate::util::task::run_blocking("join_savepoint_summary", move || {
         let home = dirs::home_dir().ok_or_else(|| "Failed to resolve home directory".to_string())?;
@@ -752,14 +765,15 @@ pub async fn join_savepoint_summary(bundle_dir: String) -> Result<JoinSavepointS
 }
 
 #[tauri::command(async)]
-pub async fn join_savepoint_full(bundle_dir: String) -> Result<JoinSavepointFull, String> {
+pub async fn join_savepoint_full(bundle_dir: String, expected_profile: Option<crate::claude_launch::Profile>) -> Result<JoinSavepointFull, String> {
     crate::util::task::run_blocking("join_savepoint_full", move || {
         let home = dirs::home_dir().ok_or_else(|| "Failed to resolve home directory".to_string())?;
-        join_savepoint_full_from_config(
+        join_savepoint_full_checked(
             Path::new(&bundle_dir),
             &savepoint_config_path(&home),
             &home,
             &home.join(".claude").join("projects"),
+            &crate::agent_home_roots::accounts(crate::cli_accounts::CliProvider::Codex), Some(&expected_profile),
         )
     }).await
 }

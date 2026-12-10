@@ -1,3 +1,4 @@
+import { ClaudeLaunchBadge } from "../layout/ClaudeLaunchBadge";
 import { useAgentServiceVisibility } from "../../hooks/useAgentServiceVisibility";
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { CSSProperties, KeyboardEvent as ReactKeyboardEvent, ReactNode } from "react";
@@ -26,6 +27,7 @@ import { openTabSweepInDashboard } from "../layout/tabSweep";
 import { formatShortcutLabel } from "../../lib/keybindings";
 import { useKeybindingStore } from "../../stores/keybindingStore";
 import { resumeStrings } from "../workspace/terminalPaneStrings";
+import { liveHandoffLaunchSpecEnv } from "../../lib/handoffLaunchSpec";
 import "./CrsmPalette.css";
 
 interface CrsmPaletteProps {
@@ -130,11 +132,13 @@ function highlightedLabel(
   return <>{parts}</>;
 }
 
+import { launcherTabStrings } from "../settings/tabs/launcherTabStrings";
+
 const SOURCE_LABELS: Record<string, string> = {
-  "claude-live": "live",
-  "claude-index": "archive",
+  "claude-live": launcherTabStrings.crsmSourceClaudeLive,
+  "claude-index": launcherTabStrings.crsmSourceClaudeIndex,
   "codex-jsonl": "codex",
-  "claude-codex-jsonl": "hybrid",
+  "claude-codex-jsonl": launcherTabStrings.crsmSourceClaudeCodex,
 };
 
 function sourceShort(source: string): string {
@@ -172,7 +176,7 @@ const SESSION_FILTER_LABELS: Record<SessionFilterKind, string> = {
   "all": "すべて",
   "claude": "Claude Code",
   "codex": "Codex",
-  "claude-codex": "Hybrid",
+  "claude-codex": "claude-codex",
 };
 
 function defaultTargetFor(kind: TargetKind | undefined): OpenTargetKind {
@@ -182,24 +186,24 @@ function defaultTargetFor(kind: TargetKind | undefined): OpenTargetKind {
 function agentTitle(kind: OpenTargetKind): string {
   if (kind === "claude") return "Claude Code";
   if (kind === "codex") return "Codex";
-  return "Claude Codex Hybrid";
+  return "claude-codex";
 }
 
 function agentBadge(kind: TargetKind): string {
   if (kind === "claude") return "Claude";
   if (kind === "codex") return "Codex";
-  return "Hybrid";
+  return "claude-codex";
 }
 
 function agentSubtitle(session: (CrsmSessionEntry & { kind: TargetKind }) | undefined, target: OpenTargetKind): string {
   if (!session) return `${agentBadge(target)}で開く`;
-  if (session.kind === target) return `${agentBadge(target)}履歴を復帰`;
-  return `${agentBadge(session.kind)}履歴を引き継ぎ`;
+  if (session.kind === target) return `${agentBadge(target)}の履歴を開く`;
+  return `${agentBadge(session.kind)}から引き継ぐ`;
 }
 
 function targetSummary(session: CrsmSessionEntry | undefined, target: OpenTargetKind): string {
   if (!session) return "";
-  if (session.kind === target) return `${agentTitle(target)}でそのまま復帰`;
+  if (session.kind === target) return `${agentTitle(target)}で開く`;
   return `${agentTitle(target)}へ引き継ぎ`;
 }
 
@@ -329,7 +333,7 @@ function formatRelative(iso: string | null | undefined): string {
   const ms = Date.now() - t;
   if (ms < 0) return "now";
   const sec = Math.floor(ms / 1000);
-  if (sec < 60) return `${sec}s前`;
+  if (sec < 60) return `${sec}秒前`;
   const min = Math.floor(sec / 60);
   if (min < 60) return `${min}分前`;
   const hour = Math.floor(min / 60);
@@ -408,13 +412,34 @@ function exactCrsmSessionMatch(
 
 function directResumeUnavailableMessage(session: CrsmSessionEntry): string | null {
   if (session.kind === "claude" && !session.transcript_path) {
-    return "この Claude 履歴は要約だけで、直接 Resume できる実体ファイルがありません。別の履歴を選ぶか、別エージェントへの引き継ぎを使ってください。";
+    return "この Claude の履歴には再開に必要な会話記録がありません。別の履歴を選ぶか、別のエージェントに引き継いでください。";
   }
   return null;
 }
 
 function isSummaryOnlyClaudeSession(session: CrsmSessionEntry): boolean {
   return session.kind === "claude" && !session.transcript_path && Boolean(session.summary_file);
+}
+
+/**
+ * Launch env for a handoff seat started from a history row. A seat whose source is the same
+ * kind and still live starts on that source's model and effort; otherwise it is the plain
+ * handoff env and the seat starts on the user's own config.
+ */
+export function buildCrsmHandoffLaunchEnv(
+  session: Pick<CrsmSessionEntry, "kind" | "id">,
+  targetKind: CrsmSessionEntry["kind"],
+  handoffPromptFile: string,
+): Record<string, string> {
+  return {
+    MYCMUX_AGENT_KIND: targetKind,
+    MYCMUX_HANDOFF: targetKind,
+    MYCMUX_HANDOFF_FROM: session.kind,
+    MYCMUX_HANDOFF_PROMPT_FILE: handoffPromptFile,
+    MYCMUX_HANDOFF_FROM_SESSION: session.id,
+    MYCMUX_HANDOFF_LAUNCH_KIND: "handoff",
+    ...liveHandoffLaunchSpecEnv(session.kind, targetKind, session.id),
+  };
 }
 
 function sessionKey(session: CrsmSessionEntry | undefined): string | null {
@@ -940,7 +965,7 @@ export default function CrsmPalette({ open, onClose }: CrsmPaletteProps) {
         if (isSummaryOnlyClaudeSession(sessionToOpen)) {
           if (summaryOnlyConfirmKey !== selectedKey) {
             setSummaryOnlyConfirmKey(selectedKey);
-            setError("要約から新セッションとして再開します — もう一度 Enter で実行");
+            setError("会話記録がないため、要約から新しいセッションを開きます。同じ履歴をもう一度クリックするか、Enter を押してください。");
             return;
           }
           const result = await withTimeout(
@@ -948,10 +973,7 @@ export default function CrsmPalette({ open, onClose }: CrsmPaletteProps) {
             HANDOFF_TIMEOUT_MS,
             "CRSM handoff",
           );
-          launchEnv.MYCMUX_HANDOFF = targetKind;
-          launchEnv.MYCMUX_HANDOFF_FROM = sessionToOpen.kind;
-          launchEnv.MYCMUX_HANDOFF_PROMPT_FILE = result.path;
-          launchEnv.MYCMUX_HANDOFF_FROM_SESSION = sessionToOpen.id;
+          Object.assign(launchEnv, buildCrsmHandoffLaunchEnv(sessionToOpen, targetKind, result.path));
           agentSessionId = undefined;
         } else {
           const exact = canFastDirectResume(sessionToOpen)
@@ -975,10 +997,7 @@ export default function CrsmPalette({ open, onClose }: CrsmPaletteProps) {
           HANDOFF_TIMEOUT_MS,
           "CRSM handoff",
         );
-        launchEnv.MYCMUX_HANDOFF = targetKind;
-        launchEnv.MYCMUX_HANDOFF_FROM = sessionToOpen.kind;
-        launchEnv.MYCMUX_HANDOFF_PROMPT_FILE = result.path;
-        launchEnv.MYCMUX_HANDOFF_FROM_SESSION = sessionToOpen.id;
+        Object.assign(launchEnv, buildCrsmHandoffLaunchEnv(sessionToOpen, targetKind, result.path));
         agentSessionId = undefined;
       }
 
@@ -1124,7 +1143,7 @@ export default function CrsmPalette({ open, onClose }: CrsmPaletteProps) {
                 ? <><span className="cmux-spinner" aria-hidden="true" />読み込み中...</>
                 : query.trim()
                   ? `${STR_DEEP_SEARCH_CTA} (現在 ${listed.length} 件)`
-                  : `さらに過去のセッションを読み込む (現在 ${listed.length} 件 → 全件)`}
+                  : `過去のセッションをさらに読み込む (表示中 ${listed.length} 件)`}
             </button>
           ) : null}
         <div style={styles.mainArea}>
@@ -1183,14 +1202,15 @@ export default function CrsmPalette({ open, onClose }: CrsmPaletteProps) {
                   <span style={styles.itemRow2Cwd} title={session.cwd}>{shortenCwdForDisplay(session.cwd)}</span>
                   <span style={styles.itemRow2Sep}>·</span>
                   <span style={styles.itemRow2Source}>{sourceShort(session.source)}</span>
+                  <ClaudeLaunchBadge profile={session.launch_profile} />
                   {(session.files_modified?.length ?? 0) > 0 ? (
-                    <span style={styles.itemRow2Tag} aria-label={`Modified files: ${session.files_modified.length}`}>
+                    <span style={styles.itemRow2Tag} aria-label={launcherTabStrings.crsmModifiedFilesAria(session.files_modified.length)}>
                       <PencilIcon />
                       <span style={styles.metadataCount}>{session.files_modified.length}</span>
                     </span>
                   ) : null}
                   {(session.incomplete_tasks?.length ?? 0) > 0 ? (
-                    <span style={styles.itemRow2Tag} aria-label={`Incomplete tasks: ${session.incomplete_tasks.length}`}>
+                    <span style={styles.itemRow2Tag} aria-label={launcherTabStrings.crsmIncompleteTasksAria(session.incomplete_tasks.length)}>
                       <TaskIcon />
                       <span style={styles.metadataCount}>{session.incomplete_tasks.length}</span>
                     </span>
@@ -1228,6 +1248,7 @@ export default function CrsmPalette({ open, onClose }: CrsmPaletteProps) {
                       {agentBadge(selected.kind)}
                     </span>
                     <span style={styles.detailTitle}>{agentTitle(selected.kind)}</span>
+                    <ClaudeLaunchBadge profile={selected.launch_profile} />
                     <span style={styles.detailTopBarSep}>·</span>
                     <span style={styles.detailTopBarTime}>
                       {formatStamp(selected.started_at ?? selected.last_activity)}

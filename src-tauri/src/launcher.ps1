@@ -4,6 +4,30 @@
 $script:MycmuxTerminalCommand = $env:MYCMUX_LAUNCH_COMMAND
 [Environment]::SetEnvironmentVariable("MYCMUX_LAUNCH_COMMAND", $null, "Process")
 
+# Rust resolves the profile before the shell starts. Capture its child environment
+# before any helper can run, then only put it back for the one Claude invocation.
+$script:MycmuxProfile = $env:MYCMUX_LAUNCH_PROFILE
+$script:MycmuxProfileRecord = $env:MYCMUX_LAUNCH_PROFILE_RECORD
+$script:MycmuxClaudeFresh = $env:MYCMUX_LAUNCH_CLAUDE_FRESH
+$script:MycmuxProfileEnv = @{}
+foreach ($key in @('MYCMUX_LAUNCH_PROFILE', 'MYCMUX_LAUNCH_PROFILE_RECORD', 'MYCMUX_LAUNCH_CLAUDE_FRESH',
+    'MYCMUX_LAUNCH_SUBAGENT_MODEL', 'MYCMUX_LAUNCH_COLLAB_CODEX_MODEL', 'MYCMUX_LAUNCH_COLLAB_AGY_MODEL',
+    'MYCMUX_LAUNCH_PROFILE_SUBAGENT_MODEL', 'MYCMUX_COLLAB_CODEX_MODEL', 'MYCMUX_COLLAB_AGY_MODEL')) {
+  [Environment]::SetEnvironmentVariable($key, $null, 'Process')
+}
+foreach ($key in @('CODEX_COLLAB', 'AGY_COLLAB', 'GROK_COLLAB', 'MYCMUX_SUBAGENT_MODELS', 'MYCMUX_COLLAB', 'MYCMUX_COLLAB_CODEX_MODELS',
+    'MYCMUX_COLLAB_CODEX_EFFORT', 'MYCMUX_COLLAB_AGY_MODELS', 'MYCMUX_COLLAB_AGY_EFFORT',
+    'MYCMUX_COLLAB_GROK_MODELS', 'MYCMUX_COLLAB_GROK_EFFORT')) {
+  $value = [Environment]::GetEnvironmentVariable($key, 'Process')
+  if ($script:MycmuxProfile -and $value) { $script:MycmuxProfileEnv[$key] = $value }
+  [Environment]::SetEnvironmentVariable($key, $null, 'Process')
+}
+$knownClaudeId = $env:MYCMUX_SESSION_ID -match '^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$'
+if ($knownClaudeId -and $env:MYCMUX_LAUNCH_TARGET -ceq 'claude-resume' -and
+    -not $env:MYCMUX_HANDOFF -and -not $env:MYCMUX_RESUME) {
+  $env:MYCMUX_RESUME = 'claude'
+}
+
 function Invoke-MycmuxTerminalShell {
   $__mycmuxTerminalLine = $script:MycmuxTerminalCommand
   $script:MycmuxTerminalCommand = $null
@@ -70,6 +94,29 @@ function global:Get-MycmuxHookCapability {
   }
 }
 
+# cmd expands the variable once. Its contents are never parsed as percent
+# substitutions, and the temporary command line is cleared before the shim runs.
+function global:Invoke-MycmuxClaudeBatch {
+  param([string]$Executable, [object[]]$AgentArgs)
+  $words = foreach ($arg in @($Executable) + $AgentArgs) {
+    $value = [string]$arg
+    if ($value -match '[\r\n]') { throw 'A Windows batch argument must be on one line.' }
+    $value = [regex]::Replace($value, '(\\*)"', '$1$1""')
+    '"' + [regex]::Replace($value, '(\\+)$', '$1$1') + '"'
+  }
+  $start = [Diagnostics.ProcessStartInfo]::new()
+  $start.FileName = $env:ComSpec
+  $start.WorkingDirectory = $ExecutionContext.SessionState.Path.CurrentFileSystemLocation.ProviderPath
+  $start.UseShellExecute = $false
+  $start.Arguments = '/d /s /v:off /c set MYCMUX_CLAUDE_CMDLINE=&%MYCMUX_CLAUDE_CMDLINE%'
+  $start.EnvironmentVariables['MYCMUX_CLAUDE_CMDLINE'] = $words -join ' '
+  $process = [Diagnostics.Process]::Start($start)
+  try {
+    $process.WaitForExit()
+    $global:LASTEXITCODE = $process.ExitCode
+  } finally { $process.Dispose() }
+}
+
 function global:Invoke-MycmuxAgentWithHook {
   param(
     [Parameter(Mandatory = $true)][string]$Provider,
@@ -88,15 +135,116 @@ function global:Invoke-MycmuxAgentWithHook {
       [Environment]::SetEnvironmentVariable("MYCMUX_HOOK_CAP", $capability, "Process")
     }
     [Environment]::SetEnvironmentVariable("MYCMUX_LAUNCH_KIND", $launchKind, "Process")
-    & $Executable @AgentArgs
+    if ($Provider -eq 'claude' -and $Executable -match '\.(cmd|bat)$') {
+      Invoke-MycmuxClaudeBatch $Executable $AgentArgs
+    } else { & $Executable @AgentArgs }
   } finally {
     [Environment]::SetEnvironmentVariable("MYCMUX_HOOK_CAP", $previous, "Process")
     [Environment]::SetEnvironmentVariable("MYCMUX_LAUNCH_KIND", $previousLaunchKind, "Process")
   }
 }
 
+function Undo-MycmuxRecordedLaunch {
+  $id = $script:MycmuxRecordedId
+  if ($id -cmatch '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$') {
+    $runtime = if ($env:MYCMUX_RUNTIME_DIR) { $env:MYCMUX_RUNTIME_DIR } else { Join-Path $HOME '.mycmux' }
+    $root = Join-Path $runtime 'claude-launch'
+    [IO.File]::Delete((Join-Path (Join-Path $root 'sessions') $id))
+    if ($script:MycmuxOwnMarker) { [IO.File]::Delete((Join-Path (Join-Path $root 'required') $id)) }
+    [IO.File]::Delete((Join-Path (Join-Path $root 'claims') $id))
+  }
+  $script:MycmuxRecordedId = $null
+  $script:MycmuxOwnMarker = $false
+}
+
 function global:claude {
-  Invoke-MycmuxAgentWithHook "claude" (Join-Path $HOME "bin\claude.cmd") @($args)
+  $executable = Join-Path $HOME "bin\claude.cmd"
+  $name = $script:MycmuxProfile
+  $committed = $script:MycmuxProfileCommitted
+  $script:MycmuxProfileCommitted = $false
+  $profileEnv = $script:MycmuxProfileEnv
+  $script:MycmuxProfile = $null
+  $script:MycmuxProfileRecord = $null
+  $script:MycmuxClaudeFresh = $null
+  $script:MycmuxProfileEnv = @{}
+  $launchArgs = @($args)
+  $previous = @{}
+  try {
+    if ($name -cmatch '^v3-[0-9a-f]{24}$') {
+      $runtime = if ($env:MYCMUX_RUNTIME_DIR) { $env:MYCMUX_RUNTIME_DIR } else { Join-Path $HOME '.mycmux' }
+      $directory = Join-Path (Join-Path (Join-Path $runtime 'claude-launch') 'profiles') $name
+      $settings = Join-Path $directory 'settings.json'
+      $promptPath = Join-Path $directory 'prompt.txt'
+      if ([IO.File]::Exists($settings) -and [IO.File]::Exists($promptPath)) {
+        $flags = @('--settings', $settings)
+        $prompt = [IO.File]::ReadAllText($promptPath) -replace '[\r\n]', ''
+        if ($prompt) { $flags += @('--append-system-prompt', $prompt) }
+        $launchArgs = $flags + $launchArgs
+        foreach ($key in $profileEnv.Keys) {
+          $previous[$key] = [Environment]::GetEnvironmentVariable($key, 'Process')
+          [Environment]::SetEnvironmentVariable($key, $profileEnv[$key], 'Process')
+        }
+      } else {
+        if ($committed) { Undo-MycmuxRecordedLaunch; Write-Warning 'Claude launch profile is unavailable after recording; launch stopped.'; return }
+        Write-Host 'Claude launch profile is unavailable; starting without it.'
+      }
+    }
+    $script:MycmuxRecordedId = $null
+    $script:MycmuxOwnMarker = $false
+    Invoke-MycmuxAgentWithHook 'claude' $executable $launchArgs
+  } finally {
+    if ($script:MycmuxRecordedId) { Undo-MycmuxRecordedLaunch }
+    foreach ($key in $previous.Keys) { [Environment]::SetEnvironmentVariable($key, $previous[$key], 'Process') }
+  }
+}
+
+function Write-MycmuxClaudeLaunchRecord {
+  param([string]$Id)
+  if ($script:MycmuxProfile -cnotmatch '^v3-[0-9a-f]{24}$') { return $true }
+  if ($Id -cnotmatch '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$') { return $false }
+  $runtime = if ($env:MYCMUX_RUNTIME_DIR) { $env:MYCMUX_RUNTIME_DIR } else { Join-Path $HOME '.mycmux' }
+  $root = Join-Path $runtime 'claude-launch'
+  $profileDir = Join-Path (Join-Path $root 'profiles') $script:MycmuxProfile
+  if (-not [IO.File]::Exists((Join-Path $profileDir 'settings.json')) -or
+      -not [IO.File]::Exists((Join-Path $profileDir 'prompt.txt'))) {
+    $script:MycmuxProfile = $null
+    $script:MycmuxProfileRecord = $null
+    $script:MycmuxProfileEnv = @{}
+    Write-Warning 'Claude launch profile is unavailable; starting without it.'
+    return $true
+  }
+  try {
+    if (-not $script:MycmuxProfileRecord) { throw 'Missing launch record' }
+    $directory = Join-Path $root 'sessions'
+    [void][IO.Directory]::CreateDirectory($directory)
+    $required = Join-Path $root 'required'
+    [void][IO.Directory]::CreateDirectory($required)
+    $target = Join-Path $directory $Id
+    $staged = Join-Path $directory ([guid]::NewGuid().ToString() + '.pending')
+    $line = $script:MycmuxProfileRecord + [char]10
+    try {
+      [IO.File]::WriteAllText($staged, $line, [Text.UTF8Encoding]::new($false))
+      [IO.File]::Move($staged, $target)
+      $script:MycmuxRecordedId = $Id
+      $script:MycmuxOwnMarker = $false
+      $markerPath = Join-Path $required $Id
+      try {
+        $marker = [IO.File]::Open($markerPath, 'CreateNew', 'Write', 'ReadWrite')
+        $script:MycmuxOwnMarker = $true
+      } catch [IO.IOException] {
+        if (-not [IO.File]::Exists($markerPath)) { throw }
+        $marker = [IO.File]::Open($markerPath, 'Open', 'Write', 'ReadWrite')
+      }
+      $marker.Dispose()
+      $script:MycmuxProfileCommitted = $true
+    } finally { if ([IO.File]::Exists($staged)) { [IO.File]::Delete($staged) } }
+    return $true
+  } catch {
+    if ($script:MycmuxRecordedId -eq $Id) { Undo-MycmuxRecordedLaunch }
+    else { [IO.File]::Delete((Join-Path (Join-Path $root 'claims') $Id)) }
+    Write-Host 'Could not save the Claude launch profile for the new conversation.'
+    return $false
+  }
 }
 
 function global:Get-MycmuxClaudeCodexLaunchArgs {
@@ -208,14 +356,11 @@ function Write-MycmuxSessionMapping {
     [string]$Kind,
     [string]$SessionId
   )
-  if ([string]::IsNullOrWhiteSpace($PaneId) -or [string]::IsNullOrWhiteSpace($SessionId)) {
-    return
-  }
-  $mappingId = if ($env:MYCMUX_TAB_ID -match "^[0-9a-fA-F-]{36}$") { $env:MYCMUX_TAB_ID } else { $PaneId }
-  if ([string]::IsNullOrWhiteSpace($mappingId)) {
-    return
-  }
+  if ([string]::IsNullOrWhiteSpace($SessionId)) { return }
   $runtimeDir = if ($env:MYCMUX_RUNTIME_DIR) { $env:MYCMUX_RUNTIME_DIR } else { Join-Path $HOME ".mycmux" }
+  if ([string]::IsNullOrWhiteSpace($PaneId)) { return }
+  $mappingId = if ($env:MYCMUX_TAB_ID -match "^[0-9a-fA-F-]{36}$") { $env:MYCMUX_TAB_ID } else { $PaneId }
+  if ([string]::IsNullOrWhiteSpace($mappingId)) { return }
   $mapDir = Join-Path $runtimeDir "pane-sessions"
   New-Item -ItemType Directory -Force -Path $mapDir | Out-Null
   $mapPath = Join-Path $mapDir "$mappingId.txt"
@@ -331,18 +476,29 @@ function Get-MycmuxClaudeCodexProjectDir {
 }
 
 function Get-MycmuxStableSessionId {
-  param([string]$ProjectDir)
-  if ($env:MYCMUX_TAB_ID) {
-    $candidate = $env:MYCMUX_TAB_ID
-    if ([string]::IsNullOrWhiteSpace($ProjectDir) -or -not (Test-Path -LiteralPath (Join-Path $ProjectDir "$candidate.jsonl"))) {
-      return $candidate
-    }
-  }
+  param([string]$ProjectDir, [switch]$Fresh)
+  $runtime = if ($env:MYCMUX_RUNTIME_DIR) { $env:MYCMUX_RUNTIME_DIR } else { Join-Path $HOME '.mycmux' }
+  $root = Join-Path $runtime 'claude-launch'
+  $claims = Join-Path $root "claims"
+  [void][IO.Directory]::CreateDirectory($claims)
+  $candidate = ([string]$env:MYCMUX_TAB_ID).ToLowerInvariant()
+  $random = $Fresh -or $script:MycmuxClaudeFresh -ceq '1'
   while ($true) {
-    $candidate = ([guid]::NewGuid()).ToString().ToLowerInvariant()
-    if ([string]::IsNullOrWhiteSpace($ProjectDir) -or -not (Test-Path -LiteralPath (Join-Path $ProjectDir "$candidate.jsonl"))) {
-      return $candidate
+    if ($random -or $candidate -cnotmatch '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$') {
+      $candidate = ([guid]::NewGuid()).ToString()
     }
+    if (-not (Test-Path -LiteralPath (Join-Path $root "sessions/$candidate")) -and
+        -not (Test-Path -LiteralPath (Join-Path $root "required/$candidate")) -and
+        (-not $ProjectDir -or -not (Test-Path -LiteralPath (Join-Path $ProjectDir "$candidate.jsonl"))) -and
+        -not (Find-MycmuxClaudeSessionFile $candidate)) {
+      $claim = Join-Path $claims $candidate
+      try {
+        $file = [IO.File]::Open($claim, 'CreateNew', 'Write', 'Read')
+        $file.Dispose()
+        return $candidate
+      } catch [IO.IOException] { if (-not [IO.File]::Exists($claim)) { throw } }
+    }
+    $random = $true
   }
 }
 
@@ -435,6 +591,7 @@ function Start-MycmuxSessionTracking {
       Where-Object { -not $claimedSessionIds.Contains($_.SessionId) })
     if ($remainingCandidates.Count -ne 1) { return }
     $sessionId = $remainingCandidates[0].SessionId
+
     New-Item -ItemType Directory -Force -Path $mapDir | Out-Null
     $mapPath = Join-Path $mapDir "$PaneId.txt"
     $encoding = New-Object System.Text.UTF8Encoding($false)
@@ -452,8 +609,10 @@ function Start-MycmuxCommandSessionTracking {
   }
   if ($CommandText -like "*claude-codex*") {
     Start-MycmuxSessionTracking $PaneId "claude-codex" (Get-MycmuxClaudeCodexProjectDir)
-  } elseif (($CommandText -eq "claude" -or $CommandText.StartsWith("claude ")) -and $CommandText -notmatch "(^|\s)--session-id(=|\s)") {
-    Start-MycmuxSessionTracking $PaneId "claude" (Get-MycmuxClaudeProjectDir)
+  } elseif ($CommandText -eq "claude" -or $CommandText.StartsWith("claude ")) {
+    if ($CommandText -notmatch "(^|\s)--session-id(=|\s)") {
+      Start-MycmuxSessionTracking $PaneId "claude" (Get-MycmuxClaudeProjectDir)
+    }
   } elseif ($CommandText -eq "grok" -or $CommandText.StartsWith("grok ")) {
     # Grok receives an explicit id before launch; its log format is not tracked here.
     return
@@ -484,6 +643,7 @@ function Add-MycmuxClaudeSessionIdToCommandText {
   if ([string]::IsNullOrWhiteSpace($sid)) {
     return $CommandText
   }
+  if (-not (Write-MycmuxClaudeLaunchRecord $sid)) { return }
   Write-MycmuxSessionMapping $env:MYCMUX_PANE_SESSION_ID "claude" $sid
   return "claude --session-id $sid$($CommandText.Substring(6))"
 }
@@ -499,6 +659,7 @@ function Add-MycmuxClaudeSessionIdToCommandArray {
   if ([string]::IsNullOrWhiteSpace($sid)) {
     return $Command
   }
+  if (-not (Write-MycmuxClaudeLaunchRecord $sid)) { return }
   Write-MycmuxSessionMapping $env:MYCMUX_PANE_SESSION_ID "claude" $sid
   if ($Command.Count -gt 1) {
     return @("claude", "--session-id", $sid) + $Command[1..($Command.Count - 1)]
@@ -691,6 +852,7 @@ function Add-MycmuxLaunchSpecToCommandArray {
   if ($leaf -eq "claude" -or $leaf -eq "claude-codex") {
     if ($model) { $extra += @("--model", $model) }
     if ($effort) { $extra += @("--effort", $effort) }
+
   } elseif ($leaf -eq "codex") {
     if ($model) { $extra += @("--model", $model) }
     # codex has no native effort flag; reasoning effort is a config override.
@@ -802,6 +964,7 @@ function Invoke-MycmuxHandoffFromEnv {
         Start-MycmuxSessionTracking $env:MYCMUX_PANE_SESSION_ID "claude" (Get-MycmuxClaudeProjectDir)
         Invoke-MycmuxCommandArray -Command (Add-MycmuxLaunchSpecToCommandArray @("claude", "--allow-dangerously-skip-permissions", "--permission-mode", "auto", $bootstrap))
       } else {
+        if (-not (Write-MycmuxClaudeLaunchRecord $sid)) { return $true }
         Write-MycmuxSessionMapping $env:MYCMUX_PANE_SESSION_ID "claude" $sid
         Invoke-MycmuxCommandArray -Command (Add-MycmuxLaunchSpecToCommandArray @("claude", "--session-id", $sid, "--allow-dangerously-skip-permissions", "--permission-mode", "auto", $bootstrap))
       }
@@ -969,13 +1132,8 @@ function Invoke-MycmuxResumeFromEnv {
   switch -Wildcard ($env:MYCMUX_RESUME) {
     "claude-codex*" {
       if ($env:MYCMUX_SESSION_ID) {
-        if ($env:MYCMUX_RESUME_FORK -eq "1") {
-          Start-MycmuxSessionTracking $env:MYCMUX_PANE_SESSION_ID "claude-codex" (Get-MycmuxClaudeCodexProjectDir)
-          Invoke-MycmuxCommandArray -Command (Add-MycmuxLaunchSpecToCommandArray @("claude-codex", "--resume", $env:MYCMUX_SESSION_ID, "--fork-session"))
-        } else {
-          Write-MycmuxSessionMapping $env:MYCMUX_PANE_SESSION_ID "claude-codex" $env:MYCMUX_SESSION_ID
-          Invoke-MycmuxCommandArray -Command (Add-MycmuxLaunchSpecToCommandArray @("claude-codex", "--resume", $env:MYCMUX_SESSION_ID))
-        }
+        Write-MycmuxSessionMapping $env:MYCMUX_PANE_SESSION_ID "claude-codex" $env:MYCMUX_SESSION_ID
+        Invoke-MycmuxCommandArray -Command (Add-MycmuxLaunchSpecToCommandArray @("claude-codex", "--resume", $env:MYCMUX_SESSION_ID))
       } else {
         $script:MycmuxPendingLaunchKind = "new"
         Start-MycmuxSessionTracking $env:MYCMUX_PANE_SESSION_ID "claude-codex" (Get-MycmuxClaudeCodexProjectDir)
@@ -985,34 +1143,16 @@ function Invoke-MycmuxResumeFromEnv {
       return $true
     }
     "claude*" {
-      if ($env:MYCMUX_SESSION_ID) {
-        if (Set-MycmuxClaudeResumeLocation $env:MYCMUX_SESSION_ID) {
-          if ($env:MYCMUX_RESUME_FORK -eq "1") {
-            Start-MycmuxSessionTracking $env:MYCMUX_PANE_SESSION_ID "claude" (Get-MycmuxClaudeProjectDir)
-            Invoke-MycmuxCommandArray -Command (Add-MycmuxLaunchSpecToCommandArray @("claude", "--allow-dangerously-skip-permissions", "--permission-mode", "auto", "--resume", $env:MYCMUX_SESSION_ID, "--fork-session"))
-          } else {
-            Write-MycmuxSessionMapping $env:MYCMUX_PANE_SESSION_ID "claude" $env:MYCMUX_SESSION_ID
-            Invoke-MycmuxCommandArray -Command (Add-MycmuxLaunchSpecToCommandArray @("claude", "--allow-dangerously-skip-permissions", "--permission-mode", "auto", "--resume", $env:MYCMUX_SESSION_ID))
-          }
-        } elseif ($env:MYCMUX_SESSION_ID -match '^[0-9a-fA-F-]{36}$' -and -not (Find-MycmuxClaudeSessionFile $env:MYCMUX_SESSION_ID)) {
-          $script:MycmuxPendingLaunchKind = "new"
-          # Nothing was ever written under this id — a pane that was opened and
-          # never typed into. There is no conversation to lose and no reason to
-          # say one could not be restored: start under the same id, so the tab,
-          # the mapping and the transcript Claude is about to write all agree.
-          Write-MycmuxSessionMapping $env:MYCMUX_PANE_SESSION_ID "claude" $env:MYCMUX_SESSION_ID
-          Invoke-MycmuxCommandArray -Command (Add-MycmuxLaunchSpecToCommandArray @("claude", "--allow-dangerously-skip-permissions", "--permission-mode", "auto", "--session-id", $env:MYCMUX_SESSION_ID))
-        } else {
-          $script:MycmuxPendingLaunchKind = "new"
-          Start-MycmuxSessionTracking $env:MYCMUX_PANE_SESSION_ID "claude" (Get-MycmuxClaudeProjectDir)
-          Write-Host "  Previous conversation could not be restored; starting a new session."
-          Invoke-MycmuxCommandArray -Command (Add-MycmuxLaunchSpecToCommandArray @("claude", "--allow-dangerously-skip-permissions", "--permission-mode", "auto"))
-        }
+      if ($env:MYCMUX_SESSION_ID -and (Set-MycmuxClaudeResumeLocation $env:MYCMUX_SESSION_ID)) {
+        Write-MycmuxSessionMapping $env:MYCMUX_PANE_SESSION_ID "claude" $env:MYCMUX_SESSION_ID
+        Invoke-MycmuxCommandArray -Command (Add-MycmuxLaunchSpecToCommandArray @("claude", "--allow-dangerously-skip-permissions", "--permission-mode", "auto", "--resume", $env:MYCMUX_SESSION_ID))
       } else {
         $script:MycmuxPendingLaunchKind = "new"
-        Start-MycmuxSessionTracking $env:MYCMUX_PANE_SESSION_ID "claude" (Get-MycmuxClaudeProjectDir)
         Write-Host "  Previous conversation could not be restored; starting a new session."
-        Invoke-MycmuxCommandArray -Command (Add-MycmuxLaunchSpecToCommandArray @("claude", "--allow-dangerously-skip-permissions", "--permission-mode", "auto"))
+        $sid = Get-MycmuxStableSessionId (Get-MycmuxClaudeProjectDir) -Fresh
+        if (-not (Write-MycmuxClaudeLaunchRecord $sid)) { return $true }
+        Write-MycmuxSessionMapping $env:MYCMUX_PANE_SESSION_ID "claude" $sid
+        Invoke-MycmuxCommandArray -Command (Add-MycmuxLaunchSpecToCommandArray @("claude", "--allow-dangerously-skip-permissions", "--permission-mode", "auto", "--session-id", $sid))
       }
       return $true
     }
@@ -1022,12 +1162,8 @@ function Invoke-MycmuxResumeFromEnv {
     }
     "grok*" {
       if ($env:MYCMUX_SESSION_ID) {
-        if ($env:MYCMUX_RESUME_FORK -eq "1") {
-          Invoke-MycmuxCommandArray -Command @("grok", "--no-alt-screen", "--resume", $env:MYCMUX_SESSION_ID, "--fork-session")
-        } else {
-          Write-MycmuxSessionMapping $env:MYCMUX_PANE_SESSION_ID "grok" $env:MYCMUX_SESSION_ID
-          Invoke-MycmuxCommandArray -Command @("grok", "--no-alt-screen", "--resume", $env:MYCMUX_SESSION_ID)
-        }
+        Write-MycmuxSessionMapping $env:MYCMUX_PANE_SESSION_ID "grok" $env:MYCMUX_SESSION_ID
+        Invoke-MycmuxCommandArray -Command @("grok", "--no-alt-screen", "--resume", $env:MYCMUX_SESSION_ID)
       } else {
         Invoke-MycmuxCommandArray -Command @("grok", "--no-alt-screen", "--continue")
       }
@@ -1093,26 +1229,28 @@ $CodexModels = @(
   New-MycmuxModelChoice "Terra (5.6)" "gpt-5.6-terra"
   New-MycmuxModelChoice "Luna (5.6)" "gpt-5.6-luna"
 )
-# agy 1.5.10: agy models, verified 2026-11-18.
+# agy 1.5.27: agy models, verified 2026-12-09.
 $AgyModels = @(
+  New-MycmuxModelChoice "Gemini 4 Neon (High)" "gemini-4-neon-high"
+  New-MycmuxModelChoice "Gemini 4 Neon (XHigh)" "gemini-4-neon-xhigh"
+  New-MycmuxModelChoice "Gemini 4 Neon (Medium)" "gemini-4-neon-medium"
+  New-MycmuxModelChoice "Gemini 4 Neon (Low)" "gemini-4-neon-low"
   New-MycmuxModelChoice "Gemini 4 Carbon (Medium)" "gemini-4-carbon-medium"
   New-MycmuxModelChoice "Gemini 4 Carbon (High)" "gemini-4-carbon-high"
   New-MycmuxModelChoice "Gemini 4 Carbon (Low)" "gemini-4-carbon-low"
-  New-MycmuxModelChoice "Gemini 4 Argon (Medium)" "gemini-4-argon-medium"
-  New-MycmuxModelChoice "Gemini 4 Argon (High)" "gemini-4-argon-high"
-  New-MycmuxModelChoice "Gemini 4 Argon (Low)" "gemini-4-argon-low"
   New-MycmuxModelChoice "Gemini 4 Hydrogen (High)" "gemini-4-hydrogen-high"
   New-MycmuxModelChoice "Gemini 4 Hydrogen (XHigh)" "gemini-4-hydrogen-xhigh"
   New-MycmuxModelChoice "Gemini 4 Hydrogen (Medium)" "gemini-4-hydrogen-medium"
   New-MycmuxModelChoice "Gemini 4 Hydrogen (Low)" "gemini-4-hydrogen-low"
+  New-MycmuxModelChoice "Orchestrator (Neon)" "gemini-pro-orchestrator-neon"
   New-MycmuxModelChoice "Orchestrator (Carbon)" "gemini-pro-orchestrator"
   New-MycmuxModelChoice "Orchestrator (Argon)" "gemini-pro-orchestrator-argon"
-  New-MycmuxModelChoice "Gemini 3.8 Flash (High)" "gemini-3.8-flash-high"
-  New-MycmuxModelChoice "Gemini 3.8 Flash (Medium)" "gemini-3.8-flash-medium"
-  New-MycmuxModelChoice "Gemini 3.8 Flash (Low)" "gemini-3.8-flash-low"
-  New-MycmuxModelChoice "Claude Sonnet 4.6 (Thinking)" "claude-sonnet-4-6"
-  New-MycmuxModelChoice "Claude Opus 4.6 (Thinking)" "claude-opus-4-6-thinking"
-  New-MycmuxModelChoice "GPT-OSS 120B (Medium)" "gpt-oss-120b-medium"
+  New-MycmuxModelChoice "Claude Opus 5.5 (Low)" "claude-opus-5-5-low"
+  New-MycmuxModelChoice "Claude Opus 5.5 (Medium)" "claude-opus-5-5-medium"
+  New-MycmuxModelChoice "Claude Opus 5.5 (High)" "claude-opus-5-5-high"
+  New-MycmuxModelChoice "Claude Sonnet 5.5 (Low)" "claude-sonnet-5-5-low"
+  New-MycmuxModelChoice "Claude Sonnet 5.5 (Medium)" "claude-sonnet-5-5-medium"
+  New-MycmuxModelChoice "Claude Sonnet 5.5 (High)" "claude-sonnet-5-5-high"
 )
 # Grok Build 1.0.77: ~/.grok/models_cache.json, verified 2026-11-12.
 $GrokModels = @(
@@ -1160,7 +1298,7 @@ $CursorModels = @(
 )
 $ClaudeEfforts = @("low", "medium", "high", "xhigh", "max")
 $CodexEfforts = @("low", "medium", "high", "xhigh", "max", "ultra")
-# agy 1.5.10 --help, verified 2026-11-18.
+# Menu effort levels from agy 1.5.27 --help, verified 2026-12-09.
 $AgyEfforts = @("low", "medium", "high", "xhigh", "max")
 # Grok Build 1.0.77 models_cache.json, verified 2026-11-12.
 $GrokEfforts = @("low", "medium", "high", "xhigh")
@@ -1311,6 +1449,7 @@ function Invoke-MycmuxCustomCommand {
     return
   }
   $cmd = Add-MycmuxClaudeSessionIdToCommandText $cmd
+  if (-not $cmd) { return }
   $cmd = Add-MycmuxGrokSessionIdToCommandText $cmd
   Start-MycmuxCommandSessionTracking $cmd $env:MYCMUX_PANE_SESSION_ID
   $leaf = ($cmd -split '\s+', 2)[0]
@@ -1382,13 +1521,13 @@ function Invoke-MycmuxGrokBot {
       } else {
         Start-Process -FilePath $launchPath -ArgumentList "grokbot://" -ErrorAction Stop
       }
-      Write-Host "Grok Bot を開きました (会話は Grok Bot の窓で)"
+      Write-Host "Grok Bot のウィンドウを開きました。そちらで会話を続けてください。"
       return
     } catch {
       # A stale registration or executable must still return to the shell.
     }
   }
-  Write-Host "Grok Bot が入っていません。https://x.ai/bot から入れてください"
+  Write-Host "Grok Bot を開けませんでした。まだインストールしていない場合は https://x.ai/bot から入手できます。"
 }
 
 function Invoke-MycmuxOption {
@@ -1460,18 +1599,19 @@ function Invoke-MycmuxOption {
     Import-MycmuxUserEnvIfMissing "FUGU_API_KEY"
   }
   $command = Add-MycmuxClaudeSessionIdToCommandArray $Option.Command
+  if (-not $command) { return }
   $command = Add-MycmuxGrokSessionIdToCommandArray $command
   $command = Add-MycmuxLaunchSpecToCommandArray $command
   $exe = $command[0]
-  $args = @()
+  $optionArgs = @()
   if ($command.Count -gt 1) {
-    $args = $command[1..($command.Count - 1)]
+    $optionArgs = $command[1..($command.Count - 1)]
   }
   Start-MycmuxCommandSessionTracking ($command -join " ") $env:MYCMUX_PANE_SESSION_ID
   if ((Get-MycmuxCommandLeaf $exe) -in @("claude", "claude-codex", "codex", "grok")) {
     $script:MycmuxPendingLaunchKind = "new"
   }
-  Invoke-MycmuxWithNoColorGuard -Leaf $exe -Action { & $exe @args }
+  Invoke-MycmuxWithNoColorGuard -Leaf $exe -Action { & $exe @optionArgs }
 }
 
 function Draw-MycmuxMenu {

@@ -67,7 +67,7 @@ describe("dsh opt-in settings experiment", () => {
   it("a restored opt-in reports unverified versions and missing history without auto-launch", async () => {
     useSettingsStore.getState().setDshAcpExperimentEnabled(true); await render();
     expect(container.textContent).toContain("0.2.0-rc.2"); expect(container.textContent).toContain("未確認");
-    expect(container.textContent).toContain("過去の履歴は未取得");
+    expect(container.textContent).toContain("過去の履歴は読み込みません");
     expect(api.startDshExperiment).not.toHaveBeenCalled(); expect(api.setDshExperimentEnabled).not.toHaveBeenCalled();
   });
   it("requires an explicit connect and only passes path, cwd, home and resume references", async () => {
@@ -86,7 +86,7 @@ describe("dsh opt-in settings experiment", () => {
     expect(button("1 件送信").disabled).toBe(true);
     current = { ...current, activity: "quiescent", delivery: delivery({ status: "settled", settledAtMs: 3, stopReason: "end_turn" }) };
     await click("試験の状態を再確認"); expect(button("1 件送信").disabled).toBe(false);
-    expect(container.textContent).toContain("静止は作業全体の完了ではありません");
+    expect(container.textContent).toContain("応答が止まっても、作業全体が完了したかは分かりません");
   });
   it("an unknown outcome cannot trigger a resend or cancel acknowledgement treated as success", async () => {
     await connected({ activity: "unknown", delivery: delivery({ status: "unknown" }) });
@@ -109,21 +109,59 @@ describe("dsh opt-in settings experiment", () => {
   it("cancel remains pending until the correlated prompt settlement", async () => {
     await connected({ activity: "pending", delivery: delivery() }); await click("ターンを中断");
     expect(api.cancelDshPrompt).toHaveBeenCalledExactlyOnceWith(run);
-    expect(current.activity).toBe("pending"); expect(container.textContent).toContain("中断を要求済み");
+    expect(current.activity).toBe("pending"); expect(container.textContent).toContain("中断を求めました");
     expect(button("1 件送信").disabled).toBe(true);
   });
   it("close, process stop and saved resume are separate and preserve the conversation reference", async () => {
-    await connected(); await click("会話を閉じる");
+    await connected({ process: "notStarted", run: null });
+    await click("新しい会話に接続");
+    expect(container.textContent).toContain("接続：接続中");
+    await click("会話を閉じる");
     expect(api.closeDshSession).toHaveBeenCalledExactlyOnceWith(run); expect(api.stopDshOwnedProcess).not.toHaveBeenCalled();
-    expect(button("1 件送信").disabled).toBe(true); await click("接続プロセスを止める");
+    expect(button("1 件送信").disabled).toBe(true); await click("dsh を止める");
     expect(api.stopDshOwnedProcess).toHaveBeenCalledExactlyOnceWith(run);
-    await click("保存した会話を再開"); expect(api.startDshExperiment.mock.calls[0][0].resume).toEqual(run);
+    expect(button("dsh を止める").disabled).toBe(true);
+    await click("保存した会話を再開"); expect(api.startDshExperiment.mock.calls[1][0].resume).toEqual(run);
     expect(useSettingsStore.getState().dshAcpSavedRun?.convId).toBe(run.convId);
   });
   it("stops the owned process when the settings section unmounts", async () => {
-    await connected(); await act(async () => { root.unmount(); unmounted = true; });
+    await connected({ process: "notStarted", run: null });
+    await click("新しい会話に接続");
+    await act(async () => { root.unmount(); unmounted = true; });
     expect(api.stopDshOwnedProcess).toHaveBeenCalledExactlyOnceWith(run);
     expect(useSettingsStore.getState().dshAcpSavedRun).toEqual(run);
+  });
+  it("S1FR-001 / S1F2R-003: shows foreign-window status and disables manual and unmount process stop when this window never started the run", async () => {
+    await connected({ activity: "pending", delivery: delivery() });
+    expect(api.startDshExperiment).not.toHaveBeenCalled();
+    expect(container.textContent).toContain("接続：別のウィンドウで接続中");
+    expect(button("dsh を止める").disabled).toBe(true);
+    await click("dsh を止める");
+    expect(api.stopDshOwnedProcess).not.toHaveBeenCalled();
+    await act(async () => { root.unmount(); unmounted = true; });
+    expect(api.stopDshOwnedProcess).not.toHaveBeenCalled();
+  });
+  it("S1F2R-004: retains ownership and stops once on unmount even when a pre-start status poll resolves after start succeeds", async () => {
+    vi.useFakeTimers();
+    await connected({ process: "notStarted", run: null });
+    let finishStart!: (state: DshState) => void;
+    let finishPoll!: (state: DshState) => void;
+    api.startDshExperiment.mockImplementationOnce(() => new Promise((resolve) => { finishStart = resolve; }));
+    await click("新しい会話に接続");
+    const beforeStart = current;
+    api.getDshExperimentStatus.mockImplementationOnce(() => new Promise((resolve) => { finishPoll = resolve; }));
+    await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
+    expect(typeof finishPoll).toBe("function");
+    current = snapshot({ enabled: true, run, process: "running", activity: "quiescent" });
+    await act(async () => finishStart(current));
+    expect(container.textContent).toContain("接続：接続中");
+    await act(async () => finishPoll(beforeStart));
+    await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
+    expect(container.textContent).toContain("接続：接続中");
+    expect(button("dsh を止める").disabled).toBe(false);
+    await act(async () => { root.unmount(); unmounted = true; });
+    expect(api.startDshExperiment).toHaveBeenCalledTimes(1);
+    expect(api.stopDshOwnedProcess).toHaveBeenCalledExactlyOnceWith(run);
   });
   it("stops a process returned after the settings section closed during startup", async () => {
     await connected({ process: "notStarted", run: null });
@@ -138,6 +176,39 @@ describe("dsh opt-in settings experiment", () => {
     await connected(); await act(async () => container.querySelector<HTMLInputElement>('input[type="checkbox"]')!.click());
     expect(api.setDshExperimentEnabled).toHaveBeenCalledExactlyOnceWith(false);
     expect(container.querySelector("section")).toBeNull(); expect(useSettingsStore.getState().dshAcpSavedRun).toEqual(run);
+  });
+  it("P1-R0918-011 (K7): keeps the stop reference of the starting window when turning the flag off could not confirm the stop, so it can be stopped again", async () => {
+    await connected({ process: "notStarted", run: null });
+    await click("新しい会話に接続");
+    expect(button("dsh を止める").disabled).toBe(false);
+    // The backend keeps the child (exit not confirmed): run stays, process becomes "unknown".
+    api.setDshExperimentEnabled.mockImplementation(async (enabled) => {
+      current = { ...current, enabled, process: "unknown", error: "owned dsh process stop could not be confirmed" }; return current;
+    });
+    const toggle = () => act(async () => container.querySelector<HTMLInputElement>('input[type="checkbox"]')!.click());
+    await toggle(); expect(container.querySelector("section")).toBeNull();
+    await toggle(); expect(container.querySelector("section")).not.toBeNull();
+    expect(container.textContent).toContain("停止は未確認");
+    expect(button("dsh を止める").disabled).toBe(false);
+    await click("dsh を止める");
+    expect(api.stopDshOwnedProcess).toHaveBeenCalledExactlyOnceWith(run);
+    expect(button("dsh を止める").disabled).toBe(true);
+  });
+  it("P1-R0918-011 (K7): drops the stop reference once the exit is confirmed or another generation replaces it", async () => {
+    await connected({ process: "notStarted", run: null });
+    await click("新しい会話に接続");
+    await act(async () => container.querySelector<HTMLInputElement>('input[type="checkbox"]')!.click());
+    expect(api.setDshExperimentEnabled).toHaveBeenLastCalledWith(false);
+    await act(async () => container.querySelector<HTMLInputElement>('input[type="checkbox"]')!.click());
+    expect(button("dsh を止める").disabled).toBe(true);
+  });
+  it.each([
+    { truncated: false, gap: false }, { truncated: true, gap: false },
+    { truncated: false, gap: true }, { truncated: true, gap: true },
+  ])("describes incomplete updates for the reported flags $truncated and $gap", async ({ truncated, gap }) => {
+    await connected({ read: { source: "acpUpdates", run, cursor: 1, historyAvailable: false, truncated, gap, updates: [] } });
+    expect(container.textContent?.includes("件数または文字量が上限に達したため")).toBe(truncated);
+    expect(container.textContent?.includes("途中に表示できない更新があります。")).toBe(gap);
   });
   it("projects known fields and hides credentials in text, errors and unrecognized metadata", async () => {
     const privateState = snapshot({ enabled: true, run, process: "running", activity: "quiescent", error: "API_KEY=sk-private",

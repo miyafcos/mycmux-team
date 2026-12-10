@@ -1,4 +1,6 @@
 import type { AgentSessionKind, PaneTab } from "../types";
+import { liveHandoffLaunchSpecEnv } from "./handoffLaunchSpec";
+import { claudeLaunchProfileEnv, type ClaudeLaunchProfile } from "./claudeLaunchProfile";
 
 export type SavepointSpawnDirection = "left" | "right";
 
@@ -93,11 +95,17 @@ export function sanitizeSavepointHandoffDraft(text: string): string {
   return text.replace(/[\r\n]+/g, " ");
 }
 
+export function savepointClaudeEnv(profile?: ClaudeLaunchProfile) {
+  // An older manifest is authoritative for this join even when the same UUID exists locally.
+  return claudeLaunchProfileEnv(profile ?? {});
+}
+
 export function buildSavepointHandoffLaunchEnv(
   targetKind: AgentSessionKind,
   sourceSessionId: string,
   handoffPath: string,
   sourceKind: AgentSessionKind = "claude",
+  launchProfile?: ClaudeLaunchProfile,
 ): Record<string, string> {
   return {
     MYCMUX_AGENT_KIND: targetKind,
@@ -105,5 +113,10 @@ export function buildSavepointHandoffLaunchEnv(
     MYCMUX_HANDOFF_FROM: sourceKind,
     MYCMUX_HANDOFF_PROMPT_FILE: handoffPath,
     MYCMUX_HANDOFF_FROM_SESSION: sourceSessionId,
+    // Same-kind handoff keeps the source seat's model and effort when it is still live and known.
+    ...liveHandoffLaunchSpecEnv(sourceKind, targetKind, sourceSessionId),
+    MYCMUX_HANDOFF_LAUNCH_KIND: "handoff",
+    ...(targetKind === "claude" && sourceKind === "claude"
+      ? savepointClaudeEnv(launchProfile) : {}),
   };
 }

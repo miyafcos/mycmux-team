@@ -2,22 +2,22 @@
 // TerminalPane / WebPaneStatusBar 側のハンドラは非 ASCII を持たず、文言はここに集約する
 // (委譲先の文字化け防止・terminalPaneStrings と同じ方針)。
 export const webPaneStrings = {
-  shortcutWaiting: "AI の操作の返事を待っているので、mycmux のキーを止めています。",
+  shortcutWaiting: "AI の応答待ちのため、この Web タブでは mycmux のショートカットを使えません。",
   operatorFocus: {
-    timeout: "移動先の窓から応答がありませんでした。もう一度押してください。",
-    missing: "そのタブは見つかりませんでした。閉じたか、別の窓にあります。",
+    timeout: "移動先のウィンドウから応答がありませんでした。もう一度押してください。",
+    missing: "タブが見つかりません。すでに閉じたか、別のウィンドウにあります。",
     notTerminal: "端末のタブではないので、前に出しませんでした。",
     closing: "そのタブは閉じている途中なので、前に出しませんでした。",
     blocked: "いまは前に出せません。開いている画面を閉じてから、もう一度押してください。",
-    automation: "AI の道具がこの Web タブを操作したので、このタブのボタンでは前に出しません。タブを閉じて開き直すと、また使えます。",
+    automation: "AI の操作後は、この Web タブ内のボタンで端末を表示できません。Web タブを閉じて開き直すと使えます。",
   },
   // ログイン済みのときは何も出さない。出すのはサインアウト画面を掴んだときだけ。
   signedOut: (service: string) => `${service} にログインしていません。`,
-  signInButton: "別の窓でログイン",
+  signInButton: "ログイン",
   // 一度きりであることを明示する。毎回出るなら不具合。
-  signInHint: "この操作は 1 回だけです。ログイン状態はこのタブ専用のプロファイルに残ります。",
+  signInHint: "別ウィンドウのログイン状態を同じ保存先のWebタブで共有します。",
   signInRunning: (service: string) =>
-    `${service} のログイン窓を開いています。ログインが終わったらその窓を閉じてください。`,
-  signInFailed: "ログイン窓を開けませんでした",
-  reopening: "ログイン窓を閉じたので、タブを開き直しています…",
+    `${service} のログイン用ウィンドウを開いています。ログインが終わったら閉じてください。`,
+  signInFailed: "ログイン用ウィンドウを開けませんでした",
+  reopening: "ログイン用ウィンドウを閉じたので、タブを開き直しています…",
 } as const;

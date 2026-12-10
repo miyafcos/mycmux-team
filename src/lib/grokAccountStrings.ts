@@ -10,9 +10,9 @@ export const grokAccountStrings = {
   usageUnsupported: "この grok アカウントは使用量の取得に対応していません",
   weeklyWindowLabel: "週間",
   breakdownLabel: "内訳",
-  authLockTimeout: "grok の認証ファイルが他のプロセスにロックされています",
+  authLockTimeout: "別のプログラムが Grok の認証ファイルを使用中です。少し待ってからもう一度お試しください。",
   authLockUnavailable: {
-    ja: "Grok の認証ファイルをロックできませんでした。保存先とアクセス権を確認してください。",
+    ja: "Grok の認証ファイルを安全に更新する準備ができませんでした。保存先とアクセス権を確認してください。",
     en: "Could not lock the Grok authentication file. Check its location and access permissions.",
   },
 } as const;

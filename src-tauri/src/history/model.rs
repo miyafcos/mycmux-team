@@ -48,8 +48,20 @@ pub(crate) struct IngestStats {
     pub new_event_count: usize,
     pub event_insert_attempts: usize,
     pub event_inserts: usize,
+    pub source_errors: usize,
     pub capsule_events_read: usize,
     pub capsule_rebuild_count: usize,
+}
+
+impl std::ops::AddAssign for IngestStats {
+    fn add_assign(&mut self, other: Self) {
+        self.new_event_count += other.new_event_count;
+        self.event_insert_attempts += other.event_insert_attempts;
+        self.event_inserts += other.event_inserts;
+        self.source_errors += other.source_errors;
+        self.capsule_events_read += other.capsule_events_read;
+        self.capsule_rebuild_count += other.capsule_rebuild_count;
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -133,14 +145,24 @@ pub(crate) struct MachineTurnCapsule {
 
 #[derive(Debug)]
 pub(crate) enum HistoryError {
+    Sqlite(rusqlite::Error),
     Database(String),
     Runtime(String),
     Serialization(String),
 }
 
+impl HistoryError {
+    pub(super) fn invalidates_writer(&self) -> bool {
+        use rusqlite::ErrorCode::*;
+        matches!(self, Self::Sqlite(error) if matches!(error.sqlite_error_code(),
+            Some(SystemIoFailure | DatabaseCorrupt | NotADatabase | CannotOpen | ReadOnly | DiskFull)))
+    }
+}
+
 impl std::fmt::Display for HistoryError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::Sqlite(error) => std::fmt::Display::fmt(error, formatter),
             Self::Database(message) | Self::Runtime(message) | Self::Serialization(message) => {
                 formatter.write_str(message)
             }
@@ -152,7 +174,7 @@ impl std::error::Error for HistoryError {}
 
 impl From<rusqlite::Error> for HistoryError {
     fn from(error: rusqlite::Error) -> Self {
-        Self::Database(error.to_string())
+        Self::Sqlite(error)
     }
 }
 

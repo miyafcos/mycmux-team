@@ -240,6 +240,11 @@ export function TerminalTranscriptPanel({
 
   const legacyBottom = useRef(true);
   const [legacyNewTail, setLegacyNewTail] = useState(false);
+  const scrollToLegacyBottom = useRef<(() => void) | null>(null);
+  const onLegacyFollowingChange = useCallback((following: boolean) => {
+    legacyBottom.current = following;
+    if (following) setLegacyNewTail(false);
+  }, []);
   const previousLegacy = useRef<{ sessionId: string; lastId: string | null } | null>(null);
   useEffect(() => {
     const previous = previousLegacy.current;
@@ -358,12 +363,7 @@ export function TerminalTranscriptPanel({
         </button>
       </div>}
       {!fullTab ? searchBar : null}
-      <div className="terminal-transcript-panel__body" onScrollCapture={fullTab && !archiveEnabled ? event => {
-        const node = event.target as HTMLElement;
-        if (node.getAttribute("role") !== "log") return;
-        legacyBottom.current = node.scrollHeight - node.clientHeight - node.scrollTop <= 24;
-        if (legacyBottom.current) setLegacyNewTail(false);
-      } : undefined}>
+      <div className="terminal-transcript-panel__body">
         {/* Hidden behind the Dashboard, the pane must not claim a turn request
             the Dashboard's own transcript is there to answer. */}
         {fullTab && archiveEnabled ? <ArchiveTranscript compact tabPresentation navigationTarget={navigationTarget} navigationHidden={tabSearchOpen}
@@ -372,6 +372,8 @@ export function TerminalTranscriptPanel({
           context={fullTab.card ? { workspaceId: fullTab.card.workspaceId, paneId: fullTab.card.paneId, sessionId, canPreviewInternally: true } : null}
           onUserMessages={archiveEcho} transcriptSearch={transcriptSearch} onSearchNavigation={search.setNavigationState} /> : <ChatTranscript
           navigationTarget={fullTab ? navigationTarget : undefined}
+          onFollowingChange={fullTab ? onLegacyFollowingChange : undefined}
+          scrollToBottomRef={fullTab ? scrollToLegacyBottom : undefined}
           compact={fullTab ? true : undefined}
           events={events}
           sessionId={sessionId}
@@ -392,11 +394,7 @@ export function TerminalTranscriptPanel({
         />}
         {fullTab ? <Suspense fallback={null}><AgentTabOptimisticMessages sessionId={sessionId} events={events} archiveEnabled={archiveEnabled} /></Suspense> : null}
       </div>
-      {fullTab && !archiveEnabled && legacyNewTail ? <button type="button" className="agent-tab-new-records" onClick={() => {
-        const log = panelRef.current?.querySelector<HTMLElement>("[role=log]");
-        if (log) { log.scrollTop = log.scrollHeight; log.dispatchEvent(new Event("scroll")); }
-        legacyBottom.current = true; setLegacyNewTail(false);
-      }}><ArrowDownToLine aria-hidden="true" />{agentTabStrings.newRecords}</button> : null}
+      {fullTab && !archiveEnabled && legacyNewTail ? <button type="button" className="agent-tab-new-records" onClick={() => scrollToLegacyBottom.current?.()}><ArrowDownToLine aria-hidden="true" />{agentTabStrings.newRecords}</button> : null}
       {fullTab ? <Suspense fallback={null}><AgentTabConversationControls sessionId={sessionId} tabId={tabId} agentKind={agentKind} live={live} brief={brief} events={events} attention={attention}
         card={fullTab.card} cards={fullTab.cards} inputRef={fullTab.inputRef} active={fullTab.active} onTerminal={onClose} /></Suspense> : null}
     </div>

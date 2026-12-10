@@ -30,7 +30,7 @@ import { focusController } from "../../src/lib/focusController";
 import { formatShortcutLabel } from "../../src/lib/keybindings";
 import { useKeybindingStore } from "../../src/stores/keybindingStore";
 import { confirm } from "../../src/lib/appConfirmation";
-import { killSession, readAgentSessionMappings, onSavepointPublishProgress, crsmListSessions, getWindowFragments, getPtyMetadataSnapshot, getSessionOutputSnapshot } from "../../src/lib/ipc";
+import { killSession, readAgentSessionMappings, onSavepointPublishProgress, crsmListSessions, getWindowFragments, getPtyMetadataSnapshot, getSessionOutputSnapshot, readClaudeLaunchProfile } from "../../src/lib/ipc";
 import { closePaneOperation, resetPaneCloseOperationsForTests } from "../../src/lib/paneCloseOperation";
 import { popClosedPane, peekClosedPane, getClosedPaneCount } from "../../src/stores/closedPaneStore";
 import { persistentLayoutProjection } from "../../src/lib/persistentLayoutProjection";
@@ -116,6 +116,7 @@ beforeEach(() => {
   vi.mocked(onSavepointPublishProgress).mockResolvedValue(() => {});
   vi.mocked(confirm).mockResolvedValue(true);
   vi.mocked(readAgentSessionMappings).mockResolvedValue({});
+  vi.mocked(readClaudeLaunchProfile).mockResolvedValue(null);
   host = document.createElement("div"); host.dataset.cmuxThemedRoot = "true"; document.body.append(host); root = createRoot(host);
 });
 afterEach(async () => {

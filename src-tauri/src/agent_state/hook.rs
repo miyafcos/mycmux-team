@@ -423,6 +423,7 @@ struct CapabilityRecord {
     rate: TokenBucket,
     last_mapping_event: Option<String>,
     last_mapping_session: Option<String>,
+    claude_sessions: crate::claude_launch::HookConversations,
     observed_sessions: HashSet<String>,
 }
 
@@ -644,6 +645,7 @@ impl Worker {
                 rate: TokenBucket::new(40, 20),
                 last_mapping_event: None,
                 last_mapping_session: None,
+                claude_sessions: Default::default(),
                 observed_sessions: HashSet::new(),
             },
         );
@@ -750,7 +752,7 @@ impl Worker {
             return self.reject(id, "malformed", false);
         }
         if matches!(record.state, CapabilityState::Draining { .. })
-            && !parsed.event_kind.is_terminal()
+            && !matches!(parsed.event, HookEvent::Lifecycle(kind) if kind.is_terminal())
         {
             return self.reject(id, "stale_launch", false);
         }
@@ -787,8 +789,31 @@ impl Worker {
         }
         let mapping_session_id = parsed.provider_session_id.clone();
         let mapping_event_id = parsed.source_event_id.clone();
+        let event_kind = match parsed.event {
+            HookEvent::Lifecycle(kind) => kind,
+            HookEvent::ClaudeSessionStart { clear } => {
+                if record.launch.provider() != Provider::Claude {
+                    return self.reject(id, "wrong_provider", false);
+                }
+                if parsed.agent_id.is_some() {
+                    return HookWireResponse::success(id, json!({"accepted": false, "child_observation": true}));
+                }
+                if let Err(reason) = self.sync_mapping(
+                    hook_cap, &mapping_session_id, &mapping_event_id, NormalizedState::TurnActive, true,
+                ) {
+                    return self.reject(id, reason, reason == "queue_dropped");
+                }
+                // SessionStart updates identity before the first prompt. It does
+                // not create a turn or change the attention reducer.
+                self.remember_verified_identity(
+                    hook_cap, &mapping_session_id, source_pid, source_started_at, source_epoch, None, clear, clear,
+                );
+                self.metrics.accepted.fetch_add(1, Ordering::Relaxed);
+                return HookWireResponse::success(id, json!({"accepted": true}));
+            }
+        };
         // Only a provider event from the verified root can identify its own reply.
-        let reply_event = (parsed.agent_id.is_none() && parsed.event_kind == NormalizedState::TurnEnded
+        let reply_event = (parsed.agent_id.is_none() && event_kind == NormalizedState::TurnEnded
             && !mapping_event_id.starts_with("hook:")).then_some(mapping_event_id.as_str());
 
         let identity = IdentityKey::new(
@@ -801,7 +826,7 @@ impl Worker {
                 Ok(value) => value,
                 Err(_) => return self.reject(id, "malformed", false),
             },
-            parsed.event_kind,
+            event_kind,
         );
         let source_event_id = match SourceEventId::try_new(parsed.source_event_id) {
             Ok(value) => value,
@@ -829,15 +854,15 @@ impl Worker {
         match result {
             Ok(PersistedReconcileOutcome::Accepted(reserved)) => {
                 let mapping_result = self.sync_mapping(
-                    hook_cap, &mapping_session_id, &mapping_event_id, parsed.event_kind, true,
+                    hook_cap, &mapping_session_id, &mapping_event_id, event_kind, true,
                 );
                 let record = self.capabilities.get(hook_cap).expect("validated capability");
                 // Use sync_mapping's session guard for attention too: a delayed
                 // terminal event from a previously observed session is ledger-only.
-                let is_current_session = !parsed.event_kind.is_terminal()
+                let is_current_session = !event_kind.is_terminal()
                     || !record.observed_sessions.contains(&mapping_session_id)
                     || record.last_mapping_session.as_deref() == Some(mapping_session_id.as_str());
-                let attention = match parsed.event_kind {
+                let attention = match event_kind {
                     NormalizedState::AttentionRequired => Some(AttentionKind::Input),
                     NormalizedState::TurnEnded => Some(AttentionKind::Done),
                     NormalizedState::TurnActive
@@ -879,7 +904,7 @@ impl Worker {
                     return self.reject(id, reason, reason == "queue_dropped");
                 }
                 if is_current_session {
-                    self.remember_verified_identity(hook_cap, &mapping_session_id, source_pid, source_started_at, source_epoch, reply_event);
+                    self.remember_verified_identity(hook_cap, &mapping_session_id, source_pid, source_started_at, source_epoch, reply_event, true, false);
                 }
                 self.metrics.accepted.fetch_add(1, Ordering::Relaxed);
                 HookWireResponse::success(
@@ -894,11 +919,11 @@ impl Worker {
                 reason: RejectionReason::Duplicate,
                 ..
             }) => {
-                if let Err(reason) = self.sync_mapping(hook_cap, &mapping_session_id, &mapping_event_id, parsed.event_kind, false) {
+                if let Err(reason) = self.sync_mapping(hook_cap, &mapping_session_id, &mapping_event_id, event_kind, false) {
                     return self.reject(id, reason, reason == "queue_dropped");
                 }
                 if self.capabilities.get(hook_cap).is_some_and(|record| record.last_mapping_session.as_deref() == Some(mapping_session_id.as_str())) {
-                    self.remember_verified_identity(hook_cap, &mapping_session_id, source_pid, source_started_at, source_epoch, None);
+                    self.remember_verified_identity(hook_cap, &mapping_session_id, source_pid, source_started_at, source_epoch, None, true, false);
                 }
                 HookWireResponse::success(id, json!({ "deduplicated": true }))
             },
@@ -918,9 +943,9 @@ impl Worker {
         }
     }
 
-    fn remember_verified_identity(&self, cap: &str, session_id: &str, pid: u32, started_at: u64, source_epoch: Option<u64>, reply_event: Option<&str>) {
+    fn remember_verified_identity(&mut self, cap: &str, session_id: &str, pid: u32, started_at: u64, source_epoch: Option<u64>, reply_event: Option<&str>, inherit_profile: bool, clear: bool) {
         let Some(manager) = &self.session_manager else { return; };
-        let Some(record) = self.capabilities.get(cap) else { return; };
+        let Some(record) = self.capabilities.get_mut(cap) else { return; };
         if record.state != CapabilityState::Active { return; }
         let pty = record.launch.terminal_session_id().as_str();
         let provider = record.launch.provider().as_str();
@@ -931,10 +956,24 @@ impl Worker {
         let kind = hook_identity::verified_identity_kind(provider, requested.as_ref().map(|value| value.0.as_str()), session_id,
             mapping.and_then(|value| value.agent_kind.as_deref().map(|kind| (kind, value.session_id.as_str())))).to_string();
         let Some(session_epoch) = source_epoch else { return; };
-        manager.remember_hook_identity(pty, crate::pty::manager::TrustedAgentIdentity {
+        let identity = crate::pty::manager::TrustedAgentIdentity {
             session_epoch,
             kind, session_id: session_id.to_string(), agent_pid: pid, agent_started_at: started_at, from_hook: true,
-        }, reply_event);
+        };
+        if identity.kind == "claude" && !inherit_profile && !record.claude_sessions.retrying(session_id) {
+            record.claude_sessions.remember(session_id);
+        } else if identity.kind == "claude" && started_at > 0 {
+            if let (Ok(runtime), Some(projects), Some(birth)) = (
+                crate::test_profile::runtime_dir(),
+                crate::test_profile::agent_projects_dir("claude"),
+                std::time::UNIX_EPOCH.checked_add(std::time::Duration::from_secs(started_at)),
+            ) {
+                if let Err(error) = record.claude_sessions.observe(&runtime, &projects, session_id, birth, clear) {
+                    crate::diag_warn!("launch", "could not save the Claude launch profile after clear: {error}");
+                }
+            }
+        }
+        manager.remember_hook_identity(pty, identity, reply_event);
     }
 
     fn sync_mapping(&mut self, cap: &str, session_id: &str, event_id: &str, state: NormalizedState, accepted: bool) -> Result<(), &'static str> {
@@ -1007,8 +1046,14 @@ impl Worker {
     }
 }
 
+#[derive(Clone, Copy)]
+enum HookEvent {
+    Lifecycle(NormalizedState),
+    ClaudeSessionStart { clear: bool },
+}
+
 struct ObserveBody {
-    event_kind: NormalizedState,
+    event: HookEvent,
     provider_session_id: String,
     provider_turn_id: String,
     source_event_id: String,
@@ -1030,8 +1075,19 @@ impl ObserveBody {
         }) {
             return Err("malformed");
         }
+        let kind = required_string(object, "event_kind")?;
+        let event = if kind == "session_start" {
+            let clear = match required_string(object, "source")? {
+                "clear" => true,
+                "startup" | "resume" | "compact" | "fork" => false,
+                _ => return Err("malformed"),
+            };
+            HookEvent::ClaudeSessionStart { clear }
+        } else {
+            HookEvent::Lifecycle(parse_state(kind).ok_or("malformed")?)
+        };
         Ok(Self {
-            event_kind: parse_state(required_string(object, "event_kind")?).ok_or("malformed")?,
+            event,
             provider_session_id: required_string(object, "provider_session_id")?.to_string(),
             provider_turn_id: required_string(object, "provider_turn_id")?.to_string(),
             source_event_id: required_string(object, "source_event_id")?.to_string(),
@@ -1824,6 +1880,27 @@ mod tests {
         assert_eq!(worker.handle(5, &codex.hook_cap, "hook.observe", body("turn_active", "cross-provider"), 5).reason, Some("wrong_provider"));
         assert!(worker.reconciler.canonical_for(&codex_launch).is_none());
         assert_eq!(session_mapping::read_session_mapping_files_for_ids(dir.path(), ["terminal-a"])["terminal-a"].agent_kind.as_deref(), Some("claude-codex"));
+    }
+
+    #[test]
+    fn claude_session_start_updates_mapping_without_starting_a_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut worker = worker();
+        worker.mapping_dir = Some(dir.path().to_path_buf());
+        let claude = issue(&mut worker, "terminal-a", Provider::Claude);
+        let launch = worker.capabilities[&claude.hook_cap].launch.clone();
+        let mut event = body("session_start", "clear-event");
+        event["source"] = json!("clear");
+        assert!(worker.handle(1, &claude.hook_cap, "hook.observe", event.clone(), 1).ok);
+        let mappings = session_mapping::read_session_mapping_files_for_ids(dir.path(), ["terminal-a"]);
+        assert_eq!(mappings["terminal-a"].session_id, "provider-session-a");
+        assert!(mappings["terminal-a"].hook_confirmed);
+        assert!(worker.reconciler.canonical_for(&launch).is_none());
+
+        let codex = issue(&mut worker, "terminal-b", Provider::Codex);
+        assert_eq!(worker.handle(2, &codex.hook_cap, "hook.observe", event.clone(), 2).reason, Some("wrong_provider"));
+        worker.drain("terminal-a", 3);
+        assert_eq!(worker.handle(3, &claude.hook_cap, "hook.observe", event, 3).reason, Some("stale_launch"));
     }
 
     #[test]

@@ -1,8 +1,8 @@
 import { LAUNCHABLE_AGENTS } from "./agentCatalog";
 
 export type AgentServiceDetection =
-  | { status: "idle" | "detecting" | "waiting-for-path" | "failed" }
-  | { status: "success"; installed: Record<string, boolean> };
+  | { status: "idle" | "detecting" | "waiting-for-path" | "failed"; installed?: Record<string, boolean>; collab?: Record<string, boolean> }
+  | { status: "success"; installed: Record<string, boolean>; collab?: Record<string, boolean> };
 
 export function isAgentServiceVisible(
   target: string,
@@ -11,7 +11,7 @@ export function isAgentServiceVisible(
 ): boolean {
   if (Object.prototype.hasOwnProperty.call(saved, target)) return saved[target];
   if (target === "claude" || target === "codex") return true;
-  return detection.status === "success" ? detection.installed[target] === true : true;
+  return detection.installed ? detection.installed[target] === true : true;
 }
 
 export function hasUnresolvedAgentServices(saved: Record<string, boolean>): boolean {

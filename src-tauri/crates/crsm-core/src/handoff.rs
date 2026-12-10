@@ -5,7 +5,7 @@ use crate::sessions::{find_session, summary_text_for_session, SessionError};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::fs::{self, File};
+use std::fs;
 use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
 
@@ -75,7 +75,7 @@ fn extract_turns(entry: &SessionEntry, recent_turns: usize) -> Vec<Turn> {
     let Some(path) = entry.transcript_path.as_ref() else {
         return Vec::new();
     };
-    let Ok(file) = File::open(path) else {
+    let Ok(file) = crate::transcript::open(path) else {
         return Vec::new();
     };
     let mut turns = Vec::new();

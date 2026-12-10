@@ -24,6 +24,10 @@ function visibleText(value: string) {
     ? "[非表示]" : line.replace(/sk-[^\s]+|ghp_[^\s]+|github_pat_[^\s]+|eyJ[^\s]+/g, "[非表示]")).join("\n");
 }
 
+function sameDshRun(a: DshRunRef | null | undefined, b: DshRunRef | null | undefined): boolean {
+  return Boolean(a && b && a.runId === b.runId && a.generation === b.generation);
+}
+
 /** Only the opt-in switch is visible while disabled. Opening settings never launches dsh. */
 export function DshAcpSection() {
   const enabled = useSettingsStore((s) => s.dshAcpExperimentEnabled === true);
@@ -31,6 +35,7 @@ export function DshAcpSection() {
   const dshHome = useSettingsStore((s) => s.dshAcpHomePath);
   const saved = useSettingsStore((s) => s.dshAcpSavedRun);
   const [snapshot, setSnapshot] = useState<DshState | null>(null);
+  const [ownedRun, setOwnedRun] = useState<DshRunRef | null>(null);
   const [cwd, setCwd] = useState(saved?.cwd ?? "");
   const [text, setText] = useState("Do not use tools or change files. Reply with exactly MYCMUX_DSH_OK.");
   const [error, setError] = useState("");
@@ -43,14 +48,31 @@ export function DshAcpSection() {
   const revision = useRef(0);
   const sendId = useRef<string | null>(null);
 
-  const receive = (next: DshState) => {
-    if (next.version !== 1) throw new Error("Unsupported dsh experiment version");
+  const receive = (next: DshState, acquireOwnership = false) => {
+    if (next.version !== 1) throw new Error("未対応の試験データの版です。");
+    const priorOwned = owned.current;
+    let nextOwned: DshRunRef | null = priorOwned;
+    if (acquireOwnership) {
+      nextOwned = next.process === "running" && next.run !== null ? next.run : null;
+    } else if (priorOwned !== null) {
+      // Keep the reference to the run this window started until its exit is confirmed
+      // or another generation replaces it, even while the flag is off: an unconfirmed
+      // stop must stay stoppable from this window (the backend refuses a new start
+      // while the old child is still retained).
+      if (sameDshRun(priorOwned, next.run)) {
+        nextOwned = next.process === "exited" ? null : next.run;
+      } else if (next.run !== null || !next.enabled) {
+        nextOwned = null;
+      }
+    }
     if (!mounted.current) {
-      if (next.run && next.process === "running") void stopDshOwnedProcess(next.run).catch(() => {});
+      owned.current = null;
+      if (nextOwned) void stopDshOwnedProcess(nextOwned).catch(() => {});
       return;
     }
     if (next.delivery?.settledAtMs != null && ["settled", "cancelled", "rejected"].includes(next.delivery.status)) sendId.current = null;
-    owned.current = next.process === "running" ? next.run : null;
+    owned.current = nextOwned;
+    setOwnedRun(nextOwned);
     setSnapshot(next);
   };
   useEffect(() => {
@@ -106,7 +128,9 @@ export function DshAcpSection() {
     }
   };
   const toggle = (next: boolean) => void runAction(async () => {
-    receive(await setDshExperimentEnabled(next));
+    const updated = await setDshExperimentEnabled(next);
+    revision.current++;
+    receive(updated);
     if (!mounted.current) return;
     previousEnabled.current = next;
     useSettingsStore.getState().setDshAcpExperimentEnabled(next);
@@ -116,7 +140,8 @@ export function DshAcpSection() {
     if (!mounted.current) return;
     const current = await startDshExperiment({ executable: executable.trim(), cwd: resume ? saved!.cwd : cwd.trim(),
       dshHome: dshHome.trim() || null, resume: resume ? saved : null });
-    receive(current);
+    revision.current++;
+    receive(current, true);
     if (mounted.current && current.run?.convId) useSettingsStore.getState().setDshAcpSavedRun(current.run);
     sendId.current = null;
   });
@@ -141,15 +166,15 @@ export function DshAcpSection() {
   return <section aria-label="DeepSeek Harness の接続試験" aria-busy={busy} style={box}>
     {switchControl}
     <h3 style={{ margin: 0, fontSize: "var(--cmux-font-size-md)" }}>DeepSeek Harness の接続試験</h3>
-    <p style={{ margin: 0 }}>用意した固定版を使います。接続時の取得は行いません。認証とモデルは dsh 本人の設定で管理してください。</p>
+    <p style={{ margin: 0 }}>接続には、あらかじめ用意した指定バージョンの dsh を使います。接続時にダウンロードはしません。認証とモデルは dsh 側で設定してください。</p>
     <label>実行ファイル（絶対パス）
       <input aria-label="dsh 実行ファイル" style={field} value={executable} disabled={busy || connected}
         onChange={(event) => useSettingsStore.getState().setDshAcpExecutablePath(event.target.value)} spellCheck={false} />
     </label>
     <div>profile：acp / 必要な版：{snapshot?.requiredExecutableVersion ?? "0.2.0-rc.2"} / 確認した実行ファイルの版：{snapshot?.executableVersion ?? "未確認"}</div>
     <div>ACP の内部版：{snapshot?.agentInfoVersion ?? "未確認"}（実行ファイルの版とは別です） / 実配布版の ACP と Windows：未確認</div>
-    <label>DSH_HOME（場所への参照・省略可）
-      <input aria-label="dsh 設定フォルダの参照" style={field} value={dshHome} disabled={busy || connected}
+    <label>dsh の設定フォルダ（DSH_HOME・省略可）
+      <input aria-label="dsh の設定フォルダ" style={field} value={dshHome} disabled={busy || connected}
         onChange={(event) => useSettingsStore.getState().setDshAcpHomePath(event.target.value)} spellCheck={false} />
     </label>
     <label>作業フォルダ（絶対パス）
@@ -160,9 +185,17 @@ export function DshAcpSection() {
       <button style={button} disabled={busy || connected || !cwd.trim() || !executable.trim()} onClick={() => connect(false)}>新しい会話に接続</button>
       <button style={button} disabled={busy || connected || !saved?.convId || !executable.trim()} onClick={() => connect(true)}>保存した会話を再開</button>
       <button style={button} disabled={busy || !connected || snapshot.sessionClosed || snapshot.activity === "unknown"}
-        onClick={() => void runAction(async () => { receive(await closeDshSession(snapshot!.run!)); })}>会話を閉じる</button>
-      <button style={button} disabled={busy || !snapshot?.run}
-        onClick={() => void runAction(async () => { receive(await stopDshOwnedProcess(snapshot!.run)); })}>接続プロセスを止める</button>
+        onClick={() => void runAction(async () => { const closed = await closeDshSession(snapshot!.run!); revision.current++; receive(closed); })}>会話を閉じる</button>
+      <button style={button} disabled={busy || !ownedRun}
+        onClick={() => {
+          const run = owned.current;
+          if (!run) return;
+          void runAction(async () => {
+            const stopped = await stopDshOwnedProcess(run);
+            revision.current++;
+            receive(stopped);
+          });
+        }}>dsh を止める</button>
     </div>
     {saved?.convId && <div>保存した会話 ID：{visibleText(saved.convId)} / 作業フォルダ：{saved.cwd}</div>}
     <label>試験のメッセージ
@@ -181,20 +214,21 @@ export function DshAcpSection() {
         onClick={() => void runAction(async () => { receive(await answerDshPermission({ expectedRun: snapshot.run!,
           permissionId: permission.permissionId, choice })); })}>{choice === "allow" ? "1 回許可" : "拒否"}</button>)}
     </div>)}
-    <div role="status">接続：{connected ? "接続中" : snapshot?.process === "exited" ? "停止済み" : snapshot?.process === "unknown" ? "停止は未確認" : "未接続"} /
+    <div role="status">接続：{connected ? (ownedRun ? "接続中" : "別のウィンドウで接続中") : snapshot?.process === "exited" ? "停止済み" : snapshot?.process === "unknown" ? "停止は未確認" : "未接続"} /
       状態：{snapshot?.activity === "pending" ? "作業中（要求からの推定）" : snapshot?.activity === "quiescent" ? "静止を確認" : "不明"}
       {receipt && <>
         <div>{phases[receipt.status] ?? "不明"} / 送信 ID：{receipt.operationId}</div>
         <div>送信：{time(receipt.submittedAtMs)} / 受理：未確認（独立した返答なし） / 更新：{time(receipt.observedAtMs)} / 静止：{time(receipt.settledAtMs)}</div>
-        {receipt.cancelRequested && <div>中断を要求済み。対応する返答で中断を確認します。</div>}
+        {receipt.cancelRequested && <div>中断を求めました。dsh の返答を待っています。</div>}
       </>}
     </div>
-    <p style={{ margin: 0 }}>読み取りはこの接続で受けた更新だけです。過去の履歴は未取得です。
-      静止は作業全体の完了ではありません。不明な送信は自動で繰り返しません。
-      一般の質問・分岐・途中指示・履歴の再取得は未対応、使用量は未確認です。</p>
+    <p style={{ margin: 0 }}>この接続で届いた更新を表示します。過去の履歴は読み込みません。
+      応答が止まっても、作業全体が完了したかは分かりません。送信結果が不明なときは自動で再送しません。
+      通常の質問、分岐、途中指示、履歴の再取得には対応していません。使用量は未確認です。</p>
     {snapshot?.read?.updates.map((update) => update.text && <pre key={update.sequence}
       style={{ whiteSpace: "pre-wrap", margin: 0, fontSize: "inherit" }}>{visibleText(update.text)}</pre>)}
-    {(snapshot?.read?.truncated || snapshot?.read?.gap) && <div>表示の上限で更新を省略しています。更新の列に欠落があります。</div>}
+    {snapshot?.read?.truncated && <div>件数または文字量が上限に達したため、更新の一部を省略しています。</div>}
+    {snapshot?.read?.gap && <div>途中に表示できない更新があります。</div>}
     {(error || snapshot?.error) && <div role="alert">{error || visibleText(snapshot!.error!)}</div>}
     <button style={button} disabled={busy} onClick={() => void runAction(async () => { receive(await getDshExperimentStatus()); })}>試験の状態を再確認</button>
   </section>;

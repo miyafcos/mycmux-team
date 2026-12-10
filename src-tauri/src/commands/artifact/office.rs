@@ -717,7 +717,7 @@ fn embed_media_bytes(mime: &str, bytes: &[u8], used_bytes: &mut usize) -> MediaI
         return MediaImage::Unavailable("画像データが空です".to_string());
     }
     if used_bytes.saturating_add(bytes.len()) > MAX_PREVIEW_IMAGE_TOTAL_BYTES {
-        return MediaImage::Unavailable("この文書の画像量が上限に達しました".to_string());
+        return MediaImage::Unavailable("画像の合計サイズが上限を超えるため".to_string());
     }
     *used_bytes += bytes.len();
     MediaImage::Ready(format!("data:{mime};base64,{}", base64_encode(bytes)))
@@ -754,22 +754,22 @@ fn resolve_external_media(target: &str, used_bytes: &mut usize) -> MediaImage {
     let lowered = trimmed.to_ascii_lowercase();
     if lowered.starts_with("http://") || lowered.starts_with("https://") {
         return MediaImage::Unavailable(format!(
-            "外部の画像は読みに行きません ({})",
+            "Web 上の画像は読み込みません ({})",
             external_media_host(trimmed)
         ));
     }
     let Some(path) = local_media_path(trimmed) else {
-        return MediaImage::Unavailable("外部の参照先を開けません".to_string());
+        return MediaImage::Unavailable("画像のリンク先を開けません".to_string());
     };
     let name = path.to_string_lossy().to_string();
     let Some(mime) = image_mime_from_name(&name) else {
         return MediaImage::Unavailable(unsupported_format_reason(&name));
     };
     let Ok(metadata) = std::fs::metadata(&path) else {
-        return MediaImage::Unavailable("外部ファイルが見つかりません".to_string());
+        return MediaImage::Unavailable("リンク先を開けません".to_string());
     };
     if !metadata.is_file() {
-        return MediaImage::Unavailable("外部ファイルが見つかりません".to_string());
+        return MediaImage::Unavailable("ファイル以外へのリンクです".to_string());
     }
     if metadata.len() > MAX_PREVIEW_IMAGE_BYTES as u64 {
         return MediaImage::Unavailable(format!(
@@ -784,10 +784,10 @@ fn resolve_external_media(target: &str, used_bytes: &mut usize) -> MediaImage {
     // crafted document could have any readable file on this machine opened and
     // laid into the page, as long as it was named with an image extension.
     let Some(actual) = image_mime_from_bytes(&bytes) else {
-        return MediaImage::Unavailable("外部ファイルが画像ではありません".to_string());
+        return MediaImage::Unavailable("対応する画像形式ではありません".to_string());
     };
     if actual != mime {
-        return MediaImage::Unavailable("外部ファイルが拡張子と違う形式です".to_string());
+        return MediaImage::Unavailable("画像形式と拡張子が一致しません".to_string());
     }
     embed_media_bytes(mime, &bytes, used_bytes)
 }
@@ -2698,7 +2698,7 @@ mod tests {
         assert!(!html.contains("<img"), "{html}");
         assert!(!html.contains("example.com/photo.png"), "{html}");
         assert_eq!(
-            html.matches("外部の画像は読みに行きません (example.com)").count(),
+            html.matches("Web 上の画像は読み込みません (example.com)").count(),
             2,
             "{html}"
         );
@@ -2774,7 +2774,7 @@ mod tests {
             &[],
         );
 
-        assert!(html.contains("外部ファイルが画像ではありません"), "{html}");
+        assert!(html.contains("対応する画像形式ではありません"), "{html}");
         assert!(!html.contains("<img"), "{html}");
         assert!(!html.contains("OPENSSH"), "{html}");
         assert!(!html.contains("LS0tLS1"), "{html}");
@@ -2794,7 +2794,7 @@ mod tests {
             &[],
         );
 
-        assert!(html.contains("拡張子と違う形式"), "{html}");
+        assert!(html.contains("画像形式と拡張子が一致しません"), "{html}");
         assert!(!html.contains("<img"), "{html}");
     }
 
@@ -2833,7 +2833,7 @@ mod tests {
         );
 
         assert!(html.contains("media-missing"), "{html}");
-        assert!(html.contains("外部ファイルが見つかりません"), "{html}");
+        assert!(html.contains("リンク先を開けません"), "{html}");
     }
 
     #[test]

@@ -23,6 +23,8 @@
 //! `src/lib/ipc.ts`; round-tripping fragments through a second Rust struct
 //! would silently drop any field this file forgot to mirror.
 
+pub(crate) mod settings_edits;
+
 use dashmap::DashMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -254,6 +256,8 @@ struct WindowPublisher {
     account_management_document: u64,
     account_management_sequence: u64,
     account_management_subscription: Option<String>,
+    wire_document: Option<uuid::Uuid>,
+    wire_sequence: u64,
 }
 
 #[derive(Clone, serde::Deserialize, serde::Serialize)]
@@ -292,6 +296,7 @@ impl ClosingWindows {
 
 #[derive(Default)]
 pub struct WindowRegistry {
+    agent_wire: Option<crate::agent_wire::Coordinator>,
     workspace_window_creations: DashMap<String, WorkspaceWindowCreation>,
     assignments: DashMap<String, String>,
     fragments: DashMap<String, WindowFragment>,
@@ -303,9 +308,16 @@ pub struct WindowRegistry {
     pub(crate) child_window_labels: crate::commands::window::ChildWindowLabelReservations,
     revision: AtomicU64,
     leader: std::sync::Mutex<Option<String>>,
+    pub(crate) settings_edits: Mutex<settings_edits::SettingsEdits>,
     closing: Mutex<ClosingWindows>,
     shutdown_started: AtomicBool,
+    /// Unsent input-box drafts held in memory across a renderer reload.
+    pub(crate) reload_drafts: crate::reload_drafts::ReloadDraftStore,
 }
+
+#[cfg(test)]
+#[path = "agent_wire/placement_boundary_tests.rs"]
+mod placement_boundary_tests;
 
 impl WindowRegistry {
     pub fn new() -> Self {
@@ -314,6 +326,15 @@ impl WindowRegistry {
         registry.fragment_publishers.lock().unwrap()
             .insert(MAIN_WINDOW_LABEL.into(), WindowPublisher::default());
         registry
+    }
+
+    pub(crate) fn with_agent_wire(mut self, wire: Option<crate::agent_wire::Coordinator>) -> Self {
+        self.agent_wire = wire;
+        self
+    }
+
+    pub(crate) fn agent_wire(&self) -> Option<&crate::agent_wire::Coordinator> {
+        self.agent_wire.as_ref()
     }
 
     pub fn hold_startup_workspaces<'a>(&self, owners: impl Iterator<Item = (&'a str, Option<&'a str>)>) {
@@ -380,6 +401,11 @@ impl WindowRegistry {
         else { labels.0.remove(label); }
     }
 
+    pub(crate) fn reload_document(&self, label: &str) -> Option<(String, u64)> {
+        self.fragment_publishers.lock().unwrap().get(label)
+            .map(|publisher| (publisher.publication_id.clone(), publisher.close_intent_document))
+    }
+
     pub(crate) fn close_intent_document(&self, label: &str, publication_id: Option<&str>) -> Option<u64> {
         self.fragment_publishers.lock().unwrap().get(label)
             .filter(|publisher| publisher.publication_id == publication_id.unwrap_or_default())
@@ -387,12 +413,18 @@ impl WindowRegistry {
     }
 
     pub(crate) fn begin_close_intent_document(&self, label: &str) {
+        let mut wire = self.agent_wire().map(crate::agent_wire::Coordinator::serialize_placement);
+        if let Some(wire) = wire.as_mut() { wire.invalidate(label); }
         if let Some(publisher) = self.fragment_publishers.lock().unwrap().get_mut(label) {
             let mut closing = self.closing.lock().unwrap();
             if closing.0.get(label) == Some(&CloseIntent::Document(publisher.close_intent_document)) {
                 closing.0.remove(label);
             }
             publisher.close_intent_document += 1;
+            if wire.is_some() {
+                publisher.wire_document = None;
+                publisher.wire_sequence = 0;
+            }
             publisher.close_intent_sequence = 0;
         }
     }
@@ -614,6 +646,8 @@ impl WindowRegistry {
     }
 
     pub(crate) fn register_fragment_publisher(&self, label: &str) -> String {
+        let mut wire = self.agent_wire().map(crate::agent_wire::Coordinator::serialize_placement);
+        if let Some(wire) = wire.as_mut() { wire.invalidate(label); }
         let id = uuid::Uuid::new_v4().to_string();
         self.fragment_publishers.lock().unwrap().insert(label.to_owned(), WindowPublisher {
             publication_id: id.clone(),
@@ -623,6 +657,8 @@ impl WindowRegistry {
     }
 
     pub(crate) fn unregister_fragment_publisher(&self, label: &str) {
+        let mut wire = self.agent_wire().map(crate::agent_wire::Coordinator::serialize_placement);
+        if let Some(wire) = wire.as_mut() { wire.destroyed(label); }
         self.fragment_publishers.lock().unwrap().remove(label);
     }
 
@@ -681,6 +717,9 @@ impl WindowRegistry {
     }
 
     pub(crate) fn publish_live_fragment(&self, fragment: WindowFragment, publication_id: Option<&str>) -> bool {
+        if self.agent_wire().is_some() {
+            return false;
+        }
         // Hold the generation check through the mutation. Destruction either
         // clears an earlier publish or invalidates the source before it writes.
         let publishers = self.fragment_publishers.lock().unwrap();
@@ -693,6 +732,67 @@ impl WindowRegistry {
         }
         self.publish_fragment(fragment);
         true
+    }
+
+
+    /// Allocate an opaque proof after the primary document loads. A new
+    /// navigation clears it before any replacement publication can commit.
+    pub(crate) fn issue_wire_document(&self, label: &str) -> Option<uuid::Uuid> {
+        let _wire = self.agent_wire()?.serialize_placement();
+        let mut publishers = self.fragment_publishers.lock().unwrap();
+        let publisher = publishers.get_mut(label)?;
+        Some(*publisher.wire_document.get_or_insert_with(uuid::Uuid::new_v4))
+    }
+
+    pub(crate) fn wire_document_is_ready(&self, label: &str) -> bool {
+        self.fragment_publishers.lock().unwrap().get(label)
+            .is_some_and(|publisher| publisher.wire_document.is_some() && publisher.wire_sequence > 0)
+    }
+
+    pub(crate) fn owns_wire_document(&self, label: &str, publication_id: Option<&str>, proof: uuid::Uuid) -> bool {
+        self.fragment_publishers.lock().unwrap().get(label).is_some_and(|publisher|
+            publisher.publication_id == publication_id.unwrap_or_default()
+                && publisher.wire_document == Some(proof))
+    }
+
+    pub(crate) fn wire_document_placement(
+        &self, label: &str, publication_id: Option<&str>, document: uuid::Uuid,
+    ) -> Option<crate::agent_wire::PlacementRef> {
+        let wire = self.agent_wire()?;
+        let guard = wire.serialize_placement();
+        let publishers = self.fragment_publishers.lock().unwrap();
+        let publisher = publishers.get(label)?;
+        if publisher.publication_id != publication_id.unwrap_or_default()
+            || publisher.wire_document != Some(document)
+        {
+            return None;
+        }
+        guard.reference(label, &publisher.publication_id, publisher.close_intent_document, wire.generation())
+    }
+
+    pub(crate) fn publish_wire_document_fragment(
+        &self, fragment: WindowFragment, layout: WindowFragment, publication_id: Option<&str>,
+        document: uuid::Uuid, sequence: u64,
+    ) -> Result<(), &'static str> {
+        let wire = self.agent_wire().ok_or("disabled")?;
+        let mut guard = wire.serialize_placement();
+        let mut publishers = self.fragment_publishers.lock().unwrap();
+        let closing = self.closing.lock().unwrap();
+        let publisher = publishers.get_mut(&fragment.window_label).ok_or("trial_document_changed")?;
+        if publisher.publication_id != publication_id.unwrap_or_default()
+            || publisher.wire_document != Some(document)
+            || sequence <= publisher.wire_sequence
+            || closing.contains(&fragment.window_label)
+        {
+            return Err("trial_publication_stale");
+        }
+        if !guard.can_accept(&fragment, &layout) {
+            return Err("trial_publication_owner_changed");
+        }
+        self.publish_fragment(fragment);
+        guard.accept(&layout, &publisher.publication_id, publisher.close_intent_document);
+        publisher.wire_sequence = sequence;
+        Ok(())
     }
 
     /// Store a window's latest view and re-derive ownership from it. Ownership
@@ -826,6 +926,20 @@ impl WindowRegistry {
     pub fn release_to_open_window(
         &self, from_label: &str, workspace_ids: &[String], to_label: &str, composer_sends: Vec<DockComposerSend>,
     ) -> Result<Vec<Value>, String> {
+        if let Some(wire) = self.agent_wire() {
+            let mut wire = wire.serialize_placement();
+            let moved = self.release_to_open_window_inner(from_label, workspace_ids, to_label, composer_sends, true)?;
+            let ids = workspace_config_ids(&moved);
+            wire.transfer(from_label, to_label, ids);
+            return Ok(moved);
+        }
+        self.release_to_open_window_inner(from_label, workspace_ids, to_label, composer_sends, false)
+    }
+
+    fn release_to_open_window_inner(
+        &self, from_label: &str, workspace_ids: &[String], to_label: &str,
+        composer_sends: Vec<DockComposerSend>, trial_serialized: bool,
+    ) -> Result<Vec<Value>, String> {
         // Keep both publishers pinned through the release. A competing Destroyed
         // handler must unregister before reclaiming the same fragment.
         let publishers = self.fragment_publishers.lock().unwrap();
@@ -840,7 +954,9 @@ impl WindowRegistry {
         }) {
             return Err("Source window no longer owns the requested workspaces".into());
         }
-        let moved = if composer_sends.is_empty() {
+        let moved = if trial_serialized {
+            self.release_with_dock_drafts(from_label, workspace_ids, to_label, &composer_sends)
+        } else if composer_sends.is_empty() {
             self.release_workspaces(from_label, workspace_ids, to_label)
         } else {
             self.release_with_dock_drafts(from_label, workspace_ids, to_label, &composer_sends)
@@ -855,6 +971,12 @@ impl WindowRegistry {
         workspace_ids: &[String],
         to_label: &str,
     ) -> Vec<Value> {
+        if let Some(wire) = self.agent_wire() {
+            let mut wire = wire.serialize_placement();
+            let moved = self.release_with_dock_drafts(from_label, workspace_ids, to_label, &[]);
+            wire.transfer(from_label, to_label, workspace_config_ids(&moved));
+            return moved;
+        }
         self.release_with_dock_drafts(from_label, workspace_ids, to_label, &[])
     }
 
@@ -936,6 +1058,7 @@ impl WindowRegistry {
     /// Drop everything the registry knows about a window. Call only after its
     /// workspaces have been released, or they are lost.
     pub fn forget_window(&self, label: &str) {
+        self.settings_edits.lock().unwrap_or_else(|e| e.into_inner()).window_closed(label);
         let mut startup = self.startup_workspaces.lock().unwrap();
         if let Some(held) = startup.as_mut() {
             for (id, row) in held {
@@ -960,6 +1083,7 @@ impl WindowRegistry {
     }
 
     fn clear_window(&self, label: &str) {
+        self.reload_drafts.forget_window(label);
         self.workspace_window_creations.remove(label);
         self.fragments.remove(label);
         self.pending_adoptions.remove(label);

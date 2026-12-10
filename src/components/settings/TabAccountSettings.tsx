@@ -266,7 +266,7 @@ function ClaudeTokenSettings({ profile, recentlyAdded }: { profile: CliAccountPr
       <button type="button" style={buttonStyle} disabled={busy || providerBusy || setupBusy} onClick={() => { setNotice(null); setEditing(true); }}>登録</button>
     {editing && <form onSubmit={event => { event.preventDefault(); void save(); }} style={{ display: "grid", gap: 4 }}>
       <p style={{ margin: 0 }}>
-        mycmux の外のターミナル (Windows ターミナル・macOS のターミナルなど) で <code>claude setup-token</code> を実行し、このアカウントでブラウザのログインを済ませて、表示されたトークンを貼り付けてください。mycmux のタブで実行すると、トークンがタブの履歴に残ります
+        このPCで mycmux とは別のターミナルアプリ (Windows ターミナル・macOS のターミナルなど) で <code>claude setup-token</code> を実行してください。ブラウザでこのアカウントにログインし、表示されたトークンをここに貼り付けます。mycmux のタブで実行すると、トークンがタブの履歴に残ります。
       </p>
       <input ref={inputRef} type="password" autoComplete="off" spellCheck={false} aria-label="タブ用の長期トークン" autoFocus
         onKeyDown={event => { if (event.key === "Escape" && !event.nativeEvent.isComposing) { event.preventDefault(); closeEditor(); } }}
@@ -283,7 +283,7 @@ function ClaudeTokenSettings({ profile, recentlyAdded }: { profile: CliAccountPr
   </section>;
 }
 
-const HOME_EXPLANATION = "タブ用の設定は、ログイン前と、使用中のタブがない状態で次に起動するときに、全体のCLI設定から反映します。Codexで各フォルダに設定した信頼は残しますが、同じフォルダの全体設定があればそちらを優先します。モデルなどをタブのCLI内で変更しても、次の反映で全体の設定に戻ります。Grok側の変更は残しません。戻す前の設定ファイルは、アカウントのフォルダの中に控えとして残します。タブが使用中の間は設定を上書きしません。登録を外しても会話と設定は残ります。";
+const HOME_EXPLANATION = "ログイン前と、使用中のタブがない状態で次に起動するときに、CLI 全体の設定をタブ用にコピーします。タブで変えたモデルなどの設定は上書きし、元の設定ファイルはアカウントのフォルダに控えを残します。Codex のフォルダごとの信頼設定は引き継ぎ、同じフォルダの全体設定があればそちらを優先します。Grok 側の変更は引き継ぎません。使用中のタブの設定は上書きしません。登録を外しても会話と設定は残ります。";
 
 function AccountHomeSettings({ profile, recentlyAdded, onLoginOpened }: {
   profile: CliAccountProfile;

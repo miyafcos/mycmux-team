@@ -241,7 +241,7 @@ describe("Gate 3 grouping preview equivalence", () => {
     const context = contextFor(current, "preview-five-columns");
     const expected = {
       ok: false as const,
-      errors: ["ワークスペース ws-b の列数が4を超えます"],
+      errors: ["ワークスペース「三列机」で横に並ぶ表示場所が上限を超えます"],
       stale: [],
     };
 

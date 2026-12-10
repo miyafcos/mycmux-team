@@ -42,8 +42,8 @@ it("uses the six noun headings without main disclosures", () => {
 });
 it("keeps the synthetic filter beside only the affected model table", () => {
   const page=new DOMParser().parseFromString(render({ series: series() }),"text/html");
-  expect(page.querySelector("#ailog-compare")?.textContent).toContain("内部生成レコードをこの表から除く");
-  expect(page.querySelector("#ailog-trend")?.textContent).not.toContain("内部生成レコード");
+  expect(page.querySelector("#ailog-compare")?.textContent).toContain("自動生成の仮記録をこの表から除く");
+  expect(page.querySelector("#ailog-trend")?.textContent).not.toContain("自動生成の仮記録");
 });
 it("keeps non-additive work-tag explanations without a share column", () => {
   const props=viewProps({ overview, models: { ...models, overlapping: true }, series: series() });
@@ -55,13 +55,13 @@ it("keeps non-additive work-tag explanations without a share column", () => {
 it("discloses overlapping agent rows and the child inclusion exception next to their table", () => {
   const report={ ...breakdown, dimension: "agent", overlapping: true };
   const html=renderAllUsageSections(viewProps({ overview, breakdown: report, breakdownDimension: "agent" }));
-  expect(html).toContain("同じターンを計上");
-  expect(html).toContain("サブエージェント");
+  expect(html).toContain("同じターンを複数のエージェントに数える");
+  expect(html).toContain("子の会話を一覧に表示していなくても、サブエージェントの使用量は集計に含まれます。");
 });
 it("uses separate names for updating records and opening a conversation candidate", () => {
   const html=renderAllUsageSections(viewProps({ overview: { ...overview, indexFreshness: { lastIndexedAt: 1, staleFiles: 1 } }, sessions }));
   expect(html).toContain("記録を更新");
-  expect(html).toContain("会話候補を開く");
+  expect(html).toContain("会話を開く");
   expect(html).not.toContain("次に見る");
 });
 it("only labels actual partial boundary days", () => {

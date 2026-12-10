@@ -1,0 +1,7 @@
+{"method":"turn/started","params":{"threadId":"fixture-thread","turn":{"id":"fixture-turn","status":"inProgress"}}}
+{"method":"item/agentMessage/delta","params":{"threadId":"fixture-thread","turnId":"fixture-turn","itemId":"fixture-body","delta":"Sample project"}}
+{"id":514,"method":"item/commandExecution/requestApproval","params":{"threadId":"fixture-thread","turnId":"fixture-turn","itemId":"fixture-network","reason":"Sample preview","networkApprovalContext":{"host":"preview.example.test","protocol":"https"},"availableDecisions":["accept","decline"]}}
+{"method":"serverRequest/resolved","params":{"threadId":"fixture-thread","requestId":514}}
+{"id":514,"method":"item/fileChange/requestApproval","params":{"threadId":"fixture-thread","turnId":"fixture-turn","itemId":"fixture-edit","reason":"Update sample notes"}}
+{"method":"item/started","params":{"threadId":"fixture-thread","turnId":"fixture-turn","item":{"id":"fixture-edit","type":"fileChange","changes":[{"path":"notes/sample.txt","kind":{"type":"update","movePath":"notes/preview.txt"},"diff":"-old sample\n+new sample\n"}]}}}
+{"method":"turn/completed","params":{"threadId":"fixture-thread","turn":{"id":"fixture-turn","status":"completed"}}}

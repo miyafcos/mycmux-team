@@ -12,7 +12,7 @@ LNK1123 (COFF 変換失敗) を踏むうえ製品 exe のリンクにも影響�
 
 使い方:
     python scripts/run_windows_tests.py            # src-tauri でビルドから実行まで
-    python scripts/run_windows_tests.py --build-json <path>   # 既存のビルド出力を使う
+    python scripts/run_windows_tests.py --manifest-dir <path>  # Cargo.toml のディレクトリを指定
 """
 
 from __future__ import annotations

@@ -48,6 +48,20 @@ const GENERIC_FAMILIES = new Set([
 export const UI_FONT_FALLBACK = '-apple-system, BlinkMacSystemFont, "Segoe UI", "Hiragino Sans", "Yu Gothic UI", Meiryo, Roboto, sans-serif';
 export const MONO_FONT_FALLBACK = '"UDEV Gothic NF", "UDEV Gothic", ui-monospace, SFMono-Regular, "JetBrains Mono", Consolas, monospace';
 
+export type UiFontSource = "system" | "terminal";
+
+export function resolveUiFontSource(value: string | null | undefined, isMac: boolean): UiFontSource {
+  if (value === "system" || value === "terminal") return value;
+  return isMac ? "system" : "terminal";
+}
+
+export function resolveUiFontFamily(setting: string, source: string | null | undefined, isMac: boolean): string {
+  if (resolveUiFontSource(source, isMac) === "terminal") {
+    return fontStackWithFallback(setting, UI_FONT_FALLBACK);
+  }
+  return isMac ? '-apple-system, BlinkMacSystemFont, "Hiragino Sans", sans-serif' : UI_FONT_FALLBACK;
+}
+
 /** Split a CSS font stack into family names, dropping quotes and generics. */
 export function nonGenericFamilies(stack: string): string[] {
   return stack

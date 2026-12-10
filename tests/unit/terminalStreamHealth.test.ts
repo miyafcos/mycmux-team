@@ -63,6 +63,25 @@ describe("visible terminal stream recovery", () => {
     expect(recover).toHaveBeenCalledTimes(2); stop();
     expect(vi.getTimerCount()).toBe(0);
   });
+  it("defers reconnects across panes until the native suppression expires", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(0);
+    const monitor = new TerminalHealthMonitor(async () => ({ one: Date.now(), two: Date.now() }));
+    const recover = vi.fn(async () => {});
+    const stops = ["one", "two"].map(sessionId => monitor.watch({
+      sessionId, visible: () => true, health: new TerminalStreamHealth(), recover,
+    }));
+    try {
+      await monitor.poll();
+      monitor.deferReconnects(600_000);
+      await vi.advanceTimersByTimeAsync(599_999);
+      expect(recover).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(recover).toHaveBeenCalledOnce();
+    } finally {
+      stops.forEach(stop => stop());
+    }
+  });
   it("releases the polling slot after an unanswered snapshot", async () => {
     vi.useFakeTimers(); const snapshot = vi.fn<() => Promise<Record<string, number>>>()
       .mockImplementationOnce(() => new Promise(() => {})).mockResolvedValue({});

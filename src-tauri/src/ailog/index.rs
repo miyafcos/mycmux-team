@@ -1138,7 +1138,7 @@ fn range_fingerprint(path: &Path, start: u64, len: u64) -> Result<String, String
     if len == 0 {
         return Ok(fingerprint(&[]));
     }
-    let mut file = std::fs::File::open(path).map_err(|err| format!("open fingerprint: {err}"))?;
+    let mut file = crate::transcript_io::TranscriptFile::open("ailog.index", path).map_err(|err| format!("open fingerprint: {err}"))?;
     file.seek(SeekFrom::Start(start))
         .map_err(|err| format!("seek fingerprint: {err}"))?;
     let mut hash: u64 = 0xcbf_29ce4_8422_2325;
@@ -1445,7 +1445,7 @@ fn read_and_parse(
     use std::io::{Read, Seek, SeekFrom};
 
     let (start, buffer) = if job.archive {
-        let file = std::fs::File::open(&job.path).map_err(|err| format!("open archive: {err}"))?;
+        let file = crate::transcript_io::TranscriptFile::open("ailog.index", &job.path).map_err(|err| format!("open archive: {err}"))?;
         let mut decoder = flate2::read::GzDecoder::new(file);
         let mut buffer = Vec::new();
         decoder
@@ -1454,7 +1454,7 @@ fn read_and_parse(
         (0, buffer)
     } else {
         let mut start = job.start;
-        let mut file = std::fs::File::open(&job.path).map_err(|err| format!("open: {err}"))?;
+        let mut file = crate::transcript_io::TranscriptFile::open("ailog.index", &job.path).map_err(|err| format!("open: {err}"))?;
         if start > 0 && !byte_before_is_newline(&mut file, start)? {
             start = previous_newline_end(&mut file, start)?;
         }
@@ -1642,7 +1642,7 @@ fn read_and_parse(
     Ok((data, end_state, start, job.reset, content_fp))
 }
 
-fn byte_before_is_newline(file: &mut std::fs::File, pos: u64) -> Result<bool, String> {
+fn byte_before_is_newline(file: &mut crate::transcript_io::TranscriptFile, pos: u64) -> Result<bool, String> {
     use std::io::{Read, Seek, SeekFrom};
     if pos == 0 {
         return Ok(true);
@@ -1655,7 +1655,7 @@ fn byte_before_is_newline(file: &mut std::fs::File, pos: u64) -> Result<bool, St
     Ok(prev[0] == b'\n')
 }
 
-fn previous_newline_end(file: &mut std::fs::File, pos: u64) -> Result<u64, String> {
+fn previous_newline_end(file: &mut crate::transcript_io::TranscriptFile, pos: u64) -> Result<u64, String> {
     use std::io::{Seek, SeekFrom};
     const CHUNK: u64 = 64 * 1024;
     let mut cursor = pos;
@@ -1673,7 +1673,7 @@ fn previous_newline_end(file: &mut std::fs::File, pos: u64) -> Result<u64, Strin
     Ok(0)
 }
 
-fn read_exact_or_short(file: &mut std::fs::File, buffer: &mut [u8]) -> Result<(), std::io::Error> {
+fn read_exact_or_short(file: &mut crate::transcript_io::TranscriptFile, buffer: &mut [u8]) -> Result<(), std::io::Error> {
     use std::io::Read;
     let mut filled = 0usize;
     while filled < buffer.len() {
@@ -1698,7 +1698,7 @@ fn recover_codex_state(path: &Path, start: u64) -> Result<parse_codex::CodexPars
     if start == 0 {
         return Ok(parse_codex::CodexParseState::default());
     }
-    let mut file = std::fs::File::open(path).map_err(|err| format!("open prefix: {err}"))?;
+    let mut file = crate::transcript_io::TranscriptFile::open("ailog.index", path).map_err(|err| format!("open prefix: {err}"))?;
     let mut end = start;
     if !byte_before_is_newline(&mut file, end)? {
         end = previous_newline_end(&mut file, end)?;
@@ -1811,7 +1811,7 @@ fn grok_supplemental_metadata(path: &Path) -> (Option<String>, Option<String>) {
     }
 
     if model.is_none() {
-        if let Ok(file) = std::fs::File::open(parent.join("events.jsonl")) {
+        if let Ok(file) = crate::transcript_io::TranscriptFile::open("ailog.index", parent.join("events.jsonl")) {
             use std::io::BufRead;
             for line in std::io::BufReader::new(file).lines().map_while(Result::ok) {
                 let Ok(value) = serde_json::from_str::<serde_json::Value>(&line) else {

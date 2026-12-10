@@ -2,6 +2,7 @@ pub mod presend;
 
 pub const PRESEND_CLAUDE_MODEL: &str = "claude-haiku-5-5";
 pub const PRESEND_CODEX_MODEL: &str = "gpt-6-luna";
+pub(crate) const CODEX_WINDOWS_SHIM: &str = "codex.cmd";
 
 use std::collections::HashMap;
 use std::process::{Command, Stdio};
@@ -25,7 +26,7 @@ impl AiProvider {
             Self::ClaudeCode => "claude",
             Self::Codex => {
                 if cfg!(windows) {
-                    "codex.cmd"
+                    CODEX_WINDOWS_SHIM
                 } else {
                     "codex"
                 }

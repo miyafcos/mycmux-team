@@ -83,7 +83,9 @@ def fixture_env(directory: Path, case: str) -> dict[str, str]:
     (directory / "pane-sessions").mkdir(exist_ok=True)
     for identifier in (PTY, TAB):
         (directory / "pane-sessions" / f"{identifier}.txt").write_text(f"codex:{SID}\n", encoding="utf-8")
-    env = {key: os.environ[key] for key in ("PATH", "SystemRoot", "WINDIR", "TEMP", "TMP", "PATHEXT") if key in os.environ}
+    env = {key: os.environ[key] for key in (
+        "PATH", "SystemRoot", "SystemDrive", "WINDIR", "TEMP", "TMP", "PATHEXT",
+    ) if key in os.environ}
     env.update(MYCMUX_RUNTIME_DIR=str(directory), MYCMUX_PANE_SESSION_ID=PTY, MYCMUX_TAB_ID=TAB,
                MYCMUX_CODEX_RESTORE_GENERATION=GENERATION,
                MYCMUX_RESUME="codex", MYCMUX_AGENT_KIND="codex", MYCMUX_RESUME_FORK="0",
@@ -320,8 +322,12 @@ foreach ($key in @('MYCMUX_RESUME', 'MYCMUX_SESSION_ID', 'MYCMUX_AGENT_KIND', 'M
 if ($script:MycmuxPendingLaunchKind) { throw 'pending kind survived' }
 [IO.File]::WriteAllText((Join-Path $env:TEST_DIR 'caller-returned'), 'ok')
 """
-        result = subprocess.run([executable, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], env=env, text=True, capture_output=True, encoding="utf-8", timeout=30)
+        result = subprocess.run(
+            [executable, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script],
+            cwd=directory, env=env, text=True, capture_output=True, encoding="utf-8", timeout=30,
+        )
         assert result.returncode == 0, result.stdout + result.stderr
+        assert not (directory / "%SystemDrive%").exists(), "Windows created a relative system cache"
         assert (directory / "caller-returned").exists(), result.stdout + result.stderr
         assert (directory / "clean-env").exists(), "intent reached the real command invoker"
         fallback = not case.startswith("native-")

@@ -28,12 +28,12 @@ export function PresendReadingPanel({ reading, pending, waitingForAgent, tabEnab
         <span className="cmux-presend-title" title={TITLE}>{TITLE}</span>
         <span className={waitingForAgent || pause ? "cmux-presend-pending is-waiting" : "cmux-presend-pending"} role="status"
           aria-label={pending ? "\u8aad\u307f\u53d6\u308a\u4e2d" : undefined}>
-          {pause === "failed" ? "\u505c\u6b62\u306e\u53cd\u6620\u306b\u5931\u6557" : pending ? "\u2026"
-            : waitingForAgent ? "\u30a8\u30fc\u30b8\u30a7\u30f3\u30c8\u306e\u78ba\u8a8d\u5f85\u3061" : ""}
+          {pause === "failed" ? "\u30aa\u30d5\u306e\u4fdd\u5b58\u306b\u5931\u6557" : pending ? "\u2026"
+            : waitingForAgent ? "AI \u30bf\u30d6\u5c02\u7528" : ""}
         </span>
         <button type="button" className="cmux-presend-toggle" aria-pressed={tabEnabled} disabled={pause === "saving"}
           onMouseDown={event => event.preventDefault()} onClick={onToggle}>
-          {pause ? "\u505c\u6b62\u3092\u53cd\u6620" : tabEnabled ? "\u3053\u306e\u30bf\u30d6\u3067\u5207\u308b" : "\u3053\u306e\u30bf\u30d6\u3067\u4f7f\u3046"}
+          {pause ? "\u518d\u8a66\u884c" : tabEnabled ? "\u30aa\u30d5\u306b\u3059\u308b" : "\u30aa\u30f3\u306b\u3059\u308b"}
         </button>
       </div>
       {row("reading", "\u8aad\u307f")}

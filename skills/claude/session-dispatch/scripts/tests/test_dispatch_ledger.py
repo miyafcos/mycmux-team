@@ -1590,7 +1590,11 @@ def test_bind_lock_serializes_competing_processes(bind_ledger, tmp_path):
 def test_bind_lock_wait_timeout_has_readable_reason_and_keeps_ledger(
     bind_ledger, bind_lock_holder, capsys, monkeypatch,
 ):
-    dispatch_ledger.update_record(bind_ledger, slug=BIND_SLUG, tab_session_id=BIND_TAB, status="done")
+    # 鍵は別プロセスが持っている。update_record も同じ鍵を待つので (2026-12-07 SK-r1-06)、
+    # 前提の行は鍵を通さない書き込みで足す
+    dispatch_ledger._write_line(bind_ledger, {
+        "ts": dispatch_ledger.local_timestamp(), "slug": BIND_SLUG, "tab_session_id": BIND_TAB, "status": "done",
+    })
     before = bind_ledger.read_bytes()
     monkeypatch.setattr(dispatch_ledger, "_BIND_LOCK_TIMEOUT", 0.2)
     started = time.monotonic()

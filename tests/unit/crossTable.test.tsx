@@ -159,7 +159,7 @@ describe("CrossTable", () => {
       />,
     );
     expect(html).toContain("—");
-    expect(html).toContain("1セッションが複数モデルに跨るため合計できません");
+    expect(html).toContain("同じセッションが複数の項目に入るため、セッション数は足し合わせられません。");
     expect(html).not.toMatch(/>合計<\/th>[\s\S]*?>3</);
   });
 

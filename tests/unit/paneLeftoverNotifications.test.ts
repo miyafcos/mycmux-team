@@ -67,7 +67,7 @@ describe("closed-pane leftover notifications", () => {
     const toasts = useToastStore.getState().toasts;
     expect(toasts).toHaveLength(1);
     expect(toasts[0].kind).toBe("warning");
-    expect(toasts[0].message).toBe("閉じたタブから起動されたプロセスが 2 件動いています");
+    expect(toasts[0].message).toBe("閉じたタブで始めた処理が 2 件、まだ動いています。");
     expect(toasts[0].action?.label).toBe("タブ掃除で確認");
     expect(toasts[0].actions).toBeUndefined();
     toasts[0].action?.run();
@@ -82,7 +82,7 @@ describe("closed-pane leftover notifications", () => {
     const a = tab("a");
     pushClosedTab(pane([a]), a);
     await vi.advanceTimersByTimeAsync(10_000);
-    expect(useToastStore.getState().toasts[0].message).toBe("閉じたタブ「監視 a」から起動されたプロセスが 2 件動いています");
+    expect(useToastStore.getState().toasts[0].message).toBe("閉じたタブ「監視 a」で始めた処理が 2 件、まだ動いています。");
   });
 
   it("checks all terminals when a pane container closes, without changing the undo history count", async () => {

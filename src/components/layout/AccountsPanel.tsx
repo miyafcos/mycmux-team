@@ -14,7 +14,6 @@ import {
   switchWarningText,
 } from "../../lib/cliAccounts";
 import {
-  GEMINI_ACCOUNT_LIMIT,
   PROVIDER_SHORT,
   SHARED_RESET_TITLE,
   displayWindows,
@@ -34,6 +33,7 @@ import { subscriptionTitle } from "../../lib/accountSubscription";
 import { accountLimitLabel, groupAccountRows, type AccountPanelGroup } from "../../lib/accountAvailability";
 import { useCliAccountStore } from "../../stores/cliAccountStore";
 import { openGeminiLogin, useCliLoginStore } from "../../stores/cliLoginStore";
+import { GEMINI_ADD_ACCOUNT } from "../../lib/geminiAccounts";
 import { usePaneMetadataStore } from "../../stores/paneMetadataStore";
 import { useWorkspaceListStore } from "../../stores/workspaceListStore";
 import { useUsageStore } from "../../stores/usageStore";
@@ -846,7 +846,7 @@ function Footer({ onOpenUsageSettings }: { onOpenUsageSettings: () => void }) {
           type="button"
           disabled={refreshing}
           onClick={() => void Promise.all([fetchAccounts(), fetchUsage(true)])}
-          title="使用量・プラン・取得可能な契約日を再確認します。1分以内の取得結果や、再試行待ちの情報は再利用します。"
+          title="使用量、プラン、確認できる契約日を再取得します。1分以内に取得したときや再試行待ちのときは、前回の使用量を表示することがあります。"
           style={{ ...panelButtonStyle, opacity: refreshing ? 0.6 : 1, whiteSpace: "nowrap" }}
         >
           {refreshing ? "取得中…" : "再取得"}
@@ -860,7 +860,7 @@ function Footer({ onOpenUsageSettings }: { onOpenUsageSettings: () => void }) {
         </button>
         </div>
       </div>
-      {showGeminiLimit && <div role="status" style={{ fontSize: "var(--cmux-font-size-xs)" }}>{GEMINI_ACCOUNT_LIMIT}</div>}
+      {showGeminiLimit && <div role="status" style={{ fontSize: "var(--cmux-font-size-xs)" }}>{GEMINI_ADD_ACCOUNT}</div>}
     </footer>
   );
 }

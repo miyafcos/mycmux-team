@@ -3,7 +3,7 @@ import { cliAccountMessage } from "../../lib/cliAccounts";
 
 export const tokenOwnerLabels: Record<CliLaunchTokenStatus["owner_check"], string> = {
   verified: "確認済み (サーバーで確認)",
-  org_matched: "確認済み (組織が一致)・アカウントは未確認",
+  org_matched: "組織は一致・アカウントは未確認",
   org_shared: "組織だけ一致 (同じ組織のアカウントが複数)",
   unverified: "未確認",
   mismatch: "不一致 (このトークンでは起動しません)",
@@ -26,7 +26,7 @@ export function accountEvidenceText(evidence: TabAccountEvidence, name: string, 
   switch (evidence.result) {
     case "matched": return `確認済み: このタブのログインが ${evidence.owner_email || name} のものだと確かめました (最後に確かめた時刻: ${time})`;
     case "verified": return `確認済み: トークンの持ち主が ${email || name} だとサーバーで確かめました (最後に確かめた時刻: ${time})`;
-    case "org_matched": return `確認済み: トークンの組織が ${name} の組織と一致しました (最後に確かめた時刻: ${time})`;
+    case "org_matched": return `このログインの所属組織は ${name} と同じです。トークンの持ち主は未確認です (確認時刻: ${time})`;
     case "org_shared": return "組織だけ一致: 同じ組織のアカウントがほかにも登録されているため、どのアカウントかまでは確かめられていません";
     case "unverified": return `未確認: トークンの持ち主をサーバーで確かめられませんでした。このタブで作業して、${name} の使用量が上がるかで確かめてください`;
     case "stale": return "未確認: このタブは、トークンを登録し直す前に起動しました。タブを開き直すと、今のトークンで動きます";
@@ -48,8 +48,8 @@ export function accountUsageText(evidence: TabAccountEvidence | null, name: stri
     return `指定したアカウントは ${name} です。実際にどのアカウントの使用量が上がるかは、上の「確認」と使用量で確かめてください。`;
   }
   return sameAsGlobal
-    ? `この指定は、今の全体のアカウントと同じ ${name} です。このタブで作業すると ${name} の使用量が上がります。`
-    : `このタブで作業すると ${name} の使用量が上がり、全体のアカウントの使用量は動きません。`;
+    ? `今の全体のアカウントも ${name} です。指定どおりに動けば、このタブの使用量も ${name} に加算されます。`
+    : `指定どおりに動けば、このタブの使用量は ${name} に加算され、今の全体のアカウントには加算されません。`;
 }
 
 export interface AccountRecheckNotice {
@@ -78,7 +78,7 @@ export function accountRecheckNotice(outcome: AccountRecheckOutcome): AccountRec
     if (outcome.owner_method === undefined && outcome.owner_check_status === undefined) return alert(accountRecheckFailure);
     const time = outcome.checked_at ? ` (${evidenceTime(outcome.checked_at)})` : "";
     return {
-      message: `確かめ直しました${time}: サーバーは、このトークンの持ち主を答えませんでした。`,
+      message: `再確認しました${time}。サーバーからはトークンの持ち主を確認できませんでした。`,
       role: "status", color: "var(--cmux-usage-warn)",
     };
   }

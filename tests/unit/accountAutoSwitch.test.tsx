@@ -143,7 +143,7 @@ describe("switch target candidates", () => {
     await store.getState().evaluate();
     expect(mocks.cli.switchTo).not.toHaveBeenCalled();
     expect(store.getState().enabled.claude).toBe(true);
-    expect(store.getState().status.claude).toContain("切り替え先の候補");
+    expect(store.getState().status.claude).toContain("候補の中に切り替えられるアカウントがありません");
   });
   it("cancels a queued switch when its target is taken out meanwhile", async () => {
     store.getState().setEnabled("claude", true);
@@ -189,7 +189,7 @@ describe("switch target candidates", () => {
     await flushTasks();
     expect(mocks.cli.switchTo).toHaveBeenCalledTimes(1);
     expect(store.getState().enabled.claude).toBe(true);
-    expect(mocks.toast).toHaveBeenCalledWith(expect.stringContaining("切り替え先の候補"), "warning");
+    expect(mocks.toast).toHaveBeenCalledWith(expect.stringContaining("候補の中に切り替えられるアカウントがありません"), "warning");
   });
   // Six minutes pass either queued behind another provider's operation, or in
   // a switch (and its refresh) that is slow once started. Either way the five

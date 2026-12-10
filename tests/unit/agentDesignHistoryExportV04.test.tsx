@@ -40,8 +40,8 @@ describe("v04 history", () => {
     await render(<HistoryView catalog={catalog} api={api} query="" onOpen={vi.fn()} />);
     expect(api.historyPair).toHaveBeenCalledWith("a", "b", catalog.cwd);
     expect(host.textContent).toContain("12 項目 → 比較先"); expect(host.textContent).toContain("14 項目");
-    expect(host.textContent).toContain("86,400 秒"); expect(host.textContent).toContain("この二時点の間は変更 0 件");
-    expect(host.textContent).toContain("現在まで変更がないという意味ではありません");
+    expect(host.textContent).toContain("86,400 秒"); expect(host.textContent).toContain("選んだ二つの写しで確認できた変更は 0 件");
+    expect(host.textContent).toContain("その後の変更は、この比較では分かりません");
     await select("比較元", "b"); expect(api.historyPair).toHaveBeenLastCalledWith("b", "b", catalog.cwd);
   });
   it("explains ignored files without claiming unchanged and still opens current content", async () => {
@@ -91,15 +91,15 @@ describe("v04 export", () => {
   it("saves only the latest inspected options and fingerprint after a native path is chosen", async () => {
     vi.mocked(chooseFile).mockResolvedValue("/tmp/fixture.html");
     await render(<ExportView catalog={catalog} api={exportApi} />); await settlePreview();
-    expect(host.textContent).toContain("この検査条件では該当 0 件"); await click("設計書を保存");
+    expect(host.textContent).toContain("検査で見つかった語は 0 件"); await click("設計書を保存");
     expect(exportApi.save).toHaveBeenCalledWith(expect.objectContaining({ documents: [] }), "fixture", "/tmp/fixture.html", catalog.cwd);
     expect(host.textContent).toContain("書き出しました");
   });
   it("keeps a failed inspection distinct from zero hits and offers availability retry", async () => {
     exportApi.preview = vi.fn(async () => { throw "unavailable"; }); exportApi.documents = vi.fn(async () => { throw "unavailable"; });
     await render(<ExportView catalog={catalog} api={exportApi} />); await settlePreview();
-    expect(host.textContent).toContain("検査できません"); expect(host.textContent).not.toContain("該当 0 件");
-    await click("本文の可否を再確認"); expect(exportApi.documents).toHaveBeenCalledTimes(2);
+    expect(host.textContent).toContain("検査できません"); expect(host.textContent).not.toContain("検査で見つかった語は 0 件");
+    await click("一覧を再確認"); expect(exportApi.documents).toHaveBeenCalledTimes(2);
     expect(exportApi.save).not.toHaveBeenCalled();
   });
   it("discards a late preview after selection changes", async () => {
@@ -111,7 +111,7 @@ describe("v04 export", () => {
     expect(host.textContent).not.toContain("759.55 KB"); expect(host.querySelector(".ad-export-hits")?.textContent).toBe("検査中");
   });
   it("labels the names list as export inspection only and invalidates preview after an edit", async () => {
-    await render(<ExportView catalog={catalog} api={exportApi} />); await settlePreview(); await click("書き出しの検査用の名前リストを編集");
+    await render(<ExportView catalog={catalog} api={exportApi} />); await settlePreview(); await click("検査する名前を編集");
     expect(host.textContent).toContain("このリストは書き出しの検査だけに使います");
     expect([...host.querySelectorAll<HTMLButtonElement>("button")].find(b => b.textContent === "設計書を保存")?.disabled).toBe(true);
     await click("一覧を保存して検査"); expect(exportApi.saveNames).toHaveBeenCalledWith("fictional_person");
@@ -122,7 +122,7 @@ describe("v04 export", () => {
     exportApi.recheck = vi.fn(async () => ({ id: "instructions", service: "claude", layer: 3, label: "CLAUDE.md", path: "~/.claude/CLAUDE.md", sectioned: false, available: false, reason: "fileUnreadable", sections: [] }));
     await render(<ExportView catalog={catalog} api={exportApi} />); await settlePreview();
     expect(host.querySelector<HTMLInputElement>(".ad-export-documents input")?.disabled).toBe(true);
-    await click("この本文の可否を再確認"); expect(exportApi.recheck).toHaveBeenCalledWith("instructions", catalog.cwd);
+    await click("添付できるか再確認"); expect(exportApi.recheck).toHaveBeenCalledWith("instructions", catalog.cwd);
     expect(host.textContent).toContain("ファイルを読む権限がないか");
     expect(host.querySelector<HTMLInputElement>(".ad-export-documents input")?.disabled).toBe(true);
   });

@@ -1,5 +1,16 @@
 use super::*;
 
+thread_local! {
+    static FOLDER_LISTING: std::cell::Cell<Duration> = const { std::cell::Cell::new(Duration::ZERO) };
+}
+
+pub(super) fn measure_folder_listing<T>(scan: impl FnOnce() -> T) -> T {
+    let started = Instant::now();
+    let result = scan();
+    FOLDER_LISTING.set(FOLDER_LISTING.get() + started.elapsed());
+    result
+}
+
 pub fn start_monitor(
     app_handle: AppHandle,
     manager: Arc<SessionManager>,
@@ -49,6 +60,9 @@ pub fn start_monitor(
             thread::sleep(monitor_refresh_interval(
                 frontend_visible.load(std::sync::atomic::Ordering::Acquire),
             ));
+            let pass_started = Instant::now();
+            let mut pass = crate::diag::cpu::MonitorPass::default();
+            FOLDER_LISTING.set(Duration::ZERO);
 
             // Drain any git branch lookups that finished since the last tick.
             // Applying results here (before the per-session pass) means a
@@ -108,17 +122,19 @@ pub fn start_monitor(
                     ProcessRefreshKind::nothing().with_cwd(UpdateKind::Always),
                 );
             }
+            pass.refresh = refresh_started.elapsed();
+            pass.tracked_ptys = pids.len();
+            pass.processes = sys.processes().len();
             if last_refresh_diagnostic.is_none_or(|at| at.elapsed() >= Duration::from_secs(60)) {
                 let diagnostic = format!(
                     "[mycmux-diag monitor] refresh_ms={} tracked_ptys={} processes={}",
-                    refresh_started.elapsed().as_millis(),
-                    pids.len(),
-                    sys.processes().len(),
+                    pass.refresh.as_millis(), pass.tracked_ptys, pass.processes,
                 );
                 eprintln!("{diagnostic}");
                 crate::diag::log(&diagnostic);
                 last_refresh_diagnostic = Some(Instant::now());
             }
+            let detection_started = Instant::now();
             // Reserve every process-exact ID before per-pane fallback detection.
             // This prevents several --continue agents sharing a CWD from all
             // adopting the session that an exact --session-id process owns.
@@ -154,6 +170,7 @@ pub fn start_monitor(
             for (id, owners) in &mapped_session_owners {
                 for pane in owners { conversation_history.remember(id, pane); }
             }
+            pass.detection += detection_started.elapsed();
 
             for (session_id, pid_opt, owner, last_output_at) in observations {
                 // Poll even without a PID or usable CWD. Retain the PTY for
@@ -198,9 +215,11 @@ pub fn start_monitor(
                     // reuse it for both CWD and process-name lookups — each helper
                     // previously re-walked the entire process table on its own.
                     let shell_pid = Pid::from_u32(pid);
+                    let detection_started = Instant::now();
                     let fg_pid = deepest_child_pid(&sys, &child_index, shell_pid);
                     let process_name = get_foreground_process_name(&sys, fg_pid);
                     let foreground_agent = find_agent_descendant(&sys, &child_index, shell_pid);
+                    pass.detection += detection_started.elapsed();
                     let agent_active = foreground_agent.is_some();
                     if agent_active { owner.publish(|| manager.note_agent_seen(&session_id)); }
                     if let Some((DetectedAgentKind::Codex, agent_pid)) = foreground_agent {
@@ -214,12 +233,17 @@ pub fn start_monitor(
                             };
                             let exact_rollout_id =
                                 session_id_from_agent_args(&sys, agent_pid, true);
-                            for evidence in codex_rollout_detector.poll(
+                            let started = Instant::now();
+                            let folder_before = FOLDER_LISTING.get();
+                            let evidence = codex_rollout_detector.poll(
                                 &session_id,
                                 identity,
                                 exact_rollout_id.as_deref(),
-                            ) {
-                                session_state_store.ingest(session_id.clone(), evidence);
+                            );
+                            let folders = FOLDER_LISTING.get() - folder_before;
+                            pass.codex_tracking += started.elapsed().saturating_sub(folders);
+                            for item in evidence {
+                                session_state_store.ingest(session_id.clone(), item);
                             }
                         }
                     } else {
@@ -287,6 +311,8 @@ pub fn start_monitor(
                             pending_agent_session_switches.remove(&session_id);
                         }
                     }
+                    let detection_started = Instant::now();
+                    let folder_before = FOLDER_LISTING.get();
                     let previous_metadata = last_metadata.get(&session_id);
                     let previous_agent_kind = previous_metadata.and_then(|m| m.agent_kind.clone());
                     let previous_agent_session_id =
@@ -400,7 +426,7 @@ pub fn start_monitor(
                                             &session_id,
                                             agent_pid,
                                             kind,
-                                            || {
+                                            || measure_folder_listing(|| {
                                                 if claude_process_uses_codex_root(kind, pinned_attribution.as_ref()) {
                                                     detect_claude_codex_session_id(
                                                         &cwd,
@@ -414,7 +440,7 @@ pub fn start_monitor(
                                                         &detection_exclusions,
                                                     )
                                                 }
-                                            },
+                                            }),
                                         )
                                     },
                                 );
@@ -487,14 +513,14 @@ pub fn start_monitor(
                                         &session_id,
                                         agent_pid,
                                         kind,
-                                        || {
+                                        || measure_folder_listing(|| {
                                             detect_codex_session_id(
                                                 &session_id,
                                                 &cwd,
                                                 agent_min_created,
                                                 &excluded_agent_session_ids,
                                             )
-                                        },
+                                        }),
                                     )
                                 });
                                 remember_detected_agent_session_id(
@@ -591,6 +617,8 @@ pub fn start_monitor(
                             .entry(session_id.clone())
                             .or_default(),
                     );
+                    let folders = FOLDER_LISTING.get() - folder_before;
+                    pass.detection += detection_started.elapsed().saturating_sub(folders);
                     // Agent tools can be the foreground shell; the selected agent
                     // owns working/idle and the stable process timestamp.
                     let status_pid = foreground_agent.map(|(_, pid)| pid).unwrap_or(fg_pid);
@@ -803,6 +831,9 @@ pub fn start_monitor(
             // result (or the worker dropping it) comes back, regardless of
             // whether the session is still active.
             git_branch_cwd.retain(|k, _| active_keys.contains(k));
+            pass.folder_listing = FOLDER_LISTING.get();
+            pass.elapsed = pass_started.elapsed();
+            crate::diag::cpu::record_monitor(pass);
         }
     });
 }

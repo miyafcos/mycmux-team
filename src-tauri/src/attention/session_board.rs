@@ -398,9 +398,8 @@ fn reconcile_complete(
     for card in cards {
         changed |= store::upsert(conn, card)?;
     }
-    for existing in store::list_all_cards(conn)? {
-        if existing.state == CardState::Open
-            && existing.fingerprint.starts_with(FINGERPRINT_PREFIX)
+    for existing in store::list_open_cards(conn)? {
+        if existing.fingerprint.starts_with(FINGERPRINT_PREFIX)
             && !fingerprints.contains(existing.fingerprint.as_str())
         {
             changed |= store::resolve_card(conn, &existing.id, now)?;

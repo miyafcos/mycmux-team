@@ -125,7 +125,7 @@ describe("PaneComposer pre-send reading", () => {
     act(() => usePaneMetadataStore.getState().setVolatileMetadata(session, { liveAgentObservationKnown: false }));
     act(() => root.render(null));
     render();
-    expect(host.querySelector(".cmux-presend-pending")?.textContent).toBe("\u30a8\u30fc\u30b8\u30a7\u30f3\u30c8\u306e\u78ba\u8a8d\u5f85\u3061");
+    expect(host.querySelector(".cmux-presend-pending")?.textContent).toBe("AI \u30bf\u30d6\u5c02\u7528");
     type(draft);
     await wait();
     expect(mocks.request).not.toHaveBeenCalled();
@@ -169,7 +169,7 @@ describe("PaneComposer pre-send reading", () => {
 
   it("explains why a shell tab has no reading while allowing it to be paused", () => {
     render(session, "powershell");
-    expect(host.querySelector(".cmux-presend-pending")?.textContent).toBe("\u30a8\u30fc\u30b8\u30a7\u30f3\u30c8\u306e\u78ba\u8a8d\u5f85\u3061");
+    expect(host.querySelector(".cmux-presend-pending")?.textContent).toBe("AI \u30bf\u30d6\u5c02\u7528");
     expect(host.querySelector(".cmux-presend-toggle")).not.toBeNull();
   });
 

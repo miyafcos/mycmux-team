@@ -29,7 +29,6 @@ pub(crate) mod naming;
 mod telemetry;
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -67,6 +66,8 @@ const MAX_PROMPT_SCAN_BYTES: u64 = 8 * 1024 * 1024;
 /// Matches `MAX_TURN_MARKS_PER_SESSION` on the frontend: more prompts than
 /// that could never all hold a mark anyway.
 const MAX_RESTORED_PROMPTS: usize = 200;
+const HISTORY_FLUSH_EVENTS: usize = 2_048;
+const REFRESH_MIN_INTERVAL: Duration = Duration::from_millis(500);
 /// How long the sweep thread parks between checks while nobody is subscribed.
 /// `subscribe` unparks it, so a returning subscriber never waits this long.
 const SWEEP_IDLE_PARK: Duration = Duration::from_secs(30);
@@ -201,11 +202,18 @@ pub(crate) struct SessionSnapshot {
     agent_process_cutoff: Option<i64>,
 }
 
+pub(crate) struct CachedAttentionSession {
+    pub brief: LiveSessionBrief,
+    pub file_changes: Vec<(String, String)>,
+    pub question_excerpt: Option<String>,
+}
+
 #[derive(Default)]
 struct ServiceState {
     sessions: HashMap<String, SessionSnapshot>,
     brief_revision: u64,
     refresh_in_progress: bool,
+    last_refresh_started_at: Option<Instant>,
     last_refresh_finished_at: Option<std::time::Instant>,
     presend_shared_through: HashMap<String, i64>,
 }
@@ -425,7 +433,7 @@ impl RefreshInProgress {
     fn acquire(state: &Arc<Mutex<ServiceState>>) -> Option<Self> {
         let mut current = state.lock().unwrap_or_else(|p| p.into_inner());
         if current.refresh_in_progress
-            || current.last_refresh_finished_at.is_some_and(|at| at.elapsed() <= Duration::from_millis(500)) {
+            || current.last_refresh_finished_at.is_some_and(|at| at.elapsed() <= REFRESH_MIN_INTERVAL) {
             return None;
         }
         current.refresh_in_progress = true;
@@ -529,6 +537,7 @@ impl LiveBriefService {
 
     fn refresh_all(&self) {
         self.refresh_all_with(|| {
+        let started = Instant::now();
         crate::perf_timeline::mark("livebrief.refresh.enter", None);
         let session_ids: Vec<String> = self.manager.iter_pids().into_iter().map(|(id, _)| id).collect();
         let mappings = agent_mappings_for_ids(session_ids.iter().map(String::as_str));
@@ -538,12 +547,14 @@ impl LiveBriefService {
         };
         let mut next = HashMap::new();
         let mut reused: Vec<String> = Vec::new();
+        let mut history_round = HistoryRound::default();
         for session_id in &session_ids {
-            match self.refresh_one(session_id, mappings.get(session_id), &mappings, priors.get(session_id)) {
+            match self.refresh_one(session_id, mappings.get(session_id), &mappings, priors.get(session_id), &mut history_round) {
                 Some(snapshot) => { next.insert(session_id.clone(), snapshot); }
                 None => reused.push(session_id.clone()),
             }
         }
+        let ingested = history_round.finish();
         let now = unix_ms();
         let mut state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         state.observe_presend_overlap(now);
@@ -578,8 +589,11 @@ impl LiveBriefService {
         }
         state.finish_presend_scan(&session_ids, now);
         state.sessions.retain(|session_id, _| session_ids.contains(session_id));
+        state.last_refresh_started_at = Some(started);
         state.last_refresh_finished_at = Some(std::time::Instant::now());
         crate::perf_timeline::mark("livebrief.refresh.done", None);
+        drop(state);
+        crate::diag::cpu::record_livebrief(started.elapsed(), ingested);
         });
     }
 
@@ -597,6 +611,7 @@ impl LiveBriefService {
         mapping: Option<&AgentSessionMapping>,
         all_mappings: &HashMap<String, AgentSessionMapping>,
         prior: Option<&SessionSnapshot>,
+        history_round: &mut HistoryRound,
     ) -> Option<SessionSnapshot> {
         let (pty_generation, pty_input_revision, _) = self.manager
             .intervention_observation(pty_session_id)
@@ -643,14 +658,18 @@ impl LiveBriefService {
         }
         let prior = prior.filter(|snapshot| scoped_roots.as_ref().is_none_or(|roots| roots.as_ref().is_ok_and(|roots|
             snapshot.cursor.path.as_os_str().is_empty() || (roots.iter().any(|root| snapshot.cursor.path.starts_with(&root.path)) && crate::agent_home_roots::record_path_allowed(&snapshot.cursor.path)))));
+        let mut history = TranscriptHistory {
+            round: Some(history_round),
+            cwd: history_cwd.as_deref(),
+            branch: history_branch.as_deref(),
+        };
         let next = refresh_bound_transcript(
             prior,
             &binding,
             kind,
             &mapping.session_id,
             &self.service_epoch,
-            history_cwd.as_deref(),
-            history_branch.as_deref(),
+            &mut history,
             |kind,id| locate_transcript_for_session(kind, id, pty_session_id).ok().flatten(),
         );
         let now = unix_ms();
@@ -695,7 +714,7 @@ impl LiveBriefService {
     fn events_with_presend_source(&self, ids: &[String], limit: usize, include_source: bool) -> Vec<LiveSessionEvents> {
         // The reader can proceed with its draft when there is no recent transcript.
         // It does not wake a full transcript sweep on the pre-send latency path.
-        if !include_source && self.sweep_is_idle() {
+        if !include_source && self.sweep_is_idle(SWEEP_IDLE_GRACE) {
             self.refresh_all();
         }
         let state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -715,10 +734,29 @@ impl LiveBriefService {
             .collect()
     }
 
-    fn sweep_is_idle(&self) -> bool {
+    fn sweep_is_idle(&self, grace: Duration) -> bool {
         let state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         !state.refresh_in_progress
-            && state.last_refresh_finished_at.is_none_or(|at| at.elapsed() > SWEEP_IDLE_GRACE)
+            && state.last_refresh_finished_at.is_none_or(|at| at.elapsed() > grace)
+    }
+
+    pub(crate) fn refresh_for_attention(&self, changed_at: Option<Instant>) {
+        let needs_refresh = if self.has_subscribers() {
+            match changed_at {
+                Some(change) => self
+                    .state
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .last_refresh_started_at
+                    .is_none_or(|start| start < change),
+                None => self.sweep_is_idle(SWEEP_IDLE_GRACE),
+            }
+        } else {
+            self.sweep_is_idle(REFRESH_MIN_INTERVAL)
+        };
+        if needs_refresh {
+            self.refresh_all();
+        }
     }
 
     pub(crate) fn presend_reply_source(&self, session_id: &str) -> Option<crate::ai::presend::PresendReplySource> {
@@ -744,15 +782,24 @@ impl LiveBriefService {
         excerpt::build_context_excerpt(&snapshot.brief, &events, max_chars)
     }
 
-    /// Reads the already-cached semantic question for attention evidence.
-    /// It deliberately does not refresh transcripts or touch the PTY.
-    pub(crate) fn agent_asked_excerpt(&self, pty_session_id: &str, prompt_event_id: &str) -> Option<String> {
+    /// Read briefs and their evidence from the same sweep, without waking it.
+    pub(crate) fn cached_attention_sessions(&self) -> Vec<CachedAttentionSession> {
         let state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        let snapshot = state.sessions.get(pty_session_id)?;
-        let events = snapshot.events.iter().cloned().collect::<Vec<_>>();
-        semantic_question_excerpt(&events, prompt_event_id)
-            .or_else(|| snapshot.brief.pending_prompt.clone())
-            .or_else(|| snapshot.brief.activity_text.clone())
+        state.sessions.values().map(|snapshot| {
+            let brief = &snapshot.brief;
+            let question_excerpt = if brief.pending_prompt.is_some() || brief.operational_state == "needsHuman" {
+                semantic_question_excerpt(snapshot.events.iter(), brief.prompt_event_id.as_deref().unwrap_or_default())
+                    .or_else(|| brief.pending_prompt.clone())
+                    .or_else(|| brief.activity_text.clone())
+            } else {
+                None
+            };
+            let file_changes = snapshot.events.iter().filter_map(|event| match &event.kind {
+                SemanticEventKind::FileChange { path, .. } => Some((event.event_id.clone(), path.clone())),
+                _ => None,
+            }).collect();
+            CachedAttentionSession { brief: brief.clone(), file_changes, question_excerpt }
+        }).collect()
     }
 
     pub(crate) fn current(&self, pty_session_id: &str) -> Option<SessionSnapshot> {
@@ -771,11 +818,11 @@ impl LiveBriefService {
     pub(crate) fn metadata(&self) -> &MetadataStore { &self.metadata }
 }
 
-pub(crate) fn semantic_question_excerpt(
-    events: &[SemanticEventEnvelope],
+pub(crate) fn semantic_question_excerpt<'a>(
+    events: impl DoubleEndedIterator<Item = &'a SemanticEventEnvelope>,
     prompt_event_id: &str,
 ) -> Option<String> {
-    events.iter().rev().find_map(|event| match &event.kind {
+    events.rev().find_map(|event| match &event.kind {
         SemanticEventKind::Question { prompt_event_id: id, prompt, .. } if id == prompt_event_id => Some(prompt.clone()),
         _ => None,
     })
@@ -1018,8 +1065,7 @@ fn refresh_bound_transcript(
     kind: &str,
     session_id: &str,
     service_epoch: &str,
-    history_cwd: Option<&str>,
-    history_branch: Option<&str>,
+    history: &mut TranscriptHistory<'_>,
     mut locate: impl FnMut(&str, &str) -> Option<PathBuf>,
 ) -> Option<SessionSnapshot> {
     match transcript_path_decision(prior, binding) {
@@ -1031,8 +1077,7 @@ fn refresh_bound_transcript(
                 binding,
                 kind,
                 service_epoch,
-                history_cwd,
-                history_branch,
+                history,
                 AdvanceFailAction::Rediscover,
             ) {
                 PathApply::Unchanged => refresh_input_revision(prior, binding),
@@ -1046,8 +1091,7 @@ fn refresh_bound_transcript(
                     kind,
                     session_id,
                     service_epoch,
-                    history_cwd,
-                    history_branch,
+                    history,
                     &mut locate,
                 ),
             }
@@ -1058,8 +1102,7 @@ fn refresh_bound_transcript(
             kind,
             session_id,
             service_epoch,
-            history_cwd,
-            history_branch,
+            history,
             &mut locate,
         ),
     }
@@ -1071,8 +1114,7 @@ fn refresh_discovered_transcript(
     kind: &str,
     session_id: &str,
     service_epoch: &str,
-    history_cwd: Option<&str>,
-    history_branch: Option<&str>,
+    history: &mut TranscriptHistory<'_>,
     locate: &mut impl FnMut(&str, &str) -> Option<PathBuf>,
 ) -> Option<SessionSnapshot> {
     let Some(path) = locate(kind, session_id) else {
@@ -1086,8 +1128,7 @@ fn refresh_discovered_transcript(
         binding,
         kind,
         service_epoch,
-        history_cwd,
-        history_branch,
+        history,
         AdvanceFailAction::Bootstrap,
     ) {
         PathApply::Unchanged => refresh_input_revision(prior, binding),
@@ -1104,8 +1145,7 @@ fn apply_known_transcript_path(
     binding: &LiveBinding,
     kind: &str,
     service_epoch: &str,
-    history_cwd: Option<&str>,
-    history_branch: Option<&str>,
+    history: &mut TranscriptHistory<'_>,
     on_advance_fail: AdvanceFailAction,
 ) -> PathApply {
     let Ok(metadata) = std::fs::metadata(path) else {
@@ -1123,8 +1163,7 @@ fn apply_known_transcript_path(
             &metadata,
             binding,
             service_epoch,
-            history_cwd,
-            history_branch,
+            history,
         ) {
             Ok(snapshot) => return PathApply::Ready(snapshot),
             Err(_) => {
@@ -1136,7 +1175,7 @@ fn apply_known_transcript_path(
     }
     let seed = prior.filter(|old| old.brief.binding.pty_instance_id == binding.pty_instance_id
         && old.brief.binding.pty_generation == binding.pty_generation && old.brief.binding.agent_kind == binding.agent_kind);
-    match bootstrap_transcript_seeded(path, kind, binding, service_epoch, history_cwd, history_branch, MAX_BOOTSTRAP_BYTES, seed) {
+    match bootstrap_transcript_seeded(path, kind, binding, service_epoch, history, MAX_BOOTSTRAP_BYTES, seed) {
         Ok(snapshot) => PathApply::Ready(snapshot),
         Err(_) => PathApply::Unavailable,
     }
@@ -1414,7 +1453,7 @@ fn bootstrap_transcript(
     binding: &LiveBinding,
     service_epoch: &str,
 ) -> Result<SessionSnapshot, String> {
-    bootstrap_transcript_with_history(path, kind, binding, service_epoch, None, None)
+    bootstrap_transcript_seeded(path, kind, binding, service_epoch, &mut TranscriptHistory::default(), MAX_BOOTSTRAP_BYTES, None)
 }
 
 /// Bounded read for a saved conversation; never creates a PTY or a live binding.
@@ -1434,40 +1473,20 @@ pub(crate) fn read_dormancy_record_events(path: &Path, kind: &str, session_id: &
         telemetry_health: "ended".into(), events: snapshot.events.into_iter().collect(), presend_reply_source: None })
 }
 
-fn bootstrap_transcript_with_history(
-    path: &Path,
-    kind: &str,
-    binding: &LiveBinding,
-    service_epoch: &str,
-    history_cwd: Option<&str>,
-    history_branch: Option<&str>,
-) -> Result<SessionSnapshot, String> {
-    bootstrap_transcript_windowed(
-        path,
-        kind,
-        binding,
-        service_epoch,
-        history_cwd,
-        history_branch,
-        MAX_BOOTSTRAP_BYTES,
-    )
-}
-
+#[cfg(test)]
 fn bootstrap_transcript_windowed(
     path: &Path,
     kind: &str,
     binding: &LiveBinding,
     service_epoch: &str,
-    history_cwd: Option<&str>,
-    history_branch: Option<&str>,
     max_bootstrap_bytes: u64,
 ) -> Result<SessionSnapshot, String> {
-    bootstrap_transcript_seeded(path, kind, binding, service_epoch, history_cwd, history_branch, max_bootstrap_bytes, None)
+    bootstrap_transcript_seeded(path, kind, binding, service_epoch, &mut TranscriptHistory::default(), max_bootstrap_bytes, None)
 }
 
 fn bootstrap_transcript_seeded(
     path: &Path, kind: &str, binding: &LiveBinding, service_epoch: &str,
-    history_cwd: Option<&str>, history_branch: Option<&str>, max_bootstrap_bytes: u64,
+    history: &mut TranscriptHistory<'_>, max_bootstrap_bytes: u64,
     seed: Option<&SessionSnapshot>,
 ) -> Result<SessionSnapshot, String> {
     let metadata = std::fs::metadata(path).map_err(|error| format!("stat transcript: {error}"))?;
@@ -1510,7 +1529,7 @@ fn bootstrap_transcript_seeded(
     warn_skipped_lines(path, parsed.skipped.saturating_add(decode_skipped));
     // History is best-effort only: a corrupt or locked history.db must never
     // stop livebrief's transcript poll or prevent its snapshot from updating.
-    ingest_history_events(path, binding, history_cwd, history_branch, &history_events);
+    history.record(path, binding, history_events);
     let mut binding = binding.clone();
     binding.source_revision = source_revision;
     let now = unix_ms();
@@ -1600,7 +1619,7 @@ fn read_bootstrap_window_limited(
     max_bytes: u64,
 ) -> Result<(Vec<u8>, u64), String> {
     if file_len <= max_bytes {
-        let file = File::open(path).map_err(|error| format!("open transcript: {error}"))?;
+        let file = crate::transcript_io::TranscriptFile::open("livebrief", path).map_err(|error| format!("open transcript: {error}"))?;
         let mut bytes = Vec::new();
         file.take(file_len)
             .read_to_end(&mut bytes)
@@ -1608,7 +1627,7 @@ fn read_bootstrap_window_limited(
         return Ok((bytes, 0));
     }
     let window_start = file_len.saturating_sub(max_bytes);
-    let mut file = File::open(path).map_err(|error| format!("open transcript: {error}"))?;
+    let mut file = crate::transcript_io::TranscriptFile::open("livebrief", path).map_err(|error| format!("open transcript: {error}"))?;
     file.seek(SeekFrom::Start(window_start))
         .map_err(|error| format!("seek transcript: {error}"))?;
     let mut bytes = Vec::new();
@@ -1675,8 +1694,7 @@ fn advance_transcript_with_history(
     metadata: &std::fs::Metadata,
     binding: &LiveBinding,
     service_epoch: &str,
-    history_cwd: Option<&str>,
-    history_branch: Option<&str>,
+    history: &mut TranscriptHistory<'_>,
 ) -> Result<SessionSnapshot, String> {
     if metadata.len() < snapshot.cursor.read_offset
         || transcript_anchor(&snapshot.cursor.path, snapshot.cursor.committed_offset)? != snapshot.cursor.committed_anchor
@@ -1684,7 +1702,7 @@ fn advance_transcript_with_history(
         return Err("transcript tail cursor no longer matches source".to_string());
     }
     crate::perf_timeline::mark("livebrief.tail.enter", Some(&binding.pty_session_id));
-    let mut file = File::open(&snapshot.cursor.path).map_err(|error| format!("open transcript tail: {error}"))?;
+    let mut file = crate::transcript_io::TranscriptFile::open("livebrief", &snapshot.cursor.path).map_err(|error| format!("open transcript tail: {error}"))?;
     file.seek(SeekFrom::Start(snapshot.cursor.read_offset)).map_err(|error| format!("seek transcript tail: {error}"))?;
     let mut appended = Vec::new();
     file.take(MAX_BOOTSTRAP_BYTES + 1).read_to_end(&mut appended).map_err(|error| format!("read transcript tail: {error}"))?;
@@ -1714,7 +1732,7 @@ fn advance_transcript_with_history(
     );
     warn_skipped_lines(&snapshot.cursor.path, parsed.skipped.saturating_add(decode_skipped));
     let pending_bytes = parsed.pending_bytes;
-    ingest_history_events(&snapshot.cursor.path, binding, history_cwd, history_branch, &history_events);
+    history.record(&snapshot.cursor.path, binding, history_events);
     let mut binding = binding.clone();
     binding.source_revision = source_revision;
     let now = unix_ms();
@@ -1729,25 +1747,97 @@ fn advance_transcript_with_history(
     Ok(snapshot)
 }
 
-fn ingest_history_events(
-    path: &Path,
-    binding: &LiveBinding,
-    history_cwd: Option<&str>,
-    history_branch: Option<&str>,
-    events: &[JournalEvent],
-) {
-    if events.is_empty() { return; }
-    crate::history::try_ingest(&IngestInput {
-        logical_session_id: &binding.agent_session_id,
-        agent_session_id: &binding.agent_session_id,
-        agent_kind: &binding.agent_kind,
-        pty_session_id: &binding.pty_session_id,
-        repo_id: None,
-        cwd: history_cwd,
-        branch: history_branch,
-        source_log: path,
-        events,
-    });
+struct HistoryRecord {
+    source_log: PathBuf,
+    agent_session_id: String,
+    agent_kind: String,
+    pty_session_id: String,
+    cwd: Option<String>,
+    branch: Option<String>,
+    events: Vec<JournalEvent>,
+}
+
+impl HistoryRecord {
+    fn input(&self) -> IngestInput<'_> {
+        IngestInput {
+            logical_session_id: &self.agent_session_id,
+            agent_session_id: &self.agent_session_id,
+            agent_kind: &self.agent_kind,
+            pty_session_id: &self.pty_session_id,
+            repo_id: None,
+            cwd: self.cwd.as_deref(),
+            branch: self.branch.as_deref(),
+            source_log: &self.source_log,
+            events: &self.events,
+        }
+    }
+}
+
+#[derive(Default)]
+struct HistoryRound {
+    records: Vec<HistoryRecord>,
+    pending_events: usize,
+    ingested_events: usize,
+}
+
+impl HistoryRound {
+    fn push(&mut self, record: HistoryRecord) {
+        let count = record.events.len();
+        if self.pending_events + count > HISTORY_FLUSH_EVENTS {
+            self.flush();
+        }
+        self.pending_events += count;
+        self.records.push(record);
+        // Keep a source delta together: its events can share byte offsets and
+        // ingest uses the last committed offset as its high-water mark.
+        if self.pending_events >= HISTORY_FLUSH_EVENTS {
+            self.flush();
+        }
+    }
+
+    fn flush(&mut self) {
+        if self.records.is_empty() {
+            return;
+        }
+        let inputs: Vec<_> = self.records.iter().map(HistoryRecord::input).collect();
+        self.ingested_events += crate::history::try_ingest(&inputs);
+        self.records.clear();
+        self.pending_events = 0;
+    }
+
+    fn finish(mut self) -> usize {
+        self.flush();
+        self.ingested_events
+    }
+}
+
+#[derive(Default)]
+struct TranscriptHistory<'a> {
+    round: Option<&'a mut HistoryRound>,
+    cwd: Option<&'a str>,
+    branch: Option<&'a str>,
+}
+
+impl TranscriptHistory<'_> {
+    fn record(&mut self, path: &Path, binding: &LiveBinding, events: Vec<JournalEvent>) {
+        if events.is_empty() {
+            return;
+        }
+        let record = HistoryRecord {
+            source_log: path.to_path_buf(),
+            agent_session_id: binding.agent_session_id.clone(),
+            agent_kind: binding.agent_kind.clone(),
+            pty_session_id: binding.pty_session_id.clone(),
+            cwd: self.cwd.map(str::to_owned),
+            branch: self.branch.map(str::to_owned),
+            events,
+        };
+        if let Some(round) = &mut self.round {
+            round.push(record);
+        } else {
+            crate::history::try_ingest(&[record.input()]);
+        }
+    }
 }
 
 /// Complete JSONL lines carved out of `bytes`, which start at absolute file
@@ -1813,7 +1903,7 @@ impl ParsedRecords<'_> {
 
 fn transcript_anchor(path: &Path, committed_offset: u64) -> Result<String, String> {
     let start = committed_offset.saturating_sub(256);
-    let mut file = File::open(path).map_err(|error| format!("open transcript anchor: {error}"))?;
+    let mut file = crate::transcript_io::TranscriptFile::open("livebrief", path).map_err(|error| format!("open transcript anchor: {error}"))?;
     file.seek(SeekFrom::Start(start)).map_err(|error| format!("seek transcript anchor: {error}"))?;
     let mut bytes = Vec::new();
     file.take(committed_offset.saturating_sub(start)).read_to_end(&mut bytes).map_err(|error| format!("read transcript anchor: {error}"))?;
@@ -2019,7 +2109,7 @@ mod tests {
         let plan = full.brief.naming_plan.as_ref().unwrap(); assert!(plan.coverage.count_loss.is_some()); assert!(plan.entries.len() <= 24);
         let mut changed = full.brief.clone(); changed.naming_plan.as_mut().unwrap().coverage.read_end += 1;
         assert!(!brief_changed(&full.brief, &changed));
-        let windowed = bootstrap_transcript_windowed(&path, "codex", &test_binding(), "epoch", None, None, 512).unwrap();
+        let windowed = bootstrap_transcript_windowed(&path, "codex", &test_binding(), "epoch", 512).unwrap();
         assert!(windowed.brief.naming_plan.unwrap().coverage.source_unknown);
         std::fs::write(&path, format!("{}bad json\n", codex_user_line("direct"))).unwrap();
         let bad = bootstrap_transcript(&path, "codex", &test_binding(), "epoch").unwrap(); assert!(bad.brief.naming_plan.unwrap().coverage.source_unknown);
@@ -2039,7 +2129,7 @@ mod tests {
         let snapshot = bootstrap_transcript(&path, "codex", &test_binding(), "epoch").expect("bootstrap");
         std::fs::OpenOptions::new().append(true).open(&path).expect("open append").write_all(second.as_bytes()).expect("append record");
         let metadata = std::fs::metadata(&path).expect("stat appended transcript");
-        let advanced = advance_transcript_with_history(snapshot, &metadata, &test_binding(), "epoch", None, None).expect("advance tail");
+        let advanced = advance_transcript_with_history(snapshot, &metadata, &test_binding(), "epoch", &mut TranscriptHistory::default()).expect("advance tail");
         assert_eq!(advanced.cursor.read_offset, metadata.len());
         assert_eq!(advanced.cursor.committed_offset, metadata.len());
         assert_eq!(advanced.brief.binding.source_revision, 2);
@@ -2062,7 +2152,7 @@ mod tests {
         file.write_all(codex_user_line("third").as_bytes()).expect("append third after the stat");
         drop(file);
 
-        let advanced = advance_transcript_with_history(snapshot, &stale, &test_binding(), "epoch", None, None)
+        let advanced = advance_transcript_with_history(snapshot, &stale, &test_binding(), "epoch", &mut TranscriptHistory::default())
             .expect("advance with a stale stat");
         let fresh = std::fs::metadata(&path).expect("stat after both appends");
         assert!(stale.len() < fresh.len(), "the test must stat before the late append");
@@ -2072,7 +2162,7 @@ mod tests {
 
         // Next tick, same file: nothing new, nothing replayed, and the anchor
         // still matches so no fallback bootstrap is needed.
-        let settled = advance_transcript_with_history(advanced, &fresh, &test_binding(), "epoch", None, None)
+        let settled = advance_transcript_with_history(advanced, &fresh, &test_binding(), "epoch", &mut TranscriptHistory::default())
             .expect("advance again on the settled file");
         assert_eq!(user_message_texts(&settled), vec!["first", "second", "third"]);
         assert_eq!(settled.brief.event_seq, 3);
@@ -2090,7 +2180,7 @@ mod tests {
         let split = next.len() / 2;
         let mut writer = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
         writer.write_all(&next.as_bytes()[..split]).unwrap();
-        let partial = advance_transcript_with_history(snapshot, &stale, &test_binding(), "epoch", None, None).unwrap();
+        let partial = advance_transcript_with_history(snapshot, &stale, &test_binding(), "epoch", &mut TranscriptHistory::default()).unwrap();
         assert_eq!(partial.cursor.pending_bytes, next.as_bytes()[..split]);
         assert_eq!(partial.cursor.read_offset, stale.len() + split as u64);
         writer.write_all(&next.as_bytes()[split..]).unwrap();
@@ -2107,25 +2197,49 @@ mod tests {
     #[test]
     fn events_refresh_only_when_the_sweep_is_idle_and_never_during_another_refresh() {
         let service = LiveBriefService::new(Arc::new(SessionManager::new()), crate::pty::monitor::new_metadata_store());
-        assert!(service.sweep_is_idle());
+        assert!(service.sweep_is_idle(SWEEP_IDLE_GRACE));
         assert!(service.events(&[], 200).is_empty());
         let finished = service.state.lock().unwrap().last_refresh_finished_at;
         service.subscribe("test-window");
         for _ in 0..10 { service.events(&[], 200); }
+        service.refresh_for_attention(None);
         assert_eq!(service.state.lock().unwrap().last_refresh_finished_at, finished);
         {
             let mut state = service.state.lock().unwrap();
             state.last_refresh_finished_at = Some(std::time::Instant::now() - Duration::from_secs(6));
             state.refresh_in_progress = true;
         }
-        assert!(!service.sweep_is_idle());
+        assert!(!service.sweep_is_idle(SWEEP_IDLE_GRACE));
         service.events(&[], 200);
         assert!(service.state.lock().unwrap().refresh_in_progress);
         service.state.lock().unwrap().refresh_in_progress = false;
-        assert!(service.sweep_is_idle());
+        assert!(service.sweep_is_idle(SWEEP_IDLE_GRACE));
         service.events(&[], 200);
-        assert!(!service.sweep_is_idle());
+        assert!(!service.sweep_is_idle(SWEEP_IDLE_GRACE));
         service.unsubscribe("test-window");
+    }
+
+    #[test]
+    fn subscribed_attention_compares_the_sweep_start_even_if_it_finished_after_the_change() {
+        let service = LiveBriefService::new(
+            Arc::new(SessionManager::new()),
+            crate::pty::monitor::new_metadata_store(),
+        );
+        service.subscribe("fixture");
+        let start = Instant::now();
+        let change = start + Duration::from_micros(1);
+        {
+            let mut state = service.state.lock().unwrap();
+            state.last_refresh_started_at = Some(start);
+            state.last_refresh_finished_at = Some(change + Duration::from_micros(1));
+        }
+        std::thread::sleep(REFRESH_MIN_INTERVAL + Duration::from_millis(50));
+        let (_, counts) = crate::diag::cpu::capture(|| service.refresh_for_attention(Some(change)));
+        assert_eq!(counts.livebrief_rounds, 1);
+        // The rate limit has expired again. The published sweep covers this change.
+        std::thread::sleep(REFRESH_MIN_INTERVAL + Duration::from_millis(50));
+        let (_, counts) = crate::diag::cpu::capture(|| service.refresh_for_attention(Some(change)));
+        assert_eq!(counts.livebrief_rounds, 0);
     }
 
     #[test]
@@ -2296,7 +2410,7 @@ mod tests {
         let file_len = std::fs::metadata(&path).expect("stat").len();
 
         let snapshot =
-            bootstrap_transcript_windowed(&path, "codex", &test_binding(), "epoch", None, None, 512)
+            bootstrap_transcript_windowed(&path, "codex", &test_binding(), "epoch", 512)
                 .expect("windowed bootstrap");
 
         let texts = user_message_texts(&snapshot);
@@ -2318,7 +2432,7 @@ mod tests {
         let body: String = (0..200).map(|index| codex_user_line(&format!("m{index}"))).collect();
         std::fs::write(&path, &body).expect("write transcript");
         let snapshot =
-            bootstrap_transcript_windowed(&path, "codex", &test_binding(), "epoch", None, None, 512)
+            bootstrap_transcript_windowed(&path, "codex", &test_binding(), "epoch", 512)
                 .expect("windowed bootstrap");
 
         std::fs::OpenOptions::new()
@@ -2329,7 +2443,7 @@ mod tests {
             .expect("append record");
         let metadata = std::fs::metadata(&path).expect("stat appended transcript");
         let advanced =
-            advance_transcript_with_history(snapshot, &metadata, &test_binding(), "epoch", None, None)
+            advance_transcript_with_history(snapshot, &metadata, &test_binding(), "epoch", &mut TranscriptHistory::default())
                 .expect("advance tail");
 
         assert_eq!(advanced.cursor.read_offset, metadata.len());
@@ -2616,12 +2730,12 @@ mod tests {
         let mut binding = test_binding();
         binding.agent_kind = "claude".into(); binding.agent_session_id = id.clone();
         let locate = |kind: &str, id: &str| locate_transcript_for_session(kind, id, "synthetic-pty").unwrap();
-        let missing = refresh_bound_transcript(None, &binding, "claude", &id, "epoch", None, None, &locate).unwrap();
+        let missing = refresh_bound_transcript(None, &binding, "claude", &id, "epoch", &mut TranscriptHistory::default(), &locate).unwrap();
         assert_eq!(missing.brief.telemetry_detail.as_deref(), Some("recordNotFound"));
         let path = root.join(format!("{id}.jsonl"));
         std::fs::write(&path, format!("{}\n", serde_json::json!({"type":"user","sessionId":id,
             "message":{"content":"synthetic operator request"}}))).unwrap();
-        let recovered = refresh_bound_transcript(Some(&missing), &binding, "claude", &id, "epoch", None, None, &locate).unwrap();
+        let recovered = refresh_bound_transcript(Some(&missing), &binding, "claude", &id, "epoch", &mut TranscriptHistory::default(), &locate).unwrap();
         assert_eq!(recovered.brief.telemetry_health, "live");
         assert_eq!(recovered.brief.binding.agent_session_id, id);
         assert_eq!(user_message_texts(&recovered), ["synthetic operator request"]);
@@ -2656,10 +2770,10 @@ mod tests {
         file.write_all(b"\n").unwrap();
         file.write_all(codex_user_line("latest").as_bytes()).unwrap();
         let metadata = std::fs::metadata(&path).unwrap();
-        assert!(advance_transcript_with_history(snapshot.clone(), &metadata, &binding, "epoch", None, None).is_err(),
+        assert!(advance_transcript_with_history(snapshot.clone(), &metadata, &binding, "epoch", &mut TranscriptHistory::default()).is_err(),
             "an incremental read must not allocate the complete oversized append");
         let recovered = refresh_bound_transcript(Some(&snapshot), &binding, "codex", "agent-1",
-            "epoch", None, None, |_, _| Some(path.clone())).unwrap();
+            "epoch", &mut TranscriptHistory::default(), |_, _| Some(path.clone())).unwrap();
         assert_eq!(user_message_texts(&recovered), ["latest"]);
         assert!(recovered.brief.naming_plan.as_ref().unwrap().coverage.source_unknown);
         assert_eq!(recovered.cursor.read_offset, metadata.len());
@@ -2999,8 +3113,7 @@ mod tests {
             kind,
             session_id,
             "epoch",
-            None,
-            None,
+            &mut TranscriptHistory::default(),
             |kind, session_id| glob_locate(root, kind, session_id, calls, files_visited),
         )
     }
@@ -3150,7 +3263,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap(); let _unit_home = crate::unit_test_dirs::fixture_home(&dir);
         for kind in ["claude", "claude-codex", "codex"] {
             let binding = LiveBinding { agent_kind: kind.to_string(), ..test_binding() };
-            let missing = refresh_bound_transcript(None, &binding, kind, "agent-1", "epoch", None, None, |_, _| None).unwrap();
+            let missing = refresh_bound_transcript(None, &binding, kind, "agent-1", "epoch", &mut TranscriptHistory::default(), |_, _| None).unwrap();
             assert_eq!(missing.brief.telemetry_health, "unavailable");
             assert_eq!(missing.brief.telemetry_detail.as_deref(), Some("recordNotFound"));
             let missing_json = serde_json::to_value(&missing.brief).unwrap();
@@ -3161,7 +3274,7 @@ mod tests {
             let path = dir.path().join(format!("{kind}.jsonl"));
             let line = if kind == "codex" { codex_user_line("first request") } else { claude_user_line("first request") };
             std::fs::write(&path, line).unwrap();
-            let found = refresh_bound_transcript(Some(&missing), &binding, kind, "agent-1", "epoch", None, None, |_, _| Some(path.clone())).unwrap();
+            let found = refresh_bound_transcript(Some(&missing), &binding, kind, "agent-1", "epoch", &mut TranscriptHistory::default(), |_, _| Some(path.clone())).unwrap();
             let recovered = keep_last_picture(Some(&missing), found);
             assert_eq!(recovered.brief.telemetry_health, "live");
             assert_eq!(recovered.brief.telemetry_detail, None);
@@ -3175,9 +3288,9 @@ mod tests {
     fn an_unreadable_record_has_no_missing_record_detail_and_publishes_the_reason_change() {
         let dir = tempfile::tempdir().unwrap(); let _unit_home = crate::unit_test_dirs::fixture_home(&dir);
         let binding = test_binding();
-        let missing = refresh_bound_transcript(None, &binding, "codex", "agent-1", "epoch", None, None, |_, _| None).unwrap();
+        let missing = refresh_bound_transcript(None, &binding, "codex", "agent-1", "epoch", &mut TranscriptHistory::default(), |_, _| None).unwrap();
         // A directory is discoverable but cannot be read as a transcript.
-        let unreadable = refresh_bound_transcript(Some(&missing), &binding, "codex", "agent-1", "epoch", None, None, |_, _| Some(dir.path().to_path_buf())).unwrap();
+        let unreadable = refresh_bound_transcript(Some(&missing), &binding, "codex", "agent-1", "epoch", &mut TranscriptHistory::default(), |_, _| Some(dir.path().to_path_buf())).unwrap();
         assert_eq!(unreadable.brief.telemetry_health, "unavailable");
         assert_eq!(unreadable.brief.telemetry_detail, None);
         assert!(brief_changed(&missing.brief, &unreadable.brief));
@@ -3200,10 +3313,10 @@ mod tests {
         let mapping = AgentSessionMapping { agent_kind: Some("claude".to_string()), session_id: "agent-1".to_string(), hook_confirmed: false };
         let mappings = HashMap::from([("older".to_string(), mapping.clone()), ("newer".to_string(), mapping)]);
         let service = LiveBriefService::new(Arc::new(SessionManager::new()), crate::pty::monitor::new_metadata_store());
-        let duplicate = service.refresh_one("older", mappings.get("older"), &mappings, None).unwrap();
+        let duplicate = service.refresh_one("older", mappings.get("older"), &mappings, None, &mut HistoryRound::default()).unwrap();
         assert_eq!(duplicate.brief.telemetry_health, "unavailable");
         assert_eq!(duplicate.brief.telemetry_detail, None);
-        let unlinked = service.refresh_one("unlinked", None, &mappings, None).unwrap();
+        let unlinked = service.refresh_one("unlinked", None, &mappings, None, &mut HistoryRound::default()).unwrap();
         assert_eq!(unlinked.brief.telemetry_health, "unlinked");
         assert_eq!(unlinked.brief.telemetry_detail, None);
     }
@@ -3374,6 +3487,65 @@ mod tests {
         assert!(proof.iter().all(|p|p.last_successful_read_at==123));let encoded=serde_json::to_string(&proof).unwrap();assert!(!encoded.contains("must not serialize"));assert!(!encoded.contains("briefRevision"));
         assert!(service.read_observations(&["foreign".into()]).is_empty());
         let state=service.state.lock().unwrap();assert!(state.last_refresh_finished_at.is_none());assert_eq!(state.sessions[&id].brief.brief_revision,7);assert_eq!(proof[0].binding,state.sessions[&id].brief.binding);
+    }
+
+    #[test]
+    fn attention_reads_question_and_file_evidence_from_cache_without_a_sweep() {
+        let service = LiveBriefService::new(Arc::new(SessionManager::new()), crate::pty::monitor::new_metadata_store());
+        let mut snapshot = unavailable_snapshot(test_binding(), "live", &service.service_epoch);
+        snapshot.brief.pending_prompt = Some("fallback".into());
+        snapshot.brief.prompt_event_id = Some("prompt".into());
+        let event = |id: &str, kind| SemanticEventEnvelope {
+            event_id: id.into(), source_revision: 1, occurred_at: 10,
+            source_byte_start: 0, source_byte_end: 10, kind,
+        };
+        snapshot.events.push_back(event("question:0", SemanticEventKind::Question {
+            prompt_event_id: "prompt".into(), provider_call_id: "call".into(),
+            prompt: "What should run?".into(), kind: PendingInputKind::FreeText, options: vec![],
+        }));
+        snapshot.events.push_back(event("change:0", SemanticEventKind::FileChange {
+            path: "src/test.rs".into(), change: "modified".into(),
+        }));
+        let id = snapshot.brief.binding.pty_session_id.clone();
+        service.state.lock().unwrap().sessions.insert(id, snapshot);
+
+        let cached = service.cached_attention_sessions();
+        assert_eq!(cached.len(), 1);
+        assert_eq!(cached[0].question_excerpt.as_deref(), Some("What should run?"));
+        assert_eq!(cached[0].file_changes, vec![("change:0".into(), "src/test.rs".into())]);
+        assert!(service.state.lock().unwrap().last_refresh_finished_at.is_none());
+    }
+
+    #[test]
+    fn large_history_round_flushes_before_the_next_source_and_counts_all_commits() {
+        let home = tempfile::tempdir().unwrap();
+        let _owned_home = crate::unit_test_dirs::fixture_home(&home);
+        crate::history::with_fixture_store(|| {
+            let record = |id: &str, size: usize| HistoryRecord {
+                source_log: home.path().join(format!("{id}.jsonl")),
+                agent_session_id: id.into(), agent_kind: "codex".into(), pty_session_id: id.into(),
+                cwd: None, branch: None,
+                events: (0..size).map(|offset| JournalEvent::from_raw_line(SemanticEventEnvelope {
+                    event_id: format!("{id}-{offset}:0"), source_revision: offset as u64 + 1,
+                    occurred_at: offset as i64, source_byte_start: offset as u64,
+                    source_byte_end: offset as u64 + 1,
+                    kind: if offset == 0 {
+                        SemanticEventKind::UserMessage { kind: UserMessageKind::TaskStart, text: id.into(), digest: "fixture".into() }
+                    } else {
+                        SemanticEventKind::AgentMessage { text: "progress".into() }
+                    },
+                }, "fixture record")).collect(),
+            };
+            let mut round = HistoryRound::default();
+            round.push(record("first", HISTORY_FLUSH_EVENTS - 1));
+            assert_eq!(round.ingested_events, 0);
+            assert_eq!(crate::history::fixture_open_turn_count(), None);
+            round.push(record("second", 2));
+            assert_eq!(round.ingested_events, HISTORY_FLUSH_EVENTS - 1);
+            assert_eq!(crate::history::fixture_open_turn_count(), Some(1));
+            assert_eq!(round.finish(), HISTORY_FLUSH_EVENTS + 1);
+            assert_eq!(crate::history::fixture_open_turn_count(), Some(2));
+        });
     }
 
 }

@@ -1,6 +1,7 @@
 //! Ordinary messages use the intervention input lock, never answer a prompt,
 //! and require a new target-bound user event for confirmation.
 use serde::{Deserialize, Serialize};
+use std::fs::File;
 use tauri::State;
 
 use super::{adapter::SemanticEventKind, *};
@@ -74,7 +75,7 @@ fn observe(service: &LiveBriefService, id: &str) -> Result<Option<SessionSnapsho
         || transcript_anchor(&snapshot.cursor.path, snapshot.cursor.committed_offset)? != snapshot.cursor.committed_anchor {
         return Err("message observation unavailable".into());
     }
-    let mut file = File::open(&snapshot.cursor.path).map_err(|_| "message observation unavailable")?;
+    let mut file = crate::transcript_io::TranscriptFile::open("livebrief.message_send", &snapshot.cursor.path).map_err(|_| "message observation unavailable")?;
     file.seek(SeekFrom::Start(snapshot.cursor.read_offset)).map_err(|_| "message observation unavailable")?;
     let mut appended = Vec::new();
     file.take(MAX_SEND_TAIL_BYTES + 1).read_to_end(&mut appended).map_err(|_| "message observation unavailable")?;

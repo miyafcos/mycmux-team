@@ -8,6 +8,13 @@ export interface PaneSendDraft {
   sessionId: string;
   id: string;
   text: string;
+  reloadOrigin?: "send";
+  /**
+   * Set only where this window made the send itself (`beginPaneSend`, in a session
+   * this window has not marked unpersisted) or read it back from its own saved
+   * value. A send that arrived from another window or tab never carries it.
+   */
+  savable?: true;
 }
 
 interface PaneSend extends PaneSendDraft {
@@ -76,18 +83,31 @@ export interface ComposerQuestionGuard {
  * reply box. Both write to the same pane, so one draft per session is the whole
  * point: text started in one place must not go missing when the other is used.
  *
- * Not persisted — a draft is a half-finished instruction to a running session,
- * and restoring it into a session that has moved on would be worse than losing it.
+ * Only the composer text and the sends still awaiting a reply are kept across a
+ * renderer reload, and only so that reload can restore them: `reloadDrafts` hands
+ * them to the app process's memory (never to disk or WebView storage), scoped to
+ * the window, tab and PTY session. The terminal's own input line is never stored, because it can hold
+ * text that was never echoed on screen (a password at a prompt). Once a session's
+ * line has been moved into the composer, that session is marked in
+ * `unpersistedBySession` and nothing of it is stored in this window any more (its
+ * stored value is removed); the mark is never lifted while the page lives. A
+ * pending send is stored only when it carries `savable`, so sends carried in from
+ * another window or tab are not stored.
  */
 interface ComposerState {
   draftBySession: Record<string, string>;
   paneSendsBySession: Record<string, readonly PaneSend[]>;
+  /** Sessions whose terminal line was moved into the composer: nothing of them is stored in this window. */
+  unpersistedBySession: Record<string, true>;
+  markSessionUnpersisted: (sessionId: string) => void;
   beginPaneSend: (sessionId: string, text: string) => PaneSendDraft;
   finishPaneSend: (draft: PaneSendDraft, result: PaneSendResult) => void;
   startPaneSendTransfer: (sessionIds: readonly string[]) => PaneSendTransfer;
   adoptPaneSends: (drafts: readonly PaneSendDraft[], provisional?: symbol) => void;
   stagePaneSends: (drafts: readonly PaneSendDraft[]) => (committed: boolean) => void;
   restoreMovedPaneSends: (sessionId: string) => void;
+  /** Drops only the drafts a renderer reload brought back; the composer text is untouched. */
+  discardReloadedPaneSends: (sessionId: string) => void;
   /** Structured destination nodes. They are intentionally never serialized into draft text. */
   mentionTokensBySession: Record<string, MentionToken[]>;
   commandKindBySession: Record<string, ComposerCommandKind>;
@@ -113,14 +133,19 @@ const outgoingBySession = new Map<string, Set<symbol>>();
 export const useComposerStore = create<ComposerState>((set, get) => ({
   draftBySession: {},
   paneSendsBySession: {},
+  unpersistedBySession: {},
+  markSessionUnpersisted: (sessionId) => set(state => state.unpersistedBySession[sessionId]
+    ? state
+    : { unpersistedBySession: { ...state.unpersistedBySession, [sessionId]: true } }),
   beginPaneSend: (sessionId, text) => {
     const draft = { sessionId, id: crypto.randomUUID(), text };
     const transfers = outgoingBySession.get(sessionId);
+    const savable = get().unpersistedBySession[sessionId] ? undefined : true;
     set(state => ({
       paneSendsBySession: {
         ...state.paneSendsBySession,
         [sessionId]: [...(state.paneSendsBySession[sessionId] ?? NO_PANE_SENDS),
-          { ...draft, moved: false, transfers: transfers ? [...transfers] : undefined }],
+          { ...draft, moved: false, transfers: transfers ? [...transfers] : undefined, savable }],
       },
     }));
     return draft;
@@ -183,7 +208,8 @@ export const useComposerStore = create<ComposerState>((set, get) => ({
   }),
   stagePaneSends: (drafts) => {
     const provisional = Symbol();
-    get().adoptPaneSends(drafts, provisional);
+    // Whatever another window or tab carried in is not this window's to store.
+    get().adoptPaneSends(drafts.map(draft => ({ ...draft, savable: undefined })), provisional);
     const ids = [...new Set(drafts.map(draft => draft.sessionId))];
     return committed => set(state => ({
       paneSendsBySession: updatePaneSends(state.paneSendsBySession, ids, pending => committed
@@ -205,7 +231,17 @@ export const useComposerStore = create<ComposerState>((set, get) => ({
     return {
       paneSendsBySession,
       draftBySession: { ...state.draftBySession, [sessionId]: text.join("\n") },
+      // A send that came from another window may hold a terminal line; as composer
+      // text here it would be stored, so this window stops storing the session.
+      ...(moved.every(draft => draft.savable === true) || state.unpersistedBySession[sessionId]
+        ? {} : { unpersistedBySession: { ...state.unpersistedBySession, [sessionId]: true as const } }),
     };
+  }),
+  discardReloadedPaneSends: (sessionId) => set(state => {
+    const reloaded = (draft: PaneSend) => draft.reloadOrigin !== undefined && isRecoverablePaneSend(draft);
+    if (!state.paneSendsBySession[sessionId]?.some(reloaded)) return state;
+    return { paneSendsBySession: updatePaneSends(state.paneSendsBySession, [sessionId],
+      drafts => drafts.filter(draft => !reloaded(draft))) };
   }),
   mentionTokensBySession: {},
   commandKindBySession: {},

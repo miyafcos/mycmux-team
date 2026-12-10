@@ -5,6 +5,8 @@ use std::io::{self, Write};
 use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 
+pub(crate) mod cpu;
+
 const MAX_LOG_BYTES: u64 = 1024 * 1024;
 const LOG_GENERATIONS: usize = 5;
 static WRITE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();

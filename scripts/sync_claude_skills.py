@@ -14,7 +14,7 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 PACK = ROOT / "skills" / "claude"
-NAMES = ("session-dispatch", "mycmux-bridge", "oracmux")
+NAMES = ("session-dispatch", "mycmux-bridge", "oracmux", "mycmux-collab")
 EXCLUDES = ("__pycache__", ".pytest_cache", "*.pyc", "*.bak*", "_backup*", "_prev", ".mycmux-pack.json")
 # A skill keeps personal or machine-bound files out of the portable pack by
 # listing them in `.packignore` at its root: one rule per line, `#` comments,
@@ -27,6 +27,15 @@ PACKIGNORE = ".packignore"
 # the private export-policy directory, which the public mirror never carries;
 # without the file (a public checkout) nothing is substituted.
 PRIVATE_SUBSTITUTIONS = ROOT / "scripts" / "public_export" / "pack_substitutions.txt"
+# Names that must never appear anywhere in the pack once the substitutions have
+# been applied (one per line, `#` comments). A substitution rule only covers the
+# sentences it was written for; this list checks the whole pack for the names
+# themselves, so a later edit of a live skill that mentions one in another
+# context stops `--check`. Private like the substitutions; absent in a public checkout.
+# The folder is the marker of a private checkout: there the list must exist and
+# name something, or the check would pass by checking nothing.
+PRIVATE_POLICY_DIR = ROOT / "scripts" / "public_export"
+PRIVATE_PACK_NAMES = PRIVATE_POLICY_DIR / "pack_private_names.txt"
 VERSION = "1.0.0"
 TEXT_EXTENSIONS = frozenset((".py", ".md", ".json", ".txt", ".yaml", ".yml",
                              ".sh", ".ps1", ".toml", ".cfg", ".ini"))
@@ -38,13 +47,20 @@ def resolve_agent_cli() -> Path:
     import os
     import sys
     explicit = os.environ.get("MYCMUX_AGENT_CLI")
-    candidates = [Path(explicit).expanduser()] if explicit else []
-    candidates.append(Path.home() / ".mycmux" / "bin" / "mycmux_agent_cli.py")
-    candidates.extend(parent / "scripts" / "mycmux_agent_cli.py"
-                      for parent in Path(__file__).resolve().parents)
-    for candidate in candidates:
-        if candidate.is_file():
-            return candidate
+    candidates = [lambda: Path(explicit).expanduser()] if explicit else []
+    candidates.append(lambda: Path.home() / ".mycmux" / "bin" / "mycmux_agent_cli.py")
+    try:
+        parents = list(Path(__file__).resolve().parents)
+    except (OSError, RuntimeError):
+        parents = []
+    candidates.extend(lambda parent=parent: parent / "scripts" / "mycmux_agent_cli.py" for parent in parents)
+    for locate in candidates:
+        try:
+            candidate = locate()
+            if candidate.is_file():
+                return candidate
+        except (OSError, RuntimeError, ValueError):
+            continue  # a path that cannot be expanded or checked is not a candidate
     print("mycmux agent CLI not found. From the mycmux checkout run: "
           "python scripts/install_claude_skills.py install", file=sys.stderr)
     raise SystemExit(7)
@@ -151,6 +167,44 @@ def private_substitutions() -> list[tuple[str, str]]:
     return rules
 
 
+def private_pack_names() -> list[str]:
+    """The private names to keep out of the pack.
+
+    A public checkout (no private policy folder) has none to check. In a private checkout a missing or
+    empty list is an error: the name check would otherwise pass silently (SK-r2-12).
+    """
+    if not PRIVATE_POLICY_DIR.is_dir():
+        return []
+    try:
+        lines = PRIVATE_PACK_NAMES.read_text(encoding="utf-8").splitlines()
+    except FileNotFoundError:
+        raise ValueError(f"private pack name list is missing: {PRIVATE_PACK_NAMES}") from None
+    names = [line.strip() for line in lines if line.strip() and not line.lstrip().startswith("#")]
+    if not names:
+        raise ValueError(f"private pack name list names nothing: {PRIVATE_PACK_NAMES}")
+    return names
+
+
+def check_private_names() -> list[str]:
+    """Search every file of the pack for the private names (reports file, line and the name found)."""
+    errors = []
+    try:
+        names = private_pack_names()
+    except ValueError as exc:
+        return [str(exc)]
+    if not names:
+        return errors
+    for path in sorted(PACK.rglob("*")):
+        if not path.is_file():
+            continue
+        text = path.read_bytes().decode("utf-8", errors="ignore")
+        for number, line in enumerate(text.splitlines(), 1):
+            for name in names:
+                if name in line:
+                    errors.append(f"private name in pack: {path.relative_to(PACK).as_posix()}:{number}: {name}")
+    return errors
+
+
 def replace_once(text: str, old: str, new: str) -> str:
     if old not in text:
         if new in text:
@@ -205,16 +259,32 @@ def portable(name: str, rel: str, data: bytes, source_user: str | None = None) -
                 text = re.sub(r'^BRIDGE_SCRIPT = Path\(.*\)$',
                               'BRIDGE_SCRIPT = Path(__file__).resolve().parents[2] / "mycmux-bridge" / "scripts" / "mycmux_bridge.py"', text, flags=re.M)
         elif name == "session-dispatch" and rel == "scripts/dispatch_ledger.py":
-            header = (
-                "def _mycmux_tabs() -> tuple[list[dict[str, Any]], str]:\n"
-                '    fixture = os.environ.get("DISPATCH_BIND_PANES_JSON")\n'
-                '    cli = Path.home() / "cmux-for-linux-dev-master" / "scripts" / "mycmux_agent_cli.py"'
+            # The CLI location is a module constant (also used by close/reconcile).
+            # Resolve it without exiting; bind reports a missing CLI in its JSON
+            # and can still record a goal, so _mycmux_json raises before it runs.
+            live_cli = (
+                '_MYCMUX_CLI = Path.home() / "cmux-for-linux-dev-master" / "scripts" / "mycmux_agent_cli.py"'
             )
-            portable_header = header.rsplit("\n", 1)[0] + "\n    cli = None if fixture else resolve_agent_cli()"
-            # Bind reports discovery failure in its JSON and can still record a goal.
             resolver = RESOLVER.split('    print("mycmux agent CLI not found.', 1)[0]
-            resolver += '    raise ValueError("mycmux agent CLI not found. Install the bundled CLI first.")'
-            text = replace_once(text, header, resolver.strip() + "\n\n\n" + portable_header)
+            resolver = resolver.replace("def resolve_agent_cli() -> Path:", "def resolve_agent_cli() -> Path | None:")
+            resolver += "    return None"
+            text = replace_once(text, live_cli, resolver.strip() + "\n\n\n_MYCMUX_CLI = resolve_agent_cli()")
+            # The guard sits before the try: inside it, the except below would
+            # rewrite the message to "returned invalid JSON".
+            signature = (
+                "def _mycmux_json(\n"
+                "    source: str, *command: str, fixture: str | None = None, timeout: float | None = None,\n"
+                ") -> Any:\n"
+                "    timeout = timeout or _MYCMUX_TIMEOUT\n"
+            )
+            live_json = signature + "    try:\n"
+            portable_json = (
+                signature
+                + "    if not fixture and _MYCMUX_CLI is None:\n"
+                + '        raise ValueError("mycmux agent CLI not found. Install the bundled CLI first.")\n'
+                + "    try:\n"
+            )
+            text = replace_once(text, live_json, portable_json)
         elif name == "mycmux-bridge" and rel == "scripts/mycmux_bridge.py":
             text = re.sub(r'^KNOWN_REPO = .*\nREPO_ENV_VARS = .*\n', "", text, flags=re.M)
             start = text.find("def resolve_repo(")
@@ -312,7 +382,7 @@ def check_manifest() -> list[str]:
             rel = path.relative_to(PACK / name).as_posix()
             if path.is_file() and packignored(rel, rules):
                 errors.append(f"packignored file present in pack: {name}/{rel}")
-    return errors
+    return errors + check_private_names()
 
 
 def check_live(home: Path) -> list[str]:

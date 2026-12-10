@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef } from "react";
 import { createPortal } from "react-dom";
-import { convertFileSrc } from "@tauri-apps/api/core";
+import { folderAwareAssetUrl } from "../../lib/localAssetUrl";
 import { emit, listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { usePaneDragStore } from "../../stores/paneDragStore";
@@ -182,7 +182,7 @@ export function webPaneIdentity(tab: WebPaneTabDescriptor): string {
  */
 export function webPaneUrl(
   tab: WebPaneTabDescriptor | undefined,
-  toAssetUrl: (path: string) => string = convertFileSrc,
+  toAssetUrl: (path: string) => string = folderAwareAssetUrl,
 ): string | undefined {
   if (!tab) return undefined;
   if (tab.presetId !== DOCUMENT_PREVIEW_PRESET_ID) return tab.webInitialUrl;

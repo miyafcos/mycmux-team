@@ -71,7 +71,7 @@ export function jevErrorMessage(error: unknown): string {
     rate_limit: "OpenRouterの利用上限に達しました。少し待って再度お試しください。",
     timeout: "Jevの応答が時間内に届きませんでした。現在の案は保持しています。",
     network: "OpenRouterに接続できませんでした。ネットワークを確認してください。",
-    key_storage: "APIキーの保護保存を利用できません。OSの資格情報ストアを確認してください。",
+    key_storage: "APIキーを読み書きできません。Windowsの %APPDATA% 内の保存先、macOSのキーチェーン、Linuxのキーリングを確認してください。",
     settings_storage: "Jevの設定を読み書きできませんでした。",
     invalid_settings: "Jevの設定を取得できませんでした。アプリを更新して再度お試しください。",
     invalid_response: "Jevの応答を検証できませんでした。再度お試しください。",

@@ -24,10 +24,10 @@ pub(crate) fn assert_hook_rebind(kind: &str, pty: &str, update: impl FnOnce() ->
     assert!(matches!(transcript_path_decision(Some(&prior), &next_binding), TranscriptPathDecision::NeedsDiscovery));
     for delayed in [false, true] {
         let unavailable = delayed.then(|| refresh_bound_transcript(
-            Some(&prior), &next_binding, kind, "new-session", "epoch", None, None, |_, _| None,
+            Some(&prior), &next_binding, kind, "new-session", "epoch", &mut TranscriptHistory::default(), |_, _| None,
         ).unwrap());
         let snapshot = refresh_bound_transcript(
-            unavailable.as_ref().or(Some(&prior)), &next_binding, kind, "new-session", "epoch", None, None,
+            unavailable.as_ref().or(Some(&prior)), &next_binding, kind, "new-session", "epoch", &mut TranscriptHistory::default(),
             |found_kind, id| {
                 assert_eq!(found_kind, kind);
                 assert_eq!(id, "new-session");
@@ -38,7 +38,7 @@ pub(crate) fn assert_hook_rebind(kind: &str, pty: &str, update: impl FnOnce() ->
         assert_eq!(snapshot.brief.latest_instruction.as_deref(), Some("new instruction"));
         assert_eq!(snapshot.events.len(), 1);
         assert_eq!(snapshot.brief.telemetry_health, "live");
-        assert!(refresh_bound_transcript(Some(&snapshot), &next_binding, kind, "new-session", "epoch", None, None,
+        assert!(refresh_bound_transcript(Some(&snapshot), &next_binding, kind, "new-session", "epoch", &mut TranscriptHistory::default(),
             |_, _| panic!("second settled tick must reuse the new transcript")).is_none());
     }
 }

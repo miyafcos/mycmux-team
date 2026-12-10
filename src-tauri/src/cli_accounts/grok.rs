@@ -18,6 +18,10 @@ const LOCK_POLL: Duration = Duration::from_millis(50);
 
 pub(crate) const GROK_OIDC_ISSUER: &str = "https://auth.x.ai";
 pub(crate) const GROK_SCOPE_PREFIX: &str = "https://auth.x.ai::";
+/// Sign-in modes the Grok CLI writes for an interactive login. The CLI writes
+/// "oidc" (a real auth.json, 2026-12-02); "oauth" is kept for older files.
+/// Anything else (an API key) is not an account mycmux registers or switches.
+const GROK_SIGN_IN_MODES: [&str; 2] = ["oidc", "oauth"];
 
 #[derive(Clone)]
 pub struct GrokPaths {
@@ -120,7 +124,7 @@ pub(crate) fn select_entry(value: &Value, purpose: EntryPurpose) -> Result<(&str
     let mut selected = None;
     for (scope, entry) in value.as_object().ok_or(SelectionError::Missing)? {
         if auth_string(entry, "user_id").is_none() || auth_string(entry, "key").is_none()
-            || auth_string(entry, "auth_mode").is_some_and(|mode| mode != "oauth")
+            || auth_string(entry, "auth_mode").is_some_and(|mode| !GROK_SIGN_IN_MODES.contains(&mode))
             || (matches!(purpose, EntryPurpose::Refresh)
                 && (auth_string(entry, "refresh_token").is_none() || auth_string(entry, "oidc_client_id").is_none()))
         {
@@ -463,6 +467,32 @@ impl<'a> LockedSwitch<'a> {
 mod tests {
     use super::*;
     use std::io::{self, ErrorKind};
+
+    fn grok_entry(mode: &str) -> Value {
+        serde_json::json!({
+            "https://auth.x.ai::00000000-0000-4000-8000-000000000000": {
+                "key": "synthetic-access", "refresh_token": "synthetic-refresh",
+                "auth_mode": mode, "user_id": "grok-user-a",
+                "oidc_issuer": "https://auth.x.ai", "oidc_client_id": "synthetic-client"
+            }
+        })
+    }
+
+    /// The Grok CLI writes `"auth_mode": "oidc"` for a browser sign-in (seen in a
+    /// real auth.json on 2026-12-02). v0.90.17 accepted only "oauth" and so treated
+    /// every real sign-in as missing: no registration, switching or usage.
+    #[test]
+    fn grok_cli_oidc_sign_in_is_selected_for_access_and_refresh() {
+        let value = grok_entry("oidc");
+        assert!(select_entry(&value, EntryPurpose::Access).is_ok());
+        assert!(select_entry(&value, EntryPurpose::Refresh).is_ok());
+    }
+
+    #[test]
+    fn grok_api_key_mode_is_still_skipped() {
+        let value = grok_entry("api_key");
+        assert_eq!(select_entry(&value, EntryPurpose::Access).err(), Some(SelectionError::Missing));
+    }
 
     #[test]
     fn lane_fb_manual_switch_retries_contention_but_not_path_or_permission_errors() {

@@ -268,7 +268,7 @@ describe("Gate 2 round 12 engine fixes", () => {
     expect(engine.restoreGroupingUndo(store.deps)).toEqual({
       ok: false,
       kind: "boundary_poisoned",
-      reason: "rollback_failed 後は元に戻せません",
+      reason: "元の配置に戻ったか確認できず、取り消しもできません。作業内容を確認してからアプリを再起動してください。",
     });
   });
 

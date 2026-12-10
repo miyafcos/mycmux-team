@@ -90,7 +90,7 @@ describe("grouping status bar model", () => {
     ]);
     expect(view.actions.map((action) => action.id)).not.toContain("undo");
     expect(view.actions.map((action) => action.id)).not.toContain("retry");
-    expect(view.message).toContain("レイアウトは保存されません。再起動で最後の正常状態に戻ります");
+    expect(view.message).toContain("今の配置は保存されません。作業内容を確認してアプリを再起動すると、最後に正常に保存した配置に戻ります");
     const serialized = JSON.stringify(view.diagnosticPayload);
     expect(serialized).not.toContain("RAW TERMINAL SECRET");
     expect(serialized).not.toContain("RAW PROMPT SECRET");

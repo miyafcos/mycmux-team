@@ -365,7 +365,7 @@ export const THEME_TWEAK_PRESETS: ThemeTweakPreset[] = [
   {
     id: "mono-contrast",
     label: "モノ",
-    description: "彩度を抑えて文字と境界を強く読む",
+    description: "彩度を抑えて文字と境界線を見やすくする",
     colorsByScheme: {
       dark: {
         "chrome.background": "#0b0b0b",

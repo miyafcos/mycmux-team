@@ -129,4 +129,26 @@ describe("launcher 続きから failure state", () => {
     expect(text).not.toContain(S.resumeEmpty);
     expect(text).not.toContain(S.resumeFailed);
   });
+
+  it("opens a marked Claude conversation with the collaboration picker flag", async () => {
+    const addTab = vi.spyOn(mocks.layout, "addTabToPaneWithOptions");
+    try {
+      mocks.crsmListSessions.mockResolvedValue([{
+        kind: "claude", id: "marked-history", cwd: "C:/work/alpha", label: "marked-history",
+        preview: "marked resume", last_activity: new Date().toISOString(), source: "claude-live",
+        source_path: "C:/work/alpha/history.jsonl", transcript_path: "C:/work/alpha/history.jsonl",
+        has_user_messages: true, launch_profile: {collab: {codex: {}}},
+      }]);
+      await mountLauncher();
+      const button = [...host!.querySelectorAll("button")].find(item => item.textContent?.includes("marked resume"))!;
+      await act(async () => button.click());
+      expect(addTab).toHaveBeenCalledWith("ws", "pane", expect.objectContaining({
+        launchEnv: {
+          MYCMUX_RESUME: "claude", MYCMUX_SESSION_ID: "marked-history",
+        },
+      }));
+    } finally {
+      addTab.mockRestore();
+    }
+  });
 });

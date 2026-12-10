@@ -1,5 +1,8 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
 
+import { getAgent, getDefaultAgent } from "../../src/lib/agents";
+import { buildTerminalPaneLaunch } from "../../src/lib/terminalPaneLaunch";
+import { __resetToastStoreForTests, useToastStore } from "../../src/stores/toastStore";
 import type { PaneConfig } from "../../src/lib/ipc";
 import { useWorkspaceLayoutStore } from "../../src/stores/workspaceLayoutStore";
 
@@ -77,5 +80,57 @@ describe("restorePanes split-column fallback", () => {
       expect([...placed].sort()).toEqual(restored.panes.map((pane) => pane.id).sort());
       expect(new Set(placed).size).toBe(placed.length);
     }
+  });
+});
+
+describe("restoring saved agy model choices", () => {
+  afterEach(__resetToastStoreForTests);
+
+  function restoredLaunch(target: string, model: string, source: "tab" | "pane" | "legacy") {
+    const env = { MYCMUX_LAUNCH_TARGET: target, MYCMUX_LAUNCH_MODEL: model, MYCMUX_LAUNCH_EFFORT: "high", KEEP: "kept" };
+    const config: PaneConfig = {
+      agent_id: "shell-starter",
+      label: null,
+      launch_env: source === "tab" ? null : env,
+      tabs: source === "legacy" ? null : [{ agent_id: "shell-starter", launch_env: source === "tab" ? env : null }],
+    };
+    const [pane] = useWorkspaceLayoutStore.getState().restorePanes("workspace", [config], null, "1x1").panes;
+    return buildTerminalPaneLaunch(pane, pane.tabs[0], { getAgent, getDefaultAgent }).launchEnv;
+  }
+
+  it.each([
+    ["agy", "gemini-4-argon-high", "tab"],
+    ["gemini", "gemini-4-argon-medium", "pane"],
+    ["antigravity", "gemini-4-argon-low", "legacy"],
+    ["agy", "gemini-3.8-flash-high", "legacy"],
+    ["gemini", "gemini-3.8-flash-medium", "pane"],
+    ["antigravity", "gemini-3.8-flash-low", "tab"],
+    ["antigravity", "gpt-oss-120b-medium", "legacy"],
+    ["agy", "unlisted-agy-model", "legacy"],
+  ] as const)("uses the default for %s model %s saved on the %s", (target, model, source) => {
+    const env = restoredLaunch(target, model, source);
+    expect(env).toMatchObject({ MYCMUX_LAUNCH_TARGET: target, MYCMUX_LAUNCH_EFFORT: "high", KEEP: "kept" });
+    expect(env).not.toHaveProperty("MYCMUX_LAUNCH_MODEL");
+    expect(useToastStore.getState().toasts).toMatchObject([{ kind: "info", message: expect.stringContaining(model) }]);
+  });
+
+  it.each([
+    ["agy", "gemini-4-neon-xhigh"],
+    ["agy", "gemini-pro-orchestrator-argon"],
+    ["agy", "claude-opus-5-5-low"],
+    ["agy", "claude-opus-5-5-medium"],
+    ["agy", "claude-opus-5-5-high"],
+    ["agy", "claude-sonnet-5-5-low"],
+    ["agy", "claude-sonnet-5-5-medium"],
+    ["agy", "claude-sonnet-5-5-high"],
+    ["cursor", "gemini-4-argon-high"],
+  ])("retains %s model %s on restore", (target, model) => {
+    expect(restoredLaunch(target, model, "tab")).toMatchObject({
+      MYCMUX_LAUNCH_TARGET: target,
+      MYCMUX_LAUNCH_MODEL: model,
+      MYCMUX_LAUNCH_EFFORT: "high",
+      KEEP: "kept",
+    });
+    expect(useToastStore.getState().toasts).toHaveLength(0);
   });
 });

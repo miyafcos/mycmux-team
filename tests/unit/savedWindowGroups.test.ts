@@ -56,7 +56,7 @@ describe("saved window ownership and schema-1 upgrade", () => {
     const a = config("a", "mycmux-w2"), b = config("b", "mycmux-w2");
     a.window_frame = { x: 240, y: 180, width: 840, height: 648 };
     await reopenSavedWindows(partitionSavedWindows([a, b]).windows);
-    expect(ipc.openWorkspaceWindow).toHaveBeenCalledExactlyOnceWith({ fromLabel: "main", label: "mycmux-w2", workspaces: [a, b],
+    expect(ipc.openWorkspaceWindow).toHaveBeenCalledExactlyOnceWith({ fromLabel: "main", label: "mycmux-w2", workspaces: [a, b], startupRestore: true,
       x: 240, y: 180, width: 840, height: 620 });
   });
 
@@ -125,7 +125,7 @@ it("retains small native window frames and replaces non-finite saved coordinates
   saved.window_group!.decorated = false;
   saved.window_group!.frame = { x: Number.NaN, y: Number.POSITIVE_INFINITY, width: 300, height: 200 };
   await reopenSavedWindows(partitionSavedWindows([saved]).windows);
-  expect(ipc.openWorkspaceWindow).toHaveBeenCalledExactlyOnceWith({ fromLabel: "main", label: "mycmux-w1", workspaces: [saved],
+  expect(ipc.openWorkspaceWindow).toHaveBeenCalledExactlyOnceWith({ fromLabel: "main", label: "mycmux-w1", workspaces: [saved], startupRestore: true,
     x: 120, y: 120, width: 300, height: 200 });
 });
 
@@ -135,6 +135,6 @@ it("keeps ordinary undecorated windows distinct from smaller native windows", as
   saved.window_group!.native_tearout = false;
   saved.window_group!.frame = { x: 250, y: 180, width: 300, height: 200 };
   await reopenSavedWindows(partitionSavedWindows([saved]).windows);
-  expect(ipc.openWorkspaceWindow).toHaveBeenCalledExactlyOnceWith({ fromLabel: "main", label: "mycmux-w1", workspaces: [saved],
+  expect(ipc.openWorkspaceWindow).toHaveBeenCalledExactlyOnceWith({ fromLabel: "main", label: "mycmux-w1", workspaces: [saved], startupRestore: true,
     x: 250, y: 180, width: 600, height: 400 });
 });

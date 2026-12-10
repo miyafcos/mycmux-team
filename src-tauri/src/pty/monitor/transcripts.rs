@@ -19,7 +19,7 @@ pub(super) fn min_created_local_date(min_created: Option<std::time::SystemTime>)
 }
 
 pub(super) fn jsonl_head_cwd(path: &std::path::Path) -> Option<String> {
-    let file = std::fs::File::open(path).ok()?;
+    let file = crate::transcript_io::TranscriptFile::open("pty.monitor.transcripts", path).ok()?;
     let lines = std::io::BufReader::new(file).lines().take(32);
     for line in lines.map_while(Result::ok) {
         let Ok(value) = serde_json::from_str::<serde_json::Value>(&line) else {
@@ -66,7 +66,7 @@ pub(super) fn newest_jsonl_candidates_in_dir(
 }
 
 fn transcript_cli_candidate(path: &std::path::Path) -> bool {
-    let Ok(file) = std::fs::File::open(path) else { return false; };
+    let Ok(file) = crate::transcript_io::TranscriptFile::open("pty.monitor.transcripts", path) else { return false; };
     for line in std::io::BufReader::new(file).lines().take(64).map_while(Result::ok) {
         let Ok(row) = serde_json::from_str::<serde_json::Value>(&line) else { continue; };
         if let Some(entrypoint) = row.get("entrypoint").and_then(|v| v.as_str()) {
@@ -349,7 +349,7 @@ pub(super) fn successor_scan_floor(
 pub(super) use super::super::path_norm::normalize_cwd_key;
 
 pub(super) fn codex_session_meta(path: &std::path::Path) -> Option<(String, String)> {
-    let file = match std::fs::File::open(path) {
+    let file = match crate::transcript_io::TranscriptFile::open("pty.monitor.transcripts", path) {
         Ok(file) => file,
         Err(_) => return None,
     };

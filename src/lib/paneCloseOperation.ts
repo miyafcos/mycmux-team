@@ -1,4 +1,9 @@
 import type { Workspace } from "../types";
+import {
+  trialClosePresentation,
+  agentWireTrialBoot, cancelTrialClose, confirmTrialClose, finalizeTrialClose,
+  captureTrialCloseOwners, prepareTrialClose, stoppedTrialCloseOwners, wireTabs, type TrialCloseScope,
+} from "./agentWireProduct";
 import type { PaneCloseOwner, PaneCloseTarget } from "./paneClosePreflight";
 import { preflightPaneClose } from "./paneClosePreflight";
 import { confirmPaneClose } from "./paneCloseConfirmation";
@@ -12,7 +17,7 @@ import { useWorkspaceListStore } from "../stores/workspaceListStore";
 import { useWorkspaceLayoutStore } from "../stores/workspaceLayoutStore";
 import { usePaneMetadataStore } from "../stores/paneMetadataStore";
 import { useComposerStore } from "../stores/composerStore";
-import { pushClosedTab } from "../stores/closedPaneStore";
+import { pushClosedTab, withClosedPaneOrder } from "../stores/closedPaneStore";
 import { beforePaneClose } from "./paneCloseLifecycle";
 import { useToastStore } from "../stores/toastStore";
 import { useUiStore } from "../stores/uiStore";
@@ -128,6 +133,12 @@ async function execute(op: CloseOperation): Promise<PaneCloseResult> {
     showFailure(op, false);
     return { status: "failed", error: failure.reason };
   }
+  return commitStoppedLayout(op, plan);
+}
+
+function commitStoppedLayout(
+  op: CloseOperation, plan: Extract<ReturnType<typeof preflightPaneClose>, { ok: true }>, preserveDraft = false, recordUndo = true,
+): PaneCloseResult {
   // No await from here through the layout commit: never remove a newly spawned
   // or moved replacement because it reused a tab/pane id while kills were pending.
   const live = useWorkspaceListStore.getState().workspaces;
@@ -142,7 +153,7 @@ async function execute(op: CloseOperation): Promise<PaneCloseResult> {
     const mutation = applyLayoutMutation(live, { kind: "close-tabs", operationId: crypto.randomUUID(), tabIds: closedTabIds }, 0);
     summary = mutation.summary;
     summary.skipped = [...new Set(target.tabIds)].filter(id => !closedTabIds.includes(id));
-    for (const owner of closing) recordTab(owner);
+    if (recordUndo) for (const owner of closing) recordTab(owner);
     op.options.commitBulkLayout!(mutation.workspaces);
   } else {
     const wholePane = target.kind === "pane" && live.find(w => w.id === target.workspaceId)?.panes.find(p => p.id === target.paneId);
@@ -159,7 +170,7 @@ async function execute(op: CloseOperation): Promise<PaneCloseResult> {
           showFailure(op, false);
           return { status: "failed", error: new Error("Close target changed while termination was pending") };
         }
-        recordTab(owner);
+        if (recordUndo) recordTab(owner);
         layout.removeTabFromPane(owner.workspace.id, owner.pane.id, owner.tab.id);
       }
     }
@@ -177,7 +188,7 @@ async function execute(op: CloseOperation): Promise<PaneCloseResult> {
   for (const owner of closing) {
     if (ownsPty(owner)) {
       evictTerminalCache(owner.tab.sessionId);
-      useComposerStore.getState().clearDraft(owner.tab.sessionId);
+      if (!preserveDraft) useComposerStore.getState().clearDraft(owner.tab.sessionId);
     }
     usePaneMetadataStore.getState().removeMetadata(owner.tab.sessionId);
     terminatedSessions.delete(owner.tab.sessionId);
@@ -204,8 +215,97 @@ async function observe(op: CloseOperation): Promise<PaneCloseResult> {
   finally { if (timer !== undefined) clearTimeout(timer); }
 }
 
+
+async function executeTrial(op: CloseOperation): Promise<PaneCloseResult> {
+  const plan = readPlan(op.target, op);
+  if (!plan.ok) return { status: "refused", reason: plan.reason };
+  op.owners = plan.owners;
+  const target = op.target;
+  const scope: TrialCloseScope = target.kind === "pane"
+    ? { kind: "place", place: { workspaceId: target.workspaceId, paneId: target.paneId } }
+    : { kind: "tabs", tabIds: plan.owners.map(owner => owner.tab.id) };
+  if (op.source === "cli" && target.kind === "tab" && !op.options.force
+    && plan.owners.some(({ tab }) => tabNeedsCloseConfirmation(tab))) {
+    return { status: "needs_confirmation", reason: "unsaved" };
+  }
+  const tabs = () => wireTabs(useWorkspaceListStore.getState().workspaces, scope);
+  const prepared = await prepareTrialClose(scope, tabs(), op.source === "cli");
+  let confirmed = false;
+  try {
+    const before = fingerprint(plan);
+    if (op.source === "ui") {
+      const presentation = target.kind === "pane" && prepared.trialTargets?.length
+        ? trialClosePresentation(prepared, useWorkspaceListStore.getState().workspaces, scope)
+        : { panes: plan.panes, targetLabels: undefined };
+      if (!await confirmPaneClose(presentation.panes, target.kind === "tab" ? "tab" : "pane",
+        { targetKind: target.kind, targetLabels: presentation.targetLabels })) return { status: "cancelled" };
+      for (const { tab } of plan.owners) {
+        if (tabNeedsCloseConfirmation(tab) && !await confirm(getTabDisplayLabel(tab) + " has unsaved edits. Close it anyway?")) {
+          return { status: "cancelled" };
+        }
+      }
+    }
+    const current = readPlan(op.target, op);
+    if (!current.ok || fingerprint(current) !== before) return { status: "refused", reason: "busy" };
+    op.phase = "terminating";
+    op.startTermination();
+    const owners = captureTrialCloseOwners(useWorkspaceListStore.getState().workspaces);
+    const receipt = await confirmTrialClose(prepared.operation, tabs());
+    confirmed = true;
+    const stopped = stoppedTrialCloseOwners(receipt, useWorkspaceListStore.getState().workspaces, owners);
+    const complete = receipt.phase === "complete" && stopped.length === receipt.targets.length;
+    const terminal = receipt.phase === "partial" || receipt.phase === "complete";
+    const next = terminal && stopped.length > 0
+      ? withClosedPaneOrder(receipt.normalCloseOrder, () => commitStoppedLayout(op, { ...plan, owners: stopped }, true, complete))
+      : undefined;
+    if (complete) {
+      await finalizeTrialClose(prepared.operation);
+      return next ?? { status: "closed", closedTabIds: [] };
+    }
+    if (terminal) {
+      await cancelTrialClose(prepared.operation);
+      showFailure(op, false);
+      return { status: "failed", closedTabIds: next?.closedTabIds, error: receipt };
+    }
+    showFailure(op, true);
+    return { status: "pending", error: receipt };
+  } finally {
+    if (!confirmed) await cancelTrialClose(prepared.operation).catch(() => {});
+  }
+}
+
+async function closeTrialPaneOperation(
+  target: PaneCloseTarget, source: PaneCloseSource, options: PaneCloseOptions,
+): Promise<PaneCloseResult> {
+  if (isPreparingLayoutQuit()) return { status: "refused", reason: "busy" };
+  const key = keyOf(target);
+  if (operations.has(key) || operations.size > 0) return { status: "refused", reason: "busy" };
+  if (target.kind === "tabs" && !options.commitBulkLayout) {
+    return { status: "failed", error: new Error("Bulk close requires a layout commit capability") };
+  }
+  const plan = readPlan(target);
+  if (!plan.ok) return { status: "refused", reason: plan.reason };
+  const finish = beginLayoutOperation();
+  if (!finish) return { status: "refused", reason: "busy" };
+  const op: CloseOperation = {
+    target, source, options, owners: plan.owners, phase: "confirming",
+    started: Promise.resolve(), startTermination: () => {}, promise: Promise.resolve({ status: "pending" }),
+  };
+  operations.set(key, op);
+  try {
+    return await executeTrial(op);
+  } catch (error) {
+    showFailure(op, false);
+    return { status: "failed", error };
+  } finally {
+    operations.delete(key);
+    finish();
+  }
+}
+
 /** GUI and explicit CLI closes share the same preflight and commit-after-kill path. */
 export async function closePaneOperation(target: PaneCloseTarget, source: PaneCloseSource, options: PaneCloseOptions = {}): Promise<PaneCloseResult> {
+  if (agentWireTrialBoot()) return closeTrialPaneOperation(target, source, options);
   if (isPreparingLayoutQuit()) return { status: "refused", reason: "busy" };
   const key = keyOf(target);
   const existing = operations.get(key);

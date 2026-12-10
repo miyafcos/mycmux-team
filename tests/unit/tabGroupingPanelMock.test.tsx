@@ -569,7 +569,7 @@ describe("TabGroupingPanel mounted interaction", () => {
     expect(vi.mocked(runGroupingAnalysis)).not.toHaveBeenCalled();
     expect(tauriHarness.invoke.mock.calls.filter(([command]) => command === "run_tab_sweep_judge")).toHaveLength(0);
     expect(document.body.textContent).toContain(mockGroupingAnalysis.parsed.plans[0].title);
-    expect(document.body.textContent).toContain("準備済み");
+    expect(document.body.textContent).toContain("に現在の配置から作成");
   });
 
   it("hydrates a structure-stale prepared result read-only while re-judging in the foreground", async () => {
@@ -1670,7 +1670,7 @@ describe("TabGroupingPanel mounted interaction", () => {
     expect(error).not.toBeNull();
     if (!error) throw new Error("applied conflict message is missing");
     expect(error.textContent?.trim())
-      .toBe(`新ワークスペース名が既存名と衝突しています: ${conflictName.proposedName}`);
+      .toBe(`「${conflictName.proposedName}」は別のワークスペースで使用中です。別の名前を選んでください`);
   });
 
   it("returns both confirm and edit tickets to confirm when the layout revision changes", async () => {

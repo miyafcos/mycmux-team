@@ -144,13 +144,13 @@ export function SessionDetailView({ detail, transcript, transcriptLoading, trans
         </button>
       </div>
 
-      <div style={noteStyle}>この詳細は選んだ会話自身の使用です。子の使用は期間全体の合計に含まれます。</div>
+      <div style={noteStyle}>ここには選んだ会話だけの使用量を表示します。期間全体の合計には、子の会話の使用量も含まれます。</div>
       {detail.session.lineage?.state === "legacy" && <div style={noteStyle}>親子の区別なし（元ログなし）</div>}
       <AccountingNote accounting={detail.accounting} sessionOnly />
       <div>
-        <div style={{ fontSize: "var(--cmux-font-size-xs)", fontWeight: 700, marginBottom: 4 }}>ターン別コスト相当推移（合計対象のみ）</div>
+        <div style={{ fontSize: "var(--cmux-font-size-xs)", fontWeight: 700, marginBottom: 4 }}>ターンごとのコスト相当（合計に含む分）</div>
         {bars.length === 0 ? (
-          <div style={noteStyle}>ターンの記録がありません。再インデックスすると取り込まれることがあります。</div>
+          <div style={noteStyle}>ターンの記録がありません。詳細を閉じ、右上の「その他の操作」（⋮）から「全記録を取り込み直す」を選ぶと、表示できる場合があります。</div>
         ) : (
           <div style={{ display: "grid", gridTemplateColumns: "minmax(0, 1fr)" }}>
               <svg
@@ -226,7 +226,7 @@ export function SessionDetailView({ detail, transcript, transcriptLoading, trans
         <div style={noteStyle}>
           {`読み ${formatCount(chars.read)} / 実行 ${formatCount(chars.exec)} / 書き ${formatCount(chars.write)} / 取得 ${formatCount(chars.fetch)} / 指示 ${formatCount(chars.prompt)} / その他 ${formatCount(chars.other)}（合計 ${formatCount(charTotal)} 文字）`}
         </div>
-        <div style={noteStyle}>{`推定方法: ${chars.estimation === "char_count_only" ? "文字数のみ" : chars.estimation}　読んだファイル ${formatCount(detail.costBreakdown.ioFiles.readFiles)} / 書いたファイル ${formatCount(detail.costBreakdown.ioFiles.writtenFiles)}`}</div>
+        <div style={{ ...noteStyle, whiteSpace: "pre-wrap" }}>{`推定方法: ${chars.estimation === "char_count_only" ? "文字数のみ" : chars.estimation}  読んだファイル ${formatCount(detail.costBreakdown.ioFiles.readFiles)} / 書いたファイル ${formatCount(detail.costBreakdown.ioFiles.writtenFiles)}`}</div>
         <div style={noteStyle}>これは文字数の推定であってコスト相当ではありません。</div>
       </div>
 
@@ -261,7 +261,7 @@ export function SessionDetailView({ detail, transcript, transcriptLoading, trans
                 {detail.tools.length === 0 ? (
                   <tr>
                     <td style={tdLeftStyle} colSpan={4}>
-                      ツールの実行記録がありません (このセッションではツールが使われていません)
+                      このセッションにはツールの実行記録がありません。
                     </td>
                   </tr>
                 ) : null}
@@ -272,7 +272,7 @@ export function SessionDetailView({ detail, transcript, transcriptLoading, trans
         <div style={{ minWidth: 0 }}>
           <div style={{ fontSize: "var(--cmux-font-size-xs)", fontWeight: 700, marginBottom: 4 }}>手戻り</div>
           <table style={tableStyle}>
-            <caption style={{ ...noteStyle, textAlign: "left", paddingBottom: 4 }}>手戻り兆候の機械指標</caption>
+            <caption style={{ ...noteStyle, textAlign: "left", paddingBottom: 4 }}>手戻りの兆候</caption>
             <colgroup>
               <col style={{ width: "40%" }} />
               <col style={{ width: "60%" }} />
@@ -287,7 +287,7 @@ export function SessionDetailView({ detail, transcript, transcriptLoading, trans
                 <td style={tdStyle}>{`${formatCount(detail.rework.toolErrorCount)} / ${formatCount(detail.rework.toolCallCount)}（${formatRatio(detail.rework.toolErrorRate)}）`}</td>
               </tr>
               <tr>
-                <th scope="row" style={{ ...tdLeftStyle, fontWeight: 400 }}>修正・不満らしき発話</th>
+                <th scope="row" style={{ ...tdLeftStyle, fontWeight: 400 }}>修正や不満らしい発言</th>
                 <td style={tdStyle}>{formatCount(detail.rework.correctionHits)}</td>
               </tr>
               <tr>
@@ -304,7 +304,7 @@ export function SessionDetailView({ detail, transcript, transcriptLoading, trans
               </tr>
             </tbody>
           </table>
-          <div style={{ ...noteStyle, marginTop: 4 }}>0〜100の機械指標です。セッション間の比較用で、品質の絶対評価ではありません。</div>
+          <div style={{ ...noteStyle, marginTop: 4 }}>ログから手戻りの兆候を0〜100で表します。セッション間で比較する目安で、作業の品質は評価しません。</div>
         </div>
       </div>
 
@@ -314,7 +314,7 @@ export function SessionDetailView({ detail, transcript, transcriptLoading, trans
           <div style={{ fontSize: "var(--cmux-font-size-xs)", color: "var(--cmux-text-secondary)", lineHeight: 1.7, whiteSpace: "pre-wrap" }}>
             <div style={{ display: "flex", gap: 4, flexWrap: "wrap", marginBottom: 4 }}>
               {detail.summary.outcome && OUTCOME_LABELS[detail.summary.outcome] ? <Chip>{OUTCOME_LABELS[detail.summary.outcome]}</Chip> : null}
-              {detail.summary.confidence === "low" ? <Chip tone="warn">低確度</Chip> : null}
+              {detail.summary.confidence === "low" ? <Chip tone="warn">確度が低い</Chip> : null}
             </div>
             {summaryFindings(detail.summary.findings).map((finding, index) => (
               <div key={`${finding.kind}-${index}`}><span style={{ fontWeight: 700 }}>{FINDING_LABELS[finding.kind] ?? finding.kind}</span>{` ${finding.text}`}</div>

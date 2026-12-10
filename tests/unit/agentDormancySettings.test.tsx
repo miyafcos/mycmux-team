@@ -34,12 +34,27 @@ afterEach(async () => {
   vi.unstubAllGlobals();
 });
 
+it.each([7, 10])("shows the saved check interval for a custom watch setting", async (minutes) => {
+  useSettingsStore.setState({
+    dispatchWatchdogEnabled: true,
+    dispatchWatchdogIntervalMinutes: minutes,
+    dispatchStallMinutes: 49,
+  });
+  await act(async () => root.render(<AutomationTab />));
+  const selected = host.querySelector<HTMLInputElement>("input[name='watchdog-sensitivity']:checked");
+  const label = selected?.closest("label")?.textContent;
+  expect(label).toContain(`現在は${minutes}分ごとに確認（作業記録が止まったとみる目安は49分）`);
+  expect(label).not.toContain("49分続くと通知");
+  const standard = Array.from(host.querySelectorAll("label")).find(row => row.textContent?.includes("標準"));
+  expect(standard?.textContent).toContain("10分ごとに確認（作業記録が止まったとみる目安は45分）");
+});
+
 describe("pressure dormancy settings and review", () => {
   it("shows the time-only fallback when memory cannot be measured", async () => {
     await act(async () => root.render(<AutomationTab />));
-    expect(host.textContent).toContain("空きメモリを取得できないため、時間制のみ");
-    expect(host.querySelector<HTMLInputElement>("[aria-label='圧を知らせる空きメモリ (MiB)']")?.value).toBe("2048");
-    expect(host.querySelector<HTMLInputElement>("[aria-label='強い圧を知らせる全タブ数']")?.value).toBe("60");
+    expect(host.textContent).toContain("空きメモリを確認できないため、休止するかどうかは通常の待機時間で判断します。");
+    expect(host.querySelector<HTMLInputElement>("[aria-label='空きメモリ（通常・MiB）']")?.value).toBe("2048");
+    expect(host.querySelector<HTMLInputElement>("[aria-label='全タブ数（早め・個）']")?.value).toBe("60");
   });
   it("shows the current memory measurement", async () => {
     mocks.memory.mockResolvedValue(2300);

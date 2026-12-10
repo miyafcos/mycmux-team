@@ -40,5 +40,5 @@ export function findAgentSessionOwner(
 
 export function agentSessionAlreadyRunningNotice(hiddenOwnerSessionId?: string): string {
   if (!hiddenOwnerSessionId) return AGENT_SESSION_ALREADY_RUNNING_NOTICE;
-  return AGENT_SESSION_ALREADY_RUNNING_NOTICE.replace("]\x1b[0m", ` (画面に無いセッション ${hiddenOwnerSessionId.slice(0, 8)} で動いています)]\x1b[0m`);
+  return AGENT_SESSION_ALREADY_RUNNING_NOTICE.replace("]\x1b[0m", ` (この画面にないセッションのIDは ${hiddenOwnerSessionId.slice(0, 8)} で始まります)]\x1b[0m`);
 }

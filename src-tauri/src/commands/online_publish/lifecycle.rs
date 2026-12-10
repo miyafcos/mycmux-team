@@ -84,7 +84,7 @@ fn write_bundle_temp(
     let transcript_name = jsonl_path
         .file_name()
         .ok_or_else(|| format!("Invalid transcript path: {}", jsonl_path.display()))?;
-    fs::copy(jsonl_path, tmp_dir.join("transcript").join(transcript_name))
+    crate::transcript_io::copy("online_publish", jsonl_path, &tmp_dir.join("transcript").join(transcript_name))
         .map_err(|error| format!("Failed to copy transcript: {error}"))?;
     Ok(())
 }

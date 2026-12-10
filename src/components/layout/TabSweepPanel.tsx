@@ -49,22 +49,22 @@ const lockReasonLabels: Record<SweepLockReason, string> = {
   recent_output: "5分以内に出力",
   active: "表示中",
   working: "作業中",
-  attention: "権限・質問・注意または作業中のため保護",
+  attention: "回答・確認が必要、または作業中",
   buffer_unavailable: "画面を確認できない",
-  not_at_prompt: "待機プロンプトを確認できない",
+  not_at_prompt: "入力待ちを確認できない",
   unsupported_tab: "対象外のタブ",
 };
 
 const verdictLabels: Record<Exclude<Verdict["verdict"], "unknown">, string> = {
-  done_waiting: "完了待機",
+  done_waiting: "作業完了",
   queued_input: "未送信あり",
   working: "作業中",
 };
 
 const groupLabels: Record<SweepCategory, string> = {
-  DEAD: "プロセス終了済み",
+  DEAD: "プログラム終了済み",
   CANDIDATE: "入力待ちの候補",
-  LOCKED: "ロック中（閉じられません）",
+  LOCKED: "閉じられないタブ",
 };
 
 const actionButtonStyle: CSSProperties = {
@@ -529,7 +529,7 @@ export function TabSweepPanel({ open, visible, closing = false, onClose, autoRev
                       aria-label={selectable
                         ? `${tabName(tab)}を閉じる対象にする`
                         : autoReview && kind !== "LOCKED" ? `${tabName(tab)}は今回の終了候補ではありません`
-                        : `${tabName(tab)}は${tab.lockReasons.map((reason) => lockReasonLabels[reason]).join("・")}のため閉じられません`}
+                        : `${tabName(tab)}は閉じられません。理由: ${tab.lockReasons.map((reason) => lockReasonLabels[reason]).join("・")}`}
                       onChange={(event) => setSelection(
                         (current) => toggleSweepSelection(current, tab.id, event.target.checked),
                       )}
@@ -542,7 +542,7 @@ export function TabSweepPanel({ open, visible, closing = false, onClose, autoRev
                       detail={(
                         <>
                         <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 5, marginTop: 4 }}>
-                          {kind === "DEAD" ? <span style={chipStyle}>プロセス終了済み</span> : null}
+                          {kind === "DEAD" ? <span style={chipStyle}>実行終了</span> : null}
                           {kind === "LOCKED"
                             ? tab.lockReasons.map((reason) => (
                               <span key={reason} style={chipStyle}>{lockReasonLabels[reason]}</span>
@@ -569,12 +569,12 @@ export function TabSweepPanel({ open, visible, closing = false, onClose, autoRev
                         </div>
                         {autoReview || verdict?.reason ? (
                           <div style={{ marginTop: 4, fontSize: "var(--cmux-font-size-xs)", color: "var(--cmux-text-secondary)" }}>
-                            理由: {verdict?.reason ?? (kind === "DEAD" ? "稼働中のプロセスがありません" : verdict?.verdict === "done_waiting" ? "5分以上出力がなく、入力待ちの画面をAIが完了待機と判定しました" : "AIが終了候補として選んでいません")}
+                            理由: {verdict?.reason ?? (kind === "DEAD" ? "このタブのプログラムは終了しています" : verdict?.verdict === "done_waiting" ? "AI は入力待ちの画面から、作業が終わったと判断しました" : "AIが終了候補として選んでいません")}
                           </div>
                         ) : null}
                         {autoReview && selectable ? (
                           <div style={{ marginTop: 4, fontSize: "var(--cmux-font-size-xs)", color: "var(--cmux-text-secondary)" }}>
-                            {kind === "DEAD" ? "タブを閉じます。記録は残ります" : "プロセスを終了してタブを閉じます。記録は残ります"}
+                            {kind === "DEAD" ? "タブを閉じます。記録は残ります" : "実行中のプログラムを止めてタブを閉じます。記録は残ります"}
                           </div>
                         ) : null}
                         </>
@@ -606,7 +606,7 @@ export function TabSweepPanel({ open, visible, closing = false, onClose, autoRev
             <div style={{ fontSize: "var(--cmux-font-size-xs)", lineHeight: 1.35, color: "var(--cmux-text-tertiary)" }}>
               {formatSweepAiNote("judge", aiProvider, aiModel, aiEnabled)}
             </div>
-            <div style={{ fontSize: "var(--cmux-font-size-xs)", color: "var(--cmux-text-secondary)" }}>完了候補にチェックを追加します。今のチェックは外しません。</div>
+            <div style={{ fontSize: "var(--cmux-font-size-xs)", color: "var(--cmux-text-secondary)" }}>判定ボタンは完了候補にチェックを足し、タブ名を提案するだけです。今のチェックは外さず、タブも閉じません。</div>
             <div style={{ fontSize: "var(--cmux-font-size-xs)", color: "var(--cmux-text-secondary)" }}>
               閉じたタブの記録は {reopenTabShortcut} で復元できます。会話は再開できます。
             </div>
@@ -620,7 +620,7 @@ export function TabSweepPanel({ open, visible, closing = false, onClose, autoRev
             danger
             primary={selectedCount > 0}
             disabled={busy || selectedCount === 0}
-            ariaLabel={`選択した${selectedCount}件のタブを閉じる。${reopenTabShortcut}で復元できます`}
+            ariaLabel={`選択した${selectedCount}件のタブを閉じる。${reopenTabShortcut}で記録を復元できます`}
             onClick={closeSelected}
           >
             {`${autoReview ? "確認して" : "選択した"}${selectedCount}件を閉じる`}

@@ -1,3 +1,4 @@
+import { shallow } from "zustand/shallow";
 import {
   closeTranscriptHistory, openTranscriptHistory, readTranscriptHistoryPage,
   refreshTranscriptHistoryTail, readTranscriptHistoryBody, heartbeatTranscriptHistory,
@@ -372,10 +373,17 @@ export class TranscriptHistoryReader {
     const error = frozen ? this.snapshot.error : null;
     const pages = [...this.retained.map((e) => e.page), ...(this.partial ? [this.partial.page] : [])];
     const items = new Map<string, ArchiveItem>();
-    for (const p of pages) for (const item of p.items) items.set(item.occurrenceId, item);
+    const previous = new Map(this.snapshot.items.map(item => [item.occurrenceId, item]));
+    for (const p of pages) for (const item of p.items) {
+      const old = previous.get(item.occurrenceId);
+      // Continuation pages can repeat the same records with fresh JSON objects.
+      const unchanged = old && (old === item || (shallow(old.aliases, item.aliases) && shallow(old, { ...item, aliases: old.aliases })));
+      items.set(item.occurrenceId, unchanged ? old : item);
+    }
     const ordered = [...items.values()].sort((a, b) => { const x = BigInt(a.sourceStart), y = BigInt(b.sourceStart); return x === y ? a.slot-b.slot : x<y ? -1 : 1; });
+    const sameWindow = ordered.length === this.snapshot.items.length && ordered.every((item, index) => item === this.snapshot.items[index]);
     const first = this.retained[0]?.page; const last = this.retained[this.retained.length-1]?.page;
-    this.update({ readerId: page.readerId, sourceGeneration: page.sourceGeneration || this.snapshot.sourceGeneration, status: frozen ? "frozen" : page.sourceGeneration ? "ready" : "opening", pages, items: ordered,
+    this.update({ readerId: page.readerId, sourceGeneration: page.sourceGeneration || this.snapshot.sourceGeneration, status: frozen ? "frozen" : page.sourceGeneration ? "ready" : "opening", pages, items: sameWindow ? this.snapshot.items : ordered,
       continuation: page.scanContinuation, olderCursor: first ? first.olderCursor : page.olderCursor, newerCursor: last ? last.newerCursor : page.newerCursor,
       reachedStart: first?.reachedStart ?? page.reachedStart, reachedFence: last?.reachedFence ?? page.reachedFence,
       notice: page.diagnostics[0]?.reason ?? null, error });

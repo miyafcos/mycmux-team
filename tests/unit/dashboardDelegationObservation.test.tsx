@@ -68,7 +68,7 @@ describe("FIX-1 parent observations", () => {
   it("F8 first observation is unknown and local adoption keeps the previous confirmed peer alive", async () => {
     expect(resolveDisplayState(child({}, true))).toBe("delegationUnknown");
     await mount(); expect(resolveDisplayState(child(parents, true))).toBe("delegated");
-    await mount(true); expect(container.textContent).toBe("委譲元の確認待ち");
+    await mount(true); expect(container.textContent).toBe("完了（依頼元は稼働中）");
     vi.mocked(ipc.getPtyMetadataSnapshot).mockResolvedValue({ "new-session": { live_agent_kind: null, process_name: null } } as ipc.PtyMetadataSnapshot);
     await tick(15_000);
     expect(resolveDisplayState(child(parents, true))).toBe("delegationUnknown");
@@ -81,7 +81,7 @@ describe("FIX-1 parent observations", () => {
     await tick(15_000);
     const unknown = child(parents);
     expect(resolveDisplayState(unknown)).toBe("delegationUnknown");
-    expect(stateLabels(resolveDisplayState(unknown)).primary).toBe("委譲元の状態を確認中");
+    expect(stateLabels(resolveDisplayState(unknown)).primary).toBe("完了（依頼元を確認中）");
     expect(groupCardsByAttentionSection([unknown]).needsReview).toEqual([]);
     await tick(240 * 15_000 - 15_000);
     expect(ipc.getWindowFragments).toHaveBeenCalledTimes(241);
@@ -203,7 +203,7 @@ describe("FIX-1 parent observations", () => {
     await mount(false, 600_000);
     expect(renderedStates[0]).toBe("delegationUnknown");
     expect(parents.parent.unknownSince).toBe(NOW);
-    expect(container.textContent).toBe("委譲元の状態を確認中");
+    expect(container.textContent).toBe("完了（依頼元を確認中）");
     await tick(119_999);
     await mount(false, 600_000);
     const unknown = child(parents, false, 600_000);

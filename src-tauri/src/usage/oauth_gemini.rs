@@ -165,6 +165,74 @@ async fn run_agy_models(program: &Path, timeout: Duration) -> RefreshOutcome {
     }
 }
 
+/// `agy usage --json`: the same groups and limits agy's own /quota shows.
+#[cfg(windows)]
+async fn run_agy_usage(program: &Path, timeout: Duration) -> Result<Vec<u8>, UsageError> {
+    use crate::util::process::CREATE_NO_WINDOW;
+    use std::os::windows::process::CommandExt;
+    use std::process::Stdio;
+
+    let mut command = std::process::Command::new(program);
+    command.args(["usage", "--json"])
+        .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true")
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let mut command = tokio::process::Command::from(command);
+    command.kill_on_drop(true);
+    let child = command.spawn().map_err(|_| UsageError::Fetch)?;
+    match tokio::time::timeout(timeout, child.wait_with_output()).await {
+        Ok(Ok(output)) if output.status.success() => Ok(output.stdout),
+        _ => Err(UsageError::Fetch),
+    }
+}
+
+pub(crate) fn parse_agy_usage(output: &[u8]) -> Result<Vec<NamedWindow>, UsageError> {
+    let report: Value = serde_json::from_slice(output).map_err(|_| UsageError::Fetch)?;
+    if report["status"].as_str() != Some("SUCCESS") {
+        return Err(UsageError::Fetch);
+    }
+    let groups = report["command"]["data"]["groups"].as_array().ok_or(UsageError::Fetch)?;
+    let mut windows = Vec::new();
+    for group in groups {
+        let first = windows.len();
+        let name = group["name"].as_str().unwrap_or_default();
+        let gemini = name.to_ascii_lowercase().contains("gemini");
+        let short = if gemini {
+            "Gemini"
+        } else if name.to_ascii_lowercase().contains("claude") {
+            "Claude"
+        } else {
+            name.trim()
+        };
+        for bucket in group["buckets"].as_array().into_iter().flatten() {
+            let Some(remaining) = bucket["remaining_fraction"].as_f64().filter(|f| (0.0..=1.0).contains(f)) else {
+                continue;
+            };
+            let span = match bucket["window"].as_str() {
+                Some("5h") => "5h",
+                Some("weekly") => "7d",
+                _ => continue,
+            };
+            let key = format!("{short} {span}");
+            // agy reports an untouched limit with the Unix epoch as its reset.
+            let resets_at = bucket["reset_time"].as_str()
+                .and_then(|time| DateTime::parse_from_rfc3339(time).ok())
+                .filter(|time| time.timestamp() > 0)
+                .map(|time| time.with_timezone(&Utc).to_rfc3339())
+                .unwrap_or_default();
+            windows.push(NamedWindow { key, window: WindowStat { pct: (1.0 - remaining) * 100.0, resets_at } });
+        }
+        // Each group reads week first, then five hours (as agy's /quota).
+        windows[first..].sort_by_key(|named| !named.key.ends_with(" 7d"));
+    }
+    if windows.is_empty() {
+        return Err(UsageError::NoUsage);
+    }
+    Ok(windows)
+}
+
 pub(crate) trait Source {
     fn now(&self) -> DateTime<Utc> { Utc::now() }
 
@@ -182,6 +250,14 @@ pub(crate) trait Source {
         token: &str,
         body: Value,
     ) -> impl Future<Output = Result<Value, UsageError>> + Send;
+
+    /// The agy that can report the account's group quotas (`agy usage`).
+    /// Without one the per-model quotas are read over HTTP.
+    fn usage_program(&self) -> Option<PathBuf> { None }
+
+    fn usage_report(&self, _program: &Path, _timeout: Duration) -> impl Future<Output = Result<Vec<u8>, UsageError>> + Send {
+        std::future::ready(Err(UsageError::Fetch))
+    }
 }
 
 pub(crate) struct Antigravity;
@@ -200,6 +276,21 @@ impl Source for Antigravity {
                 .filter(|dir| dir.is_absolute())
                 .map(|dir| dir.join("agy.exe")),
         ).find(|path| path.is_absolute() && path.is_file())
+    }
+
+    #[cfg(windows)]
+    fn usage_program(&self) -> Option<PathBuf> {
+        self.refresh_program()
+    }
+
+    #[cfg(windows)]
+    async fn usage_report(&self, program: &Path, timeout: Duration) -> Result<Vec<u8>, UsageError> {
+        let started = Instant::now();
+        let report = run_agy_usage(program, timeout).await;
+        crate::diag::log(&format!(
+            "[usage] gemini agy usage ok={} elapsed_secs={:.3}", report.is_ok(), started.elapsed().as_secs_f64(),
+        ));
+        report
     }
 
     #[cfg(windows)]
@@ -233,19 +324,40 @@ impl Source for Antigravity {
             .as_ref()
             .ok_or(UsageError::Fetch)?;
         let response = client
-            .post(format!(
-                "https://cloudcode-pa.googleapis.com/v1internal:{method}"
-            ))
+            .post(quota_url(method))
+            .header(reqwest::header::USER_AGENT, client_user_agent(std::env::consts::OS, std::env::consts::ARCH))
             .bearer_auth(token)
             .json(&body)
             .send()
             .await
             .map_err(|_| UsageError::Fetch)?;
+        // Method and status only: never the token, account or project.
+        crate::diag::log(&format!("[usage] gemini {method} status={}", response.status().as_u16()));
         if !response.status().is_success() {
             return Err(http_error(response.status()));
         }
         response.json().await.map_err(|_| UsageError::Fetch)
     }
+}
+
+/// The host agy itself uses for these methods with the same login (its logs,
+/// 2026-12-02). The production `cloudcode-pa` host refused mycmux with 403.
+pub(crate) const QUOTA_HOST: &str = "https://daily-cloudcode-pa.googleapis.com";
+
+pub(crate) fn quota_url(method: &str) -> String {
+    format!("{QUOTA_HOST}/v1internal:{method}")
+}
+
+/// The agy version read with `agy --version` on 2026-12-03.
+const AGY_CLIENT_VERSION: &str = "1.5.22";
+
+/// Without an `antigravity/` User-Agent the host treats the request as an
+/// unsupported client: loadCodeAssist returns no project and
+/// fetchAvailableModels answers 403 (real login, 2026-12-03).
+pub(crate) fn client_user_agent(os: &str, arch: &str) -> String {
+    let os = if os == "macos" { "darwin" } else { os };
+    let arch = match arch { "x86_64" => "amd64", "aarch64" => "arm64", other => other };
+    format!("antigravity/{AGY_CLIENT_VERSION} {os}/{arch}")
 }
 
 fn http_error(status: reqwest::StatusCode) -> UsageError {
@@ -275,6 +387,13 @@ async fn fetch_windows(
     now: &impl Fn() -> DateTime<Utc>,
 ) -> Result<Vec<NamedWindow>, UsageError> {
     check_expiry(token.expiry, now())?;
+    if let Some(program) = source.usage_program() {
+        // The per-model quotas over HTTP are not the limits agy enforces (a
+        // Google AI Ultra login read 0% everywhere while agy showed 10% used).
+        // agy may refresh its token while it runs, so a switch waits for it.
+        let _credential = crate::cli_accounts::gemini::CREDENTIAL_LOCK.lock().await;
+        return parse_agy_usage(&source.usage_report(&program, AGY_REFRESH_TIMEOUT).await?);
+    }
     let body = match source
         .post(
             LOAD_PROJECT,
@@ -467,6 +586,9 @@ impl FetchSchedule {
         if let Some(denial) = self.denial.as_mut() {
             denial.recovery_attempted = true;
         }
+        // A Gemini account switch waits for this agy (bounded by the timeout),
+        // so agy cannot write the previous account back after the switch.
+        let _credential = crate::cli_accounts::gemini::CREDENTIAL_LOCK.lock().await;
         if source.refresh(&program, AGY_REFRESH_TIMEOUT).await != RefreshOutcome::Success {
             return None;
         }

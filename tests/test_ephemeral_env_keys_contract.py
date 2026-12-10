@@ -25,6 +25,36 @@ EXPECTED_EPHEMERAL_ENV_KEYS = {
     "MYCMUX_LAUNCH_COMMAND",
     "MYCMUX_LAUNCH_MODEL",
     "MYCMUX_LAUNCH_EFFORT",
+    "MYCMUX_LAUNCH_CODEX_COLLAB",
+    "MYCMUX_LAUNCH_COLLAB",
+    "MYCMUX_LAUNCH_SUBAGENT_MODELS",
+    "MYCMUX_LAUNCH_COLLAB_CODEX_MODELS",
+    "MYCMUX_LAUNCH_COLLAB_CODEX_EFFORT",
+    "MYCMUX_LAUNCH_COLLAB_AGY_MODELS",
+    "MYCMUX_LAUNCH_COLLAB_AGY_EFFORT",
+    "MYCMUX_LAUNCH_COLLAB_GROK_MODELS",
+    "MYCMUX_LAUNCH_COLLAB_GROK_EFFORT",
+    "MYCMUX_LAUNCH_PROFILE",
+    "MYCMUX_LAUNCH_PROFILE_RECORD",
+    "MYCMUX_LAUNCH_CLAUDE_FRESH",
+    "CODEX_COLLAB",
+    "AGY_COLLAB",
+    "GROK_COLLAB",
+    "MYCMUX_COLLAB",
+    "MYCMUX_COLLAB_CODEX_MODELS",
+    "MYCMUX_COLLAB_CODEX_EFFORT",
+    "MYCMUX_COLLAB_AGY_MODELS",
+    "MYCMUX_COLLAB_AGY_EFFORT",
+    "MYCMUX_COLLAB_GROK_MODELS",
+    "MYCMUX_COLLAB_GROK_EFFORT",
+    "MYCMUX_SUBAGENT_MODELS",
+    # Retired single-model keys are still stripped from inherited or persisted env.
+    "MYCMUX_LAUNCH_SUBAGENT_MODEL",
+    "MYCMUX_LAUNCH_COLLAB_CODEX_MODEL",
+    "MYCMUX_LAUNCH_COLLAB_AGY_MODEL",
+    "MYCMUX_LAUNCH_PROFILE_SUBAGENT_MODEL",
+    "MYCMUX_COLLAB_CODEX_MODEL",
+    "MYCMUX_COLLAB_AGY_MODEL",
     "MYCMUX_HANDOFF",
     "MYCMUX_HANDOFF_FROM",
     "MYCMUX_HANDOFF_PROMPT_FILE",
@@ -87,11 +117,13 @@ def assert_matches_expected(
 def extract_lib_remove_var_keys() -> set[str]:
     text = read_repo_text("src-tauri/src/lib.rs")
     match = re.search(
-        r"for\s+key\s+in\s+\[(?P<body>.*?)\]\s*\{\s*std::env::remove_var",
+        r"const EPHEMERAL_LAUNCH_ENV_KEYS: &\[&str\] = &\[(?P<body>.*?)\];",
         text,
         re.S,
     )
-    assert match is not None, "Missing lib.rs startup remove_var key array"
+    assert match is not None, "Missing shared launch environment list"
+    assert "for &key in EPHEMERAL_LAUNCH_ENV_KEYS {" in text and "std::env::remove_var(key)" in text
+    assert "crate::EPHEMERAL_LAUNCH_ENV_KEYS" in read_repo_text("src-tauri/src/pty/session.rs")
     keys = set(re.findall(r'"([^"]+)"', strip_line_comments(match.group("body"))))
     assert_nonempty(keys, "src-tauri/src/lib.rs")
     return keys
@@ -145,6 +177,15 @@ def test_ephemeral_env_keys_stay_in_sync_across_all_guards() -> None:
                 "MYCMUX_LAUNCH_COMMAND",
                 "MYCMUX_LAUNCH_MODEL",
                 "MYCMUX_LAUNCH_EFFORT",
+                "MYCMUX_LAUNCH_CODEX_COLLAB",
+                "MYCMUX_LAUNCH_COLLAB",
+                "MYCMUX_LAUNCH_SUBAGENT_MODELS",
+                "MYCMUX_LAUNCH_COLLAB_CODEX_MODELS",
+                "MYCMUX_LAUNCH_COLLAB_CODEX_EFFORT",
+                "MYCMUX_LAUNCH_COLLAB_AGY_MODELS",
+                "MYCMUX_LAUNCH_COLLAB_AGY_EFFORT",
+                "MYCMUX_LAUNCH_COLLAB_GROK_MODELS",
+                "MYCMUX_LAUNCH_COLLAB_GROK_EFFORT",
             } - BACKEND_CODEX_REPORT_KEYS,
         ),
         "src/components/layout/SocketListener.tsx persistence filter": (

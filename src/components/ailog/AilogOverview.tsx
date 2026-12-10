@@ -11,14 +11,14 @@ export function AilogOverview({ overview, metric, preset, previousTotals, previo
   const cards = [
     { label: usageMetricInfo(metric).label, value: formatMetric(value, metric), title: formatMetricFull(value, metric) + "。" + usageMetricInfo(metric).hint,
       note: previousPeriodLabel(metric, overview.totals, previousTotals, previousTotalsStatus, preset) },
-    { label: "コスト相当", value: formatMoney(overview.totals.costUsd), title: "現行の公表価格・ログ報告額による参考値。請求額ではありません。円額は設定レートによる換算です。",
+    { label: "コスト相当", value: formatMoney(overview.totals.costUsd), title: "公表価格やログに記録された金額に基づく参考値で、請求額ではありません。円表示には設定した為替レートを使います。",
       note: "価格情報あり " + Math.round(overview.priceCoverage.coveredTokenRatio * 100) + "%" },
-    { label: "対象会話の依頼発話数", value: filtered ? "—" : formatCount(overview.totals.userMessages),
-      title: "期間内に記録があるセッションについて、期間外を含む会話全体の利用者の依頼発話を数えます。",
-      note: filtered ? "モデル絞り込み中は母数が異なるため非表示" : "期間内に記録がある会話の全発話" },
+    { label: "対象会話の依頼数", value: filtered ? "—" : formatCount(overview.totals.userMessages),
+      title: "集計の対象は、期間中に会話の記録があるセッションです。利用者からの依頼は、期間外の分も含めて数えます。",
+      note: filtered ? "モデル別には集計しません" : "期間中に動いた会話の全依頼（期間外も含む）" },
     { label: "手戻り指標の平均", value: filtered ? "—" : formatScore(overview.rework.avgScore),
-      title: "対象セッションの機械的な手戻り兆候を表す相対指標の平均。0〜100で低いほど兆候が少なく、作業品質を判定する値ではありません。",
-      note: filtered ? "モデル絞り込み中は母数が異なるため非表示" : "相対指標 0〜100" },
+      title: "セッションごとに、手戻りの兆候をログから0〜100で数値化した平均です。値が低いほど兆候が少なく、作業の品質は評価しません。",
+      note: filtered ? "モデル別には集計しません" : "相対指標 0〜100" },
   ];
   return <div data-ailog-headlines style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 180px), 1fr))", gap: 12 }}>
     {cards.map(card => <div key={card.label} title={card.title} style={{ borderLeft: "2px solid var(--cmux-accent)", padding: "4px 12px" }}>

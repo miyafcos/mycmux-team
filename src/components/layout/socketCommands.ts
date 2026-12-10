@@ -1,3 +1,4 @@
+import { hasClaudeLaunchOptions, socketClaudeLaunchEnv } from "../../lib/claudeLaunchProfile";
 import { applyTabAccountToLaunchEnv } from "../terminal/terminalLaunchParams";
 import {
   writeToSession,
@@ -424,7 +425,9 @@ export function resolveSpawnPlan(args: SocketArgs, handoffPromptPath?: string): 
   if (requestedSpec && (target === "shell" || target === "web" || !getCatalogEntry(target)?.cli)) {
     throw new Error(`pane.spawn launch spec is unsupported for target: ${target}`);
   }
+  const profileEnv = socketClaudeLaunchEnv(args, target, hasSocketArg(args, "resumeSessionId", "resume_session_id"));
   const specEnv = {
+    ...profileEnv,
     ...(model ? { MYCMUX_LAUNCH_MODEL: model } : {}),
     ...(effort ? { MYCMUX_LAUNCH_EFFORT: effort } : {}),
   };
@@ -550,6 +553,7 @@ export function resolveSpawnPlan(args: SocketArgs, handoffPromptPath?: string): 
     effort,
   });
   if (!launchEnv) throw new Error(`pane.spawn cannot launch target: ${target}`);
+  Object.assign(launchEnv, profileEnv);
   const agentKind = trackedKind(target);
   return {
     target,
@@ -580,7 +584,7 @@ function hasSocketArg(args: SocketArgs, ...keys: string[]): boolean {
  * agent can be launched by argv the way the same-pane route already allows.
  */
 function resolveCommandArgvPlan(args: SocketArgs, command: string): SpawnTabPlan {
-  if (socketArgString(args, "model", "effort")) {
+  if (socketArgString(args, "model", "effort") || hasClaudeLaunchOptions(args)) {
     throw new Error(`${command} launch spec is unsupported with commandArgv`);
   }
   const value = args?.commandArgv ?? args?.command_argv;
@@ -1086,7 +1090,7 @@ function isKnownPaneSession(workspaces: Workspace[], sessionId: string): boolean
   return findPaneBySessionId(workspaces, sessionId) !== null;
 }
 
-async function resolveHandoffPromptPath(args: SocketArgs): Promise<string | undefined> {
+async function resolveHandoffPrompt(args: SocketArgs) {
   const handoffFromSessionId = socketArgString(
     args,
     "handoffFromSessionId",
@@ -1094,6 +1098,7 @@ async function resolveHandoffPromptPath(args: SocketArgs): Promise<string | unde
   );
   if (!handoffFromSessionId) return undefined;
 
+  socketClaudeLaunchEnv(args, spawnTarget(args), hasSocketArg(args, "resumeSessionId", "resume_session_id"));
   const { crsmCreateHandoff } = await import("../../lib/ipc");
   // A handoff carries a conversation between agents; a shell has none to carry,
   // a web tab is not an agent at all, and agy / hermes / omp keep no session file for
@@ -1110,7 +1115,7 @@ async function resolveHandoffPromptPath(args: SocketArgs): Promise<string | unde
     target,
     20,
   );
-  return result.path;
+  return result;
 }
 
 async function spawnPane(args: SocketArgs) {
@@ -1121,11 +1126,11 @@ async function spawnPane(args: SocketArgs) {
   ]);
   const { useUiStore, useWorkspaceLayoutStore, useWorkspaceListStore } = stores;
   const hasCommandArgv = hasSocketArg(args, "commandArgv", "command_argv");
-  const handoffPromptPath = hasCommandArgv
+  const handoff = hasCommandArgv
     ? undefined
-    : await resolveHandoffPromptPath(args);
+    : await resolveHandoffPrompt(args);
 
-  const plan = resolveSpawnPanePlan(args, handoffPromptPath);
+  const plan = resolveSpawnPanePlan(handoff ? { ...args, handoffFromKind: handoff.from_kind } : args, handoff?.path);
   const callerSessionId = socketArgString(args, "anchorSessionId", "anchor_session_id");
   const delegation = plan.mode === "web" ? {} : delegationForCaller(
     useWorkspaceListStore.getState().workspaces, delegationMetadataStore.getState().volatileMetadata, callerSessionId,
@@ -1355,9 +1360,8 @@ async function spawnTab(args: SocketArgs) {
 
   const target = socketArgString(args, "target");
   const hasCommandArgv = hasSocketArg(args, "commandArgv", "command_argv");
-  const plan = hasCommandArgv || !target
-    ? resolveSpawnTabPlan(args)
-    : resolveSpawnTabPlan(args, await resolveHandoffPromptPath(args));
+  const handoff = hasCommandArgv || !target ? undefined : await resolveHandoffPrompt(args);
+  const plan = resolveSpawnTabPlan(handoff ? { ...args, handoffFromKind: handoff.from_kind } : args, handoff?.path);
   const delegation = delegationForCaller(useWorkspaceListStore.getState().workspaces,
     delegationMetadataStore.getState().volatileMetadata, anchorSessionId,
     socketArgString(args, "anchorTabId", "anchor_tab_id"));
@@ -3052,7 +3056,7 @@ export async function handleSocketCommand(
       case "account.usage":
       case "usage": {
         const { getAccountUsageForApi } = await import("../../lib/accountUsageApi");
-        return getAccountUsageForApi();
+        return getAccountUsageForApi(args);
       }
 
       case "workspace.list":

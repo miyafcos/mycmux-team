@@ -50,7 +50,7 @@ fn codex_session_file_matches(path: &Path, session_id: &str) -> bool {
     if path_session_id.as_deref() != Some(session_id) {
         return false;
     }
-    let Ok(file) = std::fs::File::open(path) else {
+    let Ok(file) = crate::transcript_io::TranscriptFile::open("agent_restore", path) else {
         return false;
     };
     let mut lines = std::io::BufReader::new(file).lines();
@@ -309,7 +309,7 @@ pub(super) fn last_claude_effort(cwd: Option<&str>, session_id: &str) -> Option<
 /// (the last one, while it is still being written) is skipped, and CRLF line
 /// ends are accepted.
 fn read_last_claude_effort(path: &Path) -> Option<String> {
-    let mut file = std::fs::File::open(path).ok()?;
+    let mut file = crate::transcript_io::TranscriptFile::open("agent_restore", path).ok()?;
     let len = file.metadata().ok()?.len();
     let floor = len.saturating_sub(TRANSCRIPT_TAIL_LIMIT);
     let mut pos = len;
@@ -403,7 +403,7 @@ fn interactive_cli_user(row: &serde_json::Value) -> bool {
 }
 
 fn unattended_sdk_transcript(path: &Path) -> bool {
-    let Ok(file) = std::fs::File::open(path) else { return false; };
+    let Ok(file) = crate::transcript_io::TranscriptFile::open("agent_restore", path) else { return false; };
     let mut first_entrypoint = None;
     for line in std::io::BufReader::new(file).lines().map_while(Result::ok) {
         let Ok(row) = serde_json::from_str::<serde_json::Value>(&line) else { continue; };
@@ -435,7 +435,7 @@ struct RestoreCandidate {
 
 fn restore_candidate(path: &Path, id: &str) -> RestoreCandidate {
     let mut title = "\u{5143}\u{306e}\u{4f1a}\u{8a71}".to_string();
-    if let Ok(file) = std::fs::File::open(path) {
+    if let Ok(file) = crate::transcript_io::TranscriptFile::open("agent_restore", path) {
         for line in std::io::BufReader::new(file).lines().map_while(Result::ok) {
             let Ok(row) = serde_json::from_str::<serde_json::Value>(&line) else { continue; };
             if !interactive_cli_user(&row) { continue; }

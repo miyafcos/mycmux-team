@@ -18,9 +18,9 @@ export const historyStrings = {
   error: "履歴を取得できませんでした。読み直して確認してください。",
   warning: "保存できなかった写し、または読めない写しがあります。",
   select: "変更を選ぶと、ここに差を表示します。",
-  noBody: "中身は出さない", snapshotBody: "写しには本文を保存していません。大きさと更新日時、許した文書のハッシュで変更を確認します。本文の差は、この項目の git 履歴から選んでください。",
+  noBody: "中身は出さない", snapshotBody: "写しには本文を保存せず、大きさと更新日時、一部の文書では内容が変わったかを記録します。本文の変更箇所は「ファイルの変更履歴」で確認できます。",
   memoryBody: "記憶の本文の差は出しません。変更があったことと大きさだけを表示します。",
-  fieldBody: "秘密でない設定項目だけの差です。env の値・MCP の設定値・hooks の引数は表示しません。",
+  fieldBody: "設定のうち、表示できる項目の変更だけを示します。環境変数の値、MCP の設定値、フックに渡す引数は表示しません。",
   author: "書いた人", time: "時刻", size: "大きさ", unknownSize: "大きさは不明",
   diffLoading: "選んだ変更の差を読んでいます", diffError: "この変更の差を取得できませんでした。",
   noDiff: "表示できる本文・設定項目の変更はありません。", truncated: "長い差は一部を省略しています。",
@@ -50,8 +50,8 @@ function time(at: string, day = false) {
 const statusWords: Record<string, string> = {
   ignored: "このファイルは編集履歴の対象外です。除外の設定に当たっています。変更していないという意味ではありません。",
   untracked: "このファイルは編集履歴に登録されていません。変更していないという意味ではありません。",
-  noCommits: "取得した範囲には変更の記録がありません。全期間の変更なしとは判定しません。",
-  noRepository: "この場所にファイルの変更履歴はありません。現在の本文は下から確認できます。",
+  noCommits: "調べた範囲では変更の記録が見つかりませんでした。それ以前に変更があったかは分かりません。",
+  noRepository: "この場所には Git の変更履歴がありません。今の目録にある項目は「現在の本文を開く」で確認できます。",
   gitUnavailable: "変更履歴を読む道具が見つかりません。", timeout: "変更履歴の取得に時間がかかり、中断しました。",
   historyDenied: "この対象の変更履歴は取得できません。", unsupported: "この形式の変更履歴は読み取れません。",
   tooLarge: h.statuses.tooLarge,
@@ -137,7 +137,7 @@ function HistoryRecords({ catalog, api, query, serviceId, onOpen }: HistoryViewP
   for (const row of changes) { const day = time(row.at, true); days.set(day, [...days.get(day) ?? [], row]); }
   return <div className="ad-history-records" data-ad-view="history"><main className="ad-main">
     <h2>二つの時点とファイルの変更を比べる</h2>
-    <p>写しは目録を読み直した時点の量と更新日です。ファイルの変更履歴は、そのファイルを編集の記録に入れたときだけ取れます。</p>
+    <p>「過去の写し」には、読み直した時点のファイルの大きさと更新日時が残ります。本文の変更は、Git に履歴を残したファイルで確認できます。</p>
     <div className="ad-facts"><section><h3>過去の写し</h3><p>{history ? `${number(history.snapshotCount)} 時点` : "取得中"}</p><p>{dateTime(history?.capturedAt)}</p></section><section><h3>今回の目録</h3><p>{dateTime(catalog.generatedAt)}</p><p>{number(catalog.items.length)} 項目 · 全サービスの 7 層</p></section><section><h3>比較の範囲</h3><p>この作業フォルダだけ。最大 60 時点。</p><code className="ad-path">{catalog.cwd}</code></section><section><h3>記録の限界</h3><p>更新日と読んだ日は別です。記録なしは変更なしの証明ではありません。</p><p>写しは本文を保存しません。現在の本文は下の項目から開けます。</p></section></div>
     <div className="ad-actions"><button aria-pressed={mode === "snapshot"} onClick={() => { setMode("snapshot"); setChange(null); }}>過去の写しを比べる</button><button aria-pressed={mode === "git"} onClick={() => { setMode("git"); setChange(null); }}>ファイルの変更履歴</button><button onClick={() => setRetry(n => n + 1)}>記録を再取得</button></div>
     {error && <p role="alert">{error}</p>}{history?.writing && <p role="status">{h.writing}</p>}{!!history?.warnings.length && <p role="alert">{h.warning} 取得できた範囲だけを表示しています。</p>}
@@ -150,7 +150,7 @@ function HistoryRecords({ catalog, api, query, serviceId, onOpen }: HistoryViewP
     {mode === "git" && <><h3>ファイルを選ぶ · {number(items.length)} 件</h3><p className="ad-muted">上の検索欄で名前・置き場所を探せます。</p><table className="ad-dense-table"><thead><tr><th>項目・置き場所</th><th>役割・量・更新</th><th>確認</th></tr></thead><tbody>{items.map(item => { const live = catalog.items.find(row => row.id === item.id); return <tr key={item.id} aria-selected={selected === item.id}><th><button data-ad-history-item={item.id} onClick={() => setSelected(item.id)}>{item.displayName}</button><code className="ad-path">{item.path}</code></th><td>{item.service} · {s.layerNames[item.layer]}{live && <small>{itemRole(live, catalog)} · {sizeText(live.size)} · {dateTime(live.modifiedAt)}</small>}</td><td>{live ? <button data-ad-open={item.id} onClick={() => onOpen(item.id)}>現在の本文を開く</button> : "現在の目録にはありません"}</td></tr>; })}</tbody></table></>}
     <h3>{mode === "snapshot" ? "二時点の変更" : "選んだファイルの変更"} · {mode === "snapshot" && before && after && pair == null ? "比較中" : number(changes.length) + " 件"}</h3>
     {mode === "git" && (gitBusy ? <p role="status">変更履歴を取得中</p> : git?.status !== "ready" && <p>{selected ? statusWords[git?.status ?? ""] ?? "この履歴は未取得です。" : "上のファイルから選んでください。取得するのは最新 30 件までです。"}</p>)}
-    {mode === "snapshot" && pair && pair.length === 0 && <p>この二時点の間は変更 0 件です。現在まで変更がないという意味ではありません。</p>}
+    {mode === "snapshot" && pair && pair.length === 0 && <p>選んだ二つの写しで確認できた変更は 0 件です。その間に元に戻した変更や、その後の変更は、この比較では分かりません。</p>}
     {!changes.length && history && (query || layer !== "all") && <p>{h.noMatch}</p>}
     <div className="ad-history-days">{[...days].map(([day, rows]) => <section key={day}><h3>{day}</h3>
       <table className="ad-dense-table"><thead><tr><th>日時・対象</th><th>変更の要約</th><th>記録の出所</th></tr></thead><tbody>{rows.map(row => <tr key={row.id} aria-selected={change?.id === row.id}>

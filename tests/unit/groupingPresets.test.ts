@@ -123,7 +123,7 @@ describe("active watch local preset", () => {
     const idle = scanOf([tab("idle-1"), tab("idle-2", { lastOutputAt: null })]);
     const { plan, compiled } = requireValid(idle, "active_watch");
     expect(plan.groups).toEqual([]);
-    expect(plan.rationale).toContain("いま該当なし");
+    expect(plan.rationale).toContain("作業中のタブも、返事・承認待ち、エラー、利用上限、未読の完了通知、直近5分の出力があるタブもありません");
     expect(plan.unassignedTabIds).toEqual(["idle-1", "idle-2"]);
     expect(compiled.transaction.expected.movedTabIds).toEqual([]);
   });
@@ -151,7 +151,7 @@ describe("active watch local preset", () => {
     const { plan, compiled } = requireValid(scan, "active_watch");
     expect(plan.groups[0].tabIds).toEqual(watched.slice(0, 15).map(tab => tab.id));
     expect(plan.groups[1].tabIds).toEqual(["watched-15", "resident"]);
-    expect(plan.rationale).toContain("合流先の表示容量のため 1 本は残しました");
+    expect(plan.rationale).toContain("移動先に空きがないため、1 本は今の場所に残します");
     expect(compiled.transaction.expected.tabs.resident.paneId).toBe("pane-resident");
     const destination = compiled.transaction.workspaces.find(workspace => workspace.id === "watch")!;
     expect(destination.splitColumns).toHaveLength(4);
@@ -201,7 +201,7 @@ describe("main sessions local preset", () => {
   it("returns an empty plan for no terminal sessions", () => {
     const plan = buildPresetGroupingPlan(scanOf([]), "main_sessions");
     expect(plan.groups).toEqual([]);
-    expect(plan.rationale).toContain("いま該当なし");
+    expect(plan.rationale).toContain("対象の端末タブがありません");
   });
 });
 

@@ -1,3 +1,5 @@
+import { AI_PROVIDERS } from "../../lib/aiModels";
+
 // ダッシュボード (全ワークスペース×全ペインの一覧) の文言。
 // 用語は「ワークスペース > タブ > ペイン」(2026-08-11 確定)。
 // 表示方針: 会話の正本は livebrief の意味イベント。生端末は小さな切替で確認し、
@@ -7,7 +9,7 @@ type AttentionFactKindLabel = "pendingQuestion" | "queuedInput" | "noUpdate";
 type AttentionKindLabel = "agentAsked" | "workStopped" | "reportsComplete" | "completionWithoutTests" | "budgetReached" | "outOfScopeWrite" | "conflictDetected" | "goalReached" | "nextItemReady" | "workOrderStalled" | "sessionBoardIncident";
 
 export const dashboardStrings = {
-  peerWindow: "別の窓",
+  peerWindow: "別のウィンドウ",
   dashboardTabNotFound: "そのタブを本体のダッシュボードで見つけられませんでした",
   buttonTitle: "ダッシュボード",
   panelAriaLabel: "ダッシュボード — 全タブ一覧",
@@ -23,10 +25,10 @@ export const dashboardStrings = {
   stateUnknown: "状態確認不能",
   stateIdle: "待機",
   stateStopped: "停止",
-  stateDelegated: "委譲元の確認待ち",
-  stateDelegationUnknown: "委譲元の状態を確認中",
-  delegatedTo: (label: string): string => `委譲元: ${label}`,
-  backgroundWork: (count: number): string => `仕掛けた作業 ${count}件`,
+  stateDelegated: "完了（依頼元は稼働中）",
+  stateDelegationUnknown: "完了（依頼元を確認中）",
+  delegatedTo: (label: string): string => `依頼元: ${label}`,
+  backgroundWork: (count: number): string => `バックグラウンド作業 ${count}件`,
   lastActivityAgo: (min: number): string => `最後の動きから ${min}分`,
   modelResponseWait: "AI の応答待ち",
   turnStateUnknown: "作業状態を確認中",
@@ -44,11 +46,11 @@ export const dashboardStrings = {
   // 停滞理由 (P5: 常時検知の3分類)
   stallNoOutput: "5分 出力なし",
   stallQueuedInput: "未送信の指示が残っている",
-  stallPtyDead: "プロセスが終了している",
-  stallSince: (min: number): string => `${min}分 無反応`,
+  stallPtyDead: "このタブの端末は終了しています",
+  stallSince: (min: number): string => `最後の動きから${min}分`,
   stallQueuedPreviewLabel: "未送信テキスト",
   // フルスクリーンビュー (2026-08-11) / 2ペイン化 (2026-08-12)
-  viewAriaLabel: "ダッシュボード — 全タブ俯瞰ビュー",
+  viewAriaLabel: "ダッシュボード — 全タブの概要",
   sessionListAriaLabel: "セッション一覧",
   sectionNeedsHuman: "要対応",
   sectionNeedsAnswer: "要回答",
@@ -61,7 +63,7 @@ export const dashboardStrings = {
   askStripAriaLabel: "未解決の質問",
   askStripEmpty: "なし — 全員動いています",
   watchTitle: "委譲の見守り",
-  watchUnmeasured: "計測なし",
+  watchUnmeasured: "確認時刻の記録なし",
   watchRunning: "動作中",
   watchStopped: "停止",
   watchHidden: "ウィンドウ非表示のため停止",
@@ -69,21 +71,21 @@ export const dashboardStrings = {
   watchDisabled: "見守りがオフ",
   watchNotifyOff: "見守りの通知オフ",
   layoutMinimapTitle: "配置図",
-  layoutMinimapAriaLabel: "ワークスペースの読取専用配置図",
+  layoutMinimapAriaLabel: "ワークスペースのタブ配置図",
   watchLastTick: (value: string): string => `最終チェック ${value}`,
   watchNextTick: (value: string): string => `次回 ${value}`,
   watchDueIn: (minutes: number): string => `${minutes}分後`,
   watchJustNow: "たった今",
   watchAgo: (minutes: number): string => `${minutes}分前`,
-  backToSession: "この窓の端末へ戻る",
+  backToSession: "元の画面に戻る",
   agentFilterTitle: "エージェント",
   allWorkspaces: "全て",
   keyboardHint: "j/k 選択 · Enter 移動 · Tab 次の要対応 · / 検索 · Esc 戻る",
   markReadButton: "完了を既読",
   // 手動の完了マーク (状態を問わず個別カードを完了扱いにする。新しい動きがあれば自動で解除)
   markDoneButton: "完了にする",
-  unmarkDoneButton: "完了を戻す",
-  markDoneTitle: "このセッションを確認済み・完了として扱う (新しい動きがあれば要確認に戻ります)",
+  unmarkDoneButton: "完了を解除",
+  markDoneTitle: "このセッションに確認済みの印を付け、完了として表示します。新しい動きがあれば印は自動で外れます",
   unmarkDoneTitle: "手動の完了マークを外す",
   manualDoneBadge: "確認済み",
   totalSummary: (panes: number, ws: number): string => `全${panes}タブ / ${ws}ワークスペース`,
@@ -106,20 +108,20 @@ export const dashboardStrings = {
   liveBriefQuestionLabel: "質問",
   // 介入結果 (intervene.rs の InterventionResult 7種に対応)
   interventionConfirmed: "送信を会話ログで確認しました",
-  interventionConflict: "対象が変わったため送っていません",
-  interventionBusy: "この質問への送信は処理中です",
-  interventionWritten: "書き込みました。会話ログでの反映を待っています",
+  interventionConflict: "回答先が変わったため送信していません",
+  interventionBusy: "この質問に回答を送信中です",
+  interventionWritten: "回答を端末に送りました。入力が完了したかはまだ確認できません。自動では再送しません",
   interventionRejected: (reason: string): string => `送っていません: ${reason}`,
   interventionReason: (code: string): string => {
     if (code === "target_missing") return "質問の対象を特定できませんでした";
     if (code === "transport") return "内部通信に失敗しました";
     return code;
   },
-  interventionIndeterminate: "書き込み結果が不確定です。端末で確認してください (自動再送はしません)",
-  interventionUnconfirmed: "書き込みは会話ログで未確認です。質問は残っています (自動再送はしません)",
+  interventionIndeterminate: "どこまで入力できたか端末で確認してください。自動では再送しません",
+  interventionUnconfirmed: "端末に回答を入力しましたが、会話ログでは確認できず、質問が残っています。自動では再送しません",
   // テレメトリの健全性 (TelemetryHealth)
-  telemetryUnlinked: "セッション履歴と未接続",
-  telemetryUnavailable: "履歴を読めません (未検出・重複・サイズ超過のいずれか)",
+  telemetryUnlinked: "セッションの履歴がまだ結び付いていません",
+  telemetryUnavailable: "履歴を読み取れません（記録が見つからない、複数ある、大きすぎるなど）",
   lastCheckedAgo: (min: number): string => `最終確認 ${min}分前`,
   noUpdateFor: (min: number): string => `更新なし ${min}分`,
   recommendedBadge: "推奨",
@@ -131,16 +133,16 @@ export const dashboardStrings = {
   askQuestionStopReason: (code: string): string => {
     if (code === "superseded_launch") return "Prompt belongs to a superseded launch.";
     if (code === "timed_out") return "Prompt timed out before the screen changed.";
-    if (code === "busy") return "この質問への送信は処理中です";
-    if (code === "stale_question") return "質問が変わったため送っていません";
-    if (code === "null_scan") return "画面の質問を読めなかったため送っていません";
-    if (code === "attention_mismatch") return "席の要対応が切り替わったため送っていません";
-    if (code === "session_revision_mismatch") return "席に別の入力が入ったため送っていません。もう一度押すと今の画面で送り直します";
-    if (code === "target_disappeared") return "質問の対象が消えたため送っていません";
-    if (code === "unchanged_screen") return "画面が変わらなかったため、続きは送っていません";
-    if (code === "read_failure") return "画面を読めなかったため送っていません";
-    if (code === "transport") return "内部通信に失敗したため送っていません";
-    if (code === "ambiguous") return "画面の状態が確定できないため送っていません";
+    if (code === "busy") return "この質問に回答を送信中です";
+    if (code === "stale_question") return "質問が変わったため入力を止めました。一部はすでに入力された可能性があります";
+    if (code === "null_scan") return "質問を読み取れず、入力を止めました。一部はすでに入力された可能性があります";
+    if (code === "attention_mismatch") return "回答待ちの状態が変わり、入力を止めました。一部はすでに入力された可能性があります";
+    if (code === "session_revision_mismatch") return "送信先の状態が変わり、入力を止めました。一部は入力済みの可能性があるため、端末で確認してください";
+    if (code === "target_disappeared") return "回答先のタブが見つからず、入力を止めました。それまでの入力は届いている可能性があります";
+    if (code === "unchanged_screen") return "画面の変化を確認できず、続きの入力を止めました。直前の入力は届いている可能性があります";
+    if (code === "read_failure") return "端末を読み取れず、入力を止めました。一部はすでに入力された可能性があります";
+    if (code === "transport") return "通信に失敗しました。途中まで入力されている可能性があります。端末で確認してください";
+    if (code === "ambiguous") return "端末の状態を確認できず、入力を止めました。一部はすでに入力された可能性があります";
     if (code === "undiscovered_tab") return "未表示の質問には送っていません";
     if (code === "needs_confirmation") return "新しい質問が現れました。確認してから続けてください";
     return code;
@@ -157,35 +159,35 @@ export const dashboardStrings = {
   webTranscriptRefresh: "読み直す",
   webTranscriptEmpty: "このページにまだ会話がありません",
   webTranscriptSignedOut: "サインインしていません",
-  webTranscriptGenerating: "ページが応答を書いています",
-  webTranscriptTruncated: "古い発言は読み取りの上限を超えたため省いています",
+  webTranscriptGenerating: "ページで返答を作成中",
+  webTranscriptTruncated: "読み取り上限のため、ページの内容を一部省いています",
   chatRoleUser: "私",
   chatRoleAgent: "エージェント",
   toolOutputEncodingNote: "文字コードが合わず、記録の時点で読めなくなった字があります。",
-  userTurnNavAriaLabel: (n: number, total: number): string => `自分の命令文 ${n}/${total}`,
-  userTurnPrevAriaLabel: "前の命令文",
-  userTurnNextAriaLabel: "次の命令文 / 最新に戻る",
+  userTurnNavAriaLabel: (n: number, total: number): string => `自分の指示 ${n}/${total}`,
+  userTurnPrevAriaLabel: "前の指示へ",
+  userTurnNextAriaLabel: "次の指示へ（最後なら最新へ）",
   // 端末 tail
   terminalTailTitle: "画面の末尾 40行",
   terminalUnreadable: "この端末の内容は読み取れませんでした",
-  fallbackTitle: "端末から拾える情報",
-  fallbackHint: "生のログは端末表示で確認できます",
+  fallbackTitle: "端末で確認できた情報",
+  fallbackHint: "端末を開くと元の出力を確認できます",
   // v2: 終了・未起動 (断定しない事実表示)
-  telemetryEnded: "エージェント終了 (記録は保持)",
+  telemetryEnded: "エージェントは終了しました。記録は残っています",
   stateNotStarted: "未起動",
-  notStartedDetail: "まだ開いていないタブです (端末を開くと記録が始まります)",
+  notStartedDetail: "このタブの端末からは、まだ出力が届いていません。元の画面でこのタブを開いてください",
   // v2: 常設コンポーザ (ReplyComposer)
   composerPlaceholder: "ここに指示をタイプ",
   composerSend: "送信 ⏎",
-  composerAriaLabel: "選択中のタブへの指示入力",
-  composerNotStarted: "まだ開いていないタブなので送信できません",
+  composerAriaLabel: "選択中のタブに指示を入力",
+  composerNotStarted: "今は送信できません。元の画面でこのタブを開いてください",
   composerWebPane: "Web ページには送信できません。ページを開いて入力してください",
   composerBlockedByAskQuestion: "質問カードで回答するまで通常の指示は送信できません",
   sendConfirmedOnScreen: "送信を確認しました",
-  sendUnverified: "入力をキューに追加しましたが、画面で確認できませんでした",
-  sendUnverifiedTargetUnmounted: "入力をキューに追加しましたが、対象タブが未マウントのため画面で確認できませんでした",
-  sendSubmitUnconfirmed: "入力をキューに追加しましたが、Enter 後の画面更新を確認できませんでした（自動再送しません）",
-  sendFailedBeforeWrite: "送信できませんでした (実行前にエラー)",
+  sendUnverified: "端末に入力が届いたか、画面で確認できませんでした",
+  sendUnverifiedTargetUnmounted: "端末に入力しましたが、送信先の画面を読み取れませんでした",
+  sendSubmitUnconfirmed: "本文を入力して Enter を送りましたが、送信結果を確認できませんでした。自動では再送しません",
+  sendFailedBeforeWrite: "送信前にエラーが起きたため、送っていません",
   composerMessageSending: "送信中",
   composerMessageSent: "送信済み",
   composerMessageFailed: "送信に失敗しました",
@@ -201,14 +203,14 @@ export const dashboardStrings = {
   statusTemplateGoal: "ゴールと残りは？",
   dispatchPreview: (count: number): string => `${count}件へ送ります`,
   dispatchInvalidTargets: "宛先が消えたか、作業中の宛先がありません。送信していません",
-  dispatchPending: "送達確認待ち",
-  dispatchConfirmed: "送達確認済み",
-  dispatchUnconfirmed: "書き込み結果は未確認 (自動再送しません)",
+  dispatchPending: "送信を確認中",
+  dispatchConfirmed: "送信を確認",
+  dispatchUnconfirmed: "届いたか未確認（自動再送なし）",
   dispatchFailed: "送信前に失敗 (再送できます)",
-  dispatchBlocked: "対象が変わったため送信していません",
+  dispatchBlocked: "送信していません",
   dispatchTargetMissing: "対象が消えたか別のセッションに置き換わりました",
-  dispatchResultsAriaLabel: "分配送信の結果",
-  dispatchResults: (count: number): string => `${count}件の送達結果`,
+  dispatchResultsAriaLabel: "宛先ごとの送信結果",
+  dispatchResults: (count: number): string => `${count}件の送信結果`,
   dispatchRetryFailed: (count: number): string => `失敗した ${count}件だけ再送`,
   questionGuardConflict: "質問が更新されたため送信していません。もう一度「その他」を選んでください",
   dispatchMode: (kind: "plain" | "status-request" | "answer-forward" | "continue"): string => {
@@ -221,11 +223,11 @@ export const dashboardStrings = {
   aiSuggestionFailed: "AI案を作れませんでした",
   aiSuggestionFailureReason: (code: string): string => {
     if (code === "ai_disabled") return "AI機能がオフです";
-    if (code === "cli_not_found") return "AI CLI が見つかりません";
-    if (code === "cli_failed") return "AI CLI の実行に失敗しました";
+    if (code === "cli_not_found") return "選んだ AI のコマンドが見つかりません";
+    if (code === "cli_failed") return "選んだ AI のコマンドを実行できませんでした";
     if (code === "invalid_output") return "AI の応答を解釈できませんでした";
     if (code === "timeout") return "応答が時間内に返りませんでした";
-    if (code === "provider_model_mismatch") return "モデルとプロバイダの組み合わせが合っていません (設定 > AI とおまかせ)";
+    if (code === "provider_model_mismatch") return "設定の「AI」で「使用する AI」に合うモデルを選んでください";
     if (code === "duplicate_request") return "同じ依頼が処理中です";
     if (code === "no_context") return "会話の記録がまだ無いため案を作れません";
     return "原因を特定できませんでした";
@@ -236,7 +238,7 @@ export const dashboardStrings = {
   nextActionLoading: "次の一手を用意中… (会話を読んでいます)",
   nextActionRetry: "作り直す",
   // 案 1 (2026-11-06): 読み込んだあとは 1 行。先頭の提案と「ほか N 件」だけを出し、残りは上に開く面へ。
-  nextActionNotRequested: "提案はまだありません",
+  nextActionNotRequested: "提案はまだ表示していません",
   nextActionWaitSettle: "返答が終わると読めます",
   nextActionMoreCount: (count: number): string => `ほか ${count} 件`,
   nextActionMoreDetail: "詳細",
@@ -253,7 +255,7 @@ export const dashboardStrings = {
   // 「機械信号」「機械」は実装都合の語なので画面には出さない (2026-08-15 FB)。
   previewColumnTitle: "プレビュー",
   previewColumnEmpty: "ファイルのリンクを開くと、ここに表示します",
-  attentionNavHint: "質問・未送信・無出力",
+  attentionNavHint: "質問や未送信の入力、出力が途切れたタブなどを表示します。数字は一覧で回答待ちかエラーになっているタブの数です",
   attentionRailIcon: "気",
   sessionListCollapse: "◀ 畳む",
   sessionListExpand: "▶",
@@ -261,7 +263,7 @@ export const dashboardStrings = {
   sessionListExpandTitle: "一覧を開く",
   attentionTitle: "気づき",
   // 事実カード (2026-09-16)。観測できたことと経過だけを書き、どうするかは書かない。
-  attentionEmpty: "いま出ている事実はありません",
+  attentionEmpty: "今はお知らせがありません",
   attentionFactOpen: "このセッションを開く",
   attentionFactKindLabel: (kind: AttentionFactKindLabel, minutes: number | null): string => {
     if (kind === "pendingQuestion") return "質問";
@@ -284,8 +286,8 @@ export const dashboardStrings = {
   attentionActionLabel: (kind: PrimaryActionLabel): string => {
     if (kind === "answerQuestion") return "開いて答える";
     if (kind === "retryWorkItem") return "再試行";
-    if (kind === "reviewConflict") return "契約を見る";
-    if (kind === "raiseBudget") return "契約を見る";
+    if (kind === "reviewConflict") return "該当のタブを開く";
+    if (kind === "raiseBudget") return "該当のタブを開く";
     if (kind === "acknowledgeGoalReached") return "完了を確認";
     return "開く";
   },
@@ -294,8 +296,8 @@ export const dashboardStrings = {
     if (kind === "workStopped") return "停止を検知";
     if (kind === "reportsComplete") return "報告がそろいました";
     if (kind === "completionWithoutTests") return "確認が残っています";
-    if (kind === "budgetReached") return "使える枠に達しました";
-    if (kind === "outOfScopeWrite") return "作業先を確認してください";
+    if (kind === "budgetReached") return "起動・計画変更の上限";
+    if (kind === "outOfScopeWrite") return "範囲外に変更あり";
     if (kind === "conflictDetected") return "食い違いを検知";
     if (kind === "goalReached") return "完了条件を満たしました";
     if (kind === "nextItemReady") return "次の作業を始められます";
@@ -306,9 +308,9 @@ export const dashboardStrings = {
   contractTitle: "実行契約",
   contractAriaLabel: "実行契約",
   contractAfterGoAriaLabel: "GO 後の実行契約",
-  contractAiPlan: "計画=AI案",
-  contractMachineNumbers: "数字=機械",
-  contractBeforeGo: "GO 前 · 副作用なし",
+  contractAiPlan: "指示と宛先から計画案を作ります",
+  contractMachineNumbers: "素材の取得状況を件数で示します",
+  contractBeforeGo: "下書きと素材の取得状況を先に保存します。「GO」を押すと、作業をまとめるセッションが起動します",
   contractPurpose: "目的",
   contractMaterials: "素材",
   contractExecution: "実行",
@@ -327,42 +329,42 @@ export const dashboardStrings = {
   contractReference: (label: string, eventId: string): string => `${label}:#${eventId}`,
   contractReferenceSeparator: " ｜ ",
   contractReferencePending: "確認中",
-  contractReferenceRefreshing: "役割変更後の参照位置を取り直しています",
-  contractWriteTarget: "この実行契約専用の作業フォルダ",
+  contractReferenceRefreshing: "役割の変更に合わせて、素材をどこまで読み取ったか確認しています",
+  contractWriteTarget: "この作業専用のフォルダ",
   contractWriteUnavailable: "この場所では専用の作業フォルダを用意できません",
   contractWritePending: "作業先を確認中",
-  contractWriteRefreshing: "役割変更後の作業先を取り直しています",
+  contractWriteRefreshing: "役割の変更に合わせて、作業先を確認しています",
   contractBranchProtection: "(本ブランチには触りません)",
   contractCoverageSummary: (target: number, acquired: number, missing: number, failed: number): string => `対象${target} ｜ 取得${acquired} ｜ 未取得${missing}${failed ? ` ｜ 失敗${failed}` : ""}`,
-  contractPromptSummary: "統合役に実際に渡す内容",
+  contractPromptSummary: "統合役に渡す指示のプレビュー",
   contractPromptPending: "確認中",
   contractNoSourceSend: "素材セッションには何も送りません",
   contractFix: "直す",
   contractCancel: "やめる",
   contractGo: "GO — 1セッション起動",
-  contractMissingIntegrator: "まとめ役が決まっていません。どれか1つを統合役にしてください",
-  contractMultipleIntegrators: "まとめ役が複数です。統合役を1つにしてください",
-  contractMissingSources: "未取得の素材があるため、GO は実行できません",
-  contractWorkingDirectoryUnavailable: "選択中のセッションの作業ディレクトリを確認できません",
+  contractMissingIntegrator: "作業をまとめる「統合役」を1つ選んでください",
+  contractMultipleIntegrators: "統合役が複数あります。1つに絞ってください",
+  contractMissingSources: "まだ取り込めていない素材があるため、「GO」で開始できません",
+  contractWorkingDirectoryUnavailable: "選択中のセッションの作業フォルダを確認できません",
   contractPreparing: "計画を確認中です",
-  contractRefreshing: "役割の変更を反映して、計画を取り直しています",
+  contractRefreshing: "変更した役割で計画を作り直しています",
   contractOperationFailed: "計画を確認できませんでした",
   contractRepositoryUnavailable: "選択中の作業フォルダはリポジトリではありません",
   contractSourceAcquisitionFailed: "素材を取得できていません",
   contractAlreadyStarted: "すでに開始済みのため、新しいセッションは起動していません",
-  contractCorrectionHint: "役割チップを押して内容を直してください",
+  contractCorrectionHint: "セッション名を押して役割を選び直してください",
   contractPlanSealed: "計画v1 · 確定済み",
   contractRunSources: "素材の取り込み",
   contractRunSourcesAcquired: (count: number): string => `${count}件を取得済み`,
   contractRunSourcesPartial: "一部を取得できていません",
   contractRunSession: "統合用セッション",
-  contractLaunchPending: "起動要求はまだ処理されていません",
+  contractLaunchPending: "セッションの起動待ちです",
   contractLaunchChecking: "起動結果を確認中です",
   contractLaunchDelivered: "起動済み",
   contractLaunchFailed: "起動失敗",
   contractLaunchUnknown: "まだ分かりません",
-  contractLaunchFailureUnknown: "起動処理から理由を取得できませんでした",
-  contractLaunchFailureFrontend: "画面側でセッションを起動できませんでした",
+  contractLaunchFailureUnknown: "起動に失敗した理由を確認できませんでした",
+  contractLaunchFailureFrontend: "セッションを起動できませんでした",
   contractRetryLaunch: "もう一度起動する",
   contractDismissRunning: "表示を閉じる",
   contractHiddenPath: "非表示の場所",
@@ -390,7 +392,7 @@ export const tabGroupingStrings = {
   // "still working on this" rather than "nothing is happening". Repeating
   // "分析しています" after the stage would just say the same thing twice.
   analysisStage: (stage: "scanning" | "judging" | "validating" | "retrying"): string => ({
-    scanning: "全ワークスペースを走査中",
+    scanning: "各ワークスペースのタブを確認中",
     judging: "配置を判定中",
     validating: "結果を検証中",
     retrying: "もう一度判定中",
@@ -399,7 +401,7 @@ export const tabGroupingStrings = {
     stage: "scanning" | "judging" | "validating" | "retrying",
     seconds: number,
   ): string => `${tabGroupingStrings.analysisStage(stage)}… ${seconds}秒`,
-  analysisBackground: "表示中の案で作業できます。AI案は作成を継続中",
+  analysisBackground: "AI案を作成しています。表示中の案はそのまま編集できます",
   analysisSlowHint: "10秒を超えました。AI案を待たずに、表示中の案を編集・適用できます。",
   analysisSlowNoPlanHint: "10秒を超えています。AI案はまだ完成していません。",
   analysisDuration: (seconds: number): string => `AI案の作成: ${seconds}秒`,
@@ -430,9 +432,9 @@ export const tabGroupingStrings = {
   strategyMainSessions: "メインだけ",
   strategyAttribute: "属性でまとめる",
   attributeAnalysisNote: (enabled: boolean, provider: string, model: string): string => enabled
-    ? `属性の判定に AI (${provider} / ${model}) を使います。送るのは題名・ラベル・作業フォルダ・登録情報です。画面末尾は送りません。`
-    : "AI がオフのため、確定した案件と登録の区分だけで組みます。",
-  strategyAttributeDescription: "案件ごとのワークスペースを基本に、タブの少ない案件を、編集・制作 / アプリ・開発 / 整理・事務の近いものどうし 2〜3 個でまとめます。名前は変えません。判定に AI を使います。",
+    ? `${AI_PROVIDERS.find((entry) => entry.id === provider)?.label ?? provider}（${model}）に仮番号・題名・ラベル・作業フォルダ・案件名と登録情報を送ります。端末の表示内容は送りません。`
+    : "AI がオフのため、特定できた案件と登録情報をもとに配置案を作ります。",
+  strategyAttributeDescription: "案件別にタブをまとめ、タブの少ない案件は仕事の種類（編集・制作、アプリ・開発、整理・事務）が近いものを2〜3件ずつまとめます。既存のワークスペース名は変わりません。AIがオンなら案件を分類します。Jevもオンなら、別案の役割判定用にタブ名・題名・フォルダ・エージェントの種類・ワークスペースと親子関係をOpenRouter経由で送ります。",
   strategyActiveWatchDescription: "次の返事待ちが出るまで見張るタブだけ",
   strategyMainSessionsDescription: "いま主に相手にしている2〜3本だけ",
   presetLabel: "まとめ方",
@@ -449,7 +451,7 @@ export const tabGroupingStrings = {
   defer: "保留",
   deferredHint: "現状位置に残します",
   changeDestination: "変更",
-  destinationCurrent: "現状位置に残す",
+  destinationCurrent: "今の場所に残す",
   destinationExisting: "既存ワークスペースへ合流",
   destinationNew: "新しいワークスペース",
   newGroup: "＋新しいグループ",
@@ -464,15 +466,15 @@ export const tabGroupingStrings = {
   confirmAfter: "適用後",
   confirmDiff: "差分",
   confirmSideBySide: "並べて見る",
-  sideBySideLegend: "線は別のワークスペースへ移るタブ / 線の色は移動先のワークスペース / タブをクリックすると1本だけ固定して追えます",
+  sideBySideLegend: "線は、同じワークスペース内の移動も含め、タブの移動元と移動先を結びます。色は移動先のワークスペースを示します。タブをクリックすると線を固定できます",
   sideBySideDiffCount: (crossCount: number, withinCount: number): string => (
     withinCount === 0
       ? `移動 ${crossCount}件（すべて別ワークスペースへ）`
       : `移動 ${crossCount + withinCount}件（別ワークスペースへ ${crossCount}件・同じワークスペース内 ${withinCount}件）`
   ),
-  moveBadgeColumns: (fromColumn: number, toColumn: number): string => `列${fromColumn} → 列${toColumn}`,
+  moveBadgeColumns: (fromColumn: number, toColumn: number): string => `表示場所${fromColumn}→${toColumn}`,
   moveBadgePanes: (fromPaneTitle: string, toPaneTitle: string): string => `${fromPaneTitle} → ${toPaneTitle}`,
-  moveBadgeAriaLabel: (label: string, detail: string): string => `${label} は同じワークスペース内で ${detail} へ移ります`,
+  moveBadgeAriaLabel: (label: string, detail: string): string => `${label} は同じワークスペース内で移動します（${detail}）`,
   liveStatusWorking: "作業中",
   liveStatusWaiting: "返答待ち",
   liveStatusDone: "完了",
@@ -495,9 +497,9 @@ export const tabGroupingStrings = {
   applyInvalidInput: "適用内容を確認できませんでした。編集に戻って内容を見直してください。",
   applyMismatch: "適用結果が想定と一致しなかったため元に戻しました。",
   applySchemaIncompatible: "保存形式が更新されたため適用できません。アプリを再起動してください。",
-  applyOperationInProgress: "別の再配置処理が実行中です。完了してからもう一度お試しください。",
-  prepareFailed: "適用前確認を準備できませんでした。",
-  ticketInvalidated: "レイアウトが変わったため、適用前確認をやり直しました。",
+  applyOperationInProgress: "別のタブ再配置が進行中です。終わってからもう一度お試しください。",
+  prepareFailed: "再配置の内容を確認できませんでした。",
+  ticketInvalidated: "配置が変わりました。適用する前に、もう一度内容を確認してください。",
   emptyWorkspaces: (n: number): string => `適用すると、${n}個のワークスペースが空になります。`,
   inspectEmpty: "確認する",
   notDeleted: "削除されません",
@@ -515,7 +517,7 @@ export const tabGroupingStrings = {
   toEdit: "この案を編集",
   confirmPlan: "この案で確認",
   editPlan: "内容を編集",
-  changedOnly: "変更対象のみ表示",
+  changedOnly: "変更分だけ表示",
   editMapLegend: "タブを選んで、右の配置図で移動先の表示場所をクリックします",
   keepTrayHint: "ここへ入れたタブは現在の位置に残ります",
   emptyGroupDropHint: "タブをここへ戻すと、元の配置を復元します",
@@ -538,7 +540,7 @@ export const tabGroupingStrings = {
   dropDestinationLabel: (workspaceName: string, paneTitle: string) => `${workspaceName} の ${paneTitle}`,
   retryPrepare: "もう一度確認する",
   durabilityPending: "保存中です。アプリを終了しないでください。",
-  goConfirm: "適用前確認へ",
+  goConfirm: "適用前に確認",
   backToCompare: "案の比較へ戻る",
   backToEdit: "編集へ戻る",
   planMoveNote: (n: number): string => `この案で ${n}タブ移動`,
@@ -553,11 +555,11 @@ export const tabGroupingStrings = {
   fromWorkspace: (name: string): string => `${name}から`,
   excludeToCurrent: "除外して現状維持",
   confirmSummary: (moved: number, created: number, kept: number): string => `${moved}タブを移動 / ${created}個のワークスペースを作成 / ${kept}タブは現状維持`,
-  confirmSummaryNote: "適用は1回で確定し、「元に戻す」で元の配置に戻せます。空になったワークスペースは削除されません。",
+  confirmSummaryNote: "「適用」の後、次に配置を変えるまでは「元に戻す」で元の配置に戻せます。空になったワークスペースは残ります。",
   newGroupTitle: "新しいグループ",
   stepsAriaLabel: "手順",
   tabCount: (n: number): string => `${n}タブ`,
-  statusPoisoned: "タブ再配置の復旧確認に失敗しました。安全のため、この機能を停止しました。現在のターミナルは引き続き使用できます。作業内容を確認してアプリを再起動してください。レイアウトは保存されません。再起動で最後の正常状態に戻ります。",
+  statusPoisoned: "元の配置に戻せたか確認できないため、タブ再配置を停止しました。端末は引き続き使えます。今の配置は保存されません。作業内容を確認してアプリを再起動すると、最後に正常に保存した配置に戻ります。",
   statusCopyDiagnostics: "診断情報をコピー",
   statusInspectLayout: "現在の配置を確認",
   statusRestartApp: "アプリを再起動",

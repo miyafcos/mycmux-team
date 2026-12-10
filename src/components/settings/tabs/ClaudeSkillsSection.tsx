@@ -8,14 +8,15 @@ import {
 // Keep copy together, following launcherTabStrings without adding an out-of-scope file.
 const strings = {
   title: "Claude Code スキル",
-  labels: { "not-installed": "未導入", latest: "最新", outdated: "更新あり", "locally-modified": "ローカル改変" },
+  labels: { "not-installed": "未導入", latest: "最新", outdated: "更新あり", "locally-modified": "手元で変更" },
   descriptions: {
-    "session-dispatch": "指示書を作り、可視タブへの委譲と完了を確認",
-    "mycmux-bridge": "タブの状態を読み、メッセージや質問回答を渡す",
-    oracmux: "引き継ぎ文書を作り、Web タブで相談",
+    "session-dispatch": "指示書で別のタブに作業を任せ、完了を確認",
+    "mycmux-bridge": "タブの状態を読み、指示や質問への返事を送る",
+    oracmux: "引き継ぎ文を作り Web タブで相談",
+    "mycmux-collab": "codex・agy・grok の役割、モデル候補、利用枠と実行結果を確認",
   } as Record<string, string>,
   install: "導入", update: "更新", replace: "退避して置き換える",
-  confirm: "旧フォルダを `.bak-*` に退避して置き換えます",
+  confirm: "今あるファイルやフォルダは、名前の末尾に .bak- と日時を付けて残してから置き換えます。",
   execute: "実行", cancel: "やめる", busy: "導入中…", loading: "確認中…",
   readme: "使い方 (README)", retry: "再確認",
   python: "Python は python.org から 3.10 以上を導入してください。",

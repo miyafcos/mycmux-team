@@ -22,8 +22,8 @@ async function checkClosedPanes(): Promise<void> {
     const affected = new Set(trees.map((tree) => tree.root.paneSessionId));
     const label = batch.get(trees[0].root.paneSessionId);
     const message = affected.size === 1
-      ? `閉じたタブ「${label}」から起動されたプロセスが ${trees.length} 件動いています`
-      : `閉じたタブから起動されたプロセスが ${trees.length} 件動いています`;
+      ? `閉じたタブ「${label}」で始めた処理が ${trees.length} 件、まだ動いています。`
+      : `閉じたタブで始めた処理が ${trees.length} 件、まだ動いています。`;
     useToastStore.getState().pushToast(message, "warning", isDetachedDashboardHost() ? undefined : {
       label: "タブ掃除で確認",
       run: () => {

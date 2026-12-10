@@ -1,3 +1,19 @@
+fn manifest_launch_profile(manifest: &mut SavepointManifest, kind: SavepointAgentKind) -> Result<Option<crate::claude_launch::Profile>, String> {
+    if kind != SavepointAgentKind::Claude { return Ok(None); }
+    let profile = manifest.launch_profile.take()
+        .map(crate::claude_launch::Profile::validate).transpose()?;
+    Ok(profile.filter(|profile| !profile.is_default()))
+}
+
+fn read_bundle_profile(bundle: &Path) -> Result<Option<crate::claude_launch::Profile>, String> {
+    let mut manifest: SavepointManifest = read_json(&bundle.join("manifest.json"))?;
+    if manifest.schema != SAVEPOINT_SCHEMA {
+        return Err(format!("Unsupported savepoint schema: {}", manifest.schema));
+    }
+    let kind = manifest.identity()?.kind;
+    manifest_launch_profile(&mut manifest, kind)
+}
+
 fn resolve_join_cwd(cwd: &str, dropbox_root: Option<&str>, home: &Path) -> (PathBuf, bool) {
     let candidate = if let Some(suffix) = cwd.strip_prefix(DROPBOX_TOKEN) {
         dropbox_root
@@ -24,6 +40,7 @@ fn join_savepoint_summary_in_roots(bundle_dir: &Path, config_path: &Path, home: 
         return Err(format!("Unsupported savepoint schema: {}", manifest.schema));
     }
     let identity = manifest.identity()?;
+    let launch_profile = manifest_launch_profile(&mut manifest, identity.kind)?;
     reject_account_home_savepoint_in_roots(identity.kind, Some(&identity.session_id), None, roots)?;
     manifest.lifecycle = manifest.lifecycle.normalized();
     let handoff_path = bundle_dir.join("handoff.md");
@@ -49,6 +66,7 @@ fn join_savepoint_summary_in_roots(bundle_dir: &Path, config_path: &Path, home: 
         handoff_path: strip_extended_length_prefix(&handoff_path.to_string_lossy()),
         cwd_missing,
         source_checkpoint_id: manifest.lifecycle.checkpoint_id,
+        launch_profile,
     })
 }
 
@@ -84,6 +102,10 @@ fn join_savepoint_full_from_config(bundle_dir: &Path, config_path: &Path, home: 
     join_savepoint_full_in_roots(bundle_dir,config_path,home,projects_dir,&crate::agent_home_roots::accounts(crate::cli_accounts::CliProvider::Codex))
 }
 fn join_savepoint_full_in_roots(bundle_dir: &Path, config_path: &Path, home: &Path, projects_dir: &Path, roots: &[crate::agent_home_roots::RecordRoot]) -> Result<JoinSavepointFull, String> {
+    join_savepoint_full_checked(bundle_dir,config_path,home,projects_dir,roots,None)
+}
+
+fn join_savepoint_full_checked(bundle_dir: &Path, config_path: &Path, home: &Path, projects_dir: &Path, roots: &[crate::agent_home_roots::RecordRoot], expected: Option<&Option<crate::claude_launch::Profile>>) -> Result<JoinSavepointFull, String> {
     let config = load_config(config_path)?;
     let bundle_dir = absolute_path(bundle_dir.to_path_buf())?;
     let mut manifest: SavepointManifest = read_json(&bundle_dir.join("manifest.json"))?;
@@ -91,6 +113,10 @@ fn join_savepoint_full_in_roots(bundle_dir: &Path, config_path: &Path, home: &Pa
         return Err(format!("Unsupported savepoint schema: {}", manifest.schema));
     }
     let identity = manifest.identity()?;
+    let launch_profile = manifest_launch_profile(&mut manifest, identity.kind)?;
+    if expected.is_some_and(|known| known != &launch_profile) {
+        return Err("The savepoint launch profile changed after validation. Open it again.".into());
+    }
     reject_account_home_savepoint_in_roots(identity.kind, Some(&identity.session_id), None, roots)?;
     manifest.lifecycle = manifest.lifecycle.normalized();
     let (resolved_cwd, cwd_missing) =
@@ -110,8 +136,10 @@ fn join_savepoint_full_in_roots(bundle_dir: &Path, config_path: &Path, home: &Pa
             if identity.kind == SavepointAgentKind::ClaudeCodex {
                 crate::agent_transcript::copy_claude_transcript(&transcript, &target)?;
             } else {
-                fs::copy(&transcript, &target).map_err(|error| {
-                    format!("Failed to copy {} to {}: {error}", transcript.display(), target.display())
+                let runtime = crate::test_profile::runtime_dir_from(home.to_path_buf());
+                crate::claude_launch::publish_transcript(&target, &runtime, &resume_session_id, launch_profile.as_ref(), |staged| {
+                    crate::transcript_io::copy("online.join", &transcript, staged).map(|_| ())
+                        .map_err(|e| format!("Failed to stage {}: {e}", transcript.display()))
                 })?;
             }
             let command_argv = vec![
@@ -145,5 +173,6 @@ fn join_savepoint_full_in_roots(bundle_dir: &Path, config_path: &Path, home: &Pa
         command_argv,
         agent_kind: identity.kind,
         source_checkpoint_id: manifest.lifecycle.checkpoint_id,
+        launch_profile,
     })
 }

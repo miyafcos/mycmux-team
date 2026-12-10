@@ -5,17 +5,17 @@ export type AutoNameReason = "no-record" | "instruction-unclear" | "reply" | "hi
   | "waiting" | "read-failed" | "launch-label-unusable" | "record-unverified" | "record-contended";
 
 const REASONS: Record<AutoNameReason, string> = {
-  "record-unverified": "この席の会話と確かめられない",
+  "record-unverified": "このタブの会話か確認できない",
   "record-contended": "会話の記録を一つに絞れない",
   "no-record": "会話の記録が見つからない",
   "instruction-unclear": "指示から作業を一つに絞れない",
-  reply: "返事・続きの指示",
+  reply: "返事や続きの指示だけ",
   "history-incomplete": "記録の一部を読めない",
   "instruction-truncated": "指示が読み取り範囲を超える",
   "unsafe-name": "安全に表示できる名前がない",
   "name-too-long": "作業名を短くまとめられない",
   "name-conflict": "他のタブと名前を区別できない",
-  waiting: "起動直後で材料待ち",
+  waiting: "起動したばかりで作業内容を確認中",
   "read-failed": "記録の読み取りに失敗",
   "launch-label-unusable": "起動時の名前が作業を示していない",
 };

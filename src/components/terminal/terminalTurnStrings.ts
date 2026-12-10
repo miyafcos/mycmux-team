@@ -25,6 +25,6 @@ export const terminalTurnStrings = {
   listTitle: "送った命令",
   listEmpty: "このセッションで送った命令はまだありません",
   /** Rows whose buffer line was trimmed out of the scrollback. */
-  outOfScrollback: "スクロールバック外",
+  outOfScrollback: "端末でこの発言の位置を確認できず、移動できません",
   currentRow: "現在地",
 } as const;

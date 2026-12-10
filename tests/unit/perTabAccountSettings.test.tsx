@@ -89,7 +89,7 @@ describe("S-1 write-only Claude token paste", () => {
     const input = await editor("fixture-secret");
     expect(input.autocomplete).toBe("off");
     expect(input.getAttribute("spellcheck")).toBe("false");
-    expect(host.textContent).toContain("mycmux の外のターミナル");
+    expect(host.textContent).toContain("このPCで mycmux とは別のターミナルアプリ");
     expect(host.textContent).toContain("claude setup-token");
     expect(host.textContent).toContain("タブの履歴に残ります");
     expect(host.textContent).toContain(launcherStrings.accountClaudeLimitations);
@@ -134,7 +134,7 @@ describe("S-1 write-only Claude token paste", () => {
     mocks.tokens.mockResolvedValue([{ ...registered, owner_check: previous }]);
     await render();
     expect(mocks.tokens).toHaveBeenCalledTimes(1);
-    expect(host.textContent).toContain(previous === "verified" ? "確認済み (サーバーで確認)" : "確認済み (組織が一致)");
+    expect(host.textContent).toContain(previous === "verified" ? "確認済み (サーバーで確認)" : "組織は一致・アカウントは未確認");
     const input = await editor(secret);
     const consoleSpies = (["log", "info", "warn", "error", "debug"] as const).map(name => vi.spyOn(console, name));
     const storageSpy = vi.spyOn(Storage.prototype, "setItem");
@@ -241,8 +241,8 @@ describe("S-3 Codex/Grok tab logins", () => {
       expect(mocks.start).toHaveBeenLastCalledWith(provider, provider + "-fixture");
     }
     expect(host.textContent).toContain("登録を外しても会話と設定は残ります");
-    expect(host.textContent).toContain("Grok側の変更は残しません");
-    expect(host.textContent).toContain("戻す前の設定ファイルは、アカウントのフォルダの中に控えとして残します。");
+    expect(host.textContent).toContain("Grok 側の変更は引き継ぎません");
+    expect(host.textContent).toContain("元の設定ファイルはアカウントのフォルダに控えを残します。");
     expect(host.textContent).not.toContain(provider + "-fixture");
     expect(host.textContent).not.toContain(launcherStrings.accountClaudeLimitations);
   });
@@ -278,7 +278,7 @@ describe("S-3 Codex/Grok tab logins", () => {
 describe("V1 confirmation labels and recheck", () => {
   it.each([
     ["verified", "確認済み (サーバーで確認)"],
-    ["org_matched", "確認済み (組織が一致)"],
+    ["org_matched", "組織は一致・アカウントは未確認"],
     ["org_shared", "組織だけ一致 (同じ組織のアカウントが複数)"],
     ["unverified", "未確認"],
     ["mismatch", "不一致 (このトークンでは起動しません)"],
@@ -300,7 +300,7 @@ describe("V1 confirmation labels and recheck", () => {
     mocks.tokens.mockResolvedValue([{ ...registered, owner_check: "org_matched" }]);
     await act(async () => finish(registered));
     expect(button("確かめ直す").disabled).toBe(false);
-    expect(host.textContent).toContain("登録済み・期限 2027-01-01・持ち主: 確認済み (組織が一致)");
+    expect(host.textContent).toContain("登録済み・期限 2027-01-01・持ち主: 組織は一致・アカウントは未確認");
   });
   it("uses the existing generic error text without exposing IPC errors", async () => {
     mocks.tokens.mockResolvedValue([registered]);
@@ -326,7 +326,7 @@ describe("V-FIX1 settings recheck outcomes", () => {
     await render();
     await click("確かめ直す");
     const notice = host.querySelector<HTMLElement>('[role="status"]')!;
-    expect(notice.textContent).toBe("確かめ直しました (09:30): サーバーは、このトークンの持ち主を答えませんでした。");
+    expect(notice.textContent).toBe("再確認しました (09:30)。サーバーからはトークンの持ち主を確認できませんでした。");
     expect(notice.style.color).toBe("var(--cmux-usage-warn)");
     expect(host.querySelector('[role="alert"]')).toBeNull();
     expect(host.textContent).not.toContain("サーバーにつながりませんでした");
@@ -336,7 +336,7 @@ describe("V-FIX1 settings recheck outcomes", () => {
     mocks.recheck.mockResolvedValue({ ...registered, owner_check: "unverified", owner_check_status: 403 });
     await render();
     await click("確かめ直す");
-    expect(host.querySelector('[role="status"]')?.textContent).toBe("確かめ直しました: サーバーは、このトークンの持ち主を答えませんでした。");
+    expect(host.querySelector('[role="status"]')?.textContent).toBe("再確認しました。サーバーからはトークンの持ち主を確認できませんでした。");
     expect(host.querySelector('[role="alert"]')).toBeNull();
   });
   it("keeps the communication alert only when both status and method are absent", async () => {

@@ -7,6 +7,28 @@ unset __MYCMUX_TERMINAL_COMMAND
 __MYCMUX_TERMINAL_COMMAND="${MYCMUX_LAUNCH_COMMAND-}"
 unset MYCMUX_LAUNCH_COMMAND
 
+# Rust owns profile generation and the child environment. Keep the one-shot
+# inputs local so preflight, tracking, and later shell commands cannot inherit them.
+unset __MYCMUX_PROFILE __MYCMUX_PROFILE_RECORD __MYCMUX_CLAUDE_FRESH __MYCMUX_PROFILE_ENV __MYCMUX_PROFILE_COMMITTED
+__MYCMUX_PROFILE="${MYCMUX_LAUNCH_PROFILE:-}"
+__MYCMUX_PROFILE_RECORD="${MYCMUX_LAUNCH_PROFILE_RECORD:-}"
+__MYCMUX_CLAUDE_FRESH="${MYCMUX_LAUNCH_CLAUDE_FRESH:-}"
+__MYCMUX_PROFILE_ENV=()
+unset MYCMUX_LAUNCH_PROFILE MYCMUX_LAUNCH_PROFILE_RECORD MYCMUX_LAUNCH_CLAUDE_FRESH
+for __profile_key in CODEX_COLLAB AGY_COLLAB GROK_COLLAB MYCMUX_COLLAB MYCMUX_SUBAGENT_MODELS \
+  MYCMUX_COLLAB_CODEX_MODELS MYCMUX_COLLAB_CODEX_EFFORT \
+  MYCMUX_COLLAB_AGY_MODELS MYCMUX_COLLAB_AGY_EFFORT \
+  MYCMUX_COLLAB_GROK_MODELS MYCMUX_COLLAB_GROK_EFFORT; do
+  if [ -n "$__MYCMUX_PROFILE" ] && [ -n "${!__profile_key-}" ]; then
+    __MYCMUX_PROFILE_ENV+=("$__profile_key=${!__profile_key}")
+  fi
+  unset "$__profile_key"
+done
+unset __profile_key
+# Retired one-shot inputs must not reach a newly launched tool.
+unset MYCMUX_LAUNCH_SUBAGENT_MODEL MYCMUX_LAUNCH_COLLAB_CODEX_MODEL MYCMUX_LAUNCH_COLLAB_AGY_MODEL \
+  MYCMUX_LAUNCH_PROFILE_SUBAGENT_MODEL MYCMUX_COLLAB_CODEX_MODEL MYCMUX_COLLAB_AGY_MODEL
+
 __mycmux_terminal_shell() {
   local __mycmux_terminal_line="$__MYCMUX_TERMINAL_COMMAND"
   unset __MYCMUX_TERMINAL_COMMAND MYCMUX_LAUNCH_TARGET
@@ -121,7 +143,15 @@ __mycmux_read_key_with_timeout() {
 # savepoint button, mapping retention). Direct .cmd/.exe children keep an
 # intact chain, so route the agent commands to their .cmd shims and export
 # the functions for the interactive shell that replaces the launcher.
-__mycmux_issue_hook_cap() {
+__mycmux_clear_conversation_env() {
+  unset CODEX_COLLAB AGY_COLLAB GROK_COLLAB MYCMUX_COLLAB MYCMUX_SUBAGENT_MODELS \
+    MYCMUX_LAUNCH_PROFILE MYCMUX_LAUNCH_PROFILE_RECORD MYCMUX_LAUNCH_CLAUDE_FRESH \
+    MYCMUX_COLLAB_CODEX_MODELS MYCMUX_COLLAB_CODEX_EFFORT MYCMUX_COLLAB_AGY_MODELS \
+    MYCMUX_COLLAB_AGY_EFFORT MYCMUX_COLLAB_GROK_MODELS MYCMUX_COLLAB_GROK_EFFORT
+}
+
+__mycmux_issue_hook_cap() (
+  __mycmux_clear_conversation_env
   local provider="$1"
   local python
   [ -n "${MYCMUX_PANE_SESSION_ID:-}" ] || return 1
@@ -161,21 +191,22 @@ try:
 except (OSError, ValueError, KeyError, json.JSONDecodeError):
     raise SystemExit(1)
 PY
-}
+)
 
-__mycmux_ensure_dispatch_guard() {
+__mycmux_ensure_dispatch_guard() (
   # Keep the session-dispatch guard (dispatch_guard.py, shipped in the Claude skill
   # pack) alive whenever an agent TUI starts. `ensure` is idempotent and runs
   # detached, so a missing or broken guard never delays or breaks the launch.
   # MYCMUX_DISPATCH_GUARD=off opts out. Mirrors Start-MycmuxDispatchGuard in launcher.ps1.
   [ "${MYCMUX_DISPATCH_GUARD:-}" = "off" ] && return 0
+  __mycmux_clear_conversation_env
   local guard="$HOME/.claude/skills/session-dispatch/scripts/dispatch_guard.py"
   [ -f "$guard" ] || return 0
   local python=""
   python="$(__mycmux_python)" || return 0
   ( "$python" -X utf8 "$guard" ensure >/dev/null 2>&1 & ) >/dev/null 2>&1
   return 0
-}
+)
 
 __mycmux_with_hook_cap() {
   local provider="$1"
@@ -192,6 +223,10 @@ __mycmux_with_hook_cap() {
     unset MYCMUX_HOOK_CAP MYCMUX_LAUNCH_KIND
     [ -z "$capability" ] || export MYCMUX_HOOK_CAP="$capability"
     [ -z "$launch_kind" ] || export MYCMUX_LAUNCH_KIND="$launch_kind"
+    if [ "$provider" = claude ]; then
+      local entry
+      for entry in "${claude_process_env[@]}"; do export "$entry"; done
+    fi
     "$@"
   )
 }
@@ -240,17 +275,190 @@ __mycmux_claude_codex_with_hook() {
   __mycmux_with_hook_cap claude "$executable" "${__MYCMUX_CLAUDE_CODEX_ARGS[@]}"
 }
 
+__mycmux_cancel_recorded_launch() {
+  local id="${__MYCMUX_RECORDED_ID:-}" root="${MYCMUX_RUNTIME_DIR:-$HOME/.mycmux}/claude-launch"
+  if [[ "$id" =~ ^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$ ]]; then
+    rm -f -- "$root/sessions/$id"
+    if [ "${__MYCMUX_OWN_MARKER:-}" = 1 ]; then rm -f -- "$root/required/$id"; fi
+    rm -f -- "$root/claims/$id"
+  fi
+  unset __MYCMUX_RECORDED_ID __MYCMUX_OWN_MARKER
+}
+
+__mycmux_launch_claude() {
+  local executable=("$1")
+  shift
+  if [ "${executable[0]}" = __mycmux_run_claude_cmd ]; then
+    executable+=("$1")
+    shift
+  fi
+  local flags=() claude_process_env=() dir settings prompt
+  if [[ "${__MYCMUX_PROFILE:-}" =~ ^v3-[0-9a-f]{24}$ ]]; then
+    dir="${MYCMUX_RUNTIME_DIR:-$HOME/.mycmux}/claude-launch/profiles/$__MYCMUX_PROFILE"
+    if [ -f "$dir/settings.json" ] && [ -f "$dir/prompt.txt" ]; then
+      settings="$dir/settings.json"
+      if [ "${executable[0]}" = __mycmux_run_claude_cmd ]; then
+        settings="$(cygpath -aw "$settings")"
+      fi
+      flags=(--settings "$settings")
+      prompt="$(tr -d '\r\n' < "$dir/prompt.txt")" || { __mycmux_cancel_recorded_launch; return 1; }
+      [ -z "$prompt" ] || flags+=(--append-system-prompt "$prompt")
+      claude_process_env=("${__MYCMUX_PROFILE_ENV[@]}")
+    else
+      if [ "${__MYCMUX_PROFILE_COMMITTED:-}" = 1 ]; then
+        __mycmux_cancel_recorded_launch
+        unset __MYCMUX_PROFILE __MYCMUX_PROFILE_RECORD __MYCMUX_PROFILE_ENV __MYCMUX_PROFILE_COMMITTED
+        printf '%s\n' 'Claude launch profile is unavailable after recording; launch stopped.' >&2
+        return 1
+      fi
+      printf '%s\n' 'Claude launch profile is unavailable; starting without it.' >&2
+    fi
+    unset __MYCMUX_PROFILE __MYCMUX_PROFILE_RECORD __MYCMUX_PROFILE_ENV __MYCMUX_CLAUDE_FRESH __MYCMUX_PROFILE_COMMITTED
+  fi
+  unset __MYCMUX_RECORDED_ID __MYCMUX_OWN_MARKER
+  __mycmux_with_hook_cap claude "${executable[@]}" "${flags[@]}" "$@"
+}
+
+# Publish a completed temporary file without replacing a competing record.
+__mycmux_publish_record() {
+  local staged="$1" target="$2" python
+  ln "$staged" "$target" 2>/dev/null && return 0
+  if [ -e "$target" ]; then
+    printf 'Claude conversation record already exists: %s\n' "$target" >&2
+    return 1
+  fi
+  python="$(__mycmux_python)" || { printf 'Cannot publish %s without hard links or Python.\n' "$target" >&2; return 1; }
+  "$python" - "$staged" "$target" <<'PY'
+import ctypes
+import os
+import sys
+
+source, target = sys.argv[1:]
+try:
+    if os.name == "nt":
+        os.rename(source, target)
+    else:
+        lib = ctypes.CDLL(None, use_errno=True)
+        a, b = os.fsencode(source), os.fsencode(target)
+        if sys.platform == "darwin":
+            rc = lib.renamex_np(a, b, 4)  # RENAME_EXCL
+        else:
+            rc = lib.renameat2(-100, a, -100, b, 1)  # RENAME_NOREPLACE
+        if rc:
+            code = ctypes.get_errno()
+            raise OSError(code, os.strerror(code), target)
+except (AttributeError, OSError) as error:
+    print("Could not publish {}: {}".format(target, error), file=sys.stderr)
+    sys.exit(1)
+PY
+}
+
+__mycmux_record_claude_launch() {
+  [[ "${__MYCMUX_PROFILE:-}" =~ ^v3-[0-9a-f]{24}$ ]] || return 0
+  local id="$1" root="${MYCMUX_RUNTIME_DIR:-$HOME/.mycmux}/claude-launch"
+  [[ "$id" =~ ^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$ ]] || return 1
+  if [ ! -f "$root/profiles/$__MYCMUX_PROFILE/settings.json" ] ||
+     [ ! -f "$root/profiles/$__MYCMUX_PROFILE/prompt.txt" ]; then
+    unset __MYCMUX_PROFILE __MYCMUX_PROFILE_RECORD __MYCMUX_PROFILE_ENV
+    printf '%s\n' 'Claude launch profile is unavailable; starting without it.' >&2
+    return 0
+  fi
+  local staged target="$root/sessions/$id"
+  if [ -n "${__MYCMUX_PROFILE_RECORD:-}" ] && mkdir -p "$root/sessions" "$root/required" &&
+     staged="$(mktemp "$root/sessions/.pending.XXXXXXXX")"; then
+    if printf '%s\n' "$__MYCMUX_PROFILE_RECORD" > "$staged" && __mycmux_publish_record "$staged" "$target"; then
+      __MYCMUX_RECORDED_ID="$id"
+      __MYCMUX_OWN_MARKER=0
+      if (set -C; : > "$root/required/$id") 2>/dev/null; then
+        __MYCMUX_OWN_MARKER=1
+      elif ! { [ -f "$root/required/$id" ] && : >> "$root/required/$id"; }; then
+        __mycmux_cancel_recorded_launch
+        rm -f -- "$staged"
+        printf '%s\n' 'Could not save the Claude launch profile for the new conversation.' >&2
+        return 1
+      fi
+      rm -f -- "$staged"
+      __MYCMUX_PROFILE_COMMITTED=1
+      return 0
+    fi
+    rm -f -- "$staged"
+  fi
+  rm -f -- "$root/claims/$id"
+  printf '%s\n' 'Could not save the Claude launch profile for the new conversation.' >&2
+  return 1
+}
+
+# MSYS quotes for the C argv parser, not for cmd.exe. Pass the already quoted
+# batch command through a variable that cmd expands once, then clears before
+# the batch runs. Disable path and delayed environment expansion.
+__mycmux_run_claude_cmd() {
+  local shim cmdline arg char slashes i cr lf
+  # An exported Bash function crosses the Windows environment block. Keep
+  # its source free of literal carriage returns when Git Bash exports it.
+  printf -v cr '\r'
+  printf -v lf '\n'
+  shim="$(cygpath -aw "$1")" || return
+  shift
+  cmdline="\"$shim\""
+  for arg in "$@"; do
+    case "$arg" in
+      *"$cr"*|*"$lf"*)
+        printf '%s\n' 'A Windows batch argument must be on one line.' >&2
+        return 2
+        ;;
+    esac
+    cmdline+=' "'
+    slashes=""
+    for ((i=0; i<${#arg}; i++)); do
+      char="${arg:i:1}"
+      case "$char" in
+        \\) slashes+="\\" ;;
+        '"') cmdline+="$slashes$slashes\"\""; slashes="" ;;
+        *) cmdline+="$slashes$char"; slashes="" ;;
+      esac
+    done
+    cmdline+="$slashes$slashes\""
+  done
+  MYCMUX_CLAUDE_CMDLINE="$cmdline" MSYS2_ARG_CONV_EXCL='*' MSYS2_ENV_CONV_EXCL=MYCMUX_CLAUDE_CMDLINE \
+    cmd.exe /d /s /v:off /c set 'MYCMUX_CLAUDE_CMDLINE=&%MYCMUX_CLAUDE_CMDLINE%'
+}
+
+# Ignore exported functions when locating a peer. Git Bash can invoke a batch
+# shim by its explicit suffix even when the bare name is absent from PATH.
+__mycmux_collab_binary() {
+  local name="$1" path suffix
+  path="$(type -P "$name")" && { printf '%s' "$path"; return; }
+  case "${MSYSTEM:-}:$OSTYPE" in
+    ?*:*|*:msys*|*:cygwin*)
+      for suffix in .exe .com .cmd .bat; do
+        path="$(type -P "$name$suffix")" && { printf '%s' "$path"; return; }
+      done
+      if [ "$name" = codex ] && [ -f "$APPDATA/npm/codex.cmd" ]; then printf '%s' "$APPDATA/npm/codex.cmd"; return; fi
+      ;;
+  esac
+  if [ "$name" = grok ]; then
+    for path in "$HOME/.grok/bin/grok" "$HOME/.grok/bin/grok.exe"; do
+      if [ -x "$path" ]; then printf '%s' "$path"; return; fi
+    done
+  fi
+  return 127
+}
+
 # The .cmd shims keep the Windows process ancestry intact, but they do not
 # exist on macOS or Linux, where the agents live on PATH instead.
 if __mycmux_is_windows_shell; then
-  claude() { __mycmux_with_hook_cap claude "$HOME/bin/claude.cmd" "$@"; }
+  claude() { __mycmux_launch_claude __mycmux_run_claude_cmd "$HOME/bin/claude.cmd" "$@"; }
   claude-codex() { __mycmux_claude_codex_with_hook "$HOME/bin/claude-codex.cmd" "$@"; }
-  codex() { __mycmux_codex_with_pane "$APPDATA/npm/codex.cmd" "$@"; }
+  codex() {
+    local executable="$APPDATA/npm/codex.cmd"
+    if [ "${CODEX_COLLAB:-}" = 1 ]; then executable="$(__mycmux_collab_binary codex)" || return 127; fi
+    __mycmux_codex_with_pane "$executable" "$@"
+  }
 else
   claude() {
     local executable
     executable="$(type -P claude 2>/dev/null)" || return 127
-    __mycmux_with_hook_cap claude "$executable" "$@"
+    __mycmux_launch_claude "$executable" "$@"
   }
   claude-codex() {
     local executable
@@ -272,10 +480,10 @@ __mycmux_grok_with_home() {
 }
 grok() {
   local executable
-  executable="$(type -P grok 2>/dev/null)" || return 127
+  executable="$(__mycmux_collab_binary grok)" || return 127
   __mycmux_grok_with_home "$executable" "$@"
 }
-export -f __mycmux_issue_hook_cap __mycmux_ensure_dispatch_guard __mycmux_with_hook_cap __mycmux_codex_with_pane __mycmux_grok_with_home __mycmux_claude_codex_launch_args __mycmux_claude_codex_with_hook __mycmux_python __mycmux_is_windows_shell claude claude-codex codex grok
+export -f __mycmux_clear_conversation_env __mycmux_collab_binary __mycmux_issue_hook_cap __mycmux_ensure_dispatch_guard __mycmux_with_hook_cap __mycmux_codex_with_pane __mycmux_grok_with_home __mycmux_claude_codex_launch_args __mycmux_claude_codex_with_hook __mycmux_python __mycmux_is_windows_shell __mycmux_launch_claude __mycmux_run_claude_cmd claude claude-codex codex grok
 
 # BEGIN CODEX RESTORE HELPERS
 # These helpers are also embedded in the backend's direct Codex supervisor.
@@ -411,8 +619,8 @@ __write_session_mapping() {
   if [[ "${MYCMUX_TAB_ID:-}" =~ ^[0-9a-fA-F-]{36}$ ]]; then
     mapping_id="$MYCMUX_TAB_ID"
   fi
-  [ -z "$mapping_id" ] || [ -z "$session_id" ] && return
   local runtime_dir="${MYCMUX_RUNTIME_DIR:-$HOME/.mycmux}"
+  [ -z "$mapping_id" ] || [ -z "$session_id" ] && return
   local map_dir="$runtime_dir/pane-sessions"
   mkdir -p "$map_dir" 2>/dev/null
   if [ -n "$kind" ]; then
@@ -492,6 +700,10 @@ __find_claude_session_file() {
   [[ "$session_id" =~ ^[0-9a-fA-F-]{36}$ ]] || return 1
   local root="$HOME/.claude/projects"
   [ -d "$root" ] || return 1
+  # Git Bash skips automatic environment path conversion for an apostrophe.
+  case "${OSTYPE:-}" in
+    msys*|cygwin*) root="$(cygpath -aw "$root")" || return 1 ;;
+  esac
   python="$(__mycmux_python)" || return 1
   PYTHONIOENCODING=utf-8 MYCMUX_CLAUDE_PROJECTS_ROOT="$root" MYCMUX_CLAUDE_SESSION_ID="$session_id" "$python" - <<'PY' 2>/dev/null
 import os
@@ -798,22 +1010,25 @@ PY
 }
 
 __stable_new_session_id() {
-  local project_dir="${1:-}"
-  local candidate
-  if [ -n "$MYCMUX_TAB_ID" ]; then
-    candidate="$MYCMUX_TAB_ID"
-    if [ -z "$project_dir" ] || [ ! -e "$project_dir/$candidate.jsonl" ]; then
-      echo "$candidate"
-      return
-    fi
-  fi
-
+  local project_dir="${1:-}" random="${2:-${__MYCMUX_CLAUDE_FRESH:-}}" candidate root
+  root="${MYCMUX_RUNTIME_DIR:-$HOME/.mycmux}/claude-launch"
+  mkdir -p "$root/claims" || return 1
+  candidate="$(printf %s "${MYCMUX_TAB_ID:-}" | tr A-F a-f)"
   while true; do
-    candidate="$(__make_uuid)" || return
-    [ -z "$candidate" ] && return
-    [ -n "$project_dir" ] && [ -e "$project_dir/$candidate.jsonl" ] && continue
-    echo "$candidate"
-    return
+    if [ "$random" = 1 ] || ! [[ "$candidate" =~ ^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$ ]]; then
+      candidate="$(__make_uuid)" || return 1
+      [ -n "$candidate" ] || return 1
+    fi
+    if [ ! -e "$root/sessions/$candidate" ] && [ ! -e "$root/required/$candidate" ] &&
+       { [ -z "$project_dir" ] || [ ! -e "$project_dir/$candidate.jsonl" ]; } &&
+       ! __find_claude_session_file "$candidate" >/dev/null 2>&1; then
+      if (set -C; : > "$root/claims/$candidate") 2>/dev/null; then
+        printf '%s\n' "$candidate"
+        return 0
+      fi
+      [ -e "$root/claims/$candidate" ] || { printf 'Could not reserve %s in %s\n' "$candidate" "$root/claims" >&2; return 1; }
+    fi
+    random=1
   done
 }
 
@@ -1187,10 +1402,11 @@ if [ -n "$__handoff_kind" ]; then
       __handoff_project_dir="$(__get_claude_project_dir)"
       __handoff_sid="$(__stable_new_session_id "$__handoff_project_dir")"
       if [ -n "$__handoff_sid" ]; then
+        __mycmux_record_claude_launch "$__handoff_sid" || { return 0 2>/dev/null || exit 0; }
         __write_session_mapping "$MYCMUX_PANE_SESSION_ID" "claude" "$__handoff_sid"
         __handoff_with_launch_spec claude --session-id "$__handoff_sid" --allow-dangerously-skip-permissions --permission-mode auto "$__bootstrap"
         "${__MYCMUX_HANDOFF_CMD[@]}"
-      else
+      elif [ -z "${__MYCMUX_PROFILE:-}" ]; then
         __track_claude_session "$MYCMUX_PANE_SESSION_ID" &
         __handoff_with_launch_spec claude --allow-dangerously-skip-permissions --permission-mode auto "$__bootstrap"
         "${__MYCMUX_HANDOFF_CMD[@]}"
@@ -1232,18 +1448,20 @@ if [ -n "${MYCMUX_CODEX_RESTORE_REASON:-}" ]; then
   fi
 fi
 
+if [[ "${MYCMUX_SESSION_ID:-}" =~ ^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$ ]] &&
+   [ "${MYCMUX_LAUNCH_TARGET:-}" != shell ]; then
+  if [ "${MYCMUX_LAUNCH_TARGET:-}" = claude-resume ] && [ -z "${MYCMUX_RESUME:-}" ]; then
+    MYCMUX_RESUME=claude
+  fi
+fi
+
 if [ -n "$MYCMUX_RESUME" ]; then
   __MYCMUX_PENDING_LAUNCH_KIND=resume
   case "$MYCMUX_RESUME" in
     claude-codex*)
       if [ -n "$MYCMUX_SESSION_ID" ]; then
-        if [ "${MYCMUX_RESUME_FORK:-}" = "1" ]; then
-          __track_claude_codex_session "$MYCMUX_PANE_SESSION_ID" &
-          eval "$(__add_launch_spec_to_cmd "claude-codex --resume $MYCMUX_SESSION_ID --fork-session")"
-        else
-          __write_session_mapping "$MYCMUX_PANE_SESSION_ID" "claude-codex" "$MYCMUX_SESSION_ID"
-          eval "$(__add_launch_spec_to_cmd "claude-codex --resume $MYCMUX_SESSION_ID")"
-        fi
+        __write_session_mapping "$MYCMUX_PANE_SESSION_ID" "claude-codex" "$MYCMUX_SESSION_ID"
+        eval "$(__add_launch_spec_to_cmd "claude-codex --resume $MYCMUX_SESSION_ID")"
       else
         __MYCMUX_PENDING_LAUNCH_KIND=new
         __track_claude_codex_session "$MYCMUX_PANE_SESSION_ID" &
@@ -1252,38 +1470,18 @@ if [ -n "$MYCMUX_RESUME" ]; then
       fi
       ;;
     claude*)
-      if [ -n "$MYCMUX_SESSION_ID" ]; then
-        if __prepare_claude_resume "$MYCMUX_SESSION_ID"; then
-          __trust_claude_cwd
-          if [ "${MYCMUX_RESUME_FORK:-}" = "1" ]; then
-            __track_claude_session "$MYCMUX_PANE_SESSION_ID" &
-            eval "$(__add_launch_spec_to_cmd "claude --allow-dangerously-skip-permissions --permission-mode auto --resume $MYCMUX_SESSION_ID --fork-session")"
-          else
-            __write_session_mapping "$MYCMUX_PANE_SESSION_ID" "claude" "$MYCMUX_SESSION_ID"
-            eval "$(__add_launch_spec_to_cmd "claude --allow-dangerously-skip-permissions --permission-mode auto --resume $MYCMUX_SESSION_ID")"
-          fi
-        elif [[ "$MYCMUX_SESSION_ID" =~ ^[0-9a-fA-F-]{36}$ ]] && ! __find_claude_session_file "$MYCMUX_SESSION_ID" >/dev/null 2>&1; then
-          __MYCMUX_PENDING_LAUNCH_KIND=new
-          # Nothing was ever written under this id — a pane that was opened and
-          # never typed into. There is no conversation to lose and no reason to
-          # say one could not be restored: start under the same id, so the tab,
-          # the mapping and the transcript Claude is about to write all agree.
-          __trust_claude_cwd
-          __write_session_mapping "$MYCMUX_PANE_SESSION_ID" "claude" "$MYCMUX_SESSION_ID"
-          eval "$(__add_launch_spec_to_cmd "claude --allow-dangerously-skip-permissions --permission-mode auto --session-id $MYCMUX_SESSION_ID")"
-        else
-          __MYCMUX_PENDING_LAUNCH_KIND=new
-          __trust_claude_cwd
-          __track_claude_session "$MYCMUX_PANE_SESSION_ID" &
-          echo "  Previous conversation could not be restored; starting a new session."
-          eval "$(__add_launch_spec_to_cmd "claude --allow-dangerously-skip-permissions --permission-mode auto")"
-        fi
+      if [ -n "$MYCMUX_SESSION_ID" ] && __prepare_claude_resume "$MYCMUX_SESSION_ID"; then
+        __trust_claude_cwd
+        __write_session_mapping "$MYCMUX_PANE_SESSION_ID" "claude" "$MYCMUX_SESSION_ID"
+        eval "$(__add_launch_spec_to_cmd "claude --allow-dangerously-skip-permissions --permission-mode auto --resume $MYCMUX_SESSION_ID")"
       else
         __MYCMUX_PENDING_LAUNCH_KIND=new
         __trust_claude_cwd
-        __track_claude_session "$MYCMUX_PANE_SESSION_ID" &
         echo "  Previous conversation could not be restored; starting a new session."
-        eval "$(__add_launch_spec_to_cmd "claude --allow-dangerously-skip-permissions --permission-mode auto")"
+        if __sid="$(__stable_new_session_id "$(__get_claude_project_dir)" 1)" && __mycmux_record_claude_launch "$__sid"; then
+          __write_session_mapping "$MYCMUX_PANE_SESSION_ID" "claude" "$__sid"
+          eval "$(__add_launch_spec_to_cmd "claude --allow-dangerously-skip-permissions --permission-mode auto --session-id $__sid")"
+        fi
       fi
       ;;
     codex*)
@@ -1291,12 +1489,8 @@ if [ -n "$MYCMUX_RESUME" ]; then
       ;;
     grok*)
       if [ -n "$MYCMUX_SESSION_ID" ]; then
-        if [ "${MYCMUX_RESUME_FORK:-}" = "1" ]; then
-          grok --no-alt-screen --resume "$MYCMUX_SESSION_ID" --fork-session
-        else
-          __write_session_mapping "$MYCMUX_PANE_SESSION_ID" "grok" "$MYCMUX_SESSION_ID"
-          grok --no-alt-screen --resume "$MYCMUX_SESSION_ID"
-        fi
+        __write_session_mapping "$MYCMUX_PANE_SESSION_ID" "grok" "$MYCMUX_SESSION_ID"
+        grok --no-alt-screen --resume "$MYCMUX_SESSION_ID"
       else
         grok --no-alt-screen --continue
       fi
@@ -1315,7 +1509,7 @@ __open_web_tab() {
   local cli="$HOME/cmux-for-linux-dev-master/scripts/mycmux_agent_cli.py"
   local web_out="" web_rc=0 python
   if [ ! -f "$cli" ]; then
-    printf '  mycmux_agent_cli.py が見つかりません:
+    printf '  Web タブを開くためのファイルが見つかりません。
     %s
 
 ' "$cli"
@@ -1326,7 +1520,7 @@ __open_web_tab() {
   web_rc=$?
   # 失敗を握りつぶすと「押しても何も起きない」に見える。理由は必ず出す。
   if [ "$web_rc" -ne 0 ]; then
-    printf '  Web タブを開けませんでした (exit %s):
+    printf '  Web タブを開けませんでした（終了コード %s）。
 ' "$web_rc"
     printf '    %s
 ' "$web_out"
@@ -1365,9 +1559,9 @@ __open_grokbot_app() {
       ;;
   esac
   if [ "$opened" -eq 1 ]; then
-    printf '%s\n' 'Grok Bot を開きました (会話は Grok Bot の窓で)'
+    printf '%s\n' 'Grok Bot のウィンドウを開きました。そちらで会話を続けてください。'
   else
-    printf '%s\n' 'Grok Bot が入っていません。https://x.ai/bot から入れてください'
+    printf '%s\n' 'Grok Bot を開けませんでした。まだインストールしていない場合は https://x.ai/bot から入手できます。'
   fi
   return 0
 }
@@ -1397,27 +1591,29 @@ __spec_models_for() {
         "Sol (5.6)|gpt-5.6-sol" \
         "Terra (5.6)|gpt-5.6-terra" \
         "Luna (5.6)|gpt-5.6-luna" ;;
-    # agy 1.5.10: agy models, verified 2026-11-18.
+    # agy 1.5.27: agy models, verified 2026-12-09.
     agy)
       printf '%s\n' \
+        "Gemini 4 Neon (High)|gemini-4-neon-high" \
+        "Gemini 4 Neon (XHigh)|gemini-4-neon-xhigh" \
+        "Gemini 4 Neon (Medium)|gemini-4-neon-medium" \
+        "Gemini 4 Neon (Low)|gemini-4-neon-low" \
         "Gemini 4 Carbon (Medium)|gemini-4-carbon-medium" \
         "Gemini 4 Carbon (High)|gemini-4-carbon-high" \
         "Gemini 4 Carbon (Low)|gemini-4-carbon-low" \
-        "Gemini 4 Argon (Medium)|gemini-4-argon-medium" \
-        "Gemini 4 Argon (High)|gemini-4-argon-high" \
-        "Gemini 4 Argon (Low)|gemini-4-argon-low" \
         "Gemini 4 Hydrogen (High)|gemini-4-hydrogen-high" \
         "Gemini 4 Hydrogen (XHigh)|gemini-4-hydrogen-xhigh" \
         "Gemini 4 Hydrogen (Medium)|gemini-4-hydrogen-medium" \
         "Gemini 4 Hydrogen (Low)|gemini-4-hydrogen-low" \
+        "Orchestrator (Neon)|gemini-pro-orchestrator-neon" \
         "Orchestrator (Carbon)|gemini-pro-orchestrator" \
         "Orchestrator (Argon)|gemini-pro-orchestrator-argon" \
-        "Gemini 3.8 Flash (High)|gemini-3.8-flash-high" \
-        "Gemini 3.8 Flash (Medium)|gemini-3.8-flash-medium" \
-        "Gemini 3.8 Flash (Low)|gemini-3.8-flash-low" \
-        "Claude Sonnet 4.6 (Thinking)|claude-sonnet-4-6" \
-        "Claude Opus 4.6 (Thinking)|claude-opus-4-6-thinking" \
-        "GPT-OSS 120B (Medium)|gpt-oss-120b-medium" ;;
+        "Claude Opus 5.5 (Low)|claude-opus-5-5-low" \
+        "Claude Opus 5.5 (Medium)|claude-opus-5-5-medium" \
+        "Claude Opus 5.5 (High)|claude-opus-5-5-high" \
+        "Claude Sonnet 5.5 (Low)|claude-sonnet-5-5-low" \
+        "Claude Sonnet 5.5 (Medium)|claude-sonnet-5-5-medium" \
+        "Claude Sonnet 5.5 (High)|claude-sonnet-5-5-high" ;;
     # Grok Build 1.0.77: ~/.grok/models_cache.json, verified 2026-11-12.
     grok)
       printf '%s\n' \
@@ -1482,7 +1678,7 @@ __spec_efforts_for() {
         grok-4.5) printf '%s\n' low medium high ;;
         *) printf '%s\n' low medium high xhigh ;;
       esac ;;
-    # agy 1.5.10 --help, verified 2026-11-18.
+    # Menu effort levels from agy 1.5.27 --help, verified 2026-12-09.
     agy) printf '%s\n' low medium high xhigh max ;;
     omp) printf '%s\n' low medium high xhigh max ;;
   esac
@@ -1561,7 +1757,7 @@ __spec_menu() {
       __SPEC_RESULT="$(__launch_spec_value "$typed")"
       if [ -z "$__SPEC_RESULT" ]; then
         echo "" >&$__CMUX_MENU_FD
-        echo "  使えない値です (英数字で始まり、英数字と . _ / - のみ・128 文字まで)" >&$__CMUX_MENU_FD
+        echo "  使えません。半角英数字と . _ / - のみ、先頭は英数字、128字まで" >&$__CMUX_MENU_FD
         sleep 1.2
         continue
       fi
@@ -2072,7 +2268,7 @@ __browse_launch_dirs() {
   cur="$(pwd)"
   while true; do
     local entry
-    __PICK_LABELS=("✓ ここに決定") ; __PICK_PATHS=("$cur")
+    __PICK_LABELS=("✓ ここで決定") ; __PICK_PATHS=("$cur")
     if [ "$(dirname "$cur")" != "$cur" ]; then
       __PICK_LABELS+=("↑ 上のフォルダへ"); __PICK_PATHS+=("$(dirname "$cur")")
     fi
@@ -2080,7 +2276,7 @@ __browse_launch_dirs() {
       [ -z "$entry" ] && continue
       __PICK_LABELS+=("${entry}/"); __PICK_PATHS+=("${cur%/}/$entry")
     done < <(cd "$cur" 2>/dev/null && ls -1 2>/dev/null | while IFS= read -r e; do [ -d "$e" ] && echo "$e"; done)
-    __pick_list "フォルダを辿る — $(__short_path "$cur")" "Enter で1階層もぐる" || return 1
+    __pick_list "フォルダを辿る — $(__short_path "$cur")" "フォルダ名で中へ" || return 1
     local target="${__PICK_PATHS[$__PICK_INDEX]}"
     if [ "$__PICK_INDEX" -eq 0 ]; then
       cd "$cur" 2>/dev/null || return 1
@@ -2115,7 +2311,7 @@ __launch_dir_menu() {
     fi
     t_labels+=("開発  (${dev_count})");   t_kinds+=("dev")
     t_labels+=("案件  (${anken_count})"); t_kinds+=("anken")
-    t_labels+=("フォルダを辿る  (ここから下へ)"); t_kinds+=("browse")
+    t_labels+=("フォルダを辿る"); t_kinds+=("browse")
     t_labels+=("Home"); t_kinds+=("home")
 
     __PICK_LABELS=("${t_labels[@]}")
@@ -2237,7 +2433,7 @@ if [ -z "$cmd" ]; then
       fi
     done
     echo "" >&$__CMUX_MENU_FD
-    echo "  ^v: move   Enter/number: select   ->/m: model   d: 開発dir   a: 案件dir   /: custom   Esc/q: shell" >&$__CMUX_MENU_FD
+    echo "  ^v: move   Enter/number: select   ->/m: model   フォルダ d:開発 a:案件   /: custom   Esc/q: shell" >&$__CMUX_MENU_FD
   }
 
   # 選択中の項目がメニュー内で完結するものなら処理して 0 (メニュー継続) か 2 (起動済み) を返す。
@@ -2400,8 +2596,12 @@ if [ -n "$cmd" ]; then
     __project_dir="$(__get_claude_project_dir)"
     __sid="$(__stable_new_session_id "$__project_dir")"
     if [ -n "$__sid" ]; then
+      __mycmux_record_claude_launch "$__sid" || { return 0 2>/dev/null || exit 0; }
       __write_session_mapping "$MYCMUX_PANE_SESSION_ID" "claude" "$__sid"
       cmd="claude --session-id $__sid${cmd#claude}"
+    elif [ -n "${__MYCMUX_PROFILE:-}" ]; then
+      printf '%s\n' 'Could not allocate an ID for the new Claude conversation.' >&2
+      return 0 2>/dev/null || exit 0
     fi
   fi
   if __grok_needs_new_session_id "$cmd"; then

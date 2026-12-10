@@ -17,6 +17,7 @@ interface UiState {
   focusRevision: number;
   zoomedPaneId: string | null;
   requestedSettingsTab: SettingsTabId | null;
+  requestedSettingsTabSeq: number;
   requestedAccountProvider: SwitchableCliProvider | null;
   requestedAccountProfileId: string | null;
   requestedAccountManagementId: string | null;
@@ -42,13 +43,17 @@ export const useUiStore = create<UiState>((set) => ({
   focusRevision: 0,
   zoomedPaneId: null,
   requestedSettingsTab: null,
+  requestedSettingsTabSeq: 0,
   requestedAccountProvider: null,
   requestedAccountProfileId: null,
   requestedAccountManagementId: null,
-  requestSettingsTab: (tab, provider, profileId, managementRequestId) => set({
-    requestedSettingsTab: tab, requestedAccountProvider: provider ?? null, requestedAccountProfileId: profileId ?? null,
+  requestSettingsTab: (tab, provider, profileId, managementRequestId) => set((state) => ({
+    requestedSettingsTab: tab,
+    requestedSettingsTabSeq: state.requestedSettingsTabSeq + 1,
+    requestedAccountProvider: provider ?? null,
+    requestedAccountProfileId: profileId ?? null,
     requestedAccountManagementId: managementRequestId ?? null,
-  }),
+  })),
   clearRequestedSettingsTab: () => set({
     requestedSettingsTab: null, requestedAccountProvider: null, requestedAccountProfileId: null,
     requestedAccountManagementId: null,

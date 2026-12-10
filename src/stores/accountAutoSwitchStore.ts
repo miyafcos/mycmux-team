@@ -1,5 +1,6 @@
 import { create } from "zustand";
 import { applyAutomaticStoreUpdate, syncedPersist } from "./syncedPersist";
+import { warnUnreadableSettings } from "./unreadableSettingsNotice";
 import type { SwitchableCliProvider } from "../lib/ipc";
 import { AUTO_SWITCH_COOLDOWN_MS, chooseAutoSwitch } from "../lib/accountAutoSwitch";
 import { SWITCHABLE_PROVIDERS, PROVIDER_TITLE } from "../lib/cliAccounts";
@@ -81,7 +82,7 @@ export const useAccountAutoSwitchStore = create<AutoSwitchState>()(syncedPersist
         continue;
       }
       if (!planned.target) {
-        report("上限に達しましたが、切り替え先の候補に空きのあるアカウントがありません。", true);
+        report("使用量が上限に達しました。候補の中に切り替えられるアカウントがありません。", true);
         continue;
       }
       running.add(provider);
@@ -134,6 +135,7 @@ export const useAccountAutoSwitchStore = create<AutoSwitchState>()(syncedPersist
   },
 }), {
   name: "mycmux-account-auto-switch",
+  onUnreadableSaved: warnUnreadableSettings,
   partialize: (state) => ({ enabled: state.enabled, excludedTargets: state.excludedTargets, attempts: state.attempts }),
   merge: (persisted, current) => {
     const saved = (typeof persisted === "object" && persisted !== null ? persisted : {}) as Partial<AutoSwitchState>;

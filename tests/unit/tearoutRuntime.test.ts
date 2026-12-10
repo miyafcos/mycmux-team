@@ -1311,7 +1311,7 @@ describe("mixed-session transfer reliability", () => {
     fail(new Error("tearout_restore_attachment_timeout")); await first;
     const notice = useToastStore.getState().toasts.find(toast => toast.kind === "error")!;
     expect(notice.message).toContain("\u5143\u306e");
-    expect(notice.actions?.some(action => action.label.includes("\u3084\u308a\u76f4\u3059"))).toBe(true);
+    expect(notice.actions?.some(action => action.label.includes("\u518d\u63a5\u7d9a\u3059\u308b"))).toBe(true);
     expect(notice.message).not.toMatch(/pty-|tearout_|rollback/);
     expect(mocks.invoke.mock.calls.filter(([cmd]) => cmd === "tearout_log_record").at(-1)![1].record).toMatchObject({
       result: "restore_failed", session_id_equal: false, failure_phase: "restoring",
@@ -1361,7 +1361,7 @@ it.each(["dead-session", "publish-failure"])("keeps failed dock retry visible un
   await vi.waitFor(() => expect(mocks.emitTo).toHaveBeenCalledWith("parent", "mycmux://tearout-receipt", expect.objectContaining({ token: "retry-request", ok: false })), { timeout: 2000 });
   endTearoutOperation();
   const initialPublishes = publish.mock.calls.length;
-  const failed = useToastStore.getState().toasts.find(toast => toast.actions?.some(a => a.label.includes("\u4ed8\u3051\u76f4\u3057")))!;
+  const failed = useToastStore.getState().toasts.find(toast => toast.actions?.some(a => a.label.includes("\u518d\u63a5\u7d9a")))!;
   expect(failed.message).toContain("keep title");
   expect(failed.message).not.toMatch(/pty-|tearout_/);
   mocks.attachmentReady = Promise.resolve();
@@ -1370,9 +1370,9 @@ it.each(["dead-session", "publish-failure"])("keeps failed dock retry visible un
   failed.actions![0].run();
   await vi.waitFor(() => expect(tearoutOperationBusy()).toBe(false), { timeout: 2000 });
   expect(useToastStore.getState().toasts.some(toast => toast.message.includes("\u623b\u3057\u307e\u3057\u305f"))).toBe(false);
-  expect(useToastStore.getState().toasts.filter(toast => toast.actions?.some(a => a.label.includes("\u4ed8\u3051\u76f4\u3057")))).toHaveLength(1);
+  expect(useToastStore.getState().toasts.filter(toast => toast.actions?.some(a => a.label.includes("\u518d\u63a5\u7d9a")))).toHaveLength(1);
   expect(useWorkspaceListStore.getState().workspaces).toEqual([workspace()]);
-  const retry = useToastStore.getState().toasts.find(toast => toast.actions?.some(a => a.label.includes("\u4ed8\u3051\u76f4\u3057")))!;
+  const retry = useToastStore.getState().toasts.find(toast => toast.actions?.some(a => a.label.includes("\u518d\u63a5\u7d9a")))!;
   expect(retry.id).not.toBe(failed.id);
   expect(useToastStore.getState().toasts.some(toast => toast.id === failed.id)).toBe(false);
   expect(retry.actions![0].run).not.toBe(failed.actions![0].run);
@@ -1413,7 +1413,7 @@ it.each(["tearout_session_not_alive", "tearout_attachment_timeout", "tearout_ado
   });
   await tearoutTab(item, gap, { x: 10, y: 10 });
   const notice = useToastStore.getState().toasts.find(toast => toast.kind === "error")!;
-  expect(notice.message).toContain("\u79fb\u52d5\u5148\u306e\u7a93\u304c\u30bf\u30d6\u3092\u53d7\u3051\u53d6\u308c\u307e\u305b\u3093\u3067\u3057\u305f");
+  expect(notice.message).toContain("\u79fb\u52d5\u5148\u306e\u30a6\u30a3\u30f3\u30c9\u30a6\u306b\u30bf\u30d6\u3092\u79fb\u305b\u307e\u305b\u3093\u3067\u3057\u305f");
   expect(notice.message).toContain("\u623b\u3057\u307e\u3057\u305f");
   expect(notice.message).not.toMatch(/pty-|tearout_/);
   expect(useWorkspaceListStore.getState().workspaces).toEqual([workspace()]);
@@ -1548,7 +1548,7 @@ describe("local overlap refusal (E1/E4/E5)", () => {
       expect.objectContaining({ token: "retry-dock", ok: false, restore_unconfirmed: true })));
     await vi.waitFor(() => expect(tearoutOperationBusy()).toBe(false));
     const notice = useToastStore.getState().toasts.find(toast => toast.kind === "error" && toast.actions?.length === 2)!;
-    expect(notice.actions![0].label).toBe("\u4ed8\u3051\u76f4\u3057\u3092\u3084\u308a\u76f4\u3059");
+    expect(notice.actions![0].label).toBe("\u518d\u63a5\u7d9a\u3059\u308b");
     let complete = () => {};
     mocks.attachmentReady = new Promise<void>(resolve => { complete = resolve; });
     try {

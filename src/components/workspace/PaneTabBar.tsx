@@ -9,6 +9,7 @@ import { createPortal } from "react-dom";
 import type { RefObject } from "react";
 import { usePopoverPosition } from "../../hooks/usePopoverPosition";
 import { PaneTabRenameEditor } from "./PaneTabRenameEditor";
+import { ClaudeSessionLaunchBadge } from "../layout/ClaudeLaunchBadge";
 import { TabAccountBadge } from "../layout/TabAccountBadge";
 import { TabAccountPanel, tabAccountProvider } from "../layout/TabAccountPanel";
 import { tabAccountPanelTitle } from "../layout/tabAccountStrings";
@@ -69,6 +70,9 @@ import {
 import { requestDashboard } from "../layout/openDashboardForTab";
 import { TAB_RESTORE_CLOSED_EVENT } from "../layout/tabSweep";
 import { peekClosedPane } from "../../stores/closedPaneStore";
+import { trialUiEnabled, type AgentWireTabProjection } from "../../lib/agentWireProduct";
+import { closeTrialConversation, openTrialConversation, selectTrialTab, useTrialConversationStore, useTrialPaneTab, useTrialTabs } from "../../stores/trialConversationStore";
+import { selectClosedTab } from "../../lib/trialClosedTab";
 import { paneTabMenuStrings, paneToolbarStrings, terminalPaneStrings } from "./terminalPaneStrings";
 import { formatShortcutLabel } from "../../lib/keybindings";
 import { useKeybindingStore } from "../../stores/keybindingStore";
@@ -838,8 +842,9 @@ function PaneTabListMenu({
         )}
         <span style={{ flex: 1, minWidth: 0 }}>
           <span style={{ display: "block", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", fontSize: 12 }}>
-            {declared ? `＋ ${label}（まだ）` : label}
+            {declared ? `＋ ${label}・未起動` : label}
           </span>
+          <ClaudeSessionLaunchBadge kind={tab.agentKind} sessionId={tab.agentSessionId ?? tab.claudeSessionId} />
           <TabAccountBadge accountId={tab.agentAccountId} sessionId={tab.sessionId} />
           {hoisted && detail && (
             <span style={{ display: "block", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", fontSize: 11, color: "var(--cmux-text-secondary)" }}>
@@ -960,7 +965,7 @@ function PaneTabListMenu({
   );
 }
 
-export default memo(function PaneTabBar({
+const PaneTabBar = memo(function PaneTabBar({
   pane,
   workspaceId,
   hasNotification,
@@ -975,7 +980,10 @@ export default memo(function PaneTabBar({
   onSelectTab,
   onRepaintDisplay,
   hasTerminalBuffer,
-}: PaneTabBarProps) {
+  trial,
+}: PaneTabBarProps & { trial?: { tab?: AgentWireTabProjection; tabs: AgentWireTabProjection[]; ready: boolean } }) {
+  const trialTab = trial?.tab;
+  const onStartTrialConversation = () => void openTrialConversation({ workspaceId, paneId: pane.id });
   const showSplitDownButton = useSettingsStore((s) => s.showSplitDownButton);
   const showSplitRightButton = useSettingsStore((s) => s.showSplitRightButton);
   const declaredLaunchEnabled = useSettingsStore((s) => s.declaredLaunchEnabled);
@@ -1501,47 +1509,58 @@ export default memo(function PaneTabBar({
     run?: () => void;
     content?: ReactNode;
   }> = [
-    { id: "agent-tab-content", label: contentSwitchLabel, show: canSwitchContent, disabled: contentSwitchDisabled,
+    { id: "agent-tab-content", label: contentSwitchLabel, show: !trialTab && canSwitchContent, disabled: contentSwitchDisabled,
       title: contentSwitchDisabled ? agentTabStrings.contentSwitchUnavailable : undefined, run: switchContent },
-    { id: "tab-account", label: tabAccountPanelTitle, show: tabAccountProvider(activeTab, activeVolatileMeta?.liveAgentKind) !== null,
+    { id: "tab-account", label: tabAccountPanelTitle, show: !trialTab && tabAccountProvider(activeTab, activeVolatileMeta?.liveAgentKind) !== null,
       run: () => {
         const provider = tabAccountProvider(activeTab, activeVolatileMeta?.liveAgentKind);
         if (activeTab && provider) setAccountPanelTab({ tab: activeTab, provider });
       } },
     { id: "new-tab", label: paneToolbarStrings.newTab, run: () => onAddTab?.(getDefaultAgent().id, "launcher") },
-    { id: "rename", label: paneTabMenuStrings.rename, disabled: !activeTab,
+    ...(trial ? [{ id: "start-trial-conversation", label: "新しい表示で Codex を始める",
+      disabled: !trial.ready, run: onStartTrialConversation }] : []),
+    { id: "rename", label: paneTabMenuStrings.rename, show: !trialTab, disabled: !activeTab,
       run: () => { if (activeTab) startEditingTab(activeTab.id, activeTabLabel); } },
-    { id: "reset-name", label: paneTabMenuStrings.resetName, disabled: activeTab?.label === undefined,
+    { id: "reset-name", label: paneTabMenuStrings.resetName, show: !trialTab, disabled: activeTab?.label === undefined,
       title: activeTab?.label === undefined ? terminalPaneStrings.automaticName : undefined,
       run: () => { if (activeTab) setTabLabel(workspaceId, pane.id, activeTab.id, undefined); } },
-    { id: "repaint-display", label: terminalPaneStrings.repaintDisplay, disabled: !displayActionAvailable(activeTab),
+    { id: "repaint-display", label: terminalPaneStrings.repaintDisplay, show: !trialTab, disabled: !displayActionAvailable(activeTab),
       title: !displayActionAvailable(activeTab) ? terminalPaneStrings.displayRestoreUnavailable : undefined,
       run: () => { if (activeTab) onRepaintDisplay?.(activeTab); } },
-    { id: "search", label: searchLabel, disabled: !canSearchTerminal,
+    { id: "search", label: searchLabel, show: !trialTab, disabled: !canSearchTerminal,
       title: searchTitle,
       run: handleSearchTerminal },
     { id: "publish", label: published ? onlineStrings.publishButtonTitleUpdate : onlineStrings.publishButtonTitleNew,
-      show: showPublishButton, title: !agentSessionId ? onlineStrings.publishNoSession : undefined,
+      show: !trialTab && showPublishButton, title: !agentSessionId ? onlineStrings.publishNoSession : undefined,
       run: () => {
         if (!agentSessionId) { useToastStore.getState().pushToast(onlineStrings.publishNoSession, "error"); return; }
         publishFocusReturnRef.current?.cancel();
         publishFocusReturnRef.current = captureFocusReturn(kebabTriggerRef.current, () => publishPopoverRef.current);
         setPublishPopoverOpen(true);
       } },
-    { id: "dashboard", label: paneToolbarStrings.openInDashboard, show: Boolean(activeTab),
-      run: () => { if (activeTab) void requestDashboard({ tabId: activeTab.id, sessionId: activeTab.sessionId }); } },
-    { id: "history", content: <TerminalHistoryEntry sessionId={canSearchTerminal ? activeTab!.sessionId : null}
+    { id: "dashboard", label: paneToolbarStrings.openInDashboard, show: Boolean(trialTab || activeTab),
+      run: () => {
+        if (trialTab) void requestDashboard({ kind: "trial", tabId: trialTab.tabId });
+        else if (activeTab) void requestDashboard({ tabId: activeTab.id, sessionId: activeTab.sessionId });
+      } },
+    { id: "history", show: !trialTab, content: <TerminalHistoryEntry sessionId={canSearchTerminal ? activeTab!.sessionId : null}
         visible={isVisible} variant="menu" /> },
-    { id: "duplicate", label: paneToolbarStrings.duplicateSession, show: Boolean(activeMeta?.agentKind && activeMeta.agentSessionId),
+    { id: "duplicate", label: paneToolbarStrings.duplicateSession, show: !trialTab && Boolean(activeMeta?.agentKind && activeMeta.agentSessionId),
       disabled: activeTab ? duplicatingTabIds.has(activeTab.id) : true,
       run: () => { if (activeTab) void handleDuplicateSession(activeTab, activeTabLabel); } },
     { id: "split-right", label: paneToolbarStrings.splitRight, show: Boolean(onSplitRight && showSplitRightButton), run: onSplitRight },
     { id: "split-down", label: paneToolbarStrings.splitDown, show: Boolean(onSplitDown && showSplitDownButton), run: onSplitDown },
     { id: "zoom", label: isZoomed ? paneToolbarStrings.restorePane : paneToolbarStrings.zoomPane,
       show: Boolean(!visibleActions.includes("zoom") && onZoomToggle), run: onZoomToggle },
-    { id: "reopen", label: terminalPaneStrings.reopenTab, disabled: !peekClosedPane(),
+    ...(trial ? [{
+      id: "reopen", label: terminalPaneStrings.reopenTab, disabled: !selectClosedTab(),
+      title: selectClosedTab() ? undefined : terminalPaneStrings.noClosedTab,
+      run: () => { if (selectClosedTab()) window.dispatchEvent(new Event(TAB_RESTORE_CLOSED_EVENT)); },
+    }] : [{
+      id: "reopen", label: terminalPaneStrings.reopenTab, disabled: !peekClosedPane(),
       title: !peekClosedPane() ? terminalPaneStrings.noClosedTab : undefined,
-      run: () => { if (peekClosedPane()) window.dispatchEvent(new Event(TAB_RESTORE_CLOSED_EVENT)); } },
+      run: () => { if (peekClosedPane()) window.dispatchEvent(new Event(TAB_RESTORE_CLOSED_EVENT)); },
+    }]),
     { id: "close-pane", label: paneToolbarStrings.closePaneWithHidden(hiddenTabs.length), show: pane.tabs.length > 1,
       disabled: !canCloseWholePane || !onClose,
       title: canCloseWholePane ? paneToolbarStrings.reopenActiveOnly
@@ -1564,7 +1583,7 @@ export default memo(function PaneTabBar({
     const dormantDescription = activeTabDeclared ? undefined : dormantAgentDescription(activeMark);
     const detail = attentionDetail(activeAttention);
     const tabTitle = activeTabDeclared
-      ? declaredLaunchEnabled ? `${label} — まだ起動していません。クリックで起動` : `${label} — 起動は無効化中`
+      ? declaredLaunchEnabled ? `${label} — まだ起動していません。クリックで起動` : `${label} — 今は起動できません`
       : dormantDescription ? `${label} — ${dormantDescription}` : detail ? `${label} — ${detail}` : label;
     return <div
       data-pane-tab-strip={pane.id}
@@ -1655,8 +1674,9 @@ export default memo(function PaneTabBar({
     >
       {activeMark ? <TabAgentIcon mark={activeMark} indicator={activeStatusIndicator} /> : <TabStatusIndicatorDot indicator={activeStatusIndicator} />}
       <span className="pane-active-heading-name" style={{ fontFamily: "var(--cmux-font-mono)", fontSize: "var(--cmux-font-size-xs)" }}>
-        {activeTabDeclared ? `＋ ${label}（まだ）` : label}
+        {activeTabDeclared ? `＋ ${label}・未起動` : label}
       </span>
+      <ClaudeSessionLaunchBadge kind={tab.agentKind} sessionId={tab.agentSessionId ?? tab.claudeSessionId} />
       <TabAccountBadge accountId={tab.agentAccountId} sessionId={tab.sessionId} />
       {!activeTabDeclared && activeStateLabel ? <span className="pane-session-state" role="status"
         data-session-state={activePresentation ?? "unknown"}>{activeStateLabel}</span> : null}
@@ -1700,7 +1720,18 @@ export default memo(function PaneTabBar({
           data-savepoint-drop-tab-id={activeTab?.id}>
           {activeHeading}
           {/* The tab's own ×, right after its name: closes this tab only (hidden tabs stay), like Ctrl+Alt+W. */}
-          {activeHeading && headerCloseButton}
+          {activeHeading && !trialTab && headerCloseButton}
+          {trial && trial.tabs.length > 0 && <div data-trial-pane-tabs className="trial-conversation__tabs" role="group" aria-label="新しい表示のタブ">
+            {trial.tabs.map((tab, index) => <span key={tab.tabId}>
+              <button type="button" data-trial-tab={tab.tabId} aria-pressed={trialTab?.tabId === tab.tabId}
+                onPointerDown={event => event.stopPropagation()} onClick={event => {
+                  event.stopPropagation();
+                  selectTrialTab(tab.place, tab.tabId);
+                }}>{trial.tabs.length === 1 ? "Codex" : `Codex ${index + 1}`}</button>
+              {trialTab?.tabId === tab.tabId && <button type="button" aria-label="Codex のタブを閉じる"
+                onClick={() => void closeTrialConversation(tab)}><CloseIcon /></button>}
+            </span>)}
+          </div>}
           <div className="pane-heading-spacer" aria-hidden="true" />
         </div>
         {hiddenTabs.length > 0 && (
@@ -1962,3 +1993,15 @@ export default memo(function PaneTabBar({
     </>
   );
 });
+
+const TrialPaneTabBar = memo(function TrialPaneTabBar(props: PaneTabBarProps) {
+  const place = { workspaceId: props.workspaceId, paneId: props.pane.id };
+  const tab = useTrialPaneTab(place);
+  const tabs = useTrialTabs().filter(row => row.place.workspaceId === place.workspaceId && row.place.paneId === place.paneId);
+  useTrialConversationStore(state => state.closed);
+  const ready = useTrialConversationStore(state => state.ready);
+  useTrialConversationStore(state => state.refreshing);
+  return <PaneTabBar {...props} trial={{ tab, tabs, ready }} />;
+});
+
+export default trialUiEnabled ? TrialPaneTabBar : PaneTabBar;

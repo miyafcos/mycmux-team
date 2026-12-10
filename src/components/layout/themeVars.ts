@@ -7,7 +7,7 @@ import { resolveAccentTextColor } from "../theme/colorContrast";
 import { compositeOver } from "../../lib/theme/oklab";
 import { DEFAULT_THEME_BACKGROUND } from "../../lib/themeBackgrounds";
 import { IS_MAC } from "../../lib/keybindings";
-import { UI_FONT_FALLBACK, MONO_FONT_FALLBACK, fontStackWithFallback } from "../../lib/fontAvailability";
+import { MONO_FONT_FALLBACK, fontStackWithFallback, resolveUiFontFamily } from "../../lib/fontAvailability";
 
 // Colour derivation no longer lives here. `resolveTheme()` in
 // src/lib/theme/resolveTheme.ts owns every colour-mix, wallpaper alpha and
@@ -45,6 +45,9 @@ export interface ThemeVarsInput {
   fontSize: number;
   lineHeight: number;
   uiFontScale: number;
+  uiFontSource?: string | null;
+  /** Platform for the UI-font default and system stack. */
+  isMac?: boolean;
   /**
    * Whether a wallpaper is really being painted. Defaults to what the settings
    * ask for; the app passes the narrower answer, because a preset that has not
@@ -64,7 +67,7 @@ export interface ThemeVarsInput {
 export function buildThemeVars(input: ThemeVarsInput): CSSProperties {
   const { theme, background, uiDensity, fontFamily, fontSize, lineHeight, uiFontScale } = input;
   const mediaActive = input.mediaActive ?? isMediaBackgroundActive(background);
-  const uiFontFamily = fontStackWithFallback(fontFamily, UI_FONT_FALLBACK);
+  const uiFontFamily = resolveUiFontFamily(fontFamily, input.uiFontSource, input.isMac ?? false);
 
   const densityTokens = UI_DENSITY_TOKENS[uiDensity];
   const densitySpace = (base: number) => `${Math.round(base * densityTokens.spaceScale)}px`;

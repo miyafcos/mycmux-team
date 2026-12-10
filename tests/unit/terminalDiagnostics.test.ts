@@ -3,6 +3,7 @@ const invoke = vi.hoisted(() => vi.fn().mockResolvedValue(undefined));
 vi.mock("@tauri-apps/api/core", async original => ({ ...await original<typeof import("@tauri-apps/api/core")>(), invoke }));
 import { makeSessionId } from "../../src/lib/constants";
 import { reportTerminalDiagnostic, terminalDiagnosticPayload, TERMINAL_DIAGNOSTIC_WINDOW_MS } from "../../src/lib/terminalDiagnostics";
+import { watchTerminalQueue } from "../../src/lib/terminalRecoveryDiagnostics";
 
 afterEach(() => { vi.useRealTimers(); invoke.mockClear(); });
 it("diagnostics_twoCausesInOneWindowStayAttributable", () => {
@@ -37,6 +38,30 @@ it("diagnostic lines only accept bounded numbers, fixed enums and short IDs", ()
   expect(key(tabB)).toMatch(/^[a-f0-9]{8}$/);
   expect(key(tabA)).not.toBe(key(tabB));
   expect(key("pty-/private/file/00000001-8888-4999-8aaa-bbbbbbbbbbbb")).toBe("unknown");
+});
+
+it("samples the terminal queue at recovery and requests heap observations after 10 and 30 seconds", async () => {
+  vi.useFakeTimers();
+  const session = "d0123456";
+  const term = {};
+  const stop = watchTerminalQueue(session, () => ({ term: 1, bytes: 4096, batches: 2 }));
+  try {
+    reportTerminalDiagnostic("progress", "stall", session, term, {}, { reason: "channel" });
+    reportTerminalDiagnostic("recovery", "start", session, term, {}, { reason: "channel" });
+    const [stall, start] = invoke.mock.calls.map(([, args]) => args.diagnostic);
+    expect(stall.freeze).toMatchObject({ sessionId: session, queues: [{ term: 1, bytes: 4096, batches: 2 }] });
+    expect(start.recoveryId).toEqual(expect.any(String));
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(invoke.mock.lastCall?.[1]).toMatchObject({
+      heapSample: { recoveryId: start.recoveryId, delayMs: 10_000, elapsedMs: 10_000 },
+    });
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(invoke.mock.lastCall?.[1]).toMatchObject({
+      heapSample: { recoveryId: start.recoveryId, delayMs: 30_000, elapsedMs: 30_000 },
+    });
+  } finally {
+    stop();
+  }
 });
 
 it("heartbeat counts live parse tickets until both accepted and cancelled callbacks end", async () => {

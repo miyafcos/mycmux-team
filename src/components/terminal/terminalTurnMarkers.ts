@@ -39,6 +39,7 @@ const turnMarkSnapshots = new Map<string, TurnMarkSnapshot[]>();
 registerTerminalCacheEvictionCleanup((sessionId) => {
   turnDrafts.delete(sessionId);
   turnMarkSnapshots.delete(sessionId);
+  cancelPendingTurns(sessionId);
 });
 
 export function resolveTurnTerminal(sessionId: string): Terminal | undefined {
@@ -77,14 +78,17 @@ function placeTurnMark(
   label: string,
   at: number,
   scrollbackOffset?: number,
+  existingMarker?: SessionTurnMark["marker"],
 ): void {
-  const marker = term.registerMarker(0);
+  const marker = existingMarker ?? term.registerMarker(0);
   if (!marker) return;
 
   const next = terminalTurnMarks.get(sessionId) ?? pruneTurnMarks(sessionId);
   const entry: SessionTurnMark = { marker, label, at };
   if (scrollbackOffset !== undefined) entry.scrollbackOffset = scrollbackOffset;
   next.push(entry);
+  // A mark that waited for its echo can land after a later turn's mark.
+  if (existingMarker) next.sort((left, right) => left.marker.line - right.marker.line);
   terminalTurnMarks.set(sessionId, next);
   bindMarkerDispose(sessionId, marker);
 
@@ -94,6 +98,170 @@ function placeTurnMark(
   }
 
   emitTurnMarks(sessionId);
+}
+
+// A turn-mark title is only ever built from text that is actually on the
+// terminal screen. Typed input is not trusted by itself: a shell can read a
+// password with echo off, and that text must never reach the mark list (which
+// is persisted into data.json). The screen is the proof that the text was
+// public, so every title is checked against the buffer before it is kept.
+const TURN_ECHO_WAIT_MS = 3000;
+const TURN_PENDING_MAX_PER_SESSION = 20;
+// Titles at least this long (after dropping whitespace) are accepted when they
+// appear anywhere near the cursor, which covers full-screen agent prompts whose
+// caret is not on the typed line. Shorter titles must sit on the prompt line.
+const TURN_FREE_MATCH_MIN_CHARS = 6;
+const TURN_WINDOW_UP_ROWS = 20;
+const TURN_WINDOW_DOWN_ROWS = 30;
+
+interface PendingTurn {
+  term: Terminal;
+  marker: NonNullable<SessionTurnMark["marker"]>;
+  label: string;
+  compactLabel: string;
+  minIndex: number;
+  at: number;
+  scrollbackOffset?: number;
+  cancel: () => void;
+}
+
+const pendingTurns = new Map<string, Set<PendingTurn>>();
+
+function cancelPendingTurns(sessionId: string): void {
+  const set = pendingTurns.get(sessionId);
+  if (!set) return;
+  pendingTurns.delete(sessionId);
+  for (const pending of [...set]) pending.cancel();
+}
+
+/** Whitespace and box-drawing borders differ between echo, wrap and TUI frames. */
+function compactScreenText(text: string): string {
+  return text.replace(/[\s\u2500-\u257f]+/g, "");
+}
+
+type TurnBuffer = Terminal["buffer"]["active"];
+
+function logicalLineStart(buf: TurnBuffer, row: number): number {
+  let start = row;
+  while (start > 0 && buf.getLine(start)?.isWrapped) start -= 1;
+  return start;
+}
+
+function rowsText(buf: TurnBuffer, from: number, to: number, endCol?: number): string {
+  let text = "";
+  for (let row = from; row <= to; row += 1) {
+    const line = buf.getLine(row);
+    if (!line) continue;
+    text += row === to && endCol !== undefined
+      ? line.translateToString(true, 0, endCol)
+      : line.translateToString(true);
+  }
+  return text;
+}
+
+/** Text of the cursor's logical line, from its first row up to the cursor. */
+function textBeforeCursor(buf: TurnBuffer): string {
+  const row = buf.baseY + buf.cursorY;
+  return compactScreenText(rowsText(buf, logicalLineStart(buf, row), row, buf.cursorX));
+}
+
+/** Whole logical line (all wrapped rows) that contains `row`. */
+function logicalLineText(buf: TurnBuffer, row: number): string {
+  let end = row;
+  while (end + 1 < buf.length && buf.getLine(end + 1)?.isWrapped) end += 1;
+  return compactScreenText(rowsText(buf, logicalLineStart(buf, row), end));
+}
+
+function turnLabelIsOnScreen(
+  buf: TurnBuffer,
+  compactLabel: string,
+  lineText: string,
+  minIndex: number,
+  anchorRow: number,
+): boolean {
+  if (!compactLabel) return false;
+  // Shell echo: the title sits on the prompt line, after what was already there.
+  if (lineText.indexOf(compactLabel, minIndex) !== -1) return true;
+  if ([...compactLabel].length < TURN_FREE_MATCH_MIN_CHARS) return false;
+  const from = Math.max(0, anchorRow - TURN_WINDOW_UP_ROWS);
+  const to = Math.min(buf.length - 1, anchorRow + TURN_WINDOW_DOWN_ROWS);
+  return compactScreenText(rowsText(buf, from, to)).includes(compactLabel);
+}
+
+function queuePendingTurn(
+  sessionId: string,
+  term: Terminal,
+  label: string,
+  compactLabel: string,
+  minIndex: number,
+  at: number,
+  scrollbackOffset?: number,
+): void {
+  const marker = term.registerMarker(0);
+  if (!marker) return;
+
+  let set = pendingTurns.get(sessionId);
+  if (!set) {
+    set = new Set();
+    pendingTurns.set(sessionId, set);
+  }
+  while (set.size >= TURN_PENDING_MAX_PER_SESSION) {
+    const oldest = set.values().next().value;
+    if (!oldest) break;
+    oldest.cancel();
+  }
+
+  let settled = false;
+  let writeSub: { dispose(): void } | null = null;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  const settle = (): void => {
+    if (settled) return;
+    settled = true;
+    writeSub?.dispose();
+    if (timer !== null) clearTimeout(timer);
+    const current = pendingTurns.get(sessionId);
+    current?.delete(pending);
+    if (current && current.size === 0) pendingTurns.delete(sessionId);
+  };
+  const pending: PendingTurn = {
+    term,
+    marker,
+    label,
+    compactLabel,
+    minIndex,
+    at,
+    cancel: () => {
+      settle();
+      marker.dispose();
+    },
+  };
+  if (scrollbackOffset !== undefined) pending.scrollbackOffset = scrollbackOffset;
+
+  const check = (): void => {
+    if (settled) return;
+    if (marker.isDisposed || marker.line < 0) {
+      settle();
+      return;
+    }
+    const buf = term.buffer.active;
+    if (buf.type !== "normal") {
+      pending.cancel();
+      return;
+    }
+    const lineText = logicalLineText(buf, marker.line);
+    if (!turnLabelIsOnScreen(buf, compactLabel, lineText, minIndex, marker.line)) return;
+    settle();
+    const duplicate = pruneTurnMarks(sessionId).some((mark) => mark.marker.line === marker.line);
+    if (duplicate) {
+      marker.dispose();
+      return;
+    }
+    placeTurnMark(sessionId, term, label, at, pending.scrollbackOffset, marker);
+  };
+
+  writeSub = term.onWriteParsed(check);
+  timer = setTimeout(() => pending.cancel(), TURN_ECHO_WAIT_MS);
+  set.add(pending);
 }
 
 export function noteTurnSubmit(
@@ -108,10 +276,37 @@ export function noteTurnSubmit(
   if (buf.type !== "normal") return;
 
   const label = turnLabelFrom(rawLabel);
+  const compactLabel = compactScreenText(label);
   const currentLine = buf.baseY + buf.cursorY;
   const kept = pruneTurnMarks(sessionId);
-  if (!shouldMarkTurn({ label, currentLine, now, last: lastKeptMark(kept) })) return;
+  if (!compactLabel || !shouldMarkTurn({ label, currentLine, now, last: lastKeptMark(kept) })) return;
 
+  const before = textBeforeCursor(buf);
+  const minIndex = Math.max(0, before.length - compactLabel.length);
+  if (turnLabelIsOnScreen(buf, compactLabel, before, minIndex, currentLine)) {
+    placeTurnMark(sessionId, term, label, now, scrollbackOffset);
+    return;
+  }
+  // Not on screen (yet): the echo may still be in flight, or the text was never
+  // echoed at all. Keep a marker on this row and only promote it once the title
+  // shows up there; otherwise it is dropped and the typed text is forgotten.
+  queuePendingTurn(sessionId, term, label, compactLabel, minIndex, now, scrollbackOffset);
+}
+
+/** Test seam: the pre-fix behaviour, for tests of marker geometry that do not echo. */
+export function __noteTurnSubmitUnverifiedForTests(
+  sessionId: string,
+  rawLabel: string,
+  now = Date.now(),
+  scrollbackOffset?: number,
+): void {
+  const term = resolveTurnTerminal(sessionId);
+  if (!term) return;
+  const buf = term.buffer.active;
+  if (buf.type !== "normal") return;
+  const label = turnLabelFrom(rawLabel);
+  const currentLine = buf.baseY + buf.cursorY;
+  if (!shouldMarkTurn({ label, currentLine, now, last: lastKeptMark(pruneTurnMarks(sessionId)) })) return;
   placeTurnMark(sessionId, term, label, now, scrollbackOffset);
 }
 
@@ -319,6 +514,7 @@ export function getTurnMarkData(sessionId: string): TurnMarkData[] {
 
 export function clearTurnMarks(sessionId: string): void {
   clearTurnDraft(sessionId);
+  cancelPendingTurns(sessionId);
   const marks = terminalTurnMarks.get(sessionId);
   if (!marks) return;
   terminalTurnMarks.delete(sessionId);

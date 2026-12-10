@@ -512,7 +512,7 @@ export function useAgentDormancy(enabled: boolean): void {
           useAgentDormancyStore.getState().setProposals(proposals);
           useAgentDormancyStore.getState().finishApprovals(Object.keys(approvals));
           if (proposals.some((entry) => !previousIds.has(entry.sessionId))) {
-            useToastStore.getState().pushToast(`休止候補が${proposals.length}件あります。確認するまでプロセスは終了しません`, "info", undefined,
+            useToastStore.getState().pushToast(`休止候補が${proposals.length}件あります。候補を確認するまでエージェントは止めません`, "info", undefined,
               isDetachedDashboardHost() ? undefined : [{ label: "候補を確認", run: openTabSweepInDashboard }], undefined, "system");
           }
         }

@@ -1,10 +1,17 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use rusqlite::Connection;
 
 use crate::livebrief::{
-    semantic_question_excerpt, PendingInputKind, SemanticEventEnvelope, SemanticEventKind,
+    semantic_question_excerpt, LiveBriefService, PendingInputKind, SemanticEventEnvelope, SemanticEventKind,
 };
+use crate::pty::{manager::SessionManager, monitor::{new_metadata_store, MetadataStore}};
+use crate::session_state::{Activity, Health, Lifecycle, UiSessionState};
+use crate::status_feed::{FeedSession, SessionStatus};
 
 use super::model::{
     AttentionCard, AttentionKind, CardState, EvidenceRef, PrimaryAction, ReplyRoute,
@@ -14,7 +21,7 @@ use super::rules::{
     evaluate, evaluate_resolutions, AttentionInput, AttentionObservation, AttentionSnapshot,
     ObservationKind,
 };
-use super::store;
+use super::{store, AttentionDatabase, PreviousObservations};
 
 fn observation(kind: AttentionKind) -> AttentionObservation {
     let key = format!("{}:case", kind.as_str());
@@ -257,10 +264,11 @@ fn four_open_cards_bundle_to_one_stalled_card() {
         current: AttentionSnapshot::default(),
         existing_cards: Vec::new(),
         tracked_pty_sessions: BTreeSet::new(),
-        now: 100,
+        now: 200,
     };
     store::apply_with_connection(&conn, &empty, true).unwrap();
     let cards = store::list_all_cards(&conn).unwrap();
+    assert!(cards.iter().filter(|card| card.state == CardState::Bundled).all(|card| card.last_seen_at == 100));
     assert_eq!(
         cards
             .iter()
@@ -317,11 +325,576 @@ fn disabled_cards_do_not_create_or_update_until_reenabled() {
     let disabled = store::apply_with_connection(&conn, &input, false).unwrap();
     assert!(!disabled.changed);
     assert!(disabled.cards.is_empty());
+    store::init_for_test(&conn).unwrap();
     assert!(store::list_all_cards(&conn).unwrap().is_empty());
 
     let enabled = store::apply_with_connection(&conn, &input, true).unwrap();
     assert!(enabled.changed);
     assert_eq!(enabled.cards.len(), 1);
+}
+
+#[test]
+fn disabled_worker_exits_before_opening_attention_tables_or_building_a_snapshot() {
+    let conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch(
+        "CREATE TABLE autonomy_settings(key TEXT PRIMARY KEY, value TEXT); \
+        INSERT INTO autonomy_settings VALUES ('attention_cards', 'off');",
+    )
+    .unwrap();
+    let database = std::sync::Mutex::new(AttentionDatabase {
+        connection: Some(conn),
+        ..Default::default()
+    });
+    let livebrief = crate::livebrief::LiveBriefService::new(
+        std::sync::Arc::new(crate::pty::manager::SessionManager::new()),
+        crate::pty::monitor::new_metadata_store(),
+    );
+    let (_, result) = super::evaluate_transition(
+        PreviousObservations::default(),
+        BTreeMap::new(),
+        livebrief,
+        &database,
+        std::time::Instant::now(),
+    )
+    .unwrap();
+    assert!(result.is_none());
+    let guard = database.lock().unwrap();
+    let table_count: usize = guard
+        .connection
+        .as_ref()
+        .unwrap()
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_schema WHERE name LIKE 'attention_%'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(table_count, 0);
+}
+
+fn feed(id: &str, epoch: Option<u64>, revision: u64, lifecycle: Lifecycle) -> FeedSession {
+    FeedSession {
+        session_id: id.into(), session_revision: revision,
+        status: SessionStatus {
+            session_epoch: epoch, lifecycle, activity: Activity::Idle,
+            attention: Default::default(), health: Health::Fresh, process: None,
+            last_evidence_at: 0, last_monitor_at: 0, last_output_at: 0, ui_state: UiSessionState::Idle,
+        },
+    }
+}
+
+const IDLE_PANE: &str = "attention-idle-pane";
+const IDLE_QUESTION: &str = "Can the parked sweep pick up this question?";
+
+struct IdlePane {
+    manager: Arc<SessionManager>,
+    metadata: MetadataStore,
+    service: LiveBriefService,
+    database: Mutex<AttentionDatabase>,
+    transcript: PathBuf,
+    epoch: u64,
+}
+
+impl IdlePane {
+    fn new(home: &Path) -> Self {
+        let manager = Arc::new(SessionManager::new());
+        let metadata = new_metadata_store();
+        manager.install_fixture_owner(IDLE_PANE, 11, Duration::from_secs(60), metadata.clone());
+        let epoch = manager.session_observation(IDLE_PANE).unwrap().0;
+        let codex_root = crate::ailog::codex_root().unwrap();
+        assert!(codex_root.starts_with(home));
+        std::fs::create_dir_all(&codex_root).unwrap();
+        let id = uuid::Uuid::new_v4().to_string();
+        let transcript = codex_root.join(format!("rollout-{id}.jsonl"));
+        std::fs::File::create(&transcript).unwrap();
+        crate::commands::session_mapping::write_session_mapping_file(IDLE_PANE, "codex", &id).unwrap();
+        let conn = crate::workorder::writer(&home.join("workorders.db")).unwrap();
+        store::init_for_test(&conn).unwrap();
+        store::set_tracked(&conn, IDLE_PANE, true, 100).unwrap();
+        let service = LiveBriefService::new(manager.clone(), metadata.clone());
+        Self {
+            manager,
+            metadata,
+            service,
+            database: Mutex::new(AttentionDatabase {
+                connection: Some(conn),
+                ..Default::default()
+            }),
+            transcript,
+            epoch,
+        }
+    }
+
+    fn append(&self, data: serde_json::Value) {
+        let mut file = std::fs::OpenOptions::new().append(true).open(&self.transcript).unwrap();
+        writeln!(file, "{data}").unwrap();
+    }
+
+    fn user_message(&self, message: &str) {
+        self.append(serde_json::json!({"type":"event_msg", "payload":{"type":"user_message", "message":message}}));
+    }
+
+    fn ask_question(&self) {
+        let arguments = serde_json::json!({"question":IDLE_QUESTION, "options":["yes", "no"]}).to_string();
+        self.append(serde_json::json!({"type":"response_item", "payload":{
+            "type":"function_call", "call_id":"idle-question", "name":"request_user_input", "arguments":arguments,
+        }}));
+    }
+
+    fn set_attention_enabled(&self, enabled: bool) {
+        let mut database = self.database.lock().unwrap();
+        database
+            .set_settings(
+                crate::workorder::AutonomySettingsPatch {
+                    attention_cards: Some(enabled),
+                    auto_advance: None,
+                },
+                100,
+                &self.service,
+                || vec![feed(IDLE_PANE, Some(self.epoch), 1, Lifecycle::Alive)],
+            )
+            .unwrap();
+    }
+
+    fn baseline(&self) -> PreviousObservations {
+        let initial = feed(IDLE_PANE, Some(self.epoch), 1, Lifecycle::Alive);
+        super::capture_baseline(&super::sessions_by_id(vec![initial]), &self.service, &mut self.database.lock().unwrap()).unwrap()
+    }
+
+    fn evaluate(&self, previous: PreviousObservations, revision: u64, lifecycle: Lifecycle) -> (PreviousObservations, store::EvaluationResult) {
+        self.evaluate_at(previous, revision, lifecycle, std::time::Instant::now())
+    }
+
+    fn evaluate_at(
+        &self,
+        previous: PreviousObservations,
+        revision: u64,
+        lifecycle: Lifecycle,
+        changed_at: std::time::Instant,
+    ) -> (PreviousObservations, store::EvaluationResult) {
+        let statuses =
+            super::sessions_by_id(vec![feed(IDLE_PANE, Some(self.epoch), revision, lifecycle)]);
+        let (current, result) = super::evaluate_transition(
+            previous,
+            statuses,
+            self.service.clone(),
+            &self.database,
+            changed_at,
+        )
+        .unwrap();
+        (current, result.unwrap())
+    }
+}
+
+#[test]
+fn an_idle_sweep_ingests_the_next_tail_and_creates_the_question_card() {
+    let home = tempfile::tempdir().unwrap();
+    let _owned_home = crate::unit_test_dirs::fixture_home(&home);
+    crate::history::with_fixture_store(|| {
+        let fixture = IdlePane::new(home.path());
+        fixture.user_message("parkedbaselinehistory");
+        let previous = fixture.baseline();
+        assert_eq!(crate::history::fixture_open_turn_count(), Some(1));
+        let filters = crate::history::SearchFilters::default();
+        assert!(crate::history::search("parkedappendhistory", &filters, 10).unwrap().is_empty());
+
+        fixture.user_message("parkedappendhistory");
+        fixture.ask_question();
+        // The status debounce outlasts the 500 ms refresh guard but is shorter
+        // than the ordinary event readers' five-second idle grace.
+        std::thread::sleep(Duration::from_millis(550));
+        let (_, result) = fixture.evaluate(previous, 2, Lifecycle::Alive);
+        assert!(result.changed);
+        assert_eq!(result.cards.len(), 1);
+        assert_eq!(result.cards[0].kind, AttentionKind::AgentAsked);
+        assert!(result.cards[0].evidence[0].detail.contains(IDLE_QUESTION));
+        assert_eq!(crate::history::search("parkedappendhistory", &filters, 10).unwrap().len(), 1);
+        assert_eq!(crate::history::fixture_open_turn_count(), Some(1));
+    });
+}
+
+#[test]
+fn subscribed_evaluation_refreshes_a_snapshot_older_than_the_status_change_once() {
+    let home = tempfile::tempdir().unwrap();
+    let _owned_home = crate::unit_test_dirs::fixture_home(&home);
+    let fixture = IdlePane::new(home.path());
+    fixture.service.subscribe("attention-test");
+    fixture.user_message("initial task");
+    let previous = fixture.baseline();
+    fixture.ask_question();
+    let changed_at = std::time::Instant::now();
+    // The status debounce normally outlasts the minimum refresh interval.
+    std::thread::sleep(Duration::from_millis(550));
+    let ((previous, result), counts) = crate::diag::cpu::capture(|| {
+        fixture.evaluate_at(previous, 2, Lifecycle::Alive, changed_at)
+    });
+    assert_eq!(result.cards.len(), 1);
+    assert_eq!(result.cards[0].kind, AttentionKind::AgentAsked);
+    assert_eq!(counts.livebrief_rounds, 1);
+    let (_, cached) = crate::diag::cpu::capture(|| {
+        fixture.evaluate_at(previous, 3, Lifecycle::Alive, changed_at)
+    });
+    assert_eq!(cached.livebrief_rounds, 0);
+}
+
+#[test]
+fn attention_timing_starts_after_its_on_demand_sweep() {
+    let home = tempfile::tempdir().unwrap();
+    let _owned_home = crate::unit_test_dirs::fixture_home(&home);
+    let fixture = IdlePane::new(home.path());
+    let (_, counts) = crate::diag::cpu::capture(|| {
+        fixture.evaluate(PreviousObservations::default(), 1, Lifecycle::Alive)
+    });
+    assert_eq!(counts.livebrief_rounds, 1);
+    assert!(counts.attention_started.unwrap() >= counts.livebrief_recorded.unwrap());
+}
+
+#[test]
+fn a_pty_that_ends_during_idle_resolves_its_question_even_if_retained() {
+    for retired in [false, true] {
+        let home = tempfile::tempdir().unwrap();
+        let _owned_home = crate::unit_test_dirs::fixture_home(&home);
+        let fixture = IdlePane::new(home.path());
+        fixture.user_message("prompt fixture");
+        fixture.ask_question();
+        let (previous, initial) = fixture.evaluate(PreviousObservations::default(), 1, Lifecycle::Alive);
+        let question_id = initial.cards[0].id.clone();
+        assert_eq!(initial.cards[0].kind, AttentionKind::AgentAsked);
+
+        if retired {
+            drop(fixture.manager.retire(IDLE_PANE).unwrap());
+        }
+        std::thread::sleep(Duration::from_millis(550));
+        let (_, result) = fixture.evaluate(previous, 2, Lifecycle::Exited);
+        assert_eq!(result.cards.len(), 1);
+        assert_eq!(result.cards[0].kind, AttentionKind::WorkStopped);
+        let conn = fixture.database.lock().unwrap();
+        let cards = store::list_all_cards(conn.connection.as_ref().unwrap()).unwrap();
+        assert_eq!(cards.iter().find(|card| card.id == question_id).unwrap().state, CardState::Resolved);
+        assert_eq!(fixture.service.cached_attention_sessions().len(), usize::from(!retired));
+    }
+}
+
+#[test]
+fn startup_baseline_reads_an_existing_question_without_reopening_its_card() {
+    let home = tempfile::tempdir().unwrap();
+    let _owned_home = crate::unit_test_dirs::fixture_home(&home);
+    let mut fixture = IdlePane::new(home.path());
+    fixture.user_message("existing task");
+    fixture.ask_question();
+    let (_, initial) = fixture.evaluate(PreviousObservations::default(), 1, Lifecycle::Alive);
+    let question_id = initial.cards[0].id.clone();
+    assert_eq!(initial.cards[0].kind, AttentionKind::AgentAsked);
+    {
+        let conn = fixture.database.lock().unwrap();
+        assert!(store::resolve_card(conn.connection.as_ref().unwrap(), &question_id, 100).unwrap());
+    }
+    fixture.service = LiveBriefService::new(fixture.manager.clone(), fixture.metadata.clone());
+    assert!(fixture.service.cached_attention_sessions().is_empty());
+
+    let baseline = fixture.baseline();
+    let PreviousObservations::Full(snapshot) = &baseline else { panic!("enabled baseline must include transcript evidence"); };
+    assert!(snapshot.observations.values().any(|item| item.fingerprint == initial.cards[0].fingerprint));
+    let (_, result) = fixture.evaluate(baseline, 2, Lifecycle::Alive);
+    assert!(!result.changed);
+    let conn = fixture.database.lock().unwrap();
+    let cards = store::list_all_cards(conn.connection.as_ref().unwrap()).unwrap();
+    assert_eq!(cards.len(), 1);
+    assert_eq!(cards[0].id, question_id);
+    assert_eq!(cards[0].state, CardState::Resolved);
+    assert_eq!(cards[0].revision, initial.cards[0].revision);
+}
+
+#[test]
+fn reenabled_attention_creates_the_first_new_stop_but_skips_stops_seen_while_off() {
+    let home = tempfile::tempdir().unwrap();
+    let _owned_home = crate::unit_test_dirs::fixture_home(&home);
+    let fixture = IdlePane::new(home.path());
+    fixture.set_attention_enabled(false);
+    let earlier = feed("earlier-stop", None, 1, Lifecycle::Exited);
+    let first = feed(IDLE_PANE, Some(fixture.epoch), 1, Lifecycle::Alive);
+    let (previous, result) = super::evaluate_transition(
+        PreviousObservations::default(),
+        super::sessions_by_id(vec![earlier.clone(), first]),
+        fixture.service.clone(),
+        &fixture.database,
+        std::time::Instant::now(),
+    )
+    .unwrap();
+    assert!(result.is_none());
+    {
+        let conn = fixture.database.lock().unwrap();
+        store::set_tracked(conn.connection.as_ref().unwrap(), "earlier-stop", true, 100).unwrap();
+    }
+    fixture.set_attention_enabled(true);
+    let stopped = feed(IDLE_PANE, Some(fixture.epoch), 2, Lifecycle::Exited);
+    let (_, result) = super::evaluate_transition(
+        previous,
+        super::sessions_by_id(vec![earlier, stopped]),
+        fixture.service.clone(),
+        &fixture.database,
+        std::time::Instant::now(),
+    )
+    .unwrap();
+    let result = result.unwrap();
+    assert_eq!(result.cards.len(), 1);
+    assert_eq!(result.cards[0].kind, AttentionKind::WorkStopped);
+    assert_eq!(result.cards[0].session, Some(SessionRef::Pty { pty_session_id: IDLE_PANE.into() }));
+}
+
+fn budget_limited_order(fixture: &IdlePane, id: &str) -> crate::workorder::WorkOrderId {
+    use crate::workorder::{
+        self, CoordinationBudget, Criterion, LogicalSessionId, PlanDraft, SessionBinding,
+        SessionRole, WorkItem, WorkItemId, WorkItemState, WorkOrderId,
+    };
+
+    let workorder_id = WorkOrderId::try_new(id).unwrap();
+    let integrator = LogicalSessionId::try_new("integrator").unwrap();
+    let plan = PlanDraft {
+        goal: "Finish the work order".into(),
+        acceptance_criteria: vec![Criterion {
+            id: "done".into(),
+            description: "Complete the required item".into(),
+        }],
+        bindings: vec![SessionBinding {
+            logical_session_id: integrator.clone(),
+            roles: BTreeSet::from([SessionRole::Integrator]),
+            label_snapshot: None,
+            snapshot_event_id: None,
+        }],
+        work_items: vec![WorkItem {
+            id: WorkItemId::try_new("required-item").unwrap(),
+            objective: "Complete the required item".into(),
+            assignee: Some(integrator),
+            dependencies: Vec::new(),
+            expected_artifacts: Vec::new(),
+            write_scope: Vec::new(),
+            gates: Vec::new(),
+            required: true,
+            state: WorkItemState::Pending,
+        }],
+        budgets: CoordinationBudget {
+            max_replans: 0,
+            ..Default::default()
+        },
+    };
+    {
+        let mut database = fixture.database.lock().unwrap();
+        let conn = database.connection.as_mut().unwrap();
+        workorder::create_draft(conn, &workorder_id, &plan, 1).unwrap();
+        workorder::seal_plan(conn, &workorder_id, Default::default(), 2).unwrap();
+    }
+    workorder_id
+}
+
+#[test]
+fn reenabled_attention_distinguishes_cached_and_new_questions() {
+    for cached_while_off in [true, false] {
+        let home = tempfile::tempdir().unwrap();
+        let _owned_home = crate::unit_test_dirs::fixture_home(&home);
+        let fixture = IdlePane::new(home.path());
+        fixture.set_attention_enabled(false);
+        fixture.user_message("question fixture");
+        if cached_while_off {
+            fixture.ask_question();
+            assert!(fixture
+                .service
+                .snapshots()
+                .iter()
+                .any(|brief| brief.pending_prompt.is_some()));
+        }
+        let (disabled, off) = crate::diag::cpu::capture(|| fixture.baseline());
+        assert_eq!(off.livebrief_rounds, 0);
+        fixture.set_attention_enabled(true);
+        if !cached_while_off {
+            assert!(fixture.service.cached_attention_sessions().is_empty());
+            fixture.ask_question();
+        }
+        let (_, result) = fixture.evaluate(disabled, 2, Lifecycle::Alive);
+        let kinds: Vec<_> = result.cards.iter().map(|card| card.kind).collect();
+        if cached_while_off {
+            assert!(kinds.is_empty());
+        } else {
+            assert_eq!(kinds, [AttentionKind::AgentAsked]);
+        }
+    }
+}
+
+#[test]
+fn a_question_from_an_orphaned_session_can_transition_when_it_returns_after_reenable() {
+    let home = tempfile::tempdir().unwrap();
+    let _owned_home = crate::unit_test_dirs::fixture_home(&home);
+    let fixture = IdlePane::new(home.path());
+    fixture.set_attention_enabled(false);
+    fixture.user_message("waiting session");
+    fixture.ask_question();
+    fixture.service.snapshots();
+    let orphaned = || vec![feed(IDLE_PANE, Some(fixture.epoch), 2, Lifecycle::Orphaned)];
+    let (disabled, result) = super::evaluate_transition(
+        PreviousObservations::default(),
+        super::sessions_by_id(orphaned()),
+        fixture.service.clone(),
+        &fixture.database,
+        std::time::Instant::now(),
+    )
+    .unwrap();
+    assert!(result.is_none());
+    fixture
+        .database
+        .lock()
+        .unwrap()
+        .set_settings(
+            crate::workorder::AutonomySettingsPatch {
+                attention_cards: Some(true),
+                auto_advance: None,
+            },
+            100,
+            &fixture.service,
+            orphaned,
+        )
+        .unwrap();
+    let (_, result) = fixture.evaluate(disabled, 3, Lifecycle::Alive);
+    assert_eq!(result.cards.len(), 1);
+    assert_eq!(result.cards[0].kind, AttentionKind::AgentAsked);
+}
+
+#[test]
+fn reenabled_attention_does_not_reopen_a_resolved_question_with_an_empty_cache() {
+    let home = tempfile::tempdir().unwrap();
+    let _owned_home = crate::unit_test_dirs::fixture_home(&home);
+    let mut fixture = IdlePane::new(home.path());
+    fixture.user_message("existing task");
+    fixture.ask_question();
+    let (_, initial) = fixture.evaluate(PreviousObservations::default(), 1, Lifecycle::Alive);
+    let id = &initial.cards[0].id;
+    {
+        let db = fixture.database.lock().unwrap();
+        assert!(store::resolve_card(db.connection.as_ref().unwrap(), id, 10).unwrap());
+    }
+    fixture.set_attention_enabled(false);
+    fixture.service = LiveBriefService::new(fixture.manager.clone(), fixture.metadata.clone());
+    let disabled = fixture.baseline();
+    assert!(fixture.service.cached_attention_sessions().is_empty());
+    fixture.set_attention_enabled(true);
+    let (_, result) = fixture.evaluate(disabled, 2, Lifecycle::Alive);
+    assert!(!result.changed);
+    let db = fixture.database.lock().unwrap();
+    let cards = store::list_all_cards(db.connection.as_ref().unwrap()).unwrap();
+    assert_eq!(cards.len(), 1);
+    assert_eq!(&cards[0].id, id);
+    assert_eq!(cards[0].state, CardState::Resolved);
+}
+
+#[test]
+fn reenabled_attention_distinguishes_off_and_new_workorder_observations() {
+    let home = tempfile::tempdir().unwrap();
+    let _owned_home = crate::unit_test_dirs::fixture_home(&home);
+    let fixture = IdlePane::new(home.path());
+    fixture.set_attention_enabled(false);
+    budget_limited_order(&fixture, "order-while-off");
+    let disabled = fixture.baseline();
+    fixture.set_attention_enabled(true);
+    budget_limited_order(&fixture, "order-after-enable");
+
+    let (_, result) = fixture.evaluate(disabled, 2, Lifecycle::Alive);
+    assert_eq!(result.cards.len(), 1);
+    assert_eq!(result.cards[0].kind, AttentionKind::BudgetReached);
+    assert_eq!(
+        result.cards[0].workorder_id.as_deref(),
+        Some("order-after-enable")
+    );
+}
+
+#[test]
+fn reenabled_attention_keeps_resolved_question_and_workorder_cards_closed() {
+    let home = tempfile::tempdir().unwrap();
+    let _owned_home = crate::unit_test_dirs::fixture_home(&home);
+    let fixture = IdlePane::new(home.path());
+    let workorder_id = budget_limited_order(&fixture, "attention-order");
+    fixture.user_message("Continue the task");
+    fixture.ask_question();
+
+    let (before, initial) = fixture.evaluate(PreviousObservations::default(), 1, Lifecycle::Alive);
+    assert_eq!(initial.cards.len(), 2);
+    assert!(initial.cards.iter().any(|card| card.kind == AttentionKind::AgentAsked));
+    assert!(initial.cards.iter().any(|card| {
+        card.kind == AttentionKind::BudgetReached
+            && card.workorder_id.as_deref() == Some(workorder_id.as_str())
+    }));
+    let resolved = {
+        let database = fixture.database.lock().unwrap();
+        let conn = database.connection.as_ref().unwrap();
+        for card in &initial.cards {
+            assert!(store::resolve_card(conn, &card.id, 100).unwrap());
+        }
+        store::list_all_cards(conn).unwrap()
+    };
+
+    fixture.set_attention_enabled(false);
+    let alive = feed(IDLE_PANE, Some(fixture.epoch), 2, Lifecycle::Alive);
+    let (disabled, result) = super::evaluate_transition(
+        before.clone(),
+        super::sessions_by_id(vec![alive]),
+        fixture.service.clone(),
+        &fixture.database,
+        std::time::Instant::now(),
+    )
+    .unwrap();
+    assert!(result.is_none());
+
+    fixture.set_attention_enabled(true);
+    let (after, result) = fixture.evaluate(disabled, 3, Lifecycle::Alive);
+    let (PreviousObservations::Full(before), PreviousObservations::Full(after)) = (before, after)
+    else {
+        panic!("both enabled evaluations must contain the observed question and work order");
+    };
+    assert_eq!(before, after);
+    assert!(!result.changed);
+    assert!(result.cards.is_empty());
+    let database = fixture.database.lock().unwrap();
+    assert_eq!(
+        store::list_all_cards(database.connection.as_ref().unwrap()).unwrap(),
+        resolved
+    );
+}
+
+#[test]
+fn evaluation_reads_the_same_rows_and_vm_steps_as_old_resolved_cards_accumulate() {
+    let conn = Connection::open_in_memory().unwrap();
+    let now = 10_000_000;
+    let mut open = card(AttentionKind::AgentAsked, "open-with-evidence", Some("workorder-a"));
+    open.evidence.push(EvidenceRef { ref_id: "event-b".into(), ..open.evidence[0].clone() });
+    let mut recently_resolved = card(AttentionKind::AgentAsked, "recently-resolved", Some("workorder-a"));
+    recently_resolved.state = CardState::Resolved;
+    recently_resolved.resolved_at = Some(now - 1);
+    let mut recently_bundled = card(AttentionKind::AgentAsked, "recently-bundled", Some("workorder-a"));
+    recently_bundled.state = CardState::Bundled;
+    recently_bundled.last_seen_at = now - 60 * 60 * 1000;
+    recently_bundled.evidence.clear();
+    for item in [&open, &recently_resolved, &recently_bundled] {
+        store::upsert(&conn, item).unwrap();
+    }
+
+    let expected = store::list_open_cards(&conn).unwrap();
+    let initial = store::evaluation_read_cost(&conn);
+    assert_eq!(initial.0, 2);
+    assert_eq!(expected, vec![open]);
+
+    conn.execute_batch(
+        "WITH RECURSIVE numbers(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM numbers WHERE n < 10000)
+         INSERT INTO attention_cards
+         SELECT 'archived-' || n, 'archived-' || n, kind, waiting, severity, actor, freshness,
+                source_rank, workorder_id, session_json, why_now, impact, primary_action_json,
+                reply_route_json, resolution_predicate_json, 'resolved', 0, 100, revision, 200
+         FROM numbers, attention_cards WHERE fingerprint='recently-resolved';
+         INSERT INTO attention_card_evidence
+         SELECT id, 0, 'fixture', 'example', 'archived-ref', 'old details'
+         FROM attention_cards WHERE id LIKE 'archived-%';
+         ANALYZE;",
+    ).unwrap();
+    assert_eq!(store::list_open_cards(&conn).unwrap(), expected);
+    assert_eq!(store::evaluation_read_cost(&conn), initial);
+    println!("attention evaluation join rows={} vm_steps={} archived_cards=10000", initial.0, initial.1);
 }
 
 #[test]
@@ -407,7 +980,7 @@ fn semantic_question_fixture_preserves_agent_asked_text() {
         },
     }];
     assert_eq!(
-        semantic_question_excerpt(&events, "prompt-1").as_deref(),
+        semantic_question_excerpt(events.iter(), "prompt-1").as_deref(),
         Some("先に検証しますか")
     );
 }

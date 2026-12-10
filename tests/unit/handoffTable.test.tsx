@@ -32,7 +32,8 @@ describe("handoff table presentation", () => {
     const failed = renderToStaticMarkup(
       <HandoffPanelBody report={null} loading={false} error="boom" onRetry={() => {}} />,
     );
-    expect(failed).toContain("読み込み失敗");
+    expect(failed).toContain(">読み込み失敗<");
+    expect(failed).toContain("この表示を更新できませんでした。技術情報を確認して再試行してください。");
     expect(failed).toContain("boom");
 
     const idle = renderToStaticMarkup(

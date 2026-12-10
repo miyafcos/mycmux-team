@@ -61,7 +61,7 @@ export function PanelMenu({
         >
           {running ? (
             <button type="button" role="menuitem" onClick={() => void cancelIndex()} style={menuItemStyle}>
-              インデックスを中断
+              取り込みを中断
             </button>
           ) : (
             <button
@@ -71,7 +71,7 @@ export function PanelMenu({
               disabled={summarizing}
               style={{ ...menuItemStyle, opacity: summarizing ? 0.5 : 1 }}
             >
-              再インデックス（全量）
+              全記録を取り込み直す
             </button>
           )}
           {summarizing ? (

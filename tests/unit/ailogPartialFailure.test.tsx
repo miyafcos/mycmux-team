@@ -342,7 +342,7 @@ describe("AI log partial failures through the actual store and report components
     expect(section(view(), "ailog-sessions")).toContain("stage1-session-title");
     expect(section(view(), "ailog-compare")).toContain("gpt-6.1-sol");
     useAilogStore.setState({ overview: null, usageMetric: "sessions" });
-    expect(view()).toContain("セッション総数は未取得");
+    expect(view()).toContain("セッションの総数はまだ分かりません");
     expect(view()).not.toContain("セッション数 (期間合計)");
     useAilogStore.setState({ overview: { ...overview, totals: { ...totals, sessions: 0 } }, usageSeries: null, sessions: null, models: null });
     useAilogStore.setState({ loading: false, usageLoading: false });
@@ -374,8 +374,10 @@ describe("AI log partial failures through the actual store and report components
     const refresh = kind === "rework" ? useAilogStore.getState().refreshReworkRankings : useAilogStore.getState().refreshModelHandoffs;
     await refresh({ force: true });
     const renderReport = () => kind === "rework" ? <ReworkRankings /> : <HandoffTable />;
-    expect(renderToStaticMarkup(renderReport())).toContain("読み込み失敗");
-    expect(renderToStaticMarkup(renderReport())).toContain("section-down");
+    const failed = renderToStaticMarkup(renderReport());
+    expect(failed).toContain(">読み込み失敗<");
+    expect(failed).toContain("この表示を更新できませんでした。技術情報を確認して再試行してください。");
+    expect(failed).toContain("section-down");
     const host = document.createElement("div");
     const root = createRoot(host);
     try {
@@ -438,7 +440,7 @@ describe("AI log partial failures through the actual store and report components
     await useAilogStore.getState().refreshSessions();
     expect(section(view(), "ailog-purpose")).toContain("この期間の記録なし");
     expect(section(view(), "ailog-sessions")).not.toContain("まだ読み込んでいません");
-    expect(section(view(), "ailog-sessions")).not.toContain("読み込み失敗");
+    expect(section(view(), "ailog-sessions")).not.toContain("を読み込めませんでした");
   });
 
   it.each([
@@ -463,8 +465,8 @@ describe("AI log partial failures through the actual store and report components
     invokeMock.mockRejectedValueOnce(new Error("session-lookup-down"));
     useAilogStore.setState({ sessions: null });
     await useAilogStore.getState().refreshSessions({ force: true });
-    expect(view()).toContain("セッション一覧を取得できません");
-    expect(view()).not.toContain("次に確認するセッション候補はありません");
+    expect(view()).toContain("セッション一覧を取得できませんでした");
+    expect(view()).not.toContain("開ける会話はありません");
   });
 
   it("A7 overview-only recovery labels the unrequested prior period without claiming a pending request", async () => {
@@ -508,7 +510,7 @@ describe("AI log partial failures through the actual store and report components
     expect(section(html, "ailog-trend")).toContain("data-usage-day=");
     expect(section(html, "ailog-compare")).toContain("357");
     expect(section(html, "ailog-trend")).toContain("relative-series-down");
-    expect(section(html, "ailog-trend")).toContain("今回の要求と異なる期間");
+    expect(section(html, "ailog-trend")).toContain("表示中の集計は選んだ期間と異なります");
     expect(section(html, "ailog-trend")).toContain(formatLocalDateTime(relativeAnchor));
     expect(section(html, "ailog-overview")).not.toContain("入出力トークン (期間合計)");
     const requestedWindows = invokeMock.mock.calls.map(([, payload]) => payload.range).filter((entry) => entry.preset === "30d");

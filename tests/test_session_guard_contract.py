@@ -11,12 +11,15 @@ def test_resume_guard_precedes_all_launch_side_effects_and_skips_reattach() -> N
     terminal = text("src-tauri/src/commands/terminal.rs")
     wrapper = terminal[terminal.index("pub async fn create_session("):terminal.index("fn create_session_blocking(")]
     assert 'run_blocking("create_session", move || {' in wrapper
-    assert "create_session_blocking(app_handle, state, session_id, command, args, cols, rows, on_data, cwd, env, background_only.unwrap_or(false), attach_origin, restore_confirmed.unwrap_or(false), restore_reason, |_| Ok(attachment_context), attachment_window)" in wrapper
+    assert "create_session_blocking(app_handle, state, session_id, command, args, cols, rows, on_data, cwd, env, background_only.unwrap_or(false), attach_origin, restore_confirmed.unwrap_or(false), restore_reason, |_| Ok(attachment_context), attachment_window, reconnect_webview.as_deref())" in wrapper
     assert "restore_reason: Option<String>" in wrapper
     assert "window_proof(&caller.window())" in wrapper
     assert "attachment_context: crate::tearout::attachment_epoch::AttachmentContext" in wrapper
     assert "}).await" in wrapper
     create = terminal[terminal.index("fn create_session_blocking("):terminal.index("pub(crate) fn prepare_spawn_command(")]
+    reconnect = create[create.index("if let Some(webview) = reconnect_webview"):create.index("let mut requested_command")]
+    assert reconnect.index(".validate(") < reconnect.index("admit_terminal_reconnect") < reconnect.index("attach_existing(")
+    assert "return Ok(context)" in reconnect
     guard = create.index("LaunchClaim::acquire")
     assert "let _launch_claim = if reattach {\n        None" in create[:guard]
     for mutation in ["clear_codex_restore_report(", "remove_session_mapping_file(", "std::fs::create_dir_all(", "ensure_claude_project_trusted(", "write_launch_session_mapping(", "state.session_manager.create("]:

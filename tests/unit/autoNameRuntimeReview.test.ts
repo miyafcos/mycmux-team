@@ -221,7 +221,7 @@ it.each(["add", "remove"] as const)("K4-FIX-1 scheduler: held known jobs recompo
       binding: accepted.binding, meaningKey: accepted.meaningKey, fullName: "動画編集", strength: "strong", fresh: false,
     });
     expect(useAutoNameRuntimeStore.getState().invalidatedWorkspaces.size).toBe(0);
-    expect(useAutoNameRuntimeStore.getState().descriptions.get(ws.id)).toContain("前回の材料");
+    expect(useAutoNameRuntimeStore.getState().descriptions.get(ws.id)).toContain("前回の情報を表示");
     if (change === "add") expect(useAutoNameRuntimeStore.getState().descriptions.get(ws.id)).toContain("未取得 1件");
     for (const at of [1_270_000, 1_419_999]) {
       vi.setSystemTime(at); await s.runNow();
@@ -274,7 +274,7 @@ it("K4-FIX-2 scheduler: an unknown live binding change retires held support afte
     for (const [i, t] of known.entries()) expect(useAutoNameRuntimeStore.getState().meanings.get(t.id)).toMatchObject({
       binding: accepted[i].binding, meaningKey: accepted[i].meaningKey, strength: "strong", fresh: false,
     });
-    expect(useAutoNameRuntimeStore.getState().descriptions.get(ws.id)).toContain("前回の材料");
+    expect(useAutoNameRuntimeStore.getState().descriptions.get(ws.id)).toContain("前回の情報を表示");
     vi.setSystemTime(1_450_000); await s.runNow();
     expect(useWorkspaceListStore.getState().workspaces[0].name).toBe(first.name); expect(writes).toEqual([first]);
 

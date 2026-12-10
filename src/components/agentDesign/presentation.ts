@@ -27,7 +27,7 @@ export function itemRole(item: DesignItem, catalog: AgentDesignCatalog): string 
     const global = /^[a-z]:/i.test(root) ? path.toLowerCase().startsWith(root.toLowerCase() + "/") : path.startsWith(root + "/");
     return item.kind === "shadowedInstruction" ? "優先する別の指示がある文書" : global ? "共通の作業方針" : "この作業場所の作業方針";
   }
-  return ({ memoryIndex: "詳しい記憶を探すための案内", memoryDirectory: "詳しい記憶のファイル", skillListing: "先に渡されるスキルの名前と説明", skill: "作業の進め方を教える手順", hooks: "出来事に合わせて動く処理の登録", script: "PC が実行する処理の台本", mcp: "外の道具との接続", plugins: "スキルや道具を追加するまとまり", rule: "条件に合うときの作業方針", agent: "別の担当に渡す指示", privateCount: "鍵のファイル（値は伏せて表示）" } as Record<string, string>)[item.kind] ?? layerRoles[item.layer] ?? "項目の内容を確認";
+  return ({ memoryIndex: "詳しい記憶を探すための案内", memoryDirectory: "詳しい記憶のファイル", skillListing: "先に渡されるスキルの名前と説明", skill: "作業の進め方を教える手順", hooks: "出来事に合わせて動く処理の登録", script: "PC が実行する処理の台本", mcp: "外の道具との接続", plugins: "スキルや道具を追加するまとまり", rule: "条件に合うときの作業方針", agent: "別の担当に渡す指示", privateCount: "認証情報のファイル（値は伏せて表示）" } as Record<string, string>)[item.kind] ?? layerRoles[item.layer] ?? "項目の内容を確認";
 }
 export function initialLayerChars(service: DesignService, layer: number): number | null {
   return ({ 3: service.context.instructions, 4: service.context.memory, 5: service.context.listing, 6: service.context.startup } as Record<number, number | null>)[layer] ?? null;

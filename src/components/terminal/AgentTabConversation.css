@@ -84,6 +84,7 @@
 .terminal-transcript-panel--tab .cmux-dashboard-markdown,
 .terminal-transcript-panel--tab .cmux-dashboard-markdown a { overflow-wrap: anywhere; }
 .terminal-transcript-panel--tab pre { overflow-x: auto; font-family: var(--cmux-font-mono); }
+.terminal-transcript-panel--tab .cmux-dashboard-markdown-inline-code { font-family: var(--cmux-font-mono); }
 .terminal-transcript-panel--tab table { display: block; overflow-x: auto; }
 .terminal-transcript-panel--tab .cmux-archive-row > .cmux-archive-tool,
 .terminal-transcript-panel--tab .cmux-archive-tool,

@@ -42,7 +42,7 @@ export function buildTerminalPaneLaunch(
   const launchCommand = activeTab?.commandArgv?.[0] ?? agent?.command ?? "";
   const launchArgs = activeTab?.commandArgv?.length
     ? activeTab.commandArgv.slice(1)
-    : shellOnly && agent
+    : (shellOnly || launchThroughLauncher) && agent
     ? agent.args
     : agent
     ? buildLaunchArgs(

@@ -512,7 +512,7 @@ it.each(["hidden", "exited", "observed stopped", "starting"])("manual repaint re
   if (mode === "hidden") host.style.visibility = "hidden";
   if (mode === "exited") {
     mocks.exit!();
-    await vi.waitFor(() => expect(text().join("\n")).toContain("プロセスは終了しました"));
+    await vi.waitFor(() => expect(text().join("\n")).toContain("端末のプログラムが終了しました"));
   }
   if (mode === "observed stopped") usePaneMetadataStore.getState().setVolatileMetadata(sessionId, { ptyAlive: false });
   mocks.invoke.mockClear();

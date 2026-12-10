@@ -156,7 +156,7 @@ export class GroupingUnavailableError extends Error {
   readonly kind = "schema_incompatible" as const;
 
   constructor() {
-    super("永続データのschemaが未確認または非対応のため、タブ再配置を利用できません");
+    super("保存データの形式を確認できないか、対応していない形式のため、タブ再配置を利用できません。");
     this.name = "GroupingUnavailableError";
   }
 }

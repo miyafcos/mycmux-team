@@ -128,8 +128,8 @@ export function ChatColumn({
   const peerLabel = card.windowLabel && card.windowLabel !== windowLabel() ? card.windowLabel : null;
   const [receiver, setReceiver] = useState<{ label: string; present: boolean; failed: boolean } | null>(null);
   const receiverPresent = !peerLabel || (receiver?.label === peerLabel && receiver.present);
-  const receiverReason = receiver?.label !== peerLabel ? "その窓の受け口を確認しています"
-    : receiver.failed ? "その窓の受け口を確認できません" : "その窓は閉じています";
+  const receiverReason = receiver?.label !== peerLabel ? "移動先のウィンドウを確認しています"
+    : receiver.failed ? "移動先のウィンドウを確認できません" : "移動先のウィンドウが見つかりません";
   useEffect(() => {
     if (!peerLabel) return;
     let alive = true, inFlight = false;
@@ -228,7 +228,7 @@ export function ChatColumn({
                 if (card.attention?.attentionId) store.markSeen(card.tab.id, card.attention.attentionId);
               }
             }}><Check aria-hidden="true" />{card.manualDoneAt === undefined ? dashboardStrings.markDoneButton : dashboardStrings.unmarkDoneButton}</button>
-            <button type="button" className="cmux-dashboard-chat-header-action" aria-label={dormantDescription ? "会話を再開" : card.windowLabel && card.windowLabel !== windowLabel() ? "別の窓の対象タブへ移動" : "この窓の端末へ移動"} disabled={!receiverPresent} title={!receiverPresent ? receiverReason : dormantDescription ? "会話を再開" : peerLabel ? "別の窓の対象タブへ移動" : "この窓の端末へ移動"} onClick={(event) => { event.stopPropagation(); onJump(); }}>{dormantDescription ? <RotateCcw aria-hidden="true" /> : <ExternalLink aria-hidden="true" />}<span>{dormantDescription ? "会話を再開" : card.windowLabel && card.windowLabel !== windowLabel() ? "別の窓の対象タブへ移動" : "この窓の端末へ移動"}</span></button>
+            <button type="button" className="cmux-dashboard-chat-header-action" aria-label={dormantDescription ? "会話を再開" : card.windowLabel && card.windowLabel !== windowLabel() ? "別ウィンドウでこのタブを開く" : "元の画面でこのタブを開く"} disabled={!receiverPresent} title={!receiverPresent ? receiverReason : dormantDescription ? "会話を再開" : peerLabel ? "別ウィンドウでこのタブを開く" : "元の画面でこのタブを開く"} onClick={(event) => { event.stopPropagation(); onJump(); }}>{dormantDescription ? <RotateCcw aria-hidden="true" /> : <ExternalLink aria-hidden="true" />}<span>{dormantDescription ? "会話を再開" : card.windowLabel && card.windowLabel !== windowLabel() ? "別ウィンドウでこのタブを開く" : "元の画面でこのタブを開く"}</span></button>
             <button type="button" data-dashboard-chat-column-close={card.tab.id} className="cmux-dashboard-chat-column-close" aria-label={`${card.label} の会話の表示を閉じる`} title="会話の表示を閉じる" onClick={(event) => { event.stopPropagation(); onClose(); }}><X aria-hidden="true" /><span>会話の表示を閉じる</span></button>
           </div>
         </details>

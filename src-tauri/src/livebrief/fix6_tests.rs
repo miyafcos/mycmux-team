@@ -107,7 +107,7 @@ fn l1_same_conversation_replay_preserves_provisional_receipt_then_rebinds_defini
         let prior = refresh_autonomy(Some(prior), None, BASE + 10_000, None).unwrap();
         assert_output(&prior, case, &steps[4]);
         let replay = bootstrap_transcript_seeded(
-            &path, "claude", &binding(), "fix6", None, None, MAX_BOOTSTRAP_BYTES, Some(&prior),
+            &path, "claude", &binding(), "fix6", &mut TranscriptHistory::default(), MAX_BOOTSTRAP_BYTES, Some(&prior),
         ).unwrap();
         let replay = refresh_autonomy(Some(replay), Some(&prior), BASE + 11_000, None).unwrap();
         assert_output(&replay, case, &steps[4]);
@@ -116,7 +116,7 @@ fn l1_same_conversation_replay_preserves_provisional_receipt_then_rebinds_defini
         }
         std::fs::write(&path, body).unwrap();
         let delivered = bootstrap_transcript_seeded(
-            &path, "claude", &binding(), "fix6", None, None, MAX_BOOTSTRAP_BYTES, Some(&replay),
+            &path, "claude", &binding(), "fix6", &mut TranscriptHistory::default(), MAX_BOOTSTRAP_BYTES, Some(&replay),
         ).unwrap();
         let delivered = refresh_autonomy(Some(delivered), Some(&replay), BASE + 13_000, None).unwrap();
         assert_output(&delivered, case, steps.last().unwrap());

@@ -233,7 +233,7 @@ describe("cliAccountStore", () => {
     await useCliAccountStore.getState().switchTo("claude", profile.id);
 
     expect(pushToast).toHaveBeenCalledWith(
-      expect.stringContaining("一致を確認できません"),
+      expect.stringContaining("と一致するか確認できません。別のアカウントの可能性"),
       "warning",
     );
     expect(pushToast).not.toHaveBeenCalledWith(expect.stringContaining("切り替えました"), "info");

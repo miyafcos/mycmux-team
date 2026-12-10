@@ -3,6 +3,7 @@ import { WEB_PANE_URL_EVENT, type WebPaneUrlEvent } from "./webPaneApi";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { capturePaneFocusReturn, captureTemporaryFocusReturn } from "../../lib/focusController";
 import { convertFileSrc } from "@tauri-apps/api/core";
+import { folderAwareAssetUrl } from "../../lib/localAssetUrl";
 import { buildHtmlReviewRequest, htmlReviewStrings as s, type HtmlReviewCapture, type ReviewPageRevision, type ReviewTarget } from "../../lib/htmlReviewDraft";
 import { cancelHtmlReviewPicker, chooseHtmlReviewElement, captureHtmlReviewTarget, readHtmlReviewSelection, searchHtmlReviewTargets, validateHtmlReviewCapture } from "../../lib/htmlReviewCapture";
 import "./HtmlReviewDraftBar.css";
@@ -45,7 +46,7 @@ export default function HtmlReviewDraftBar({ tabId, sourcePath, previewPath, rel
   const [error, setError] = useState("");
   const epoch = useRef(0);
   const inFlight = useRef(false);
-  const expectedUrl = convertFileSrc(previewPath);
+  const expectedUrl = folderAwareAssetUrl(previewPath);
 
   useEffect(() => {
     epoch.current++;

@@ -1,6 +1,5 @@
 //! Physical JSONL coverage. Only LF commits a record, including after exit.
 //! Continuations carry offsets, never an unterminated record's bytes.
-use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
@@ -33,14 +32,14 @@ impl Scan {
 pub struct Span { pub start: u64, pub end: u64 }
 pub enum Next { Record(Span), Pending, End }
 
-pub struct Scanner<'a> {
-    file: &'a mut File,
+pub struct Scanner<'a, R> {
+    file: &'a mut R,
     fence: u64,
     block_start: u64,
     block: Vec<u8>,
 }
-impl<'a> Scanner<'a> {
-    pub fn new(file: &'a mut File, fence: u64) -> Self {
+impl<'a, R: Read + Seek> Scanner<'a, R> {
+    pub fn new(file: &'a mut R, fence: u64) -> Self {
         Self { file, fence, block_start: u64::MAX, block: Vec::new() }
     }
     fn load(&mut self, at: u64, budget: &mut Budget) -> Result<bool, String> {
@@ -99,7 +98,7 @@ impl<'a> Scanner<'a> {
     }
 }
 
-pub fn read_span(file: &mut File, span: Span, budget: &mut Budget) -> Result<Option<Vec<u8>>, String> {
+pub fn read_span(file: &mut (impl Read + Seek), span: Span, budget: &mut Budget) -> Result<Option<Vec<u8>>, String> {
     let len = usize::try_from(span.end - span.start).map_err(|_| "sourceChanged".to_string())?;
     if len > STRUCTURED_BYTES { return Ok(None); }
     if len > budget.remaining || !budget.available() { return Err("slicePending".into()); }
@@ -121,6 +120,7 @@ pub fn io_error(error: std::io::Error) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs::File;
     use std::io::Write;
     fn file(bytes: &[u8]) -> File {
         let mut f = tempfile::tempfile().unwrap(); f.write_all(bytes).unwrap(); f

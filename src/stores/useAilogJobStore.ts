@@ -92,7 +92,7 @@ export const useAilogJobStore = create<AilogJobState>((set, get) => ({
     }));
     try {
       const result = await ailogIndexStart(full);
-      if (result.alreadyRunning && !silent) set((state) => ({ index: { ...state.index, actionError: "インデックス処理はすでに実行中です" } }));
+      if (result.alreadyRunning && !silent) set((state) => ({ index: { ...state.index, actionError: "記録を取り込み中です。終わるまでお待ちください。" } }));
       await get().refreshIndexStatus();
     } catch (error) {
       set((state) => ({ index: { ...state.index, actionError: errorMessage(error) } }));
@@ -106,7 +106,7 @@ export const useAilogJobStore = create<AilogJobState>((set, get) => ({
     set((state) => ({ summarize: { ...state.summarize, actionError: null, dismissedError: null, progress: null } }));
     try {
       const result = await ailogSummarizeStart(undefined, force, { preset });
-      if (result.alreadyRunning) set((state) => ({ summarize: { ...state.summarize, actionError: "インデックスまたは要約処理がすでに実行中です" } }));
+      if (result.alreadyRunning) set((state) => ({ summarize: { ...state.summarize, actionError: "記録の取り込みか要約が進行中です。終わるまでお待ちください。" } }));
       await get().refreshSummarizeStatus(preset);
     } catch (error) {
       set((state) => ({ summarize: { ...state.summarize, actionError: errorMessage(error) } }));

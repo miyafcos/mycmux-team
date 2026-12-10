@@ -1202,23 +1202,23 @@ export function validateEditedPlan(
     if (!validName(group.title)) errors.push(`グループ「${group.groupId}」の名前が不正です`);
     if (group.disposition === "keep") {
       if (group.destination.kind !== "current_locations") {
-        errors.push(`グループ「${group.title}」の keep は current_locations である必要があります`);
+        errors.push(`グループ「${group.title}」には今の場所に残す設定と移動先の両方が指定されています`);
       }
-      if (group.layout !== null) errors.push(`グループ「${group.title}」の keep は layout null である必要があります`);
+      if (group.layout !== null) errors.push(`グループ「${group.title}」を今の場所に残す設定と、新しい配置の指定が重なっています`);
     }
     if (group.adopted && group.disposition === "reorganize") {
       if (group.destination.kind === "current_locations") {
-        errors.push(`グループ「${group.title}」の reorganize に current_locations は使えません`);
+        errors.push(`グループ「${group.title}」を再配置するには移動先を選んでください`);
       }
       if (group.destination.kind === "existing_workspace" && !existingIds.has(group.destination.workspaceId)) errors.push("存在しないワークスペースへの合流です");
       if (!group.layout) {
-        errors.push(`グループ「${group.title}」の layout がありません`);
+        errors.push(`グループ「${group.title}」の配置が決まっていません`);
         continue;
       }
-      if (group.layout.columns.length === 0) errors.push(`グループ「${group.title}」に空の列があります`);
+      if (group.layout.columns.length === 0) errors.push(`グループ「${group.title}」にタブの表示場所がありません`);
       for (const column of group.layout.columns) {
-        if (column.existingColumnPaneId !== undefined && (!column.existingColumnPaneId.trim() || group.destination.kind !== "existing_workspace")) errors.push("既存列の表示場所が不正です");
-        if (column.panes.length === 0) errors.push(`グループ「${group.title}」に空の列があります`);
+        if (column.existingColumnPaneId !== undefined && (!column.existingColumnPaneId.trim() || group.destination.kind !== "existing_workspace")) errors.push("移動先に指定した表示場所を確認できません");
+        if (column.panes.length === 0) errors.push(`グループ「${group.title}」に空の表示場所があります`);
         for (const pane of column.panes) {
           if (pane.tabIds.length === 0) errors.push(`グループ「${group.title}」にタブのない表示場所があります`);
           if (pane.existingPaneId !== undefined && (!pane.existingPaneId.trim() || group.destination.kind !== "existing_workspace")) errors.push("既存の表示場所への追加先が不正です");
@@ -1226,7 +1226,7 @@ export function validateEditedPlan(
       }
       const layoutIds = flattenLayoutTabIds(group.layout);
       if ([...group.tabIds].sort().join("\0") !== [...layoutIds].sort().join("\0")) {
-        errors.push(`グループ「${group.title}」の tabIds と layout が一致しません`);
+        errors.push(`グループ「${group.title}」で選んだタブと配置案のタブが一致しません`);
       }
       if (group.destination.kind === "new_workspace") {
         if (!validName(group.destination.proposedName)) {
@@ -1243,7 +1243,7 @@ export function validateEditedPlan(
   const adoptedNameError = uniqueStrings(adoptedNewNames, "新ワークスペース名");
   if (adoptedNameError) errors.push(adoptedNameError);
   for (const name of adoptedNewNames) {
-    if (existingNames.has(name)) errors.push(`新ワークスペース名が既存名と衝突しています: ${name}`);
+    if (existingNames.has(name)) errors.push(`「${name}」は別のワークスペースで使用中です。別の名前を選んでください`);
   }
   plan.unassignedTabIds.forEach(note);
   for (const id of allowed) {
@@ -1268,7 +1268,7 @@ export function classifyStale(
       issues.push({
         code: "workspace_missing",
         workspaceId,
-        message: `合流先ワークスペース ${workspaceId} が消えています`,
+        message: `移動先のワークスペースが見つかりません`,
       });
     }
   }
@@ -1280,7 +1280,7 @@ export function classifyStale(
       issues.push({
         code: "tab_closed",
         tabId: entry.tabId,
-        message: `タブ ${entry.tabId} が閉じられています`,
+        message: `配置案にあるタブはすでに閉じられています`,
       });
       continue;
     }
@@ -1288,14 +1288,14 @@ export function classifyStale(
       issues.push({
         code: "session_mismatch",
         tabId: entry.tabId,
-        message: `タブ ${entry.tabId} の sessionId が分析時と違います`,
+        message: `ワークスペース「${live.workspace.name}」にあるタブのセッションが分析後に変わりました`,
       });
     }
     if (live.workspace.id !== entry.workspaceId || live.pane.id !== entry.paneId) {
       issues.push({
         code: "tab_moved",
         tabId: entry.tabId,
-        message: `タブ ${entry.tabId} が分析後に手動で移動されています`,
+        message: `分析後にタブの場所が変わりました。現在のワークスペースは「${live.workspace.name}」です`,
       });
     }
   }

@@ -19,7 +19,7 @@ export function MechanismView({ catalog, service, layer, setLayer, query, onOpen
       const Icon = layerIcons[n]; const inLayer = items.filter(item => item.layer === n); const total = sumSize(inLayer); const initial = initialLayerChars(service, n);
       return <button key={n} data-ad-layer={n} aria-pressed={layer === n} className={"ad-map-card ad-layer-" + n + (layer === n ? " selected" : "") + ([3, 4, 5].includes(n) ? " initial" : " additional")} onClick={() => setLayer(n)}>
         <span className="ad-layer-icon"><Icon size={18} /></span><strong>{s.layerNames[n]}</strong><b>{initial != null ? "初期 " + chars(initial) : number(inLayer.length) + " 項目"}</b>
-        <span>{layerRoles[n]}</span><small>{initial == null && inLayer.length ? "ファイル " + sizeText(total.size) + (total.partial ? "（確認できた分）" : "") : n === 5 ? "一覧の名前・説明が先、本文は呼ばれたとき" : s.layerNotes[n]}</small><small>{n === 6 ? "起動の出力だけ初期量へ。他の実行記録は未収集" : number(inLayer.length) + " 項目 · 選んで中身を確認 →"}</small>
+        <span>{layerRoles[n]}</span><small>{initial == null && inLayer.length ? "ファイル " + sizeText(total.size) + (total.partial ? "（確認できた分）" : "") : n === 5 ? "一覧の名前・説明が先、本文は呼ばれたとき" : s.layerNotes[n]}</small><small>{n === 6 ? "起動時の出力だけを数えます。他の処理の実行は記録していません。" : number(inLayer.length) + " 項目 · 選んで中身を確認 →"}</small>
       </button>;
     })}</div><section className="ad-map-conversation"><h2>会話の始め</h2><AmountBand service={service} onPart={n => setLayer([3, 4, 5, 6][n])} />
       <p>必要時の本文や処理の登録を、初期量へ足しません。起動の処理の出力は、記録で確認できた分だけ含めます。</p><button onClick={onReading}>読む順番と量の内訳を確認 →</button>

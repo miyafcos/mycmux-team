@@ -68,8 +68,14 @@ describe("launcher spec keyboard navigation", () => {
     expect(cycleChoice("custom", claude.efforts, -1)).toBe("max");
   });
 
-  it("includes model, effort, and launch for Claude", () => {
-    expect(specRowsFor(claude)).toEqual(["model", "effort", "launch"]);
+  it("puts collaboration between effort and launch for Claude only", () => {
+    const rows = specRowsFor(claude, true);
+    expect(rows).toEqual(["account", "model", "effort", "subagent", "collab", "launch", "save"]);
+    expect(moveSpecRow(rows, "effort", 1)).toBe("subagent");
+    expect(moveSpecRow(rows, "collab", 1)).toBe("launch");
+    expect(moveSpecRow(rows, "launch", -1)).toBe("collab");
+    expect(moveSpecRow(rows, "collab", -1)).toBe("subagent");
+    expect(specRowsFor(getCatalogEntry("claude-codex")!)).not.toContain("collab");
   });
 
   it("offers Grok's vetted models while keeping the model input row", () => {
@@ -101,7 +107,7 @@ describe("launcher spec keyboard navigation", () => {
   });
 
   it("offers all five agy effort steps", () => {
-    expect(getLaunchEfforts(getCatalogEntry("agy"), "gemini-4-argon-high")).toEqual(["low", "medium", "high", "xhigh", "max"]);
+    expect(getLaunchEfforts(getCatalogEntry("agy"), "gemini-4-neon-high")).toEqual(["low", "medium", "high", "xhigh", "max"]);
   });
 
   it("omits effort only when no efforts exist", () => {

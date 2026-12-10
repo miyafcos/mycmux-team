@@ -5,7 +5,7 @@ import { TranscriptSearch, TRANSCRIPT_SEARCH_QUERY_LIMIT, type TranscriptSearchS
 
 function reasonText(reason: string | null): string {
   if (reason === "readerBusy") return "読み取りが混み合っているため、途中で止まりました";
-  if (reason === "readTimeout") return "読み取りを待つ時間の上限で、途中で止まりました";
+  if (reason === "readTimeout") return "読み取りに時間がかかり、検索が途中で止まりました";
   if (reason === "incompleteRecord") return "書き込み途中の記録はまだ検索できません";
   if (reason === "sourceChanged" || reason === "bindingChanged") return "会話の記録が変わったため、途中で止まりました";
   return "読み取れない記録があり、途中で止まりました";
@@ -16,7 +16,7 @@ export function transcriptSearchStatusText(state: TranscriptSearchState): string
   if (state.status === "composing") return "日本語の入力を確定すると検索します";
   if (state.status === "unavailable") return "このタブの会話記録を確認できると検索できます";
   if (state.status === "limited") return `${count} 件以上 · 件数の上限で止めました`;
-  if (state.status === "complete") return state.matches.length ? `全 ${count} 件（表示本文） · 最初まで検索しました` : "表示本文に見つかりません · 最初まで検索しました";
+  if (state.status === "complete") return state.matches.length ? `全 ${count} 件 · 表示できる本文を最初まで検索` : "0 件 · 表示できる本文を最初まで検索";
   if (state.status === "stopped") return `ここまでで ${count} 件 · 途中で止めました`;
   if (state.status === "partial") return `ここまでで ${count} 件 · ${reasonText(state.reason)}`;
   return `ここまでで ${count} 件 · ${state.status === "waiting" ? "検索を準備中" : "さかのぼって検索中"}`;
@@ -64,6 +64,6 @@ export function TranscriptHistorySearchBar({ search, onClose, newTail = false, v
     </div> : null}
     {!inline || state.query.trim() ? <div role="status" aria-live="polite" title={inline ? transcriptSearchStatusText(state) : undefined} data-transcript-search-status="true">{transcriptSearchStatusText(state)}</div> : null}
     {state.navigating ? <div role="status">一致した発言へ移動中</div> : state.navigationReason ? <div role="status">一致した発言を表示できません。もう一度検索して試してください。</div> : null}
-    {!inline ? <div className="terminal-transcript-search__scope">一致する発言を数えます。長い本文の続きは対象外。開始時点の記録を検索します。{newTail ? "新しい記録は、もう一度検索すると探せます。" : ""}</div> : null}
+    {!inline ? <div className="terminal-transcript-search__scope">検索を始めた時点の記録から、一致する発言を数えます。長い発言は表示できる部分だけを検索します。{newTail ? "その後の記録も探すには「もう一度検索」を押してください。" : ""}</div> : null}
   </div>;
 }

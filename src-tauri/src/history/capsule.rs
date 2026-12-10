@@ -19,6 +19,7 @@ pub(crate) fn turn_ids(
         .collect()
 }
 
+#[cfg(test)]
 pub(crate) fn build_capsules(
     logical_session_id: &str,
     source_log: &str,
@@ -43,12 +44,12 @@ pub(crate) fn build_capsules(
 }
 
 #[derive(Clone, Debug)]
-struct CapsuleBuilder {
+pub(super) struct CapsuleBuilder {
     capsule: MachineTurnCapsule,
 }
 
 impl CapsuleBuilder {
-    fn new(logical_session_id: &str, source_log: &str, event: &StoredEvent) -> Self {
+    pub(super) fn new(logical_session_id: &str, source_log: &str, event: &StoredEvent) -> Self {
         let mut evidence_event_ids = Vec::new();
         push_unique(&mut evidence_event_ids, event.event_id.clone());
         Self {
@@ -72,7 +73,15 @@ impl CapsuleBuilder {
         }
     }
 
-    fn apply(&mut self, event: &StoredEvent) {
+    pub(super) fn resume(capsule: MachineTurnCapsule) -> Self {
+        Self { capsule }
+    }
+
+    pub(super) fn open_capsule(&self) -> &MachineTurnCapsule {
+        &self.capsule
+    }
+
+    pub(super) fn apply(&mut self, event: &StoredEvent) {
         let Ok(value) = serde_json::from_slice::<Value>(&event.payload_json) else {
             return;
         };
@@ -154,29 +163,29 @@ impl CapsuleBuilder {
         push_unique(&mut self.capsule.evidence_event_ids, event.event_id.clone());
     }
 
-    fn finish_closed(mut self, closed_by_event_id: &str, ended_at: i64) -> MachineTurnCapsule {
+    pub(super) fn finish_closed(
+        mut self,
+        closed_by_event_id: &str,
+        ended_at: i64,
+    ) -> MachineTurnCapsule {
         self.capsule.state = CapsuleState::Closed;
         self.capsule.closed_by_event_id = Some(closed_by_event_id.to_string());
         self.capsule.ended_at = Some(ended_at);
         self.capsule
     }
 
+    #[cfg(test)]
     fn finish_open(self) -> MachineTurnCapsule {
         self.capsule
     }
 }
 
-fn is_user_message(event: &StoredEvent) -> bool {
+pub(super) fn is_user_message(event: &StoredEvent) -> bool {
     serde_json::from_slice::<Value>(&event.payload_json)
         .ok()
-        .and_then(|value| {
-            value
-                .pointer("/kind/type")
-                .and_then(Value::as_str)
-                .map(str::to_owned)
+        .is_some_and(|value| {
+            value.pointer("/kind/type").and_then(Value::as_str) == Some("userMessage")
         })
-        .as_deref()
-        == Some("userMessage")
 }
 
 fn non_empty_string(value: Option<&Value>) -> Option<&str> {

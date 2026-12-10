@@ -23,6 +23,13 @@ def run_launcher(tmp_path: Path, engine: str, command: str | None, target: str =
     env = {key: value for key, value in os.environ.items() if not key.upper().startswith(("MYCMUX_", "ORCA_"))}
     isolated_home = tmp_path / "home"
     isolated_home.mkdir(exist_ok=True)
+
+    shim_bin = isolated_home / "bin"
+    shim_bin.mkdir(exist_ok=True)
+    claude = shim_bin / "claude"
+    claude.write_text("#!/bin/sh\nexit 97\n", encoding="ascii")
+    claude.chmod(0o755)
+    env["PATH"] = str(shim_bin) + os.pathsep + env["PATH"]
     env.update(HOME=str(isolated_home), USERPROFILE=str(isolated_home), APPDATA=str(isolated_home / "AppData"),
                MYCMUX_LAUNCH_TARGET=target, MYCMUX_RUNTIME_DIR=str(tmp_path / "runtime"), MYCMUX_DISPATCH_GUARD="off")
     if command is not None:
@@ -88,7 +95,13 @@ def test_payload_env_is_absent_in_command_and_external_child(tmp_path: Path, eng
 
 def test_command_resolves_the_integrated_claude_function(tmp_path: Path, engine: str) -> None:
     if engine == "bash":
-        command = "__mycmux_with_hook_cap() { printf 'WRAPPED:%s:%s:%s\\n' \"$1\" \"$3\" \"$4\"; }; claude --model 'space $ ; | \u65e5\u672c\u8a9e'"
+        command = (
+            "__mycmux_with_hook_cap() { local provider=\"$1\"; shift; "
+            "if [ \"$1\" = __mycmux_run_claude_cmd ]; then "
+            "[ \"$2\" = \"$HOME/bin/claude.cmd\" ] || return 91; shift; fi; "
+            "printf 'WRAPPED:%s:%s:%s\\n' \"$provider\" \"$2\" \"$3\"; }; "
+            "claude --model 'space $ ; | \u65e5\u672c\u8a9e'"
+        )
     else:
         command = "function global:Invoke-MycmuxAgentWithHook { param($Provider,$Executable,$AgentArgs); [Console]::WriteLine(('WRAPPED:{0}:{1}:{2}' -f $Provider,$AgentArgs[0],$AgentArgs[1])) }; claude --model 'space $ ; | \u65e5\u672c\u8a9e'"
     result = run_launcher(tmp_path, engine, command)

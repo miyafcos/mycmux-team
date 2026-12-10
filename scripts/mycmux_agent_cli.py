@@ -49,6 +49,17 @@ AGENT_TARGETS = (
     "claude", "codex", "claude-codex", "grok", "agy", "hermes", "omp", "cursor", "shell", "web",
 )
 AGENT_KINDS = ("claude", "codex", "claude-codex", "grok")
+CLAUDE_LAUNCH_ARGS = {
+    "collab": "collab",
+    "subagent_model": "subagentModel",
+    "collab_codex_model": "collabCodexModel",
+    "collab_codex_effort": "collabCodexEffort",
+    "collab_agy_model": "collabAgyModel",
+    "collab_agy_effort": "collabAgyEffort",
+    "collab_grok_model": "collabGrokModel",
+    "collab_grok_effort": "collabGrokEffort",
+}
+
 
 # Mirrors GRID_TEMPLATES in src/lib/gridTemplates.ts; tests/test_agent_cli_workspace_new.py
 # asserts the two lists stay identical.
@@ -130,6 +141,9 @@ def required_capabilities(namespace: argparse.Namespace) -> tuple[str, ...]:
         return ("agent.hooks.status",)
     if namespace.subcommand == "status" and namespace.session is None:
         return ("state_view.input_revision_nullable",)
+    if namespace.subcommand == "usage" and (getattr(namespace, "provider", None) or getattr(namespace, "brief", False)):
+        return ("account.usage.brief.v1",)
+    launch_profile = namespace.subcommand in ("spawn", "spawn-tab") and claude_launch_values(namespace)
     if namespace.subcommand in ("spawn", "spawn-tab") and (
         getattr(namespace, "model", None) or getattr(namespace, "effort", None)
     ) and (
@@ -138,8 +152,8 @@ def required_capabilities(namespace: argparse.Namespace) -> tuple[str, ...]:
         or getattr(namespace, "handoff_from_session", None) is not None
         or getattr(namespace, "resume_session", None) is not None
     ):
-        return ("spawn.launch_spec.all_modes",)
-    return ()
+        return ("spawn.launch_spec.all_modes", "spawn.claude_launch_profile.v1") if launch_profile else ("spawn.launch_spec.all_modes",)
+    return ("spawn.claude_launch_profile.v1",) if launch_profile else ()
 
 
 def query_system_version() -> dict[str, Any]:
@@ -206,6 +220,13 @@ def add_interactive_launch_arguments(
     # MYCMUX_LAUNCH_EFFORT, which is why nothing here builds a --model flag.
     parser.add_argument("--model")
     parser.add_argument("--effort")
+    for field in CLAUDE_LAUNCH_ARGS:
+        help_text = None
+        if field == "collab":
+            help_text = "Comma-separated collaboration tools (codex, agy, grok), or none"
+        elif field.endswith("_model"):
+            help_text = "Comma-separated model candidates"
+        parser.add_argument("--" + field.replace("_", "-"), help=help_text)
 
 
 def add_spawn_arguments(parser: argparse.ArgumentParser) -> None:
@@ -769,10 +790,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--all", action="store_true", help="List panes across all workspaces"
     )
 
-    subparsers.add_parser(
+    usage = subparsers.add_parser(
         "usage",
         help="Report how much of each registered CLI account's window is used",
     )
+    usage.add_argument("--provider", choices=("claude", "codex", "gemini", "grok"))
+    usage.add_argument("--brief", action="store_true", help="Hide account names and show one line per account")
 
     subparsers.add_parser("hooks-status", help="Read agent hook installation status")
     status = subparsers.add_parser("status", help="Read canonical session state")
@@ -783,6 +806,15 @@ def build_parser() -> argparse.ArgumentParser:
         help="Also list terminal tabs that have no canonical PTY record",
     )
     subparsers.add_parser("version", help="Read the running mycmux version and capabilities")
+    reload_ui = subparsers.add_parser("reload-ui", help="Reload the native mycmux UI while keeping the PTYs alive")
+    reload_ui.add_argument(
+        "--discard-unsaved-drafts", action="store_true",
+        help="Accept loss of unsaved input in the window named by --window",
+    )
+    reload_ui.add_argument(
+        "--window",
+        help="Window label (by default, reload every window that is visible and not minimized)",
+    )
 
     spawn = subparsers.add_parser(
         "spawn",
@@ -1010,11 +1042,21 @@ def read_utf8_text(path: Path) -> str:
         raise RuntimeError(f"cannot read UTF-8 text from {resolved}: {exc}") from exc
 
 
+def claude_launch_values(namespace: argparse.Namespace) -> dict[str, str]:
+    return {wire: value for field, wire in CLAUDE_LAUNCH_ARGS.items()
+            if (value := getattr(namespace, field, None)) is not None}
+
+
 def add_launch_mode_request_args(
     args: dict[str, Any], namespace: argparse.Namespace
 ) -> None:
     if namespace.handoff_from_kind and not namespace.handoff_from_session:
         raise RuntimeError("--handoff-from-kind requires --handoff-from-session")
+
+    profile = claude_launch_values(namespace)
+    if profile and (namespace.target != "claude" or namespace.resume_session is not None):
+        raise RuntimeError("Claude launch profiles need --target claude and a new conversation")
+    args.update(profile)
 
     if namespace.prompt is not None:
         args["promptFile"] = str(write_prompt(namespace.prompt))
@@ -1114,7 +1156,7 @@ def build_spawn_tab_request(namespace: argparse.Namespace) -> dict[str, Any]:
         args["operator"] = True
     optional_arg(args, "label", namespace.label)
     if has_command:
-        if any(
+        if claude_launch_values(namespace) or any(
             value is not None
             for value in (
                 namespace.prompt,
@@ -1150,7 +1192,7 @@ def build_detached_spawn_request(namespace: argparse.Namespace) -> dict[str, Any
     optional_arg(args, "anchorSessionId", os.environ.get("MYCMUX_PANE_SESSION_ID"))
     optional_arg(args, "label", namespace.label)
     if has_command:
-        if any(value is not None for value in (namespace.prompt, namespace.prompt_file, namespace.handoff_from_session, namespace.handoff_from_kind, namespace.resume_session, namespace.model, namespace.effort)):
+        if claude_launch_values(namespace) or any(value is not None for value in (namespace.prompt, namespace.prompt_file, namespace.handoff_from_session, namespace.handoff_from_kind, namespace.resume_session, namespace.model, namespace.effort)):
             raise RuntimeError("spawn-tab command argv cannot use interactive launch options")
         args["commandArgv"] = command_argv
     else:
@@ -1164,6 +1206,13 @@ def request_for(namespace: argparse.Namespace) -> tuple[str, dict[str, Any]]:
         return "inbox.post", copy_inbox_report(namespace)
     if namespace.subcommand == "workspaces":
         return "workspace.list", {}
+    if namespace.subcommand == "reload-ui":
+        args = {} if namespace.window is None else {"window": namespace.window}
+        if namespace.discard_unsaved_drafts:
+            if not namespace.window:
+                raise RuntimeError("--discard-unsaved-drafts requires --window")
+            args["discard_unsaved_drafts"] = True
+        return "app.reload_ui", args
     if namespace.subcommand == "workspace-new":
         args: dict[str, Any] = {"name": namespace.name}
         # Same default as spawn: the new workspace is rooted where the caller is.
@@ -1173,7 +1222,11 @@ def request_for(namespace: argparse.Namespace) -> tuple[str, dict[str, Any]]:
     if namespace.subcommand == "workspace-close":
         return "workspace.close", {"workspaceId": namespace.workspace}
     if namespace.subcommand == "usage":
-        return "account.usage", {}
+        args = {}
+        optional_arg(args, "provider", getattr(namespace, "provider", None))
+        if getattr(namespace, "brief", False):
+            args["brief"] = True
+        return "account.usage", args
     if namespace.subcommand == "hooks-status":
         return "agent.hooks.status", {}
     if namespace.subcommand == "panes":
@@ -1573,6 +1626,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(str(exc), file=sys.stderr)
         return 1
     failed = False
+    if namespace.subcommand == "reload-ui":
+        failed = not isinstance(result, dict) or not result.get("reloaded") or bool(result.get("failed"))
     if namespace.subcommand == "send":
         failed = isinstance(result, dict) and (
             result.get("ok") is False or result.get("sent") is False
@@ -1615,6 +1670,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     if namespace.subcommand in ("spawn", "spawn-tab") and isinstance(result, dict):
         # Record where the agent landed so ledgers can audit placement.
         result = {**result, "placement": "pane" if cmd == "pane.spawn" else "tab"}
+    if namespace.subcommand == "usage" and namespace.brief:
+        lines = result.get("lines") if isinstance(result, dict) else None
+        if not isinstance(lines, list) or any(not isinstance(line, str) for line in lines):
+            print("Invalid brief usage response", file=sys.stderr)
+            return 1
+        for line in lines:
+            print(line)
+        return 0
     print(json.dumps(result, ensure_ascii=False))
     if failed:
         return 1

@@ -69,6 +69,31 @@ describe("portable account usage v1 contract", () => {
     expect(invoke).toHaveBeenCalledExactlyOnceWith("get_account_usage", { apiCommand: "account.usage" });
   });
 
+  it("uses the cached Gemini route and keeps private fields out of brief output", async () => {
+    const row = fixture.cases[0].input.accounts[0];
+    const report = { generated_at: "2026-12-09T01:02:00Z", accounts: [{
+      ...row, provider: "gemini", label: "Private label", fetched_at: "2026-12-09T01:00:00Z", is_active: true,
+      model_windows: [{ key: "private descriptor", window: { pct: 22, resets_at: "2026-12-09T03:00:00Z" } }],
+    }] };
+    vi.mocked(invoke).mockReset().mockResolvedValue(report);
+    expect(await handleSocketCommand("account.usage", { provider: "gemini", brief: true })).toEqual({
+      lines: ["gemini #1 w1=22%/2026-12-09T03:00:00.000Z age=2m active"],
+    });
+    expect(invoke).toHaveBeenCalledExactlyOnceWith("get_account_usage", {
+      apiCommand: "account.usage", geminiOnly: true, afterSwitch: true,
+    });
+  });
+
+  it("reports unknown Grok quota when usage is unsupported, missing or unavailable", async () => {
+    const args = { provider: "grok", brief: true };
+    vi.mocked(invoke).mockReset().mockResolvedValue(fixture.cases[0].input);
+    expect(await handleSocketCommand("account.usage", args)).toEqual({ lines: ["grok #1 利用枠不明"] });
+    vi.mocked(invoke).mockResolvedValue({ ...fixture.cases[0].input, accounts: [] });
+    expect(await handleSocketCommand("account.usage", args)).toEqual({ lines: ["grok 利用枠不明"] });
+    vi.mocked(invoke).mockRejectedValue(new Error("unavailable"));
+    expect(await handleSocketCommand("account.usage", args)).toEqual({ lines: ["grok 利用枠不明"] });
+  });
+
   it("publishes the account capabilities while keeping the existing API version", () => {
     const rust = readFileSync(new URL("../../src-tauri/src/socket.rs", import.meta.url), "utf8");
     const payload = rust.slice(rust.indexOf("fn system_version_payload()"), rust.indexOf("fn account_api_log_line"));

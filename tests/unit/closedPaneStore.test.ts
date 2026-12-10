@@ -1,4 +1,5 @@
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { restoreOrdinaryClosedPane } from "../../src/lib/trialClosedTab";
 import {
   CLOSED_WORKSPACE_BULK_LIMIT,
   peekClosedPane,
@@ -66,6 +67,29 @@ beforeEach(() => {
 });
 
 describe("closed tab restore identity", () => {
+  it("reopens Claude by conversation ID", () => {
+    const closed = makeTab({
+      agentId: "claude-code",
+      agentKind: "claude",
+      agentSessionId: "claude-thread",
+      launchEnv: { MYCMUX_LAUNCH_CODEX_COLLAB: "1", CODEX_COLLAB: "1" },
+    });
+    const anchor = makePane([makeTab({ id: "remaining", sessionId: "remaining-pty" })]);
+    const workspace = makeWorkspace([anchor]);
+    const addPane = vi.fn();
+    pushClosedTab(makePane([closed]), closed);
+
+    restoreOrdinaryClosedPane({
+      workspaces: [workspace], activeId: workspace.id, activePaneId: anchor.sessionId, lastActivePaneId: null,
+    }, vi.fn(), addPane);
+
+    expect(addPane).toHaveBeenCalledWith(workspace.id, anchor.id, "right", expect.objectContaining({
+      launchEnv: {
+        MYCMUX_RESUME: "claude", MYCMUX_SESSION_ID: "claude-thread", MYCMUX_AGENT_KIND: "claude",
+      },
+    }));
+  });
+
   it("stores the closed tab's live Codex identity for Ctrl+Shift+T resume", () => {
     const tab = makeTab();
     const pane = makePane([tab]);

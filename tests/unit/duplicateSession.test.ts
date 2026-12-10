@@ -93,7 +93,20 @@ describe("buildClonedDuplicateSessionPaneOptions", () => {
     }).agentId).toBe(agentId);
   });
 
-  it("builds a five-key handoff environment without a resume session id", () => {
+  it("keeps Claude collaboration for both native clones and handoff fallback", () => {
+    const clone = buildClonedDuplicateSessionPaneOptions(source!, {
+      agent_kind: "claude",
+      source_session_id: "source-session",
+      new_session_id: "cloned-session",
+      resolved_cwd: "sample",
+    });
+    expect(clone.agentSessionId).toBe("cloned-session");
+    const handoff = buildDuplicateSessionPaneOptions(source!, "handoff.md");
+    expect(handoff.launchEnv.MYCMUX_HANDOFF_LAUNCH_KIND).toBe("handoff");
+    expect(handoff.launchEnv.MYCMUX_HANDOFF).toBe("claude");
+  });
+
+  it("builds a handoff environment without a resume session id", () => {
     const source = resolveDuplicateSessionSource({
       metadata: {
         agentKind: "codex",
@@ -120,9 +133,10 @@ describe("buildClonedDuplicateSessionPaneOptions", () => {
         MYCMUX_HANDOFF_FROM: "codex",
         MYCMUX_HANDOFF_PROMPT_FILE: "C:\\handoffs\\duplicate.md",
         MYCMUX_HANDOFF_FROM_SESSION: "source-session",
+        MYCMUX_HANDOFF_LAUNCH_KIND: "handoff",
       },
     });
-    expect(Object.keys(paneOptions.launchEnv)).toHaveLength(5);
+    expect(Object.keys(paneOptions.launchEnv)).toHaveLength(6);
     expect(paneOptions).not.toHaveProperty("agentSessionId");
   });
 });

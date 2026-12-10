@@ -32,10 +32,10 @@ describe("agent tab settings and bounded per-tab choices", () => {
   it("offers both Japanese choices beside history and updates the live setting", async () => {
     const { useSettingsStore: store } = await import("../../src/stores/settingsStore");
     store.setState({ agentTabContent: "terminal" });
-    const { NotificationsLayoutTab } = await import("../../src/components/settings/tabs/NotificationsLayoutTab");
+    const { TabsAndInputTab } = await import("../../src/components/settings/tabs/TabsAndInputTab");
     const host = document.createElement("div"); document.body.append(host); const root = createRoot(host);
     try {
-      await act(async () => root.render(createElement(NotificationsLayoutTab)));
+      await act(async () => root.render(createElement(TabsAndInputTab)));
       const select = [...host.querySelectorAll("select")].find(node => node.closest("label")?.textContent?.includes("エージェントのタブの中身"))!;
       expect([...select.options].map(option => option.textContent)).toEqual(["端末 (今まで)", "会話の表示 (試作)"]);
       expect(select.value).toBe("terminal");

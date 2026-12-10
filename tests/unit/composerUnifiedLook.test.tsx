@@ -136,7 +136,7 @@ describe("unified composer look", () => {
     expect(required<HTMLButtonElement>("button.cmux-composer-send").textContent?.trim()).toBe("↵");
     const hint = shell.nextElementSibling as HTMLElement;
     expect(hint.classList.contains("cmux-composer-hint")).toBe(true);
-    expect(hint.textContent).toBe("Shift+Enter で改行・Esc でターミナルへ");
+    expect(hint.textContent).toBe("Shift+Enter で改行・Esc で端末へ");
     for (const element of [composer, shell, shell.children[0], field, hint]) {
       expect(element.getAttribute("style") ?? "").not.toMatch(/background|padding|font|border|box-shadow|color/);
     }

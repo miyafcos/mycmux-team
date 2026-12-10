@@ -293,13 +293,27 @@ def test_resume_and_handoff_environment_contract_remains_wired() -> None:
         "cachedCrsmSessionsError = error instanceof Error ? error.message : String(error);",
         "return selected;",
         "launchEnv.MYCMUX_RESUME = targetKind",
-        "launchEnv.MYCMUX_HANDOFF = targetKind",
-        "launchEnv.MYCMUX_HANDOFF_PROMPT_FILE = result.path",
-        # The palette passes the clicked row's session explicitly (reachability fix #3),
-        # so the handoff source is read from `sessionToOpen`, not the highlighted `selected`.
-        "launchEnv.MYCMUX_HANDOFF_FROM_SESSION = sessionToOpen.id",
     ]:
         assert_contains(palette, snippet, "src/components/CommandPalette/CrsmPalette.tsx")
+
+    before_builder, builder_and_rest = palette.split("export function buildCrsmHandoffLaunchEnv(", 1)
+    builder, after_builder = builder_and_rest.split("\n}", 1)
+    returned_env = builder.split("return {", 1)[1].split("};", 1)[0]
+    properties = {line.strip() for line in returned_env.splitlines()}
+    for prop in (
+        "MYCMUX_HANDOFF: targetKind,",
+        "MYCMUX_HANDOFF_PROMPT_FILE: handoffPromptFile,",
+        "MYCMUX_HANDOFF_FROM_SESSION: session.id,",
+    ):
+        assert prop in properties
+
+    # The palette passes the clicked row's session explicitly (reachability fix #3),
+    # so the handoff source is read from `sessionToOpen`, not the highlighted `selected`.
+    call_sites = before_builder + after_builder
+    handoff_calls = re.findall(r"\bbuildCrsmHandoffLaunchEnv\s*\(", call_sites)
+    expected_call = "Object.assign(launchEnv, buildCrsmHandoffLaunchEnv(sessionToOpen, targetKind, result.path))"
+    assert len(handoff_calls) == 2
+    assert call_sites.count(expected_call) == len(handoff_calls), "Each handoff must use sessionToOpen and result.path"
 
 
 def test_startup_does_not_mount_inactive_workspaces() -> None:

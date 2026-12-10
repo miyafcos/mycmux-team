@@ -289,7 +289,7 @@ describe("AI log panel single-view flow", () => {
     const html = renderToStaticMarkup(createElement(UsageView, usage.props as any));
     expect(html).toContain("data-usage-day=");
     expect(html).toContain("panel-relative-down");
-    expect(html).toContain("今回の要求と異なる期間");
+    expect(html).toContain("表示中の集計は選んだ期間と異なります");
     clearLoaders();
     vi.mocked(ailogSessions).mockClear();
     (usage.props!.onRetryUsage as () => void)();

@@ -10,7 +10,7 @@ import { usePaneDragStore } from "../../stores/paneDragStore";
 import { dormantAgentDescription } from "../../lib/agentDormancy";
 import { useThemeStore } from "../../stores/themeStore";
 
-const DECLARED_META_LABEL = "宣言のみ";
+const DECLARED_META_LABEL = "未起動";
 
 // Coordinates are relative to the label; glyph rectangles come from DOM Ranges.
 // The ellipsis occupies its own slot after the last complete second-line glyph.
@@ -260,8 +260,8 @@ export function MinimapTabChip({ chip, workspaceId, paneId, selected, open, colu
     void fonts?.ready.then(() => { if (active) measure(); });
     return () => { active = false; statusMeasureRef.current = () => {}; };
   }, [collapsed, displayState, dormantDescription, chip.declared, age, ageFits, contextFits, fontFamily, fontScale, density]);
-  const jumpHint = "ダブルクリックで元の画面に戻る";
-  const groupHint = "Alt+クリックでグループ選択";
+  const jumpHint = "ダブルクリックでこのタブへ移動";
+  const groupHint = "Alt+クリックで起動元が共通のタブを選択。親子関係がないタブは同じ作業フォルダでまとめて選択";
   const beginChipDrag = (event: ReactPointerEvent<HTMLButtonElement>) => {
     if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
     const dragItem = isBundleSelected && selectedTabIds.size > 1
@@ -281,7 +281,7 @@ export function MinimapTabChip({ chip, workspaceId, paneId, selected, open, colu
     data-dashboard-open={open || undefined}
     data-dashboard-active={selected || undefined}
     data-declared={chip.declared || undefined}
-    title={[label, agentSegment, chip.declared ? DECLARED_META_LABEL : null, labels.tooltip, dormantDescription, chip.contextPct == null ? null : `CTX ${Math.round(chip.contextPct)}%`, ageSentence].filter(Boolean).join("\n")}
+    title={[label, agentSegment, labels.tooltip, dormantDescription, chip.contextPct == null ? null : `CTX ${Math.round(chip.contextPct)}%`, ageSentence].filter(Boolean).join("\n")}
     aria-label={`${label} — ${agentSegment ? `${agentSegment}・` : ""}${labels.tooltip}${dormantDescription ? `・${dormantDescription}` : ""}${chip.contextPct == null ? "" : `・CTX ${Math.round(chip.contextPct)}%`}${ageSentence ? `・${ageSentence}` : ""}。${jumpHint}。${groupHint}`}
     aria-pressed={isBundleSelected}
     onPointerDown={beginChipDrag}

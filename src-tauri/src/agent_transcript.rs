@@ -168,7 +168,7 @@ fn copy_complete_jsonl_records<R: BufRead, W: Write>(reader: &mut R, writer: &mu
 }
 
 pub(crate) fn copy_claude_transcript(transcript: &Path, target: &Path) -> Result<(), String> {
-    let source = fs::File::open(transcript).map_err(|error| format!("Failed to open {}: {error}", transcript.display()))?;
+    let source = crate::transcript_io::TranscriptFile::open("agent_transcript", transcript).map_err(|error| format!("Failed to open {}: {error}", transcript.display()))?;
     let mut reader = BufReader::new(source);
     crate::util::atomic_write::AtomicWrite::new("Claude transcript clone", format!("Failed to install {}", target.display()))
         .create_parents()
@@ -177,7 +177,7 @@ pub(crate) fn copy_claude_transcript(transcript: &Path, target: &Path) -> Result
 
 pub(crate) fn import_codex_transcript(transcript: &Path, sessions_root: &Path, expected_session_id: &str, resolved_cwd: &str) -> Result<String, String> {
     Uuid::parse_str(expected_session_id).map_err(|_| "Codex savepoint session id is invalid".to_string())?;
-    let source = fs::File::open(transcript).map_err(|error| format!("Failed to open {}: {error}", transcript.display()))?;
+    let source = crate::transcript_io::TranscriptFile::open("agent_transcript", transcript).map_err(|error| format!("Failed to open {}: {error}", transcript.display()))?;
     let mut reader = BufReader::new(source);
     let mut first_line = String::new();
     // Only emptiness is checked here: a header that is torn or malformed fails the

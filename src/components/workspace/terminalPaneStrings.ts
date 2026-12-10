@@ -26,7 +26,7 @@ export const terminalPaneStrings = {
 // ホバーするたび言語が入れ替わっていた。ショートカットは埋め込まず
 // formatShortcutLabel で組む — mac は ⇧⌘↩ で、Ctrl とは書かれていない。
 export const paneToolbarStrings = {
-  newTab: "新しいターミナルタブ",
+  newTab: "新しいタブを開く",
   splitRight: "右にタブを開く",
   splitDown: "下にタブを開く",
   splitRightAt: (shortcut: string) => `右にタブを開く (${shortcut})`,

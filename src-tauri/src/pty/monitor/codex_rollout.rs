@@ -6,6 +6,7 @@ use chrono::TimeZone;
 use chrono::{DateTime, Local, Utc};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
+#[cfg(test)]
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -138,7 +139,9 @@ impl CodexRolloutDetector {
             }) {
                 return Vec::new();
             }
-            let Some((path, meta)) = find_unique_rollout(&roots, identity, exact_rollout_id) else { return Vec::new(); };
+            let Some((path, meta)) = super::runner::measure_folder_listing(|| {
+                find_unique_rollout(&roots, identity, exact_rollout_id)
+            }) else { return Vec::new(); };
             if self
                 .claimed_paths
                 .get(&path)
@@ -297,7 +300,7 @@ fn visit_rollout_files(dir: &Path, exact_rollout_id: Option<&str>, visit: &mut i
 }
 
 fn read_rollout_meta(path: &Path) -> Option<RolloutMeta> {
-    let file = File::open(path).ok()?;
+    let file = crate::transcript_io::TranscriptFile::open("pty.monitor.codex_rollout", path).ok()?;
     let mut line = String::new();
     BufReader::new(file).read_line(&mut line).ok()?;
     let value: Value = serde_json::from_str(line.trim_end()).ok()?;
@@ -335,7 +338,7 @@ fn initial_tail_offset(path: &Path) -> Option<u64> {
 }
 
 fn tail_binding(binding: &mut BoundRollout) -> Vec<Evidence> {
-    let Ok(mut file) = File::open(&binding.path) else {
+    let Ok(mut file) = crate::transcript_io::TranscriptFile::open("pty.monitor.codex_rollout", &binding.path) else {
         return vec![degraded_evidence(
             crate::session_state::unix_epoch_millis(),
             binding.identity,

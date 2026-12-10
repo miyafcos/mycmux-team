@@ -7,9 +7,16 @@ import { isolateSubscribers } from "../lib/isolatedStoreListeners";
 import { TERMINAL_IPC_TIMEOUT_MS } from "../lib/terminalDeadline";
 import { currentPtyRead, ptyReadGeneration, ptyReadRevision, replacePtyReadOwners, retainPtyReads, subscribePtyReads, type PtyReadGeneration } from "../lib/ptyReadGeneration";
 import { cropLiveTailScreen, unreadableLiveTail } from "../lib/liveTail/crop";
+import { isLiveTailRowVisible, subscribeLiveTailRowVisibility } from "../lib/liveTail/rowVisibility";
 import { advanceLiveTailEvidence, factForLiveTailEvidence, type LiveTailEvidence, type LiveTailFact, type LiveTailObservation } from "../lib/liveTail/facts";
 
 export const LIVE_TAIL_INTERVAL_MS = 2_000;
+/** Sidebar-only polling cadence. The sidebar peek is glanceable, not a monitor:
+ * 5 s is 2.5x fewer reads than 2 s and a visible row is still at most 5 s
+ * behind. The API lease and the hanabi theme keep the 2 s cadence. */
+export const LIVE_TAIL_SIDEBAR_INTERVAL_MS = 5_000;
+/** Scroll bursts are coalesced before newly visible rows are read. */
+export const LIVE_TAIL_VISIBILITY_NUDGE_MS = 300;
 export const LIVE_TAIL_API_LEASE_MS = 10_000;
 export const LIVE_TAIL_READ_TIMEOUT_MS = 1_500;
 export const LIVE_TAIL_HISTORY_LIMIT = 128;
@@ -38,6 +45,9 @@ export interface LiveTailEntry {
   readPending?: boolean;
   readFailures?: number;
   lastAttemptAt?: number;
+  /** When the read that produced the current screen began (not when it ended). */
+  readStartedAt?: number;
+  screenStartedAt?: number;
   /** Attention captured before acquisition; never certify a screen with later state. */
   attentionKey?: string | null;
   /** At most one exceptional-screen revalidation per accepted attention value. */
@@ -65,6 +75,20 @@ interface LiveTailDependencies {
   loadOutputs: () => Promise<Record<string, number | null>>;
   /** Sidebars read only tabs owned by their WebView; API demand remains global. */
   ownsSidebarTarget?: (target: LiveTailTarget) => boolean;
+  /**
+   * Light sidebar polling. All four are opt-in so the controller core keeps its
+   * plain 2 s / every-tab behaviour; production wires them through
+   * `liveTailLightPolling`.
+   * - sidebarIntervalMs: cadence while the sidebar is the only demand.
+   * - isSidebarTargetVisible: sidebar-only demand reads only rows on screen.
+   * - subscribeSidebarVisibility: a row scrolled into view is read promptly.
+   * - skipUnchangedOutput: a screen whose PTY produced no output since the
+   *   read is re-certified from the output clock instead of read again.
+   */
+  sidebarIntervalMs?: number;
+  isSidebarTargetVisible?: (target: LiveTailTarget) => boolean;
+  subscribeSidebarVisibility?: (listener: () => void) => () => void;
+  skipUnchangedOutput?: boolean;
 }
 
 export function liveTailAttentionChanged(target: LiveTailTarget, entry?: LiveTailEntry): boolean {
@@ -138,11 +162,17 @@ export function createLiveTailController(dependencies: LiveTailDependencies) {
   let pendingTargets = false, pendingOutputs = false;
   let apiUntil = 0, disposed = false;
   let interval: ReturnType<typeof setInterval> | undefined;
+  let intervalPeriod = LIVE_TAIL_INTERVAL_MS;
+  let nudge: ReturnType<typeof setTimeout> | undefined;
   let expiry: ReturnType<typeof setTimeout> | undefined;
   let running: Promise<void> | undefined;
   let lastTickAt: number | null = null;
 
   const hasDemand = () => !disposed && (consumers.size > 0 || Date.now() < apiUntil);
+  /** Only the sidebar wants reads: no API lease, no other consumer (hanabi). */
+  const sidebarOnly = () => consumers.size > 0 && Date.now() >= apiUntil
+    && [...consumers.values()].every(name => name === "sidebar");
+  const pollMs = () => sidebarOnly() ? dependencies.sidebarIntervalMs ?? LIVE_TAIL_INTERVAL_MS : LIVE_TAIL_INTERVAL_MS;
   function refreshDemand(): void {
     const active = hasDemand();
     if (demandActive && !active) {
@@ -213,17 +243,17 @@ export function createLiveTailController(dependencies: LiveTailDependencies) {
     const scope = attemptScopes.get(sessionId);
     if (!scope || !currentTarget(sessionId, scope)) return false;
     const at = attemptedAt(entry);
-    return at !== undefined && Date.now() - at < LIVE_TAIL_INTERVAL_MS;
+    return at !== undefined && Date.now() - at < pollMs();
   }
 
   function markReading(target: LiveTailTarget, scope: Scope, attentionKey: string | null, revalidation: boolean): void {
     const entries = store.getState().entries;
     const old = entries[target.sessionId];
     const entry: LiveTailEntry = old
-      ? { ...old, readPending: true, retained: old.evidence.observations > 0, lastAttemptAt: Date.now(),
+      ? { ...old, readPending: true, retained: old.evidence.observations > 0, lastAttemptAt: Date.now(), readStartedAt: Date.now(),
         revalidationKey: revalidation ? attentionKey : old.revalidationKey,
         readFailures: sameScope(attemptScopes.get(target.sessionId), scope) ? old.readFailures : 0 }
-      : { ...pendingEntry(), lastAttemptAt: Date.now() };
+      : { ...pendingEntry(), lastAttemptAt: Date.now(), readStartedAt: Date.now() };
     attemptScopes.set(target.sessionId, scope);
     store.setState({ entries: { ...entries, [target.sessionId]: entry } });
   }
@@ -246,6 +276,7 @@ export function createLiveTailController(dependencies: LiveTailDependencies) {
       evidence: advanceLiveTailEvidence(comparable ? old?.evidence : undefined, observation),
       screenWorking: hasWorkingScreenEvidence(rows) || observation.crop.state === "working",
       retained: false, readPending: false, readFailures: 0, lastAttemptAt: observation.observedAt,
+      readStartedAt: old?.readStartedAt, screenStartedAt: old?.readStartedAt,
       attentionKey,
     } } });
     // Current silence claims need an acquisition at/after this screen, not
@@ -275,6 +306,31 @@ export function createLiveTailController(dependencies: LiveTailDependencies) {
       retained: false, readPending: false, readFailures: failures, lastAttemptAt: observation.observedAt,
       attentionKey,
     } } });
+  }
+
+  /**
+   * Light sidebar polling: when the PTY's last output is not newer than the
+   * moment the held screen was read, a new read can only return the same
+   * screen. Re-certify it from the output clock (what a re-read would have
+   * produced) without the screen fetch. Anything not provable falls back to a
+   * real read: no output clock, a different lifetime, an attention change, a
+   * failed/unreadable screen.
+   */
+  function reuseUnchangedScreen(target: LiveTailTarget, scope: Scope): boolean {
+    const id = target.sessionId, entry = store.getState().entries[id], output = outputSamples.get(id);
+    if (!entry || !output || entry.screenStartedAt === undefined || entry.readPending || !entry.evidence.observations) return false;
+    const held = entry.evidence.observation;
+    if (!held.crop.readable || held.crop.state === "error") return false;
+    if (liveTailAttentionChanged(target, entry) || needsRevalidation(target, entry)) return false;
+    if (!sameScope(output.scope, scope) || output.scope.round !== scope.round || !sameScope(sampleScopes.get(id), scope)) return false;
+    if (output.at > entry.screenStartedAt) return false;
+    const observation: LiveTailObservation = { ...held, observedAt: output.acquiredAt, lastOutputAt: output.at,
+      outputFresh: true, outputAcquiredAt: output.acquiredAt };
+    store.setState({ entries: { ...store.getState().entries, [id]: { ...entry,
+      history: [...entry.history, observation].slice(-LIVE_TAIL_HISTORY_LIMIT),
+      evidence: advanceLiveTailEvidence(entry.evidence, observation),
+      retained: false, lastAttemptAt: output.acquiredAt } } });
+    return true;
   }
 
   async function readTarget(target: LiveTailTarget, scope: Scope, deadline: number): Promise<void> {
@@ -398,24 +454,37 @@ export function createLiveTailController(dependencies: LiveTailDependencies) {
     targets = [...new Map(targets.map((target) => [target.sessionId, target])).values()];
     reconcileTargets(targets);
     const entries = store.getState().entries;
+    // Sidebar-only demand reads just the rows that are on screen; the API lease
+    // and other consumers (hanabi) keep every target.
+    const light = sidebarOnly();
+    const visible = (target: LiveTailTarget) => !light || (dependencies.isSidebarTargetVisible?.(target) ?? true);
     const candidates = liveTailTargetsForView(targets, entries)
-      .filter(({ target, entry }) => wanted(target) && shouldRead(target, entry)).map(({ target }) => target);
+      .filter(({ target, entry }) => wanted(target) && shouldRead(target, entry) && visible(target)).map(({ target }) => target);
     const next = (candidates.findIndex(target => target.sessionId === lastScheduledId) + 1) % (candidates.length || 1);
-    const selected = [...candidates.slice(next), ...candidates.slice(0, next)].flatMap(target => {
+    let selected = [...candidates.slice(next), ...candidates.slice(0, next)].flatMap(target => {
       const scope = scopeFor(target.sessionId, round);
       return scope && !pendingReads.has(target.sessionId)
         && !(reuseFreshObservations && !needsRevalidation(target, entries[target.sessionId])
           && freshAttempt(target.sessionId, entries[target.sessionId])) ? [{ target, scope }] : [];
     });
+    const allScopes = () => new Map([...identities.keys()].flatMap(id => {
+      const scope = scopeFor(id, round); return scope ? [[id, scope] as const] : [];
+    }));
+    let prefetchedOutputs = false;
+    if (light && dependencies.skipUnchangedOutput && selected.length && !pendingOutputs && Date.now() < deadline) {
+      // One cheap output-clock request decides which screens need no fetch.
+      prefetchedOutputs = true;
+      await bounded(acquireOutputs(allScopes()), deadline).catch(() => ({}));
+      if (hasDemand() && discoveryDemand === demand) {
+        selected = selected.filter(({ target, scope }) => !(currentTarget(target.sessionId, scope) && reuseUnchangedScreen(target, scope)));
+      }
+    }
     const slots = Math.max(0, LIVE_TAIL_MAX_CONCURRENT_READS - pendingReads.size);
     recentReadStarts = recentReadStarts.filter(at => Date.now() - at < LIVE_TAIL_INTERVAL_MS);
     const readBudget = LIVE_TAIL_MAX_READS_PER_TICK - recentReadStarts.length;
     let outputsTask: Promise<Record<string, number | null>> = Promise.resolve({});
-    if (selected.length && slots && readBudget > 0 && Date.now() < deadline && !pendingOutputs) {
-      const scopes = new Map([...identities.keys()].flatMap(id => {
-        const scope = scopeFor(id, round); return scope ? [[id, scope] as const] : [];
-      }));
-      const task = acquireOutputs(scopes);
+    if (selected.length && slots && readBudget > 0 && Date.now() < deadline && !pendingOutputs && !prefetchedOutputs) {
+      const task = acquireOutputs(allScopes());
       outputsTask = bounded(task, deadline).catch(() => ({}));
     }
     let index = 0, started = 0;
@@ -447,8 +516,18 @@ export function createLiveTailController(dependencies: LiveTailDependencies) {
       interval = undefined;
       return;
     }
-    if (interval === undefined) interval = setInterval(() => { void tick(); }, LIVE_TAIL_INTERVAL_MS);
+    // The cadence follows who is asking: sidebar alone is slow, API/hanabi fast.
+    const period = pollMs();
+    if (interval !== undefined && intervalPeriod !== period) { clearInterval(interval); interval = undefined; }
+    if (interval === undefined) { intervalPeriod = period; interval = setInterval(() => { void tick(); }, period); }
   }
+
+  const unsubscribeVisibility = dependencies.subscribeSidebarVisibility?.(() => {
+    if (disposed || !sidebarOnly()) return;
+    if (nudge !== undefined) clearTimeout(nudge);
+    // Reuse-fresh keeps rows read within one period from being read again.
+    nudge = setTimeout(() => { nudge = undefined; void tick(true); }, LIVE_TAIL_VISIBILITY_NUDGE_MS);
+  });
 
   function hasFreshGlobalObservations(): boolean {
     const { targets, entries } = store.getState();
@@ -496,7 +575,9 @@ export function createLiveTailController(dependencies: LiveTailDependencies) {
     dispose(): void {
       disposed = true; consumers.clear(); apiUntil = 0;
       if (expiry !== undefined) clearTimeout(expiry);
-      syncSchedule(); unsubscribeGeneration(); unsubscribeLayout();
+      if (nudge !== undefined) clearTimeout(nudge);
+      nudge = undefined;
+      syncSchedule(); unsubscribeGeneration(); unsubscribeLayout(); unsubscribeVisibility?.();
       identities.clear(); sampleScopes.clear(); attemptScopes.clear(); outputSamples.clear();
       catalogTargets = [];
       replacePtyReadOwners(catalogOwner, new Set()); store.setState({ targets: [], entries: {} });
@@ -504,11 +585,21 @@ export function createLiveTailController(dependencies: LiveTailDependencies) {
   };
 }
 
+/** The light sidebar polling used in production (tests spread the same object). */
+export const liveTailLightPolling: Pick<LiveTailDependencies,
+  "sidebarIntervalMs" | "isSidebarTargetVisible" | "subscribeSidebarVisibility" | "skipUnchangedOutput"> = {
+  sidebarIntervalMs: LIVE_TAIL_SIDEBAR_INTERVAL_MS,
+  isSidebarTargetVisible: target => isLiveTailRowVisible(target.tabId),
+  subscribeSidebarVisibility: subscribeLiveTailRowVisibility,
+  skipUnchangedOutput: true,
+};
+
 let observer: ReturnType<typeof createLiveTailController> | undefined;
 function liveTailObserver() {
   if (observer) return observer;
   let readModule: Promise<typeof import("../components/layout/socketCommands")> | undefined;
   observer = createLiveTailController({
+    ...liveTailLightPolling,
     listTargets: async () => (await import("../lib/liveTail/targets")).loadLiveTailTargets(),
     ownsSidebarTarget: target => useWorkspaceListStore.getState().workspaces.some(workspace =>
       workspace.id === target.workspaceId && workspace.panes.some(pane => pane.id === target.paneId

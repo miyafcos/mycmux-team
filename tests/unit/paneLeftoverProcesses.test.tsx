@@ -119,17 +119,17 @@ describe("processes outside panes", () => {
     await render();
     const rows = [...container.querySelectorAll<HTMLElement>("[data-pane-leftover-pid]")];
     expect(rows.map((row) => row.dataset.paneLeftoverPid)).toEqual(["101", "201"]);
-    expect(rows[0].textContent).toContain("子プロセス 2 件");
+    expect(rows[0].textContent).toContain("停止対象 +2 件");
     expect(rows[0].textContent).toContain("メモリ 30.0 MB");
     expect(rows[0].firstElementChild?.getAttribute("style")).toContain("display: flex");
-    expect(rows[1].textContent).not.toContain("子プロセス");
+    expect(rows[1].textContent).not.toContain("停止対象 +");
     expect(rows[1].textContent).toContain("メモリ 4.0 MB");
     expect(container.querySelectorAll("button[aria-label$='を止める']")).toHaveLength(2);
   });
 
   it("shows the empty state after a successful scan", async () => {
     await render();
-    expect(container.textContent).toContain("タブの外で動いているプロセスはありません。");
+    expect(container.textContent).toContain("タブの外で動いているプログラムはありません。");
   });
 
   it("keeps and dims the previous rows while updating", async () => {
@@ -154,7 +154,7 @@ describe("processes outside panes", () => {
     await click("止める");
     expect(mocks.confirm).toHaveBeenCalledWith(expect.stringContaining("python.exe"), expect.objectContaining({ kind: "warning", okLabel: "止める" }));
     expect(mocks.invoke).toHaveBeenNthCalledWith(2, "stop_pane_leftover_process", { pid: 101, startedAt: 1_800_000_000 });
-    expect(mocks.confirm.mock.calls[0][0]).toBe("python.exe\npython watch.py --token [redacted]\n\nこのプロセスと子プロセスを止めますか？作業中の内容は失われることがあります。");
+    expect(mocks.confirm.mock.calls[0][0]).toBe("python.exe\npython watch.py --token [redacted]\n\nこのプログラムと、そこから起動したプログラムもすべて止めますか？作業中の内容が失われることがあります。");
     expect(mocks.invoke).toHaveBeenNthCalledWith(3, "list_pane_leftover_processes");
     expect(container.querySelectorAll("[data-pane-leftover-pid]")).toHaveLength(0);
     await act(async () => next.resolve([]));
@@ -170,11 +170,11 @@ describe("processes outside panes", () => {
   });
 
   it("keeps the row and shows a stop refusal inline", async () => {
-    mocks.invoke.mockResolvedValueOnce([sample()]).mockRejectedValueOnce("プロセスが入れ替わりました");
+    mocks.invoke.mockResolvedValueOnce([sample()]).mockRejectedValueOnce("別のプログラムを止めるおそれがあるため、停止しませんでした。「再読み込み」で対象を確認してください。");
     await render();
     await click("止める");
     const row = container.querySelector("[data-pane-leftover-pid='101']")!;
-    expect(row.querySelector("[role='alert']")?.textContent).toContain("入れ替");
+    expect(row.querySelector("[role='alert']")?.textContent).toContain("別のプログラムを止める");
     expect(mocks.invoke).toHaveBeenCalledTimes(2);
     expect(row.querySelector("button")?.disabled).toBe(false);
   });
@@ -183,7 +183,7 @@ describe("processes outside panes", () => {
     mocks.invoke.mockRejectedValueOnce("scan refused");
     await render();
     expect(container.querySelector("[role='alert']")?.textContent).toContain("scan refused");
-    expect(container.textContent).not.toContain("プロセスはありません");
+    expect(container.textContent).not.toContain("プログラムはありません");
     mocks.invoke.mockResolvedValueOnce([sample()]);
     await click("再読み込み");
     mocks.invoke.mockRejectedValueOnce("reload refused");

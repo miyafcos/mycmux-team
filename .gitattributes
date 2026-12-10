@@ -26,3 +26,6 @@ tests/fixtures/agent-hooks/*.toml text eol=lf
 
 # Preserve captured PTY bytes on every checkout.
 tests/fixtures/terminal/*.bin binary
+
+# Agent-wire snapshots are compared with captured protocol bytes.
+tests/fixtures/agent-wire/** text eol=lf

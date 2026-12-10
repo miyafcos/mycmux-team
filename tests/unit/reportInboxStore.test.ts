@@ -169,7 +169,7 @@ describe("reportInboxStore", () => {
     });
     expect(after.batch.publishedSummaryRevision).toBe(1);
     expect(after.membersByAssignmentId[after.batch.assignments[0].id].classification.activity).toBe("waiting");
-    expect(reportBatchAiContext(after)).toContain("エージェントのターン終了を検知しました。待機中です");
+    expect(reportBatchAiContext(after)).toContain("エージェントの応答が終わり、待機中です。");
   });
 
   it("increments the summary revision for a late receipt without changing sealed membership", () => {

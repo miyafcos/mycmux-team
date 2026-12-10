@@ -12,10 +12,14 @@ use std::path::{Path, PathBuf};
 // would only apply to sessions written after the upgrade.
 pub const CACHE_SCHEMA_VERSION: u16 = 7;
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct FileStamp {
     pub mtime_ms: i64,
     pub len: u64,
+    #[serde(default)]
+    mtime_subsec_ns: Option<u32>,
+    #[serde(default)]
+    identity: Option<(u64, u64)>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -24,15 +28,35 @@ pub struct CacheFile {
     pub generated_at: DateTime<Utc>,
     pub file_stamps: HashMap<String, FileStamp>,
     pub entries: Vec<SessionEntry>,
+    #[serde(default)]
+    pub claude_hidden_live_entries: Vec<SessionEntry>,
+    // Keep the unmerged preview so an unchanged index can use fresh live results.
+    #[serde(default)]
+    pub claude_index_previews: Option<HashMap<String, String>>,
 }
 
 pub struct CacheLookup {
     file_stamps: HashMap<String, FileStamp>,
     by_path: HashMap<String, Vec<SessionEntry>>,
+    claude_index_previews: Option<HashMap<String, String>>,
 }
 
 pub fn cache_path(home: &Path) -> PathBuf {
     crsm_dir(home).join("cache").join("sessions.json")
+}
+
+impl FileStamp {
+    /// A stamp written before `mtime_subsec_ns` and `identity` existed (v0.90.17)
+    /// carries neither. It can only be compared by length and millisecond time,
+    /// so a scan that finds both unchanged keeps the cached result instead of
+    /// rereading the file. The scan then stores its own complete stamp, and every
+    /// later scan compares all four fields.
+    fn matches(&self, current: &FileStamp) -> bool {
+        if self.mtime_subsec_ns.is_none() && self.identity.is_none() {
+            return self.mtime_ms == current.mtime_ms && self.len == current.len;
+        }
+        self == current
+    }
 }
 
 pub fn file_stamp(path: &Path) -> Option<FileStamp> {
@@ -41,7 +65,26 @@ pub fn file_stamp(path: &Path) -> Option<FileStamp> {
     Some(FileStamp {
         mtime_ms: modified.timestamp_millis(),
         len: metadata.len(),
+        mtime_subsec_ns: Some(modified.timestamp_subsec_nanos()),
+        identity: file_identity(&metadata),
     })
+}
+
+#[cfg(unix)]
+fn file_identity(metadata: &fs::Metadata) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    Some((metadata.dev(), metadata.ino()))
+}
+
+#[cfg(windows)]
+fn file_identity(metadata: &fs::Metadata) -> Option<(u64, u64)> {
+    use std::os::windows::fs::MetadataExt;
+    Some((metadata.creation_time(), 0))
+}
+
+#[cfg(not(any(unix, windows)))]
+fn file_identity(_: &fs::Metadata) -> Option<(u64, u64)> {
+    None
 }
 
 pub fn stamp_key(path: &Path) -> String {
@@ -77,12 +120,14 @@ impl CacheFile {
             generated_at: Utc::now(),
             file_stamps: HashMap::new(),
             entries: Vec::new(),
+            claude_hidden_live_entries: Vec::new(),
+            claude_index_previews: None,
         }
     }
 
     pub fn lookup(&self) -> CacheLookup {
         let mut by_path: HashMap<String, Vec<SessionEntry>> = HashMap::new();
-        for entry in &self.entries {
+        for entry in self.entries.iter().chain(&self.claude_hidden_live_entries) {
             by_path
                 .entry(stamp_key(&entry.source_path))
                 .or_default()
@@ -91,30 +136,35 @@ impl CacheFile {
         CacheLookup {
             file_stamps: self.file_stamps.clone(),
             by_path,
+            claude_index_previews: self.claude_index_previews.clone(),
         }
     }
 }
 
 impl CacheLookup {
-    pub fn unchanged(&self, path: &Path) -> bool {
-        let Some(current) = file_stamp(path) else {
-            return false;
-        };
-        self.file_stamps
-            .get(&stamp_key(path))
-            .map(|old| old.mtime_ms == current.mtime_ms && old.len == current.len)
-            .unwrap_or(false)
+    pub(crate) fn matches(&self, key: &str, stamp: Option<&FileStamp>) -> bool {
+        stamp.is_some_and(|stamp| self.file_stamps.get(key).is_some_and(|old| old.matches(stamp)))
     }
 
-    pub fn entries_for_path(&self, path: &Path) -> Vec<SessionEntry> {
-        let key = stamp_key(path);
-        self.by_path.get(&key).cloned().unwrap_or_default()
+    pub(crate) fn index_entries(&self, key: &str, stamp: Option<&FileStamp>) -> Option<Vec<SessionEntry>> {
+        let previews = self.claude_index_previews.as_ref()?;
+        if !self.matches(key, stamp) {
+            return None;
+        }
+        self.by_path.get(key).into_iter().flatten().map(|cached| {
+            let mut entry = cached.clone();
+            entry.preview.clone_from(previews.get(&entry.id)?);
+            entry.has_user_messages = false;
+            Some(entry)
+        }).collect()
     }
 
-    pub fn entry_for_path(&self, path: &Path) -> Option<SessionEntry> {
-        let key = stamp_key(path);
+    pub(crate) fn entry(&self, key: &str, stamp: Option<&FileStamp>) -> Option<SessionEntry> {
+        if !self.matches(key, stamp) {
+            return None;
+        }
         self.by_path
-            .get(&key)
+            .get(key)
             .and_then(|entries| entries.first())
             .cloned()
     }

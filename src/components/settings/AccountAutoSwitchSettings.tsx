@@ -9,7 +9,7 @@ import { checkboxLabelStyle } from "./tabStyles";
 // be a separate section above the lists, with no say over the targets.
 
 export const AUTO_SWITCH_INTRO =
-  "「自動で切り替える」をオンにすると、使用中のアカウントが上限 (100%) に達したとき、候補にチェックしたアカウントのうち空きがいちばん多いものへ切り替えます。判断には 5 分以内に取得した使用量だけを使い、切り替えたあと 5 分間は次の切り替えをしません。切り替えに失敗したときと、切り替えても上限が続くときは自動でオフにします。";
+  "「自動で切り替える」をオンにすると、使用中のアカウントが上限 (100%) に達したとき、チェックした候補のうち空きが最も多いアカウントに切り替えます。判断には過去5分以内に取得した使用量だけを使います。切り替え後の5分間は次の切り替えをしません。失敗や警告があったとき、切り替え後も同じアカウントが上限のままのときは、自動切り替えをオフにします。";
 
 export function AutoSwitchToggle({
   provider,
@@ -38,7 +38,7 @@ export function AutoSwitchToggle({
         ? null
         : profiles.some((profile) => profile.needs_relogin && !excluded.includes(profile.id)
             && profile.id !== live?.matched_profile_id)
-          ? { text: "候補のアカウントが再ログイン待ちのため、いまは切り替え先がありません。", tone: "warn" }
+          ? { text: "いまは切り替え先がありません。候補のアカウントで再ログインしてください。", tone: "warn" }
           : { text: "切り替え先の候補がありません。使用中以外のアカウントにチェックを入れてください。", tone: "warn" };
 
   const disabled = !enabled && unusable;
@@ -114,7 +114,7 @@ export function AutoSwitchCandidateCheckbox({
       title={
         profile.needs_relogin
           ? "候補にしても、再ログインするまでは切り替え先になりません"
-          : "自動で切り替えるときの切り替え先にします"
+          : "自動切り替えの候補にします"
       }
       onChange={(event) => setTargetIncluded(profile.provider, profile.id, event.target.checked)}
       style={{ margin: 0, cursor: "pointer" }}

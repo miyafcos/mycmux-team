@@ -72,6 +72,11 @@ export function PublishProgress({
           </div>
           <div style={{ color: result.warnings.length > 0 ? "var(--cmux-yellow)" : "var(--cmux-text-secondary)" }}>
             {onlineStrings.warningBadge}: {result.warnings.length}
+            {result.warnings.length > 0 && (
+              <div>
+                {[...new Set(result.warnings.map(onlineStrings.publishWarningText))].join(" ")} {onlineStrings.warningDetailsFile}
+              </div>
+            )}
           </div>
         </div>
       )}

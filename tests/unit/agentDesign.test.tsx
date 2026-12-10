@@ -74,22 +74,22 @@ describe("agent design stage A", () => {
     await act(async () => root.render(<AgentDesignView onClose={vi.fn()} api={api} initialCatalog={data} initialView="overview" />));
     await key("3");
     const cells = host.querySelectorAll('[data-ad-compare-row="7"] td');
-    expect(cells[0].textContent).toContain("今の設定を当てた推定");
+    expect(cells[0].textContent).toContain("現在の設定からの推定");
     expect(cells[1].textContent).toContain("初期一覧の名前と説明");
     expect(cells[1].textContent).toContain("初期の一覧は未取得");
     expect(cells[1].textContent).not.toContain("推定");
     const scopes = host.querySelectorAll(".ad-compare-scope section");
-    expect(scopes[0].textContent).toContain("今の設定を当てた推定");
+    expect(scopes[0].textContent).toContain("現在の設定からの推定");
     expect(scopes[0].textContent).toContain("sample-before-settings.jsonl");
     expect(scopes[0].textContent).toContain("2026/10/7 17:16");
-    expect(scopes[1].textContent).toContain("採用した会話の初期記録");
+    expect(scopes[1].textContent).toContain("会話の冒頭に記録された情報");
     expect(scopes[1].textContent).not.toContain("推定");
   });
   it("identifies the projected listing amount in the overview table and keeps the sample source", async () => {
     const data: AgentDesignCatalog = { ...fixture, services: fixture.services.map(service => service.id === "claude" ? { ...service, session: { ...service.session, file: "sample-before-settings.jsonl", startedAt: new Date(2026, 9, 7, 17, 16).toISOString(), listing: { ...service.session.listing, evidence: "estimated" } } } : service) };
     api.cached = async () => data; api.refresh = async () => data;
     await act(async () => root.render(<AgentDesignView onClose={vi.fn()} api={api} initialCatalog={data} initialView="overview" />));
-    expect(host.querySelector('[data-ad-layer="5"] td:nth-child(3)')?.textContent).toContain("今の設定を当てた推定");
+    expect(host.querySelector('[data-ad-layer="5"] td:nth-child(3)')?.textContent).toContain("現在の設定からの推定");
     expect(host.querySelector(".ad-layers thead th:nth-child(3)")?.textContent).toContain("推定");
     expect(host.querySelector('[data-ad-layer="3"] td:nth-child(3)')?.textContent).toBe("20 字");
     expect(host.querySelector(".ad-session-origin")?.textContent).toContain("sample-before-settings.jsonl");
@@ -114,7 +114,7 @@ describe("agent design stage A", () => {
     const listing = { ...service.session.listing, evidence: "estimated" };
     const projected = { ...service, session: { ...service.session, file: "sample-before-settings.jsonl", startedAt: new Date(2026, 9, 7, 17, 16).toISOString(), listing } };
     await act(async () => root.render(<AmountBand service={projected} />));
-    expect(host.querySelector(".ad-amount-heading")?.textContent).toContain("今の設定を当てた推定");
+    expect(host.querySelector(".ad-amount-heading")?.textContent).toContain("現在の設定からの推定");
     const origin = host.querySelector(".ad-session-origin")!;
     expect(origin.textContent).toContain("10/7 17:16");
     expect(origin.textContent).toContain("sample-before-settings.jsonl");
@@ -125,13 +125,13 @@ describe("agent design stage A", () => {
     const data: AgentDesignCatalog = { ...fixture, services: fixture.services.map(service => service.id === "claude" ? { ...service, session: { ...service.session, listing: { ...service.session.listing, evidence: "estimated" } } } : service) };
     api.cached = async () => data; api.refresh = async () => data;
     await act(async () => root.render(<AgentDesignView onClose={vi.fn()} api={api} initialCatalog={data} initialView="overview" />));
-    expect(host.querySelector(".ad-service.selected")?.textContent).toContain("今の設定を当てた推定");
+    expect(host.querySelector(".ad-service.selected")?.textContent).toContain("現在の設定からの推定");
     await key("2");
-    expect(host.querySelector(".ad-evidence-grid")?.textContent).toContain("今の設定を当てた推定");
+    expect(host.querySelector(".ad-evidence-grid")?.textContent).toContain("現在の設定からの推定");
     expect(host.querySelector('[data-ad-step="listing"] .ad-badge-estimated')).not.toBeNull();
-    expect(host.querySelector(".ad-amount-heading")?.textContent).toContain("今の設定を当てた推定");
+    expect(host.querySelector(".ad-amount-heading")?.textContent).toContain("現在の設定からの推定");
     await key("4");
-    expect(host.querySelector(".ad-candidates")?.textContent).toContain("今の設定を当てた推定");
+    expect(host.querySelector(".ad-candidates")?.textContent).toContain("現在の設定からの推定");
   });
   it("explains inactive Claude skills and name-only listing state on the list and detail", async () => {
     const sample = fixture.items.find(item => item.service === "claude" && item.kind === "skill")!;

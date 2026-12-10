@@ -460,6 +460,10 @@ impl SessionManager {
         self.sessions.get(session_id)?.progress_snapshot()
     }
 
+    pub(crate) fn frontend_recovery_diagnostic(&self, session_id: &str) -> Option<String> {
+        self.sessions.get(session_id)?.frontend_recovery_diagnostic()
+    }
+
     pub fn set_frontend_visible(&self, session_id: &str, visible: bool, channel_id: Option<u32>) {
         if let Some(session) = self.sessions.get(session_id) {
             session.set_frontend_visible(visible, channel_id);

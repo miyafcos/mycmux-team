@@ -2,7 +2,7 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { NotificationsLayoutTab } from "../../src/components/settings/tabs/NotificationsLayoutTab";
+import { TabsAndInputTab } from "../../src/components/settings/tabs/TabsAndInputTab";
 import { notificationSettingsStrings } from "../../src/components/settings/settingsStrings";
 import { useAiSettingsStore } from "../../src/stores/aiSettingsStore";
 import { useSettingsStore } from "../../src/stores/settingsStore";
@@ -20,7 +20,7 @@ beforeEach(() => {
 
 function render(presendReadingEnabled: boolean) {
   useSettingsStore.setState({ presendReadingEnabled, presendReadingProvider: "codex" });
-  act(() => root.render(<NotificationsLayoutTab />));
+  act(() => root.render(<TabsAndInputTab />));
 }
 
 afterEach(() => {
@@ -36,10 +36,12 @@ describe("pre-send reading disclosures", () => {
     const label = [...host.querySelectorAll("label")].find(label => label.textContent === notificationSettingsStrings.presendReadingLabel);
     expect(label?.querySelector<HTMLInputElement>('input[type="checkbox"]')?.checked).toBe(false);
     expect(host.textContent).toContain(
-      "入力欄に打った書きかけの文全体、そのタブの直前の返答の末尾（出どころを確認できた場合）、作業フォルダの名前を、送信の前に補助 AI へ渡します。"
+      "送信前に、下書きの全文と作業フォルダ名を補助 AI に送ります。直前の返答をこのタブのものと確認できた場合は、その末尾も送ります。"
     );
+    expect(host.textContent).toContain("送信先の AI の考えではありません");
+    expect(host.textContent).toContain("入力欄の「このタブで切る」");
     expect(host.textContent).toContain(
-      "停止を保存できたタブは、別のウィンドウへ移しても停止したままです。保存に失敗したときや移動を取り消したときは、編集を続けるウィンドウで停止を確認してください。読みが出るのは、そのタブの端末の中で、見分けられるエージェント (Claude Code・Codex・Grok・Antigravity・Hermes など) が動いていることを確かめられたときだけです。Cursor Agent のプロセスは見分けられないので、Cursor Agent だけが動いている間は読みは出ません。エージェントと同じ名前のプログラム (codex.js など) が端末で動いていると、エージェントが動いていると見なします。"
+      "このタブの停止設定が保存されると、別のウィンドウに移しても停止が続きます。保存に失敗したときや移動を取り消したときは、編集を続けるウィンドウで停止を確認してください。端末で Claude Code や Codex などの起動を確認すると読みを表示します。裏での実行や codex.js などの同名のプログラムも対象です。Cursor Agent だけの場合は対象外です。"
     );
   });
 

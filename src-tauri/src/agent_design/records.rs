@@ -58,9 +58,13 @@ pub(super) fn initial_header<R: BufRead>(reader: &mut R, codex: bool) -> Option<
     }
     String::from_utf8(prefix).ok()
 }
+fn open_transcript(path: &Path) -> Result<crate::transcript_io::TranscriptFile, String> {
+    safe::open(path).map(|file| crate::transcript_io::TranscriptFile::from_file("agent_design", path, file))
+}
+
 fn header(path: &Path, codex: bool) -> Option<String> {
     initial_header(
-        &mut BufReader::with_capacity(1024, safe::open(path).ok()?),
+        &mut BufReader::with_capacity(1024, open_transcript(path).ok()?),
         codex,
     )
 }
@@ -438,7 +442,7 @@ pub fn claude(
         started_at: started_at(path, false),
         ..Default::default()
     };
-    let Ok(file) = safe::open(path) else {
+    let Ok(file) = open_transcript(path) else {
         session.stopped_at = "unavailable".into();
         return session;
     };
@@ -681,7 +685,7 @@ pub fn codex(path: &Path, flags: &BTreeMap<String, Vec<bool>>) -> Session {
         started_at: started_at(path, true),
         ..Default::default()
     };
-    let Ok(file) = safe::open(path) else {
+    let Ok(file) = open_transcript(path) else {
         session.stopped_at = "unavailable".into();
         return session;
     };

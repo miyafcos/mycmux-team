@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 
-import { act, StrictMode } from "react";
+import { act, StrictMode, useLayoutEffect } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -584,6 +584,103 @@ describe("ChatTranscript scroll work", () => {
     expect(evictions.reduce((total, count) => total + count, 0)).toBe(2);
   });
 
+  function mountScrollProbe() {
+    vi.spyOn(linkedTextModule, "DashboardLinkedText").mockImplementation(({ text }) => <>{text}</>);
+    let events = [envelope({ type: "agentMessage", text: "**First reply**" })];
+    const samples: number[] = [];
+    function Probe({ slice }: { slice: SemanticEventEnvelope[] }) {
+      useLayoutEffect(() => { samples.push(host.querySelector<HTMLElement>("[role=log]")!.scrollTop); }, [slice]);
+      return <ChatTranscript compact events={slice} />;
+    }
+    act(() => root.render(<Probe slice={events} />));
+    const log = host.querySelector<HTMLElement>("[role=log]")!;
+    let height = 500, top = 300;
+    Object.defineProperties(log, {
+      clientHeight: { configurable: true, get: () => 200 },
+      scrollHeight: { configurable: true, get: () => height },
+      scrollTop: { configurable: true, get: () => top, set: (value: number) => { top = Math.min(value, height - 200); } },
+    });
+    samples.length = 0;
+    return { log, samples,
+      grow: (pixels: number) => { height += pixels; },
+      append: () => act(() => {
+        events = [...events, userMessage("next")];
+        root.render(<Probe slice={events} />);
+      }),
+      wheel: (deltaY: number) => act(() => log.dispatchEvent(new WheelEvent("wheel", { deltaY, bubbles: true }))),
+      scroll: (position: number) => act(() => { log.scrollTop = position; log.dispatchEvent(new Event("scroll")); }),
+    };
+  }
+
+  it("0919 follows an appended message before the parent's layout sample", () => {
+    const { log, samples, grow, append } = mountScrollProbe();
+    samples.push(log.scrollTop);
+    grow(80); append();
+    samples.push(log.scrollTop);
+    expect(samples).toEqual([300, 380, 380]);
+  });
+
+  it("0919 keeps a small upward wheel movement through an append until the user returns to the bottom", () => {
+    const { log, samples, grow, append, wheel, scroll } = mountScrollProbe();
+    wheel(-6); scroll(294); samples.push(log.scrollTop);
+    grow(80); append(); samples.push(log.scrollTop);
+    wheel(80); scroll(377);
+    grow(30); append(); samples.push(log.scrollTop);
+    wheel(40); scroll(410);
+    grow(20); append(); samples.push(log.scrollTop);
+    expect(samples).toEqual([294, 294, 294, 377, 377, 430, 430]);
+  });
+
+  it("0919 stops following on upward input even before the native scroll arrives", () => {
+    const { log, samples, grow, append, wheel } = mountScrollProbe();
+    wheel(-3);
+    grow(80); append(); samples.push(log.scrollTop);
+    expect(samples).toEqual([300, 300]);
+  });
+
+  it.each(["PageUp", "touch", "thumb"])("0919 protects the upward %s gesture while a message arrives", method => {
+    const { log, samples, grow, append, scroll } = mountScrollProbe();
+    act(() => {
+      if (method === "PageUp") log.dispatchEvent(new KeyboardEvent("keydown", { key: "PageUp", bubbles: true }));
+      if (method === "thumb") {
+        log.dispatchEvent(new MouseEvent("pointerdown", { clientY: 70, buttons: 1, bubbles: true }));
+        log.dispatchEvent(new MouseEvent("pointermove", { clientY: 66, buttons: 1, bubbles: true }));
+      }
+      if (method === "touch") {
+        for (const [type, clientY] of [["touchstart", 70], ["touchmove", 74]] as const) {
+          log.dispatchEvent(Object.assign(new Event(type, { bubbles: true }), { touches: [{ clientY }] }));
+        }
+      }
+    });
+    grow(50); append(); samples.push(log.scrollTop);
+    scroll(296);
+    grow(20); append(); samples.push(log.scrollTop);
+    expect(samples).toEqual([300, 300, 296, 296]);
+  });
+
+  it("0919 follows repeated intrinsic row growth before the next paint", () => {
+    const observers = new Map<ResizeObserverCallback, Set<Element>>();
+    vi.stubGlobal("ResizeObserver", class {
+      targets = new Set<Element>();
+      constructor(private callback: ResizeObserverCallback) { observers.set(callback, this.targets); }
+      observe(target: Element) { this.targets.add(target); }
+      disconnect() { observers.delete(this.callback); }
+    });
+    const { log, samples, grow } = mountScrollProbe();
+    const row = log.querySelector("[data-dashboard-event]")!;
+    samples.push(log.scrollTop);
+    for (const pixels of [45, 25]) {
+      grow(pixels);
+      act(() => {
+        for (const [callback, targets] of observers) {
+          if (targets.has(row)) callback([{ target: row } as ResizeObserverEntry], {} as ResizeObserver);
+        }
+      });
+      samples.push(log.scrollTop);
+    }
+    expect(samples).toEqual([300, 345, 370]);
+  });
+
   it("bounds lookups and row renders during settled wheel scrolling", () => {
     const linkedText = vi.spyOn(linkedTextModule, "DashboardLinkedText").mockImplementation(({ text }) => <>{text}</>);
     const events = transcriptEvents();
@@ -610,10 +707,11 @@ describe("ChatTranscript scroll work", () => {
       [1508, 17, false],
       [1509, 17, false],
       [3600, 41, false],
-      [4575, 48, false],
-      [4576, 48, true],
+      [4576, 48, false],
+      [4600, 48, true],
     ] as const) {
       act(() => {
+        log.dispatchEvent(new WheelEvent("wheel", { deltaY: scrollTop - metrics.scrollTop, bubbles: true }));
         for (let offset = 3; offset >= 0; offset -= 1) {
           metrics.scrollTop = scrollTop - offset;
           log.dispatchEvent(new Event("scroll"));

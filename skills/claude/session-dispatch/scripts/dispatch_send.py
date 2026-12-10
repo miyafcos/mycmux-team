@@ -32,13 +32,20 @@ def resolve_agent_cli() -> Path:
     import os
     import sys
     explicit = os.environ.get("MYCMUX_AGENT_CLI")
-    candidates = [Path(explicit).expanduser()] if explicit else []
-    candidates.append(Path.home() / ".mycmux" / "bin" / "mycmux_agent_cli.py")
-    candidates.extend(parent / "scripts" / "mycmux_agent_cli.py"
-                      for parent in Path(__file__).resolve().parents)
-    for candidate in candidates:
-        if candidate.is_file():
-            return candidate
+    candidates = [lambda: Path(explicit).expanduser()] if explicit else []
+    candidates.append(lambda: Path.home() / ".mycmux" / "bin" / "mycmux_agent_cli.py")
+    try:
+        parents = list(Path(__file__).resolve().parents)
+    except (OSError, RuntimeError):
+        parents = []
+    candidates.extend(lambda parent=parent: parent / "scripts" / "mycmux_agent_cli.py" for parent in parents)
+    for locate in candidates:
+        try:
+            candidate = locate()
+            if candidate.is_file():
+                return candidate
+        except (OSError, RuntimeError, ValueError):
+            continue  # a path that cannot be expanded or checked is not a candidate
     print("mycmux agent CLI not found. From the mycmux checkout run: "
           "python scripts/install_claude_skills.py install", file=sys.stderr)
     raise SystemExit(7)

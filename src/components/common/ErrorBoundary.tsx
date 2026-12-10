@@ -1,12 +1,14 @@
 import { Component } from "react";
 import type { ReactNode, ErrorInfo, CSSProperties } from "react";
-import { fontStackWithFallback, MONO_FONT_FALLBACK, UI_FONT_FALLBACK } from "../../lib/fontAvailability";
+import { fontStackWithFallback, MONO_FONT_FALLBACK, resolveUiFontFamily } from "../../lib/fontAvailability";
+import { isMacPlatform } from "../../lib/keybindings";
 import { useThemeStore } from "../../stores/themeStore";
 
 /** Typography survives replacement of a shell; this is never a portal destination. */
 export function AppFontScope({ children }: { children: ReactNode }) {
   const fontFamily = useThemeStore((state) => state.fontFamily);
-  const uiFont = fontStackWithFallback(fontFamily, UI_FONT_FALLBACK);
+  const uiFontSource = useThemeStore((state) => state.uiFontSource);
+  const uiFont = resolveUiFontFamily(fontFamily, uiFontSource, isMacPlatform());
   const style = {
     display: "contents",
     fontFamily: uiFont,

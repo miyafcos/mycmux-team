@@ -55,7 +55,7 @@ const FRONTEND_SOCKET_COMMAND_NAMES: &[&str] = &[
 const RUST_SOCKET_COMMAND_NAMES: &[&str] = &[
     "system.version", "status.subscribe", "status.snapshot", "launch.issue_hook_cap",
     "app.open_paths", "app.activate", "session.state_view", "agent.hooks.status", "agent.capabilities",
-    "agent_design.refresh",
+    "agent_design.refresh", "app.reload_ui",
 ];
 #[cfg(feature = "e2e")]
 const E2E_SOCKET_COMMAND_NAMES: &[&str] = &[
@@ -83,6 +83,8 @@ fn system_version_payload() -> Value {
             "pane.screen.v1",
             "pane.capture.v1",
             "spawn.launch_spec.all_modes",
+            "spawn.claude_launch_profile.v1",
+            "account.usage.brief.v1",
             "launch.kind_env",
             "agent.hooks.status",
             "agent.capabilities.v1",
@@ -302,7 +304,15 @@ fn agent_capabilities_payload(mut snapshot: Value) -> Value {
 }
 
 fn hook_realm_forbids(command: &str) -> bool {
-    command == "agent_design.refresh"
+    matches!(command, "agent_design.refresh" | "app.reload_ui")
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReloadUiArgs {
+    window: Option<String>,
+    #[serde(default)]
+    discard_unsaved_drafts: bool,
 }
 
 fn agent_design_refresh_response(id: usize, result: Result<Value, String>) -> SocketResponse {
@@ -866,6 +876,24 @@ async fn handle_connection(
                                 id,
                                 result: Some(system_version_payload()),
                                 error: None,
+                            };
+                            let _ = write_json_line(&mut writer, &response).await;
+                            continue;
+                        }
+                        if cmd == "app.reload_ui" {
+                            let result = match serde_json::from_value::<Option<ReloadUiArgs>>(args) {
+                                Ok(args) => {
+                                    let args = args.unwrap_or_default();
+                                    match args.window {
+                                        Some(label) if label.is_empty() => Err("invalid app.reload_ui arguments".into()),
+                                        window => crate::watchdog::reload_ui(window, args.discard_unsaved_drafts).await,
+                                    }
+                                }
+                                Err(_) => Err("invalid app.reload_ui arguments".into()),
+                            };
+                            let response = match result {
+                                Ok(result) => SocketResponse { id, result: serde_json::to_value(result).ok(), error: None },
+                                Err(error) => SocketResponse { id, result: None, error: Some(error) },
                             };
                             let _ = write_json_line(&mut writer, &response).await;
                             continue;

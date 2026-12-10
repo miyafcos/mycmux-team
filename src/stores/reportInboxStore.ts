@@ -289,7 +289,7 @@ function statusCard(payload: SessionStatusChangedPayload): MachineReportCard | n
       syntheticSource: true,
       observedAt: payload.status.attention.state_since,
       state: machineStateForActivity("exited")!,
-      detail: "プロセス終了を検知しました",
+      detail: "タブで動いていたプログラムが終了しました。",
       source: "status",
     };
   }
@@ -301,7 +301,7 @@ function statusCard(payload: SessionStatusChangedPayload): MachineReportCard | n
       syntheticSource: true,
       observedAt: payload.status.attention.state_since,
       state: machineStateForActivity("waiting")!,
-      detail: "処理終了を検知しました。待機中です",
+      detail: "処理が終わり、待機中です。",
       source: "status",
     };
   }
@@ -335,7 +335,7 @@ export const useReportInboxStore = create<ReportInboxState>((set) => ({
         syntheticSource: true,
         observedAt: brief.updatedAt,
         state: machineStateForActivity("waiting")!,
-        detail: "エージェントのターン終了を検知しました。待機中です",
+        detail: "エージェントの応答が終わり、待機中です。",
         source: "livebrief",
       });
     }

@@ -394,12 +394,12 @@ export function buildPresetGroupingPlan(scan: GroupingScan, strategy: GroupingPr
   const base: GroupingPlan = {
     planId: `local-${strategy}`,
     title: strategy === "active_watch" ? "稼働中だけ" : "メインだけ",
-    rationale: strategy === "active_watch" ? "次の返事待ちが出るまで見張るタブだけをまとめます。"
-      : "返事待ち・人が起動したタブ・母艦・出力の新しさの順で、主なセッションをまとめます。",
+    rationale: strategy === "active_watch" ? "作業中のタブ、返事・承認待ちやエラー、利用上限、未読の完了通知があるタブ、直近5分に出力があったタブを最大16件まとめます。"
+      : "返事・承認待ちのタブ、手動で開いたタブ、ほかの作業を指揮するタブ、出力の新しいタブの順に優先し、最大3つのセッションをまとめます。",
     strategy, groups: [], unassignedTabIds: [], warnings: [],
   };
   if (candidates.length === 0) {
-    return { ...base, rationale: `いま該当なし。${strategy === "active_watch" ? "作業中・返事待ち・未読の完了・直近5分の出力があるタブはありません。" : "対象のターミナルタブはありません。"}`,
+    return { ...base, rationale: `今は${strategy === "active_watch" ? "作業中のタブも、返事・承認待ち、エラー、利用上限、未読の完了通知、直近5分の出力があるタブもありません。" : "対象の端末タブがありません。"}`,
       unassignedTabIds: scan.tabs.map(tab => tab.id) };
   }
   if (selected.length === 0) {
@@ -423,7 +423,7 @@ export function buildPresetGroupingPlan(scan: GroupingScan, strategy: GroupingPr
   const capacityOverflow = Math.min(candidates.length, limit) - selected.length;
   return { ...base, groups,
     rationale: base.rationale + (strategy === "active_watch" && overflow > 0 ? ` 上限のため ${overflow} 本は残しました。` : "")
-      + (capacityOverflow > 0 ? ` 合流先の表示容量のため ${capacityOverflow} 本は残しました。` : ""),
+      + (capacityOverflow > 0 ? ` 移動先に空きがないため、${capacityOverflow} 本は今の場所に残します。` : ""),
   };
 }
 

@@ -280,13 +280,13 @@ describe("shared read-only archive view",()=>{
   it.each(["permissionDenied","recordMissing","readerBusy"])("R11 distinguishes %s from an empty archive and exposes retry",async(reason)=>{
     mocks.invoke.mockImplementation(async(c:string)=>{if(c==="open_transcript_history")throw reason;return null;});
     await render();const empty=host.querySelector<HTMLElement>("[data-dashboard-chat-empty]");
-    expect(empty?.dataset.dashboardChatEmpty).toBe("unavailable");expect(dashboardText(empty)).toContain("会話の記録を読み込めていません");expect(dashboardText(empty)).toContain("履歴を読めません");
+    expect(empty?.dataset.dashboardChatEmpty).toBe("unavailable");expect(dashboardText(empty)).toContain("会話の記録を読み込めていません");expect(dashboardText(empty)).toContain("履歴を読み取れません");
     expect([...host.querySelectorAll("button")].some(b=>dashboardName(b)==="もう一度開く")).toBe(true);
   });
   it("R11 keeps an unlinked mapping unavailable without opening a lease",async()=>{
     await act(async()=>root.render(<ArchiveTranscript descriptor={null}/>));
     const empty=host.querySelector<HTMLElement>("[data-dashboard-chat-empty]");
-    expect(empty?.dataset.dashboardChatEmpty).toBe("unavailable");expect(dashboardText(empty)).toContain("会話の記録を読み込めていません");expect(dashboardText(empty)).toContain("履歴を読めません");expect(mocks.invoke).not.toHaveBeenCalled();
+    expect(empty?.dataset.dashboardChatEmpty).toBe("unavailable");expect(dashboardText(empty)).toContain("会話の記録を読み込めていません");expect(dashboardText(empty)).toContain("履歴を読み取れません");expect(mocks.invoke).not.toHaveBeenCalled();
   });
   it("R11 preserves the empty-state marker for a successfully read empty archive",async()=>{
     mocks.invoke.mockImplementation(async(c:string)=>c==="open_transcript_history"?page(0,0):null);

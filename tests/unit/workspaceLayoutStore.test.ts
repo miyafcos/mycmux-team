@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { useUiStore } from "../../src/stores/uiStore";
 import { useWorkspaceLayoutStore } from "../../src/stores/workspaceLayoutStore";
 import { useWorkspaceListStore } from "../../src/stores/workspaceListStore";
+import { toConfig } from "../../src/components/layout/SocketListener";
 import type { Pane, PaneTab, Workspace } from "../../src/types";
 
 const uuidMocks = vi.hoisted(() => ({
@@ -539,6 +540,25 @@ describe("workspaceLayoutStore pinned tabs", () => {
     expect(panes[0].pinnedTabId).toBe("t3");
     expect(panes[0].tabs.map((candidate) => candidate.id)).toEqual(["t3", "t1", "t2"]);
     expect(panes[0].activeTabId).toBe("t1");
+  });
+
+  it("strips one-shot Claude launch choices from saved layouts", () => {
+    const origin = pane("claude-pane", ["claude-on", "claude-legacy"]);
+    for (const item of origin.tabs) item.agentId = "claude-code";
+    origin.tabs[0].launchEnv = {
+      MYCMUX_LAUNCH_COLLAB: "codex",
+      MYCMUX_LAUNCH_SUBAGENT_MODELS: "haiku",
+      MYCMUX_LAUNCH_SUBAGENT_MODEL: "retired",
+      MYCMUX_COLLAB_CODEX_MODEL: "retired",
+      CODEX_COLLAB: "1",
+      MYCMUX_SESSION_ID: "ephemeral-resume-id",
+    };
+    const saved = toConfig(workspace("ws", [origin], [[origin.id]]));
+    expect(saved.panes[0].tabs?.[0].launch_env).toBeFalsy();
+
+    const { panes } = useWorkspaceLayoutStore.getState().restorePanes("ws", saved.panes, null, "1x1");
+    expect(panes[0].tabs[0].launchEnv).toBeFalsy();
+    expect(panes[0].tabs[1].launchEnv?.MYCMUX_LAUNCH_CODEX_COLLAB).toBeUndefined();
   });
 
   it("drops a persisted pin that no longer names a restored tab", () => {

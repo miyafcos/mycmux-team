@@ -50,7 +50,7 @@ export const USAGE_METRICS: UsageMetricInfo[] = [
   {
     id: "ioTokens",
     label: "入出力トークン",
-    hint: "送った分と生成させた分。キャッシュ読み出しを含みません",
+    hint: "入力と出力のトークン数を合計します。キャッシュの読み書きは含みません。",
     unit: "tokens",
   },
   {
@@ -63,7 +63,7 @@ export const USAGE_METRICS: UsageMetricInfo[] = [
   {
     id: "sessions",
     label: "セッション数",
-    hint: "会話の本数。1 本が複数モデルに跨るため積み上げできません",
+    hint: "会話の数です。複数のモデルを使った会話は各モデルに数えるため、モデル別の数は足し合わせられません。",
     unit: "count",
   },
   {
@@ -182,10 +182,10 @@ export const USAGE_AXES: UsageAxis[] = [
   {
     value: "project",
     label: "案件",
-    hint: "作業パスと編集・参照ファイルから決めた案件名",
+    hint: "作業フォルダと、編集したファイルや参照したファイルから案件を判定します。",
     series: true,
   },
-  { value: "effort", label: "推論の深さ", hint: "Codex が記録した reasoning effort 設定。品質・難易度・作業量の評価ではありません", series: true },
+  { value: "effort", label: "推論の深さ", hint: "Codex で設定した推論の深さです。作業の品質や難しさ、作業量を示す値ではありません。", series: true },
   { value: "kind", label: "CLI", hint: agentServiceVisibilityStrings.ailogKindHint(ailogServiceNames(() => true, true)), series: true },
   { value: "origin", label: "起動元", hint: "セッションを起こした経路", series: false },
 ];

@@ -250,14 +250,14 @@ mod cancelled_question_tests {
             assert_eq!(expectation_conflict(&cleared.brief,&expectation(&cleared.brief,&prior.brief)),Some("operational_state".into()));
             let next_rows=old_rows.clone()+&stamp(start("new"),at+2000,"new-start")+&stamp(complete,at+3000,"new-complete");
             std::fs::write(&path,&next_rows).unwrap();
-            let next=advance_transcript_with_history(cleared,&std::fs::metadata(&path).unwrap(),&binding,"test",None,None).unwrap();
+            let next=advance_transcript_with_history(cleared,&std::fs::metadata(&path).unwrap(),&binding,"test",&mut crate::livebrief::TranscriptHistory::default()).unwrap();
             let completed=refresh_autonomy(Some(next),Some(&prior),at+4000,Some(birth)).unwrap();
             assert!(completed.brief.prompt_hash.is_none());
             assert_eq!(expectation_conflict(&completed.brief,&expectation(&completed.brief,&prior.brief)),Some("operational_state".into()));
             // Confirmation arrives after a current-process question was parsed:
             // retiring the old question must leave the current one intact.
             std::fs::write(&path,next_rows+&stamp(question("current-question"),at+5000,"current-question")).unwrap();
-            let late=advance_transcript_with_history(prior.clone(),&std::fs::metadata(&path).unwrap(),&binding,"test",None,None).unwrap();
+            let late=advance_transcript_with_history(prior.clone(),&std::fs::metadata(&path).unwrap(),&binding,"test",&mut crate::livebrief::TranscriptHistory::default()).unwrap();
             let current=refresh_autonomy(Some(late),Some(&prior),at+6000,Some(birth)).unwrap();
             assert_eq!(current.brief.operational_state,"needsHuman");
             assert_eq!(expectation_conflict(&current.brief,&expectation(&current.brief,&current.brief)),None);
@@ -426,13 +426,13 @@ mod same_second_process_tests {
                 let new_rows = old_rows + &stamp(start("new"), base + 2000, "new-start")
                     + &stamp(complete.clone(), base + 2500, "new-complete");
                 std::fs::write(&path, &new_rows).unwrap();
-                let next = advance_transcript_with_history(cleared.clone(), &std::fs::metadata(&path).unwrap(), &binding, "fix4", None, None).unwrap();
+                let next = advance_transcript_with_history(cleared.clone(), &std::fs::metadata(&path).unwrap(), &binding, "fix4", &mut crate::livebrief::TranscriptHistory::default()).unwrap();
                 let completed = refresh_autonomy_for_process(
                     Some(next), Some(&cleared), base + 2600, Some(new_start), Some(AgentProcessIdentity::from(&new_identity)),
                 ).unwrap();
                 assert_eq!(expectation_conflict(&completed.brief, &expectation(&completed.brief, &prior.brief)), Some("operational_state".into()));
                 std::fs::write(&path, new_rows + &stamp(question("current-question"), base + 3000, "current-question")).unwrap();
-                let next = advance_transcript_with_history(completed.clone(), &std::fs::metadata(&path).unwrap(), &binding, "fix4", None, None).unwrap();
+                let next = advance_transcript_with_history(completed.clone(), &std::fs::metadata(&path).unwrap(), &binding, "fix4", &mut crate::livebrief::TranscriptHistory::default()).unwrap();
                 let current = refresh_autonomy_for_process(
                     Some(next), Some(&completed), base + 4000, Some(new_start), Some(AgentProcessIdentity::from(&new_identity)),
                 ).unwrap();
@@ -443,7 +443,7 @@ mod same_second_process_tests {
                 assert_eq!(expectation_conflict(&current.brief, &expectation(&current.brief, &prior.brief)), Some("prompt".into()));
                 // Replay may rebuild semantic questions. The remembered cutoff
                 // still removes the old one and retains the current question.
-                let replayed = bootstrap_transcript_seeded(&path, provider, &binding, "fix4", None, None, u64::MAX, Some(&current)).unwrap();
+                let replayed = bootstrap_transcript_seeded(&path, provider, &binding, "fix4", &mut crate::livebrief::TranscriptHistory::default(), u64::MAX, Some(&current)).unwrap();
                 let replayed = refresh_autonomy_for_process(
                     Some(replayed), Some(&current), base + 5000, Some(new_start), Some(AgentProcessIdentity::from(&new_identity)),
                 ).unwrap();

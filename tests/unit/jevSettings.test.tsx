@@ -68,4 +68,17 @@ describe("Jev settings", () => {
     await act(async () => { root.render(<JevSettingsSection aiEnabled={false} />); });
     expect(host.querySelector<HTMLInputElement>('input[type="checkbox"]')?.disabled).toBe(true);
   });
+  it("S1F2R-009: reports disabling Jev role judgment without claiming attribute relayout is local-only and states simultaneous role judgment conditions", async () => {
+    bridge.invoke.mockResolvedValue({ ...config, enabled: false });
+    await act(async () => { root.render(<JevSettingsSection aiEnabled />); });
+    const save = [...host.querySelectorAll("button")].find((b) => b.textContent === "Jev設定を保存")!;
+    expect(save.disabled).toBe(false);
+    await act(async () => { save.click(); });
+    const statusText = host.querySelector('[role="status"]')?.textContent ?? "";
+    expect(statusText).toContain("Jevによる役割判定をオフにしました");
+    expect(statusText).not.toContain("タブ再配置は手元の材料だけを使います");
+    expect(host.textContent).toContain("属性でまとめる");
+    expect(host.textContent).toContain("OpenRouter");
+    expect(host.textContent).not.toContain("3案と表示名は手元の材料から組みます");
+  });
 });

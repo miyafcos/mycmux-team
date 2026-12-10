@@ -1,0 +1,11 @@
+[
+  {"collab": {"codex": {}}, "memo": "local"},
+  {"collab": {"agy": {"memo": "local"}}},
+  {"subagent_models": [2]},
+  {"collab": {"codex": {"models": "gpt-6.2-sol"}}},
+  {"subagent_model": ["haiku"]},
+  {"subagent_model": null, "subagent_models": ["haiku"]},
+  {"subagent_models": null, "collab": {"grok": {}}},
+  {"collab": {}},
+  {}
+]

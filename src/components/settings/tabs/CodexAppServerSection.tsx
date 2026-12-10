@@ -18,7 +18,7 @@ const operationLabels: Record<AdapterOperation, string> = {
   start: "起動", resume: "再開", fork: "分岐", send: "送信", steer: "途中指示",
   interrupt: "中断", readEvents: "出来事の読み取り", usage: "使用量",
 };
-const levelLabels = { enforced: "強制できる", requestedOnly: "頼むだけ", unsupported: "未対応", unverified: "未確認" };
+const levelLabels = { enforced: "強制できる", requestedOnly: "要求のみ", unsupported: "未対応", unverified: "未確認" };
 const phaseLabels: Record<string, string> = {
   submitted: "送信済み", accepted: "受理", started: "開始", completed: "完了",
   interrupted: "中断完了", failed: "失敗", rejected: "拒否", unknown: "不明",
@@ -152,8 +152,8 @@ export function CodexAppServerSection() {
         <button style={button} disabled={busy || !active || !text.trim()} onClick={() => command("steer")}>途中指示</button>
         <button style={button} disabled={busy || !active} onClick={() => command("interrupt")}>ターンを中断</button>
       </div>
-      <p style={{ margin: 0 }}>再開と分岐は未対応です。途中指示の受理は、その指示を使い終えたという意味ではありません。
-        中断は完了の出来事を待って確認します。不明な送信は自動で再送しません。</p>
+      <p style={{ margin: 0 }}>再開と分岐は未対応です。途中指示を受け付けた時点では、指示の実行結果はまだ分かりません。
+        中断できたかは Codex から完了の通知を受けて確認します。送信結果が不明なときは自動で再送しません。</p>
     </>}
     {snapshot && <div role="status">
       <div>接続：{connected ? "接続中" : snapshot.processState === "notStarted" ? "未接続" : "閉じています"} /
@@ -172,11 +172,11 @@ export function CodexAppServerSection() {
       </>}
     </div>}
     {actionResult?.control && <div>操作 {actionResult.control.operationId}：{phaseLabels[actionResult.control.status] ?? "不明"}
-      （実行結果は出来事で確認）</div>}
+      （実行結果は「接続中の記録」で確認）</div>}
     {snapshot?.reply && <pre style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere", margin: 0 }}>{snapshot.reply}</pre>}
     {snapshot?.replyTruncated && <div>応答は表示の上限で省略しています。</div>}
     {snapshot?.configuration.observed && <details>
-      <summary>指定値と確認した適用値</summary>
+      <summary>指定した設定と実際の設定</summary>
       <pre style={{ whiteSpace: "pre-wrap", fontSize: "inherit" }}>{JSON.stringify(snapshot.configuration, null, 2)}</pre>
     </details>}
     {adapter && <details><summary>この接続でできること（確認した範囲）</summary>
@@ -191,7 +191,7 @@ export function CodexAppServerSection() {
     {snapshot && <details><summary>使用量（料金は未確認）</summary>
       <pre style={{ whiteSpace: "pre-wrap", fontSize: "inherit" }}>{JSON.stringify(snapshot.usage, null, 2)}</pre>
     </details>}
-    {!!snapshot?.events.length && <details><summary>出来事の列</summary>
+    {!!snapshot?.events.length && <details><summary>接続中の記録</summary>
       <ol style={{ margin: 0 }}>{snapshot.events.map((event) => <li key={event.sequence}>
         {timestamp(event.atMs)} {event.method} / {event.source} {event.operationId ?? ""}
       </li>)}</ol>

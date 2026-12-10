@@ -6,14 +6,14 @@ import {
 
 const copy = {
   title: "エージェント連携",
-  lead: "mycmux は各エージェントの設定ファイルに hook を入れ、作業中・完了・質問の状態を受け取ります。エージェントごとに入れるか外すかを選べます。",
+  lead: "エージェントごとに連携を選べます。連携を入れると、状態を mycmux に知らせる仕組み（hook）が設定ファイルに追加され、作業中か、完了したか、質問があるかを確認できます。",
   codexTrustHelp: "Codex の入力欄に /hooks と入力し、mycmux の hook を確認して許可してください。許可したら Codex のタブを開き直してください。",
   agents: { claude: "Claude Code", codex: "Codex", grok: "Grok" },
   labels: { installed: "入っています", disabled: "外しています", unavailable: "使えません", "needs-repair": "直す必要があります" },
   reasons: {
     duplicate: "同じ hook が 2 つ以上あります",
     missing: "足りない hook があります",
-    "helper-path": "hook の呼び先が違います",
+    "helper-path": "hook の呼び出し先が正しくありません",
     untrusted: "Codex の側でまだ許可されていません",
     "unknown-shape": "設定ファイルの形を読み取れないため、書き換えていません",
   },

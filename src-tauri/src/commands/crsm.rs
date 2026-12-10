@@ -188,6 +188,23 @@ fn select_sessions(
     }
 }
 
+fn serialize_session_rows(
+    selected: &[SessionEntry],
+    runtime_dir: Option<&std::path::Path>,
+) -> Result<Value, String> {
+    let mut rows = serde_json::to_value(selected).map_err(|error| error.to_string())?;
+    if let (Some(runtime_dir), Some(rows)) = (runtime_dir, rows.as_array_mut()) {
+        for (entry, row) in selected.iter().zip(rows) {
+            if entry.kind == AgentKind::Claude {
+                if let Some(profile) = crate::claude_launch::for_session(runtime_dir, &entry.id) {
+                    row["launch_profile"] = serde_json::to_value(&profile).expect("serializable launch profile");
+                }
+            }
+        }
+    }
+    Ok(rows)
+}
+
 fn list_sessions_blocking(
     query: Option<String>,
     limit: usize,
@@ -201,8 +218,11 @@ fn list_sessions_blocking(
     if !refresh && !automatic {
         crate::perf_timeline::mark("crsm.list.done", Some("cached"));
     }
+    let selected = select_sessions(snapshot.sessions.clone(), query.as_deref(), limit);
+    let runtime_dir = crate::test_profile::runtime_dir().ok();
+    let sessions = serialize_session_rows(&selected, runtime_dir.as_deref())?;
     Ok(serde_json::json!({
-        "sessions": select_sessions(snapshot.sessions.clone(), query.as_deref(), limit),
+        "sessions": sessions,
         "cacheGeneratedAtMs": snapshot.generated_at_ms,
         "cacheAgeMs": chrono::Utc::now().timestamp_millis().saturating_sub(snapshot.generated_at_ms).max(0),
         "cacheTtlMs": CACHE_FRESH_TTL_MS,
@@ -231,6 +251,13 @@ pub async fn crsm_list_sessions(
         list_sessions_blocking(query, limit, refresh, auto_refresh.unwrap_or(false))
     })
     .await
+}
+
+#[tauri::command(async)]
+pub async fn claude_launch_profile(session_id: String) -> Result<Option<crate::claude_launch::Profile>, String> {
+    crate::util::task::run_blocking("claude launch profile", move || {
+        crate::claude_launch::read_session(&crate::test_profile::runtime_dir()?, &session_id)
+    }).await
 }
 
 #[tauri::command]
@@ -286,6 +313,23 @@ mod tests {
 
     fn ids(entries: &[SessionEntry]) -> Vec<String> {
         entries.iter().map(|entry| entry.id.clone()).collect()
+    }
+
+    #[test]
+    fn history_rows_expose_collaboration_for_marked_plain_claude_only() {
+        let runtime = tempfile::tempdir().unwrap();
+        let id = "e0a4018a-280a-4c99-a41c-d88b43fbf1c3";
+        let profile = serde_json::from_value(serde_json::json!({"collab":{"codex":{}}})).unwrap();
+        crate::claude_launch::record(runtime.path(), id, &profile).unwrap();
+        let mut hybrid = entry(id, "/project", 0, true);
+        hybrid.kind = AgentKind::ClaudeCodex;
+        let rows = serialize_session_rows(
+            &[entry(id, "/project", 0, true), hybrid, entry("unmarked", "/project", 0, true)],
+            Some(runtime.path()),
+        ).unwrap();
+        assert_eq!(rows[0]["launch_profile"], serde_json::json!({"collab":{"codex":{}}}));
+        assert!(rows[1].get("launch_profile").is_none());
+        assert!(rows[2].get("launch_profile").is_none());
     }
 
     #[test]

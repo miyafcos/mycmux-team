@@ -4,9 +4,9 @@
 // ウィンドウ操作の 3 つは Windows でしか出ない (macOS は信号機ボタン)。
 export const titleBarStrings = {
   settings: "設定",
-  newWorkspaceAdvanced: "エージェントとモデルを選んで新しいワークスペース",
+  newWorkspaceAdvanced: "エージェントとモデルを選んでワークスペースを作成",
   newWorkspaceAdvancedAt: (shortcut: string) =>
-    `エージェントとモデルを選んで新しいワークスペース (${shortcut})`,
+    `エージェントとモデルを選んでワークスペースを作成 (${shortcut})`,
   minimize: "最小化",
   maximize: "最大化",
   restore: "元のサイズに戻す",

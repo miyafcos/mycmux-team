@@ -41,6 +41,8 @@ CREATE TABLE IF NOT EXISTS attention_snapshots (
   payload_json TEXT NOT NULL,
   updated_at INTEGER NOT NULL
 );
+CREATE INDEX IF NOT EXISTS idx_attention_open_cards
+  ON attention_cards(last_seen_at DESC, id) WHERE state='open';
 "#;
 
 pub fn init(conn: &Connection) -> rusqlite::Result<()> {

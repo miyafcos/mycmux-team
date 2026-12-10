@@ -615,6 +615,10 @@ def test_bokan_session_reregistered_as_child_uses_latest_kind(tmp_path, new_slug
     bridge = FakeBridge(fixture.read_text(encoding="utf-8").splitlines())
     guard, _, path, alerts = setup(tmp_path, bridge)
     ledger.update_record(path, slug="260908-test", tab_session_id="s", kind="bokan")
+    if new_slug != "260908-test":
+        # 別の便として登録し直すなら、前の母艦の便は閉じてある (開いたままなら、母艦の便と子の便が
+        # 同じタブを持つ食い違いで、子として扱わない・SK-r4-03)
+        ledger.update_record(path, slug="260908-test", tab_session_id="s", status="closed")
     ledger.append_record(path, {"slug": new_slug, "tab_session_id": "s", "kind": "claude", "status": "open"})
 
     code, message = child_guard_for_kind_test().decide("AskUserQuestion", "s", path)
@@ -661,6 +665,454 @@ def test_child_guard_import_failure_keeps_child_and_mothership_rules(tmp_path, m
     assert child_guard.decide("AskUserQuestion", "mother", path) == (0, "")
     ledger.update_record(path, slug="261107-mothership", tab_session_id="mother", status="blocked", kind="")
     assert child_guard.decide("AskUserQuestion", "mother", path) == (0, "")
+    # 母艦の便を閉じてから子として登録し直す (開いたままなら、役割が食い違うタブで子として扱わない・SK-r4-03)
+    ledger.update_record(path, slug="261107-mothership", tab_session_id="mother", status="closed")
     ledger.append_record(path, {"slug": "261107-reregistered", "tab_session_id": "mother",
                                 "status": "open", "kind": "claude"})
     assert child_guard.decide("AskUserQuestion", "mother", path)[0] == 2
+
+
+def test_sk_r2_05_the_guard_does_not_mark_lost_a_run_the_parent_closed_after_the_guard_read_it(tmp_path, monkeypatch):
+    bridge = FakeBridge()
+    bridge.tabs = []
+    guard, _, path, alerts = setup(tmp_path, bridge)
+    real_update = ledger.update_record
+
+    def parent_closes_first(*args, **kwargs):
+        # ガードが「開いている便」と読んだあとで、親の close が先に closed を確定させる
+        ledger.update_record = real_update
+        real_update(path, slug="260908-test", tab_session_id="s", status="closed", reason="parent")
+        return real_update(*args, **kwargs)
+
+    monkeypatch.setattr(ledger, "update_record", parent_closes_first)
+    guard.cycle()
+    dispatch = ledger.load_dispatches(path)[0]
+    assert dispatch.status == "closed" and [row.get("status") for row in dispatch.rows][-1] == "closed"
+
+
+# --- SK3b: Actions.mark_lost / execute("block") はガードが読んだ時の状態を条件にする (SK-r2-05) ---------
+
+def _guard_execute(tmp_path, *, action, done_exists=False, parent_closes=False, status="open"):
+    from guard_classify import Verdict
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    guard, actions, path, alerts = setup(tmp_path, FakeBridge())
+    if status != "open":
+        ledger.update_record(path, slug="260908-test", tab_session_id="s", status=status)
+    read = ledger.load_dispatches(path)[0]          # ガードが読んだ時点の便
+    if parent_closes:
+        ledger.update_record(path, slug="260908-test", tab_session_id="s", status="closed", reason="parent")
+    verdict = Verdict("tab_gone" if action == "mark_lost" else "login_required", action, "test reason",
+                      params={} if action == "mark_lost" else {"escalation": "login_required"})
+    obs = Observation(slug="260908-test", done_exists=done_exists)
+    result = actions.execute("s", verdict, obs, dispatch=read)
+    actions.flush_escalations()
+    rows = list(json_rows(path))
+    return result, rows, alerts, tmp_path
+
+
+@pytest.mark.parametrize("done_exists", [False, True])
+def test_sk3b_mark_lost_does_not_overwrite_a_run_the_parent_closed_after_the_read(tmp_path, done_exists):
+    result, rows, alerts, root = _guard_execute(tmp_path, action="mark_lost", done_exists=done_exists,
+                                                parent_closes=True)
+    # SK-r3-11: 以前は error ("LedgerStateChanged: ...") だった。今は「未実施・次回再判定」の共通の結果
+    assert result["skipped"] == "state-changed" and result["reconciled"] is False and "error" not in result
+    assert [row["status"] for row in rows] == ["open", "closed"]          # lost / guard:reconcile-done を重ねない
+    assert not alerts and not (root / "escalations.jsonl").exists()      # カードも出さない
+    assert ledger.load_dispatches(root / "ledger.jsonl")[0].status == "closed"
+
+
+def test_sk3b_block_does_not_overwrite_a_run_the_parent_closed_after_the_read(tmp_path):
+    result, rows, alerts, root = _guard_execute(tmp_path, action="block", parent_closes=True)
+    assert result["skipped"] == "state-changed" and result["reconciled"] is False and "error" not in result
+    assert [row["status"] for row in rows] == ["open", "closed"]
+    assert not alerts and not (root / "escalations.jsonl").exists()
+
+
+def test_sk3b_the_guard_still_moves_a_run_whose_state_did_not_change(tmp_path):
+    # 対照: 状態が変わっていなければ、これまでどおり lost / closed / blocked にする (判定は緩めても厳しくもしない)
+    result, rows, alerts, _ = _guard_execute(tmp_path / "a", action="mark_lost")
+    assert rows[-1]["status"] == "lost" and rows[-1]["event"] == "guard:reconcile" and len(alerts) == 1
+    result, rows, _, _ = _guard_execute(tmp_path / "b", action="mark_lost", done_exists=True)
+    assert rows[-1]["status"] == "closed" and rows[-1]["event"] == "guard:reconcile-done"
+    result, rows, alerts, _ = _guard_execute(tmp_path / "c", action="block")
+    assert rows[-1]["status"] == "blocked" and rows[-1]["event"] == "guard:auth-blocked" and len(alerts) == 1
+
+
+# --- SK-r3-18: 母艦の判定は、台帳と同じ「便とタブを解いた物理の行順の役割」を使う -------------------
+
+def _mothership_by_tabless_update(path):
+    """点検の再現: T 付きの子の便を登録し、同じ起動時刻で kind=bokan に変える。この更新の行だけタブ ID を省く。"""
+    ledger.update_record(path, slug="260908-test", spawn_ts=ledger.load_dispatches(path)[0].spawn_ts, kind="bokan")
+
+
+def _ask_screen():
+    return (Path(__file__).parent / "fixtures/screens/ask_single.txt").read_text(encoding="utf-8").splitlines()
+
+
+def test_sk_r3_18_a_mothership_made_by_a_tabless_update_gets_no_automatic_answer(tmp_path):
+    bridge = FakeBridge(_ask_screen())
+    guard, _, path, alerts = setup(tmp_path, bridge)
+    _mothership_by_tabless_update(path)
+
+    assert child_guard_for_kind_test().decide("AskUserQuestion", "s", path) == (0, "")
+    target = guard.cycle()["targets"]["s"]
+
+    assert target["slug"] is None
+    assert target["verdict"]["cls"] == "ask_dialog" and target["verdict"]["action"] == "escalate"
+    assert len(alerts) == 1 and not bridge.writes  # 人への確認 1 件・入力 0
+
+
+def test_sk_r3_18_the_first_confirmation_of_the_tab_carries_the_earlier_role_to_the_guard_and_the_hook(tmp_path):
+    bridge = FakeBridge(_ask_screen())
+    guard, _, path, alerts = setup(tmp_path, bridge)
+    path.write_text("", encoding="utf-8")
+    ledger.append_record(path, {"slug": "260908-test", "status": "open", "kind": "bokan",
+                                "spawn_ts": "2026-09-08T10:00:00", "cwd": str(tmp_path), "dir": str(tmp_path)})
+    ledger.update_record(path, slug="260908-test", spawn_ts="2026-09-08T10:00:00", tab_session_id="s")
+
+    assert child_guard_for_kind_test().decide("AskUserQuestion", "s", path) == (0, "")
+    target = guard.cycle()["targets"]["s"]
+    assert target["verdict"]["action"] == "escalate" and not bridge.writes and len(alerts) == 1
+
+
+def _child_guard_without_the_ledger_module():
+    import sys
+    from unittest import mock
+    with mock.patch.dict(sys.modules, {"dispatch_ledger": None}):
+        return child_guard_for_kind_test()
+
+
+def test_sk_r3_18_the_hook_decides_the_same_way_without_the_ledger_module(tmp_path):
+    bridge = FakeBridge(_ask_screen())
+    guard, _, path, _ = setup(tmp_path, bridge)
+    hook = _child_guard_without_the_ledger_module()
+    assert hook.decide("AskUserQuestion", "s", path)[0] == 2  # 子はこれまでどおり止める
+    _mothership_by_tabless_update(path)
+    assert hook.decide("AskUserQuestion", "s", path) == (0, "")
+
+
+@pytest.mark.parametrize("seed", range(40))
+def test_sk_r3_18_the_hooks_fallback_roles_equal_the_ledger_roles_on_random_ledgers(tmp_path, seed):
+    import random
+    rng = random.Random(seed)
+    slugs = ["260908-a", "260908-b"]
+    tabs = ["t1", "t2", None]
+    spawns = ["2026-09-08T10:00:00", "2026-09-08T11:00:00", None]
+    kinds = [None, "", "bokan", "claude", "codex"]
+    rows = []
+    for number in range(rng.randint(3, 9)):
+        row = {"slug": rng.choice(slugs), "ts": f"2026-09-08T10:{number:02d}:00", "status": "open"}
+        tab, spawn, kind = rng.choice(tabs), rng.choice(spawns), rng.choice(kinds)
+        if tab:
+            row["tab_session_id" if rng.random() < 0.7 else "tabSessionId"] = tab
+        if spawn:
+            row["spawn_ts"] = spawn
+        if kind is not None:
+            row["kind"] = kind
+        rows.append(row)
+    path = tmp_path / "ledger.jsonl"
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+    hook = _child_guard_without_the_ledger_module()
+    for tab in ("t1", "t2"):
+        expected = ledger.is_mothership_session(ledger.ledger_role_rows(path), tab)
+        assert hook.is_mothership_tab(hook.load_jsonl(path), tab) is expected
+
+
+# --- SK-r4-03: 同じタブを持つ閉じていない便が 2 つ以上あり、役割が食い違うタブは子として扱わない -------------
+
+CHILD_GUARD_PATH = Path(__file__).resolve().parents[1] / "dispatch-child-guard.py"
+MOTHER_SPAWN = "2026-12-07T09:00:00"
+CHILD_SPAWN = "2026-12-07T09:10:00"
+
+
+def _run_hook_process(hook_path, path, tmp_path, tab="s", name="home"):
+    """本物のフックをプロセスで起動する (deny の記録を本物の child-guard.jsonl に書かせない)。"""
+    import os
+    import subprocess
+    import sys
+    home = tmp_path / name
+    env = dict(os.environ, MYCMUX_PANE_SESSION_ID=tab, DISPATCH_LEDGER=str(path),
+               USERPROFILE=str(home), HOME=str(home))
+    proc = subprocess.run([sys.executable, "-X", "utf8", str(hook_path)],
+                          input=json.dumps({"tool_name": "AskUserQuestion"}).encode("utf-8"),
+                          capture_output=True, env=env, timeout=60)
+    return proc.returncode
+
+
+def _hook_copy_without_the_ledger_module(tmp_path):
+    import shutil
+    folder = tmp_path / "hook-alone"
+    folder.mkdir(exist_ok=True)
+    target = folder / "dispatch-child-guard.py"
+    shutil.copyfile(CHILD_GUARD_PATH, target)
+    return target
+
+
+def _mother_then_child_confirmed_later(path, *, mother_status="open", child_kind="claude", confirm_status=None):
+    """点検の並び: M を kind=bokan・タブ s・open で登録し、C をタブなしで append して、あとから update で s を付ける。"""
+    path.write_text("", encoding="utf-8")
+    ledger.append_record(path, {"slug": "261207-mother", "ts": MOTHER_SPAWN, "spawn_ts": MOTHER_SPAWN,
+                                "status": mother_status, "kind": "bokan", "tab_session_id": "s"})
+    ledger.append_record(path, {"slug": "261207-child", "ts": CHILD_SPAWN, "spawn_ts": CHILD_SPAWN,
+                                "status": "open", "kind": child_kind, "cwd": str(path.parent), "dir": str(path.parent)})
+    ledger.update_record(path, slug="261207-child", spawn_ts=CHILD_SPAWN, tab_session_id="s", status=confirm_status)
+
+
+def test_sk_r4_03_a_child_confirmed_later_on_an_open_mothership_tab_is_not_a_child(tmp_path):
+    bridge = FakeBridge(_ask_screen())
+    guard, _, path, alerts = setup(tmp_path, bridge)
+    _mother_then_child_confirmed_later(path)
+
+    assert _run_hook_process(CHILD_GUARD_PATH, path, tmp_path) == 0  # フックは止めない
+    assert _run_hook_process(_hook_copy_without_the_ledger_module(tmp_path), path, tmp_path, name="home2") == 0
+    target = guard.cycle()["targets"]["s"]
+
+    assert target["slug"] is None
+    assert target["verdict"]["cls"] == "ask_dialog" and target["verdict"]["action"] == "escalate"
+    assert len(alerts) == 1 and not bridge.writes  # 人への確認 1 件・自動の入力 0
+
+
+@pytest.mark.parametrize("child_kind", ["claude", "codex"])
+def test_sk_r4_03_without_a_mothership_run_the_same_tab_is_still_a_child(tmp_path, child_kind):
+    """対照: 母艦の便が無く C だけが s を持つときは今のまま子 (フック 2・ガード answer_ask)。"""
+    bridge = FakeBridge(_ask_screen())
+    guard, _, path, alerts = setup(tmp_path, bridge)
+    path.write_text("", encoding="utf-8")
+    ledger.append_record(path, {"slug": "261207-child", "ts": CHILD_SPAWN, "spawn_ts": CHILD_SPAWN,
+                                "status": "open", "kind": child_kind, "cwd": str(path.parent), "dir": str(path.parent)})
+    ledger.update_record(path, slug="261207-child", spawn_ts=CHILD_SPAWN, tab_session_id="s")
+
+    assert _run_hook_process(CHILD_GUARD_PATH, path, tmp_path) == 2
+    assert _run_hook_process(_hook_copy_without_the_ledger_module(tmp_path), path, tmp_path, name="home2") == 2
+    target = guard.cycle()["targets"]["s"]
+    assert target["slug"] == "261207-child" and target["verdict"]["action"] == "answer_ask"
+    assert [write["text"] for write in bridge.writes] == ["1"] and not alerts
+
+
+@pytest.mark.parametrize("mother_status", ["closed", "lost"])
+def test_sk_r4_03_a_closed_mothership_run_does_not_make_the_tab_ambiguous(tmp_path, mother_status):
+    bridge = FakeBridge(_ask_screen())
+    guard, _, path, alerts = setup(tmp_path, bridge)
+    _mother_then_child_confirmed_later(path, mother_status=mother_status, confirm_status="open")
+
+    assert _run_hook_process(CHILD_GUARD_PATH, path, tmp_path) == 2
+    assert _run_hook_process(_hook_copy_without_the_ledger_module(tmp_path), path, tmp_path, name="home2") == 2
+    target = guard.cycle()["targets"]["s"]
+    assert target["slug"] == "261207-child" and target["verdict"]["action"] == "answer_ask"
+    assert [write["text"] for write in bridge.writes] == ["1"] and not alerts
+
+
+def test_sk_r4_03_two_open_runs_that_agree_on_the_role_keep_the_rule_as_before(tmp_path):
+    """食い違いが無ければ (どちらも子) 今のまま子。どちらも母艦なら今のまま母艦で人へ。"""
+    path = tmp_path / "ledger.jsonl"
+    path.write_text("", encoding="utf-8")
+    for slug, spawn in (("261207-a", MOTHER_SPAWN), ("261207-b", CHILD_SPAWN)):
+        ledger.append_record(path, {"slug": slug, "ts": spawn, "spawn_ts": spawn, "status": "open",
+                                    "kind": "claude", "tab_session_id": "s"})
+    assert ledger.role_conflict_tabs(ledger.load_dispatches(path)) == set()
+    assert _run_hook_process(CHILD_GUARD_PATH, path, tmp_path) == 2
+    path.write_text("", encoding="utf-8")
+    for slug, spawn in (("261207-a", MOTHER_SPAWN), ("261207-b", CHILD_SPAWN)):
+        ledger.append_record(path, {"slug": slug, "ts": spawn, "spawn_ts": spawn, "status": "open",
+                                    "kind": "bokan", "tab_session_id": "s"})
+    assert ledger.role_conflict_tabs(ledger.load_dispatches(path)) == set()
+    assert _run_hook_process(CHILD_GUARD_PATH, path, tmp_path) == 0
+
+
+@pytest.mark.parametrize("seed", range(40))
+def test_sk_r4_03_the_hooks_fallback_conflicts_equal_the_ledgers_on_random_ledgers(tmp_path, seed):
+    import random
+    rng = random.Random(1000 + seed)
+    slugs = ["260908-a", "260908-b", "260908-c"]
+    tabs = ["t1", "t2", None]
+    spawns = ["2026-09-08T10:00:00", "2026-09-08T11:00:00", None]
+    kinds = [None, "", "bokan", "claude", "codex"]
+    statuses = ["open", "open", "running", "closed", "lost", "done", None, ""]
+    rows = []
+    for number in range(rng.randint(3, 10)):
+        row = {"slug": rng.choice(slugs), "ts": f"2026-09-08T10:{number:02d}:00"}
+        status, tab, spawn, kind = rng.choice(statuses), rng.choice(tabs), rng.choice(spawns), rng.choice(kinds)
+        if status is not None:
+            row["status"] = status
+        if tab:
+            row["tab_session_id" if rng.random() < 0.7 else "tabSessionId"] = tab
+        if spawn:
+            row["spawn_ts"] = spawn
+        if kind is not None:
+            row["kind"] = kind
+        rows.append(row)
+    path = tmp_path / "ledger.jsonl"
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+    hook = _child_guard_without_the_ledger_module()
+    expected = ledger.role_conflict_tabs(ledger.load_dispatches(path))
+    assert hook.role_conflict_tabs_from_records(hook.load_jsonl(path)) == expected
+    with_module = child_guard_for_kind_test()
+    assert with_module.role_conflict_tabs_from_records(with_module.load_jsonl(path)) == expected
+
+
+# --- SK-r4-04: DONE の印が読めないときは、催促を自動で送らず人へ回す ----------------------------------------
+
+
+def _entry_whose_is_file_fails(real_entry):
+    class Entry:
+        name = real_entry.name
+
+        def is_file(self, *args, **kwargs):
+            raise PermissionError(13, "denied")
+
+    return Entry()
+
+
+def _make_done_marker_unreadable(monkeypatch, folder):
+    """DONE.md の is_file だけを権限の誤りにする (点検の再現)。ほかの場所の走査は本物のまま。"""
+    import os
+    real_scandir = os.scandir
+
+    class Scan:
+        def __init__(self, path):
+            self.inner = real_scandir(path)
+            self.fail = Path(path) == Path(folder)
+
+        def __enter__(self):
+            self.inner.__enter__()
+            return self
+
+        def __exit__(self, *exc):
+            return self.inner.__exit__(*exc)
+
+        def __iter__(self):
+            for entry in self.inner:
+                yield _entry_whose_is_file_fails(entry) if self.fail and entry.name == "DONE.md" else entry
+
+    monkeypatch.setattr(ledger.os, "scandir", lambda path=".": Scan(path))
+    # 点検の再現と同じ形 (Path.is_file が権限の誤りになる) も当てる。どの読み方でも「確かめられない」になる
+    real_is_file = Path.is_file
+
+    def is_file(self, *args, **kwargs):
+        if self.name == "DONE.md" and self.parent == Path(folder):
+            raise PermissionError(13, "denied")
+        return real_is_file(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "is_file", is_file)
+
+
+def _idle_child_cycles(tmp_path, monkeypatch, *, done_name=None, unreadable=False, cycles=4):
+    bridge = FakeBridge()  # 入力待ち・入力欄は空
+    bridge.writes = sent = []  # 偽の入力先は送信前の一覧の確かめで止まるので、送信の呼び出しそのものを数える
+
+    def record_send(self, session, text, **kwargs):
+        sent.append(text)
+        return {"sent": True}
+
+    monkeypatch.setattr(Actions, "send_text", record_send)
+    clock = [1000]
+    guard, _, path, alerts = setup(tmp_path, bridge, now=lambda: clock[0])
+    if done_name:
+        (tmp_path / done_name).write_text("done", encoding="utf-8")
+    if unreadable:
+        _make_done_marker_unreadable(monkeypatch, tmp_path)
+    results = []
+    for _ in range(cycles):
+        results.append(guard.cycle()["targets"]["s"])
+        clock[0] += 400  # 3 分より長く止まったまま、10 分の催促の間隔も過ぎる
+    return bridge, alerts, results
+
+
+def test_sk_r4_04_an_unreadable_done_marker_never_gets_an_automatic_nudge(tmp_path, monkeypatch):
+    bridge, alerts, results = _idle_child_cycles(tmp_path, monkeypatch, done_name="DONE.md", unreadable=True)
+    assert bridge.writes == []  # send_text 0 回 (4 周)
+    assert dg.has_done_marker(tmp_path) is None
+    assert any(r["verdict"]["action"] == "escalate" and r["verdict"]["cls"] == "idle_no_done" for r in results)
+    assert not any(r["verdict"]["action"] == "nudge" for r in results)
+    assert len(alerts) == 1  # 人へ回す (30 分の重ねの抑えで 1 件)
+
+
+def test_sk_r4_04_a_readable_done_marker_is_waiting_with_no_input(tmp_path, monkeypatch):
+    """対照: 読める DONE.md は今のまま ok_waiting・入力 0。"""
+    bridge, alerts, results = _idle_child_cycles(tmp_path, monkeypatch, done_name="DONE.md")
+    assert bridge.writes == [] and not alerts
+    assert {r["verdict"]["cls"] for r in results} == {"ok_waiting"}
+    assert dg.has_done_marker(tmp_path) is True
+
+
+def test_sk_r4_04_a_folder_that_lists_with_no_marker_is_still_nudged_as_before(tmp_path, monkeypatch):
+    """対照: 列挙できて DONE が 0 件なら今のまま催促する (lost の判定を含め「無い」扱いは変えない)。"""
+    bridge, alerts, results = _idle_child_cycles(tmp_path, monkeypatch)
+    assert dg.has_done_marker(tmp_path) is False
+    assert any(r["verdict"]["action"] == "nudge" for r in results)
+    assert bridge.writes
+
+
+def test_sk_r4_04_has_done_marker_is_three_valued_and_a_missing_folder_stays_no_marker(tmp_path, monkeypatch):
+    assert dg.has_done_marker(tmp_path / "not-there") is False
+    assert dg.has_done_marker(tmp_path) is False
+    (tmp_path / "DONE_01.md").write_text("done", encoding="utf-8")
+    assert dg.has_done_marker(tmp_path) is True
+    def denied(path=".", *args, **kwargs):
+        raise PermissionError(13, "denied")
+
+    monkeypatch.setattr(ledger.os, "scandir", denied)
+    assert dg.has_done_marker(tmp_path) is None  # 列挙できない = 確かめられない
+    monkeypatch.undo()
+    monkeypatch.setattr(dg.os, "stat", denied)
+    assert dg.has_done_marker(tmp_path) is None  # フォルダそのものの属性が取れない = 確かめられない
+
+
+# --- SK-r3-11: 状態不一致で見送った処理は「未実施・次回再判定」。終端の記録 (最大 30 分の抑止) を残さない ---------
+
+
+def _parent_changes_the_run_just_before_the_guard_writes(monkeypatch, path, status, only_event=None):
+    real_update = ledger.update_record
+    seen = {"done": False}
+
+    def update(*args, **kwargs):
+        if not seen["done"] and (only_event is None or kwargs.get("event") == only_event):
+            seen["done"] = True
+            real_update(path, slug="260908-test", tab_session_id="s", status=status, reason="parent")
+        return real_update(*args, **kwargs)
+
+    monkeypatch.setattr(ledger, "update_record", update)
+
+
+@pytest.mark.parametrize("parent_status", ["closed", "running"])
+def test_sk_r3_11_the_initial_reconciliation_refused_by_a_state_change_is_judged_again_next_cycle(
+    tmp_path, monkeypatch, parent_status,
+):
+    bridge = FakeBridge()
+    bridge.tabs = []
+    guard, _, path, alerts = setup(tmp_path, bridge)
+    _parent_changes_the_run_just_before_the_guard_writes(monkeypatch, path, parent_status)
+
+    first = guard.cycle()["targets"]["s"]
+    assert first["result"]["skipped"] == "state-changed" and first["result"]["reconciled"] is False
+    assert "terminal" not in first                        # 終端は保存しない
+    assert ledger.load_dispatches(path)[0].status == parent_status
+
+    second = guard.cycle()["targets"].get("s")
+    if parent_status == "running":
+        # 対照: 次回も対象。タブは不在のままなので、今度は lost にする (抑止されない)
+        assert second["result"].get("suppressed") is None and second["result"]["reconciled"] is True
+        assert ledger.load_dispatches(path)[0].status == "lost"
+    else:
+        # 親が閉じた便は対象外になり、lost を重ねない
+        assert second is None or second["result"].get("suppressed") is None
+        assert ledger.load_dispatches(path)[0].status == "closed"
+    assert not alerts
+
+
+def test_sk_r3_11_a_refused_block_is_not_remembered_as_done_and_the_next_cycle_blocks(tmp_path, monkeypatch):
+    bridge = FakeBridge(["Not logged in"])
+    guard, _, path, alerts = setup(tmp_path, bridge)
+    _parent_changes_the_run_just_before_the_guard_writes(monkeypatch, path, "running", only_event="guard:auth-blocked")
+
+    first = guard.cycle()["targets"]["s"]
+    assert first["result"]["skipped"] == "state-changed" and "terminal" not in first
+    assert not alerts and ledger.load_dispatches(path)[0].status == "running"
+
+    second = guard.cycle()["targets"]["s"]
+    assert second["result"].get("suppressed") is None
+    assert ledger.load_dispatches(path)[0].status == "blocked" and len(alerts) == 1
+
+    # 実施できた処理の重複抑止は保つ
+    third = guard.cycle()["targets"]["s"]
+    assert third["result"] == {"action": "block", "suppressed": "terminal"} and len(alerts) == 1

@@ -199,7 +199,7 @@ function reportLiveAgentSessionConflict(conflict: PaneAgentSessionConflict): voi
   console.warn("[persist] rejected duplicate live agent session claim:", conflict);
   useToastStore
     .getState()
-    .pushToast("同じ会話IDが別のタブにあるため、重複した復元割り当てを止めました", "warning");
+    .pushToast("同じ会話が別のタブにあるため、このタブの再開先には設定しませんでした。", "warning");
 }
 
 function clearReportedLiveAgentSessionConflicts(sessionId: string, key?: string | null): void {

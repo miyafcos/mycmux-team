@@ -101,7 +101,7 @@ export function aggregateWorkspaceName(workspace: Workspace, meanings: ReadonlyM
     .concat(labelled ? [`起動時の名前 ${labelled}件`] : [])
     .concat(unknown - labelled ? [`作業内容未取得 ${unknown - labelled}件`] : [])
     .concat([...reasons].map(([reason, count]) => `${reason} ${count}件`))
-    .concat(onlyHeld ? ["最新の作業内容は未取得 (前回の材料)"] : []).join("\n");
+    .concat(onlyHeld ? ["最新の作業内容を確認できないため、前回の情報を表示しています。"] : []).join("\n");
   return { name: workspace.status === "stopped" ? null : name, key: JSON.stringify(composition.sort()), description, jobs: count, unknown,
     support: support.sort(([a], [b]) => a.localeCompare(b)), onlyHeld };
 }

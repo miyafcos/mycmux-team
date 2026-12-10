@@ -1,6 +1,8 @@
 import { getVersion } from "@tauri-apps/api/app";
 import { relaunch } from "@tauri-apps/plugin-process";
 import { useEffect, useMemo, useState } from "react";
+import { agentWireTrialBoot } from "../../lib/agentWireProduct";
+import { TRIAL_STOP_UNCONFIRMED, trialStopUnconfirmedMessage } from "../../lib/agentWireLifecycle";
 
 import { useGroupingRuntimeStore } from "../../stores/groupingRuntimeStore";
 import { useWorkspaceListStore } from "../../stores/workspaceListStore";
@@ -14,6 +16,7 @@ export function GroupingStatusBar() {
   const runtime = useGroupingRuntimeStore();
   const workspaceState = useWorkspaceListStore();
   const [appVersion, setAppVersion] = useState("unknown");
+  const [restartHeld, setRestartHeld] = useState(false);
 
   useEffect(() => {
     void getVersion().then(setAppVersion).catch(() => {});
@@ -42,6 +45,14 @@ export function GroupingStatusBar() {
       return;
     }
     if (id === "restart_app") {
+      if (agentWireTrialBoot()) {
+        setRestartHeld(false);
+        void relaunch().catch(error => {
+          const code = error instanceof Error ? error.message : String(error);
+          if (code === TRIAL_STOP_UNCONFIRMED) setRestartHeld(true);
+        });
+        return;
+      }
       void relaunch();
       return;
     }
@@ -61,6 +72,7 @@ export function GroupingStatusBar() {
     <div className="cmux-grouping-status-copy">
       <span>{view.message}</span>
       {view.warning ? <span className="cmux-grouping-status-warning">{view.warning}</span> : null}
+      {restartHeld ? <span className="cmux-grouping-status-warning">{trialStopUnconfirmedMessage}</span> : null}
     </div>
     {view.actions.length > 0 ? <div className="cmux-grouping-status-actions">
       {view.actions.map((item) => <button

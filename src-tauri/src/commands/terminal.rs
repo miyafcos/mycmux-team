@@ -1,4 +1,5 @@
 mod agent_restore;
+pub(super) mod claude_launch;
 mod agent_session_guard;
 mod codex_restore;
 use codex_restore::*;
@@ -257,12 +258,14 @@ pub async fn create_session(
         _ => "mount",
     };
     let attach_origin = format!("window={} reason={reason}", caller.label());
+    let reconnect_webview = matches!(reason, "channel-stall" | "write-stall")
+        .then(|| caller.label().to_owned());
     // Capture owned handles; borrowed IPC State never crosses the worker boundary.
     let worker_app = app_handle.clone();
     let _ = state;
     crate::util::task::run_blocking("create_session", move || {
         let state = worker_app.state::<AppState>();
-        create_session_blocking(app_handle, state, session_id, command, args, cols, rows, on_data, cwd, env, background_only.unwrap_or(false), attach_origin, restore_confirmed.unwrap_or(false), restore_reason, |_| Ok(attachment_context), attachment_window)
+        create_session_blocking(app_handle, state, session_id, command, args, cols, rows, on_data, cwd, env, background_only.unwrap_or(false), attach_origin, restore_confirmed.unwrap_or(false), restore_reason, |_| Ok(attachment_context), attachment_window, reconnect_webview.as_deref())
     }).await
 }
 
@@ -284,18 +287,41 @@ fn create_session_blocking(
     restore_reason: Option<String>,
     attachment_context: impl FnOnce(bool) -> Result<crate::tearout::attachment_epoch::AttachmentContext, String>,
     attachment_window: crate::tearout::attachment_epoch::WindowProof,
+    reconnect_webview: Option<&str>,
 ) -> Result<crate::tearout::attachment_epoch::AttachmentContext, String> {
     crate::perf_timeline::mark("session.create.enter", Some(&session_id));
     #[cfg(feature = "e2e")]
     codex_restore_harness::publication_checkpoint(&session_id, "create-enter");
     let create_gate = codex_restore::creation_gate(&session_id);
     let creation_guard = create_gate.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(webview) = reconnect_webview {
+        if background_only {
+            return Err("stream recovery requires an existing foreground session".into());
+        }
+        if !state.session_manager.is_alive(&session_id) {
+            return Err("terminal_reconnect_session_ended".into());
+        }
+        let context = attachment_context(true)?;
+        crate::tearout::attachment_epoch::registry().lock().map_err(|e| e.to_string())?
+            .validate(&session_id, &attachment_window, &context, true)?;
+        crate::watchdog::admit_terminal_reconnect(webview, &session_id)?;
+        state.session_manager.attach_existing(&session_id, &attachment_window, &context, on_data)
+            .map_err(|error| if error == "tearout_session_not_alive" {
+                "terminal_reconnect_session_ended".into()
+            } else { error })?;
+        invalidate_codex_restore_notice(&app_handle, &session_id);
+        let epoch = state.session_manager.session_observation(&session_id).map(|value| value.0);
+        publish_codex_restore_epoch(&app_handle, &session_id, epoch);
+        crate::perf_timeline::mark("session.create.done", Some(&session_id));
+        return Ok(context);
+    }
     let mut requested_command = command;
     let mut args = args;
     let mut env_map = env.unwrap_or_default();
     codex_restore::sanitize_report_env(&mut env_map);
     validate_terminal_shell_launch(&mut env_map)?;
     let mut restore_notice = false;
+    let mut failed_claude_resume = None;
     let mut cwd = cwd;
     // A PTY that is still tracked for this session_id means create() below
     // will take the reattach branch (channel swap only, no spawn / resume).
@@ -449,15 +475,12 @@ fn create_session_blocking(
                         cwd.as_deref(),
                     ) {
                         AgentRestoreRecovery::RequestedValid => {}
-                        AgentRestoreRecovery::FreshUnderRequestedId => {
-                            // The env stays as it is: launcher.sh sees the id,
-                            // starts Claude under it and writes the mapping, so
-                            // the pane keeps the identity it was restored with.
-                            crate::diag::log(&format!(
-                                "[restore] {kind} session {requested_session_id} has no transcript yet; starting it under that id"
-                            ));
-                        }
-                        AgentRestoreRecovery::Downgrade => {
+                        AgentRestoreRecovery::FreshUnderRequestedId if kind != "claude" => {}
+                        AgentRestoreRecovery::FreshUnderRequestedId | AgentRestoreRecovery::Downgrade => {
+                            if kind == "claude" {
+                                failed_claude_resume = Some(crate::claude_launch::read_session(&crate::test_profile::runtime_dir()?, &requested_session_id)?);
+                                apply_agent_restore_fallback_args(&requested_command, &mut args, kind);
+                            }
                             eprintln!(
                                 "[mycmux] agent restore validation failed, starting a fresh session: {err}"
                             );
@@ -519,6 +542,17 @@ fn create_session_blocking(
         .map(|value| value == "1")
         .unwrap_or(false);
     sanitize_launch_env(&mut env_map);
+    let mut pending_conversation = crate::claude_launch::PendingConversation::default();
+    if !reattach && login_launch.is_none() {
+        if let Some(reason) = claude_launch::prepare_pending(&crate::test_profile::runtime_dir()?, &requested_command,
+            &mut args, &mut env_map, failed_claude_resume, &mut pending_conversation)?
+        {
+            let _ = app_handle.emit("claude-profile-restore-warning",
+                serde_json::json!({"session_id": &session_id, "reason": reason}));
+        }
+    } else {
+        crate::claude_launch::Profile::take_selection(&mut env_map)?;
+    }
     let mut pending_account_evidence = None;
     inject_claude_launch_account(&mut env_map, &requested_command, reattach, |profile_id| {
         let default_dir = app_handle.path().app_data_dir()
@@ -638,6 +672,9 @@ fn create_session_blocking(
         ); }
     }
     inject_osc7_hook(&command, &mut args, &mut env_map);
+    let command = if env_map.contains_key(crate::claude_launch::PROFILE_KEY) {
+        claude_launch::isolated_launcher(&command, &mut args, &crate::test_profile::runtime_dir()?)?
+    } else { command };
     inject_no_color_for_agy(&command, &mut env_map);
     if should_trust_claude_workspace(&requested_command, &env_map) {
         if let Some(trusted_cwd) = launch_cwd.as_deref() {
@@ -695,7 +732,7 @@ fn create_session_blocking(
         crate::cli_accounts::account_homes::finish_login_launch(login_id, created.is_ok());
         if created.is_err() { app_handle.state::<crate::cli_accounts::login_watch::LoginRegistry>().request_cancel(login_id); }
     }
-    created?;
+    pending_conversation.finish(created)?;
     if let Some(context) = account_context.as_mut() { context.commit(); }
     if !reattach {
         if let Some((base, evidence)) = pending_account_evidence {
@@ -766,16 +803,12 @@ pub(crate) fn prepare_spawn_command(command: &str, args: &mut Vec<String>) -> St
         .and_then(|value| value.to_str())
         .unwrap_or_default()
         .to_ascii_lowercase();
-    if extension == "cmd" || extension == "bat" {
-        let script = resolved.to_string_lossy().to_string();
-        let mut wrapped_args = vec!["/d".to_string(), "/c".to_string(), script];
-        wrapped_args.append(args);
-        *args = wrapped_args;
-        return std::env::var("COMSPEC")
-            .unwrap_or_else(|_| "C:\\Windows\\System32\\cmd.exe".to_string());
-    }
     let resolved_command = resolved.to_string_lossy().to_string();
-    force_utf8_codepage_for_interactive_shell(&resolved_command, args);
+    // Both Windows spawn paths handle batch files at the command-line boundary:
+    // std::process::Command uses its batch rules and ConPTY uses its cmd builder.
+    if !matches!(extension.as_str(), "cmd" | "bat") {
+        force_utf8_codepage_for_interactive_shell(&resolved_command, args);
+    }
     resolved_command
 }
 
@@ -962,6 +995,9 @@ fn normalize_claude_launch_args(args: &mut Vec<String>, env: &HashMap<String, St
     }
     *args = normalized;
 }
+
+/// Launcher requests carry the one-shot flag to the script. Explicit Claude
+/// argv (for example a full savepoint join) goes straight to the executable.
 
 /// A restored Claude pane resumes at the effort its conversation last ran at.
 ///
@@ -1214,12 +1250,33 @@ pub(crate) fn sanitize_launch_env(env: &mut HashMap<String, String>) {
         "MYCMUX_TEST_PROFILE",
         "MYCMUX_HOOK_CAP",
         "MYCMUX_LAUNCH_KIND",
+        "MYCMUX_RESUME_FORK",
+        "MYCMUX_LAUNCH_PROFILE",
+        "MYCMUX_LAUNCH_PROFILE_RECORD",
+        "MYCMUX_LAUNCH_CLAUDE_FRESH",
+        "CODEX_COLLAB",
+        "AGY_COLLAB",
+        "GROK_COLLAB",
+        "MYCMUX_COLLAB",
+        "MYCMUX_COLLAB_CODEX_MODELS",
+        "MYCMUX_COLLAB_CODEX_EFFORT",
+        "MYCMUX_COLLAB_AGY_MODELS",
+        "MYCMUX_COLLAB_AGY_EFFORT",
+        "MYCMUX_COLLAB_GROK_MODELS",
+        "MYCMUX_COLLAB_GROK_EFFORT",
+        "MYCMUX_SUBAGENT_MODELS",
+        // Retired single-model keys are still stripped from inherited or persisted env.
+        "MYCMUX_LAUNCH_SUBAGENT_MODEL",
+        "MYCMUX_LAUNCH_COLLAB_CODEX_MODEL",
+        "MYCMUX_LAUNCH_COLLAB_AGY_MODEL",
+        "MYCMUX_LAUNCH_PROFILE_SUBAGENT_MODEL",
+        "MYCMUX_COLLAB_CODEX_MODEL",
+        "MYCMUX_COLLAB_AGY_MODEL",
     ];
     const RESUME_QUARTET: &[&str] = &[
         "MYCMUX_RESUME",
         "MYCMUX_SESSION_ID",
         "MYCMUX_AGENT_KIND",
-        "MYCMUX_RESUME_FORK",
     ];
     const HANDOFF_QUARTET: &[&str] = &[
         "MYCMUX_HANDOFF",
@@ -1233,6 +1290,20 @@ pub(crate) fn sanitize_launch_env(env: &mut HashMap<String, String>) {
     // the existing legitimacy checks below, but strip every case alias before
     // handing the map to portable-pty where aliases would otherwise merge.
     env.retain(|key, _| {
+        const SELECTION: &[&str] = &[
+            "MYCMUX_LAUNCH_COLLAB",
+            "MYCMUX_LAUNCH_SUBAGENT_MODELS",
+            "MYCMUX_LAUNCH_COLLAB_CODEX_MODELS",
+            "MYCMUX_LAUNCH_COLLAB_CODEX_EFFORT",
+            "MYCMUX_LAUNCH_COLLAB_AGY_MODELS",
+            "MYCMUX_LAUNCH_COLLAB_AGY_EFFORT",
+            "MYCMUX_LAUNCH_COLLAB_GROK_MODELS",
+            "MYCMUX_LAUNCH_COLLAB_GROK_EFFORT",
+            "MYCMUX_LAUNCH_CODEX_COLLAB",
+        ];
+        if SELECTION.iter().any(|name| key != *name && key.eq_ignore_ascii_case(name)) {
+            return false;
+        }
         !ALWAYS_INTERNAL
             .iter()
             .chain(RESUME_QUARTET.iter())
@@ -1249,7 +1320,6 @@ pub(crate) fn sanitize_launch_env(env: &mut HashMap<String, String>) {
         .or_else(|| env.get("MYCMUX_AGENT_KIND"))
         .map(|v| v.as_str());
     let has_kind = resume_kind.map(is_agent_session_kind).unwrap_or(false);
-    let supports_resume_fork = matches!(resume_kind, Some("claude" | "claude-codex" | "grok"));
     let legitimate_resume = has_session && has_kind;
 
     let has_handoff = env
@@ -1262,6 +1332,7 @@ pub(crate) fn sanitize_launch_env(env: &mut HashMap<String, String>) {
         .unwrap_or(false);
     let legitimate_handoff = has_handoff && has_handoff_from;
 
+    env.remove("MYCMUX_LAUNCH_CODEX_COLLAB");
     for key in ALWAYS_INTERNAL {
         env.remove(*key);
     }
@@ -1269,8 +1340,6 @@ pub(crate) fn sanitize_launch_env(env: &mut HashMap<String, String>) {
         for key in RESUME_QUARTET {
             env.remove(*key);
         }
-    } else if !supports_resume_fork {
-        env.remove("MYCMUX_RESUME_FORK");
     }
     if !legitimate_handoff {
         for key in HANDOFF_QUARTET {
@@ -1429,14 +1498,6 @@ fn write_launch_session_mapping(session_id: &str, env: &HashMap<String, String>)
     else {
         return;
     };
-    if matches!(agent_kind, "claude" | "claude-codex" | "grok")
-        && env
-            .get("MYCMUX_RESUME_FORK")
-            .map(|value| value == "1")
-            .unwrap_or(false)
-    {
-        return;
-    }
     let _ = write_session_mapping_file(session_id, agent_kind, agent_session_id);
 }
 
@@ -1851,6 +1912,32 @@ mod tests {
             "--model=opus", "--effort", "high"]);
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn direct_windows_claude_shim_receives_spaced_arguments() {
+        let fixture = tempfile::tempdir().unwrap();
+        let spaced = fixture.path().join("sample home");
+        std::fs::create_dir(&spaced).unwrap();
+        let shim = spaced.join("claude.cmd");
+        std::fs::write(
+            &shim,
+            "@echo off\r\n>argv.txt echo [%~1]\r\n>>argv.txt echo [%~2]\r\n",
+        ).unwrap();
+        let mut args = vec!["--append-system-prompt".into(), "A prompt with internal spaces".into()];
+        let exe = prepare_spawn_command(shim.to_str().unwrap(), &mut args);
+        let pair = portable_pty::native_pty_system().openpty(portable_pty::PtySize::default()).unwrap();
+        let mut command = portable_pty::CommandBuilder::new(exe);
+        command.args(args);
+        command.cwd(&spaced);
+        let mut child = pair.slave.spawn_command(command).unwrap();
+        drop(pair.slave);
+        assert!(child.wait().unwrap().success());
+        assert_eq!(
+            std::fs::read_to_string(spaced.join("argv.txt")).unwrap().lines().collect::<Vec<_>>(),
+            ["[--append-system-prompt]", "[A prompt with internal spaces]"],
+        );
+    }
+
     #[test]
     fn claude_direct_launch_normalizes_permissions_and_uses_saved_env_values() {
         let mut args: Vec<String> = ["--dangerously-skip-permissions", "--permission-mode=auto", "--resume", "saved"]
@@ -2178,7 +2265,7 @@ mod tests {
             e.get("MYCMUX_AGENT_KIND").map(String::as_str),
             Some("claude")
         );
-        assert_eq!(e.get("MYCMUX_RESUME_FORK").map(String::as_str), Some("1"));
+        assert!(!e.contains_key("MYCMUX_RESUME_FORK"));
         assert!(!e.contains_key("MYCMUX_PANE_SESSION_ID"));
         assert!(!e.contains_key("__CMUX_LAUNCHER_DONE"));
         assert_eq!(e.get("HOME").map(String::as_str), Some("/home/u"));

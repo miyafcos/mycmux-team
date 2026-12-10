@@ -10,6 +10,7 @@
  * side only, which is how the old `BUILT_IN_AGENTS` list silently drifted into
  * offering a sunset Gemini CLI while never offering claude-codex or agy.
  */
+import claudeLaunchCatalog from "./claudeLaunchCatalog.json";
 import type { AgentSessionKind } from "../types";
 import type { SwitchableCliProvider } from "./ipc";
 
@@ -50,71 +51,31 @@ const CLAUDE_EFFORTS = ["low", "medium", "high", "xhigh", "max"] as const;
  * and Terra also support ultra. Luna stops at max. Verified against
  * Codex CLI 0.169.0's models_cache.json on 2026-11-18.
  */
-const CODEX_EFFORTS = ["low", "medium", "high", "xhigh", "max", "ultra"] as const;
+const CODEX_EFFORTS = claudeLaunchCatalog.tools.find((tool) => tool.id === "codex")!.efforts;
 const CODEX_LUNA_EFFORTS = CODEX_EFFORTS.filter((effort) => effort !== "ultra");
 /** Grok Build 1.0.77 models_cache.json, verified 2026-11-12; 4.5 stops at high. */
-const GROK_EFFORTS = ["low", "medium", "high", "xhigh"] as const;
+const GROK_EFFORTS = claudeLaunchCatalog.tools.find((tool) => tool.id === "grok")!.efforts;
 const GROK_45_EFFORTS = GROK_EFFORTS.filter((effort) => effort !== "xhigh");
-/** agy 1.5.10 --help, verified 2026-11-18. */
-const AGY_EFFORTS = ["low", "medium", "high", "xhigh", "max"] as const;
+/** Menu effort levels from agy 1.5.27 --help, verified 2026-12-09. */
+const AGY_EFFORTS = claudeLaunchCatalog.tools.find((tool) => tool.id === "agy")!.efforts;
 
 /**
  * Aliases rather than pinned ids: `claude --model` resolves "opus" to the
  * current Opus, so the list does not go stale every model release.
  */
-const CLAUDE_MODELS: readonly ModelChoice[] = [
-  { value: "fable", label: "Fable (flagship)" },
-  { value: "opus", label: "Opus" },
-  { value: "sonnet", label: "Sonnet" },
-  { value: "haiku", label: "Haiku" },
-];
+const CLAUDE_MODELS: readonly ModelChoice[] = claudeLaunchCatalog.subagentModels;
 
 /**
  * Listed entries in Codex CLI 0.169.0's models_cache.json, verified 2026-11-18.
  * Keep generations explicit so an old saved choice is never silently upgraded.
  */
-const CODEX_MODELS: readonly ModelChoice[] = [
-  { value: "gpt-6.2-sol", label: "Sol (6.2)" },
-  { value: "gpt-6.2-astra", label: "Astra (6.2)" },
-  { value: "gpt-6.1-terra", label: "Terra (6.1)" },
-  { value: "gpt-6.1-sol", label: "Sol (6.1)" },
-  { value: "gpt-6-astra", label: "Astra (6 flagship)" },
-  { value: "gpt-6-sol", label: "Sol (6)" },
-  { value: "gpt-6-luna", label: "Luna (6 light)" },
-  { value: "gpt-5.6-sol", label: "Sol (5.6)" },
-  { value: "gpt-5.6-terra", label: "Terra (5.6)" },
-  { value: "gpt-5.6-luna", label: "Luna (5.6)" },
-];
+const CODEX_MODELS: readonly ModelChoice[] = claudeLaunchCatalog.tools.find((tool) => tool.id === "codex")!.models;
 
-/** From agy 1.5.10 `agy models`, verified 2026-11-18; effort is baked into most ids. */
-const AGY_MODELS: readonly ModelChoice[] = [
-  { value: "gemini-4-carbon-medium", label: "Gemini 4 Carbon (Medium)" },
-  { value: "gemini-4-carbon-high", label: "Gemini 4 Carbon (High)" },
-  { value: "gemini-4-carbon-low", label: "Gemini 4 Carbon (Low)" },
-  { value: "gemini-4-argon-medium", label: "Gemini 4 Argon (Medium)" },
-  { value: "gemini-4-argon-high", label: "Gemini 4 Argon (High)" },
-  { value: "gemini-4-argon-low", label: "Gemini 4 Argon (Low)" },
-  { value: "gemini-4-hydrogen-high", label: "Gemini 4 Hydrogen (High)" },
-  { value: "gemini-4-hydrogen-xhigh", label: "Gemini 4 Hydrogen (XHigh)" },
-  { value: "gemini-4-hydrogen-medium", label: "Gemini 4 Hydrogen (Medium)" },
-  { value: "gemini-4-hydrogen-low", label: "Gemini 4 Hydrogen (Low)" },
-  { value: "gemini-pro-orchestrator", label: "Orchestrator (Carbon)" },
-  { value: "gemini-pro-orchestrator-argon", label: "Orchestrator (Argon)" },
-  { value: "gemini-3.8-flash-high", label: "Gemini 3.8 Flash (High)" },
-  { value: "gemini-3.8-flash-medium", label: "Gemini 3.8 Flash (Medium)" },
-  { value: "gemini-3.8-flash-low", label: "Gemini 3.8 Flash (Low)" },
-  { value: "claude-sonnet-4-6", label: "Claude Sonnet 4.6 (Thinking)" },
-  { value: "claude-opus-4-6-thinking", label: "Claude Opus 4.6 (Thinking)" },
-  { value: "gpt-oss-120b-medium", label: "GPT-OSS 120B (Medium)" },
-];
+/** From agy 1.5.27 `agy models`, verified 2026-12-09; effort is baked into most ids. */
+const AGY_MODELS: readonly ModelChoice[] = claudeLaunchCatalog.tools.find((tool) => tool.id === "agy")!.models;
 
 /** Grok Build 1.0.77 ~/.grok/models_cache.json, verified 2026-11-12. */
-const GROK_MODELS: readonly ModelChoice[] = [
-  { value: "grok-4.7", label: "Grok 4.7" },
-  { value: "grok-4.7-build-fast", label: "Grok 4.7 Fast" },
-  { value: "grok-4.6", label: "Grok 4.6" },
-  { value: "grok-4.5", label: "Grok 4.5" },
-];
+const GROK_MODELS: readonly ModelChoice[] = claudeLaunchCatalog.tools.find((tool) => tool.id === "grok")!.models;
 
 /** openai-codex provider from omp 18.2.11, verified 2026-11-18. */
 const OMP_MODELS: readonly ModelChoice[] = [
@@ -340,6 +301,7 @@ export function isValidLaunchAccountId(provider: SwitchableCliProvider, id: stri
  * own they would be read by nothing, since `requiresLauncherDispatch` keys off
  * MYCMUX_LAUNCH_TARGET.
  */
+
 export function buildLaunchSpecEnv(
   spec: PaneLaunchSpec | undefined,
 ): Record<string, string> | undefined {

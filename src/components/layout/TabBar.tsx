@@ -30,6 +30,7 @@ import {
 import TabItem from "./TabItem";
 import { LiveTailSidebarConsumer, WorkspaceLiveTailList } from "./LiveTailList";
 import { useUiStore } from "../../stores/uiStore";
+import { useSettingsStore } from "../../stores/settingsStore";
 import { useStallStore } from "../../stores/stallStore";
 import { tearOutWorkspaceToNewWindow } from "../../lib/workspaceTearOut";
 import { beginNativeWorkspaceDrag, usesNativeWorkspaceDrag } from "../../lib/tearout/pointerDrag";
@@ -56,7 +57,7 @@ import {
 const nameRecoveryFeedback: NameRecoveryFeedback = (result, undo) => {
   const messages = {
     applied: "名前を付け直しました。",
-    failed: "作業内容を取得できませんでした。名前の付け直しは元に戻せます。",
+    failed: "名前の付け直しが途中で止まりました。変更分はワークスペースの「⋮」から「名前の付け直しを元に戻す」で戻せます。",
     undone: "名前の付け直しを元に戻しました。後から手で付けた名前は残ります。",
   };
   useToastStore.getState().pushToast(messages[result], result === "failed" ? "error" : "info", undo ? { label: "元に戻す", run: undo } : undefined);
@@ -407,7 +408,10 @@ const WorkspaceTabEntry = memo(function WorkspaceTabEntry({
 
 export default function TabBar({ uiVariant = "default", onNewWorkspace, onCloseWorkspace }: TabBarProps) {
   const workspaces = useWorkspaceListStore((s) => s.workspaces);
-  const showLiveTails = useUiStore((s) => !s.sidebarCollapsed && s.zoomedPaneId === null);
+  const sidebarOpen = useUiStore((s) => !s.sidebarCollapsed && s.zoomedPaneId === null);
+  // Off by default: the peek reads every visible tab's screen on a timer.
+  const liveTailsEnabled = useSettingsStore((s) => s.sidebarLiveTailEnabled);
+  const showLiveTails = sidebarOpen && liveTailsEnabled;
   const activeId = useWorkspaceListStore((s) => s.activeWorkspaceId);
   const setActive = useWorkspaceListStore((s) => s.setActiveWorkspace);
   const reorder = useWorkspaceListStore((s) => s.reorderWorkspaces);
@@ -695,7 +699,7 @@ export default function TabBar({ uiVariant = "default", onNewWorkspace, onCloseW
         "--cmux-text-tertiary":  "color-mix(in srgb, var(--cmux-text) 58%, transparent)",
       } as React.CSSProperties}
     >
-      <LiveTailSidebarConsumer open={showLiveTails} />
+      <LiveTailSidebarConsumer open={sidebarOpen} tailEnabled={liveTailsEnabled} />
       <div
         style={{
           // The pane tab bar is a 36px row plus its 1px rule, so 37 lands this

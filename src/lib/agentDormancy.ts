@@ -14,7 +14,7 @@ export const DORMANCY_SCREEN_TAIL_LINES = 24;
 export type DormantAction = "kill" | "evictCache" | "saveTranscript" | "none";
 export type DormancyNotificationState = "none" | "completion_only" | "blocking";
 export const AGENT_DORMANT_LABEL = "休止中";
-export const AGENT_DORMANT_DESCRIPTION = "休止中・会話は再開できる (プロセスは終了している)";
+export const AGENT_DORMANT_DESCRIPTION = "休止中のためエージェントは終了しています。会話は続きから再開できます。";
 
 export function dormantAgentDescription(mark: { kind: string; dormant: boolean } | null | undefined): string | undefined {
   return mark?.dormant && (mark.kind === "claude" || mark.kind === "codex") ? AGENT_DORMANT_DESCRIPTION : undefined;

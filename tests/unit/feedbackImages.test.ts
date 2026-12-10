@@ -39,7 +39,7 @@ it("converts oversized PNG to JPEG below two MiB", async () => {
 it("keeps reducing oversized images and refuses one that cannot fit", async () => {
   vi.mocked(HTMLCanvasElement.prototype.toDataURL)
     .mockImplementation(type => `data:${type};base64,` + "A".repeat(4 * Math.ceil((2 * 1024 * 1024 + 3) / 3)));
-  await expect(normalizeFeedbackImage(small)).rejects.toThrow("画像を2MiB以内にできませんでした。");
+  await expect(normalizeFeedbackImage(small)).rejects.toThrow("画像を 2 MB 以内に縮小できませんでした。小さい画像を選んでください。");
   expect(canvas!.width).toBeLessThan(1920);
 });
 it("loads a chosen file and refuses a non-image or damaged image", async () => {

@@ -257,8 +257,8 @@ export function ThemeBackgroundPanel({
       }
       setCacheNotice(
         wasUsingPreset
-          ? `${formatCacheSize(freed)} 分を削除し、背景を単色に戻しました。カードを押すと再取得できます。`
-          : `${formatCacheSize(freed)} 分を削除しました。`,
+          ? `保存した壁紙を ${formatCacheSize(freed)} 分削除し、背景を単色に戻しました。壁紙を選ぶと再度ダウンロードできます。`
+          : `保存した壁紙を ${formatCacheSize(freed)} 分削除しました。`,
       );
     } catch (error) {
       setCacheNotice(
@@ -291,7 +291,7 @@ export function ThemeBackgroundPanel({
         directory: false,
         filters: [
           {
-            name: "Images",
+            name: "画像",
             extensions: ["png", "jpg", "jpeg", "webp", "gif", "bmp"],
           },
         ],
@@ -355,24 +355,6 @@ export function ThemeBackgroundPanel({
               backgroundSize: "cover", backgroundPosition: "center" }} />
             {isPickingImage ? "選択中..." : "画像を選ぶ"}
           </button>
-          <button
-            type="button"
-            onClick={() => setThemeBackground(DEFAULT_THEME_BACKGROUND)}
-            disabled={!backgroundChanged}
-            style={{
-              height: 28,
-              border: "1px solid var(--cmux-border)",
-              borderRadius: 7,
-              background: "transparent",
-              color: backgroundChanged ? "var(--cmux-text-secondary)" : "var(--cmux-text-dim)",
-              cursor: backgroundChanged ? "pointer" : "default",
-              padding: "0 10px",
-              fontSize: 11,
-              whiteSpace: "nowrap",
-            }}
-          >
-            リセット
-          </button>
         </div>
 
         <ScenePicker background={background} onChange={setThemeBackground} />
@@ -383,8 +365,8 @@ export function ThemeBackgroundPanel({
             checked={background.completionFireworks ?? true}
             onChange={(event) => setThemeBackground({ completionFireworks: event.target.checked })}
           />
-          完了で花火
-          <span title="場面の背景で有効。視覚効果を減らす設定に従います。" style={{ fontSize: 11, color: "var(--cmux-text-tertiary)" }}>場面で有効</span>
+          作業完了で花火を出す
+          <span title="「冬の夜空」などの場面を背景に選ぶと、作業の完了や変更の統合（マージ）の成功を花火で知らせます。視覚効果を減らす設定に従います。" style={{ fontSize: 11, color: "var(--cmux-text-tertiary)" }}>場面で有効</span>
         </label>
 
         <BackgroundPresetSegment background={background} onChange={setThemeBackground} />
@@ -724,7 +706,7 @@ export function ThemeBackgroundPanel({
                 disabledHint={appearanceStrings.solidSurfacesSlidersDisabled}
               />
               <RangeControl
-                label="ターミナル"
+                label="端末"
                 value={background.terminalOpacity}
                 min={SURFACE_OPACITY_MIN}
                 max={1}

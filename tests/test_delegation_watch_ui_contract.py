@@ -29,7 +29,7 @@ def test_delegation_watch_screen_copy_is_centralized() -> None:
     assert "delegationWatchStrings" in automation
     assert "delegationWatchStrings" in watchdog
     assert "dashboardStrings.watchDueIn" in watch_row
-    for visual_literal in ("委譲の見守り", "見守りを有効にする", "通知の敏感さ", "たった今"):
+    for visual_literal in ("委譲の見守り", "見守りを有効にする", "確認の間隔", "たった今"):
         assert visual_literal not in automation
         assert visual_literal not in watch_row
 
@@ -40,18 +40,22 @@ def test_output_silence_and_delegation_stall_use_distinct_words() -> None:
 
     assert 'stateNoUpdate: "出力なし"' in dashboard_strings
     assert 'stallNoOutput: "5分 出力なし"' in dashboard_strings
-    assert "見守りの停滞が${stallMinutes}分続くと通知" in settings_strings
+    assert 'stalled: "見守りの停滞"' in settings_strings
 
 
 def test_delegation_notifications_use_the_global_master_and_the_local_setting() -> None:
     watchdog = read_repo_text("src/stores/dispatchWatchdogStore.ts")
-    notifications = read_repo_text("src/components/settings/tabs/NotificationsLayoutTab.tsx")
+    notifications = read_repo_text("src/components/settings/tabs/NotificationsTab.tsx")
+    tabs_and_input = read_repo_text("src/components/settings/tabs/TabsAndInputTab.tsx")
     automation = read_repo_text("src/components/settings/tabs/AutomationTab.tsx")
 
     assert "settings.notificationsEnabled && settings.dispatchWatchdogNotify" in watchdog
     assert "dispatchWatchdogNotify" in automation
     assert "setDispatchWatchdogNotify" in automation
     assert "dispatchWatchdogNotify" not in notifications
+    assert "dispatchWatchdogNotify" not in tabs_and_input
+    assert 'onNavigate("automation")' in notifications
+    assert "notificationSettingsStrings.delegationNotifyLinkAction" in notifications
 
 
 def test_dormancy_setting_reuses_storage_and_notifies_the_live_sweep() -> None:

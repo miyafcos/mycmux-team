@@ -329,7 +329,7 @@ pub async fn list_pane_leftover_processes(
     let manager = Arc::clone(&state.session_manager);
     tokio::task::spawn_blocking(move || scan_leftovers(&manager))
         .await
-        .map_err(|_| "プロセスの一覧を取得できませんでした。".to_string())
+        .map_err(|_| "「再読み込み」で一覧を更新してください。".to_string())
 }
 
 fn stop_guard(
@@ -338,17 +338,17 @@ fn stop_guard(
     protected: bool,
 ) -> Result<(), String> {
     let Some((started_at, pane_id)) = identity else {
-        return Err("このプロセスはすでに終了しています。".to_string());
+        return Err("対象のプログラムが見つかりません。すでに終了した可能性があります。".to_string());
     };
     if started_at != expected_start {
-        return Err("プロセスが入れ替わったため停止しません。再読み込みしてください。".to_string());
+        return Err("別のプログラムを止めるおそれがあるため、停止しませんでした。「再読み込み」で対象を確認してください。".to_string());
     }
     if pane_id.is_none_or(|id| id.trim().is_empty()) {
-        return Err("タブから起動されたプロセスと確認できないため停止しません。".to_string());
+        return Err("タブから起動したプログラムか確認できず、停止しませんでした。".to_string());
     }
     if protected {
         return Err(
-            "mycmux 本体または動作中のタブにつながるプロセスは停止できません。".to_string(),
+            "mycmux 本体や動作中のタブに影響するため、このプログラムは止められません。".to_string(),
         );
     }
     Ok(())
@@ -442,7 +442,7 @@ fn checked_stop_snapshot(
         .map(|process| process.start_time())
         != Some(started_at)
     {
-        return Err("プロセスが入れ替わったため停止しません。再読み込みしてください。".to_string());
+        return Err("別のプログラムを止めるおそれがあるため、停止しませんでした。「再読み込み」で対象を確認してください。".to_string());
     }
     Ok((system, plan))
 }
@@ -457,7 +457,7 @@ fn stop_result(failures: &[u32]) -> Result<(), String> {
             .collect::<Vec<_>>()
             .join(", ");
         Err(format!(
-            "{} 件のプロセスを止められませんでした (PID {pids})。",
+            "{} 件の停止を確認できないため、「再読み込み」で一覧を確認してください（識別番号 {pids}）。",
             failures.len()
         ))
     }
@@ -596,7 +596,7 @@ pub async fn stop_pane_leftover_process(
         }
     })
     .await
-    .map_err(|_| "停止前の確認に失敗しました。".to_string())?
+    .map_err(|_| "停止の結果を確認できませんでした。「再読み込み」で一覧を確認してください。".to_string())?
 }
 
 #[cfg(test)]
@@ -756,7 +756,7 @@ mod tests {
         assert!(stop_guard(100, None, false).unwrap_err().contains("終了"));
         assert!(stop_guard(100, Some((101, Some("pane"))), false)
             .unwrap_err()
-            .contains("入れ替"));
+            .contains("別のプログラムを止める"));
         for pane_id in [None, Some(""), Some(" ")] {
             assert!(stop_guard(100, Some((100, pane_id)), false)
                 .unwrap_err()
@@ -853,7 +853,7 @@ mod tests {
         assert_eq!(stop_result(&[]), Ok(()));
         assert_eq!(
             stop_result(&[123, 456]).unwrap_err(),
-            "2 件のプロセスを止められませんでした (PID 123, 456)。"
+            "2 件の停止を確認できないため、「再読み込み」で一覧を確認してください（識別番号 123, 456）。"
         );
     }
 

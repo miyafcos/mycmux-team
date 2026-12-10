@@ -30,7 +30,7 @@ MODEL_IDS = (
 
 def allowed_model_path(path: Path) -> bool:
     relative = path.relative_to(RUST_ROOT).as_posix()
-    return relative in {"ai/mod.rs", "ai/tests.rs", "ailog/price.rs"} or relative.startswith("ailog/tests/")
+    return relative in {"ai/mod.rs", "ai/tests.rs", "ailog/price.rs", "claude_launch/tests.rs"} or relative.startswith("ailog/tests/")
 
 
 def test_ai_models_are_centralized() -> None:

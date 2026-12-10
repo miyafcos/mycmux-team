@@ -629,7 +629,7 @@ it("lets a detached tab copy two multiline sends independently", async () => {
   vi.stubGlobal("navigator", { platform: navigator.platform, userAgent: navigator.userAgent, clipboard: { writeText: clipboard } });
   await act(async () => source.root.render(<Shell workspace={detachedWorkspaceForWindow(source.list.getState().workspaces, false)!} />));
   const panel = source.host.querySelector("details")!;
-  expect.soft(panel.querySelector("summary")?.textContent).toContain("送信結果");
+  expect.soft(panel.querySelector("summary")?.textContent).toContain("送信を確認できなかった本文");
   expect.soft([...panel.querySelectorAll("textarea")].map(field => field.value)).toEqual(drafts);
   await act(async () => { for (const button of panel.querySelectorAll("button")) button.click(); });
   expect(clipboard.mock.calls).toEqual(drafts.map(text => [text]));

@@ -13,7 +13,7 @@ export function ReportPeriod({ range }: { range: RangeOut }) {
   const differentPeriod = preset !== "custom" && range.to !== requestedAnchor;
   return <div style={noteStyle} data-report-range-to={range.to}>
     {`表示データの期間 ${reportRangeLabel(range)}`}
-    {differentPeriod ? <span title={new Date(requestedAnchor).toISOString()}>{` · 今回の要求と異なる期間のデータです（要求の終端: ${formatLocalDateTime(requestedAnchor)}）`}</span> : null}
+    {differentPeriod ? <span title={new Date(requestedAnchor).toISOString()}>{` · 表示中の集計は選んだ期間と異なります（指定した終了日時: ${formatLocalDateTime(requestedAnchor)}）`}</span> : null}
   </div>;
 }
 
@@ -27,7 +27,7 @@ export function ReportFailure({ label, error, range, onRetry }: {
   range?: RangeOut | null;
   onRetry: () => void;
 }) {
-  if (!range) return <EmptyState kind="error" title={`${label}の読み込み失敗`} message={error} onPrimary={onRetry} primaryLabel={`${label}を再試行`} />;
+  if (!range) return <EmptyState kind="error" title={`${label}を読み込めませんでした`} message={error} onPrimary={onRetry} primaryLabel={`${label}を再試行`} />;
   return <div role="alert" style={{ ...noteStyle, color: "var(--cmux-red)" }}>
     {`${label}を更新できませんでした。直前の集計を表示しています。`}
     <ReportPeriod range={range} />

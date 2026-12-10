@@ -134,7 +134,7 @@ it("does not count unused launchers; held topics remain candidates while stopped
   expect(aggregateWorkspaceName(workspace(tabs), map).jobs).toBe(1);
   expect(aggregateWorkspaceName(workspace(tabs), map).name).toBe("解説スライド制作");
   const stopped = aggregateWorkspaceName(workspace(tabs, { status: "stopped" }), map);
-  expect(stopped.name).toBeNull(); expect(stopped.description).toContain("前回の材料");
+  expect(stopped.name).toBeNull(); expect(stopped.description).toContain("前回の情報を表示");
   map.get("live")!.fresh = false;
   expect(aggregateWorkspaceName(workspace(tabs), map).name).toBe("解説スライド制作");
 });

@@ -16,7 +16,7 @@ const docs: ExportDocument[] = [
   { id: "instruction", service: "claude", layer: 3, label: "CLAUDE.md", path: "~/.claude/CLAUDE.md", sectioned: true, available: true, sections: [{ id: "section-1", label: "Public heading", chars: 20 }, { id: "section-3", label: "Private heading", chars: 15 }] },
 ];
 const clean: AgentExportPreview = { fingerprint: "fixture-hash", hits: [], bytes: 1200, documentCount: 0,
-  omissions: [{ kind: "memory", label: "記憶と記録", reason: "いつも外す。", count: 2 }, { kind: "secret", label: "秘密", reason: "いつも外す。", count: 0 }, { kind: "document", label: "public-rule.md", reason: "本文を選んでいない。", count: 1 }] };
+  omissions: [{ kind: "memory", label: "記憶と記録", reason: "常に除外します。一覧、本文、保存場所、読み込む文字数なども書き出しません。", count: 2 }, { kind: "secret", label: "秘密", reason: "設定の全文、環境変数の値、認証情報、鍵の詳細、MCP の設定値、フックに渡す引数は常に除外します。", count: 0 }, { kind: "document", label: "public-rule.md", reason: "本文を選んでいないため、付録に含めません。", count: 1 }] };
 let root: Root, host: HTMLDivElement, api: AgentDesignExportApi;
 beforeEach(() => {
   vi.useFakeTimers(); mocks.save.mockReset(); mocks.invoke.mockReset();
@@ -58,17 +58,17 @@ describe("agent design export", () => {
   });
   it("distinguishes repeated omission names by home-relative paths and shows the memory count", async () => {
     api.preview = vi.fn(async () => ({ ...clean, omissions: [
-      { kind: "memory", label: "記憶と記録", reason: "いつも外す。", count: 0 },
-      { kind: "document", label: "CLAUDE.md", reason: "本文を選んでいない。", count: 1, path: "~/.claude/CLAUDE.md" },
-      { kind: "document", label: "CLAUDE.md", reason: "本文を選んでいない。", count: 1, path: "~/project/CLAUDE.md" },
-      { kind: "document", label: "unique.md", reason: "本文を選んでいない。", count: 1, path: "~/.claude/rules/unique.md" },
+      { kind: "memory", label: "記憶と記録", reason: "常に除外します。一覧、本文、保存場所、読み込む文字数なども書き出しません。", count: 0 },
+      { kind: "document", label: "CLAUDE.md", reason: "本文を選んでいないため、付録に含めません。", count: 1, path: "~/.claude/CLAUDE.md" },
+      { kind: "document", label: "CLAUDE.md", reason: "本文を選んでいないため、付録に含めません。", count: 1, path: "~/project/CLAUDE.md" },
+      { kind: "document", label: "unique.md", reason: "本文を選んでいないため、付録に含めません。", count: 1, path: "~/.claude/rules/unique.md" },
     ] }));
     await render();
     const rows = Array.from(host.querySelectorAll(".ad-export-omissions li"));
     const sameNames = rows.filter(row => row.querySelector("strong")?.textContent === "CLAUDE.md");
     expect(sameNames.map(row => row.querySelector(".ad-path")?.textContent)).toEqual(["~/.claude/CLAUDE.md", "~/project/CLAUDE.md"]);
     const memory = rows.filter(row => row.querySelector("strong")?.textContent === "記憶と記録");
-    expect(memory).toHaveLength(1); expect(memory[0].textContent).toContain("0 件"); expect(memory[0].textContent).toContain("いつも外す");
+    expect(memory).toHaveLength(1); expect(memory[0].textContent).toContain("0 件"); expect(memory[0].textContent).toContain("常に除外します。一覧、本文");
     expect(rows.find(row => row.querySelector("strong")?.textContent === "unique.md")?.querySelector(".ad-path")).toBeNull();
   });
   it("selects one body and one explicit heading and deselects them", async () => {
@@ -115,11 +115,11 @@ describe("agent design export", () => {
   });
   it("shows a new final-gate hit returned by the backend", async () => {
     api.save = vi.fn(async () => ({ saved: false, path: null, preview: { ...clean, hits: [{ kind: "email", term: "user@example.test", line: 8 }] } }));
-    await render(); await click("設計書を保存"); expect(host.textContent).toContain("名前の検査で保存を止めました"); expect(button("設計書を保存").disabled).toBe(true);
+    await render(); await click("設計書を保存"); expect(host.textContent).toContain("名前の検査で該当する語が見つかったため、保存を止めました"); expect(button("設計書を保存").disabled).toBe(true);
   });
   it("opens and edits the local list and reruns confirmation after saving", async () => {
     await render(); const before = vi.mocked(api.preview).mock.calls.length;
-    await click("書き出しの検査用の名前リストを編集"); expect(host.querySelector<HTMLTextAreaElement>("textarea")?.value).toBe("fictional_person");
+    await click("検査する名前を編集"); expect(host.querySelector<HTMLTextAreaElement>("textarea")?.value).toBe("fictional_person");
     expect(button("設計書を保存").disabled).toBe(true);
     await click("一覧を保存して検査");
     expect(api.saveNames).toHaveBeenCalledWith("fictional_person");

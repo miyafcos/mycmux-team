@@ -34,10 +34,7 @@ pub(super) fn requested_conversation(
     args: &[String],
     env: &HashMap<String, String>,
 ) -> Option<Conversation> {
-    if env
-        .get("MYCMUX_RESUME_FORK")
-        .is_some_and(|value| value == "1")
-        || args
+    if args
             .iter()
             .any(|arg| arg.eq_ignore_ascii_case("--fork-session"))
     {
@@ -229,15 +226,13 @@ mod tests {
     }
 
     #[test]
-    fn extracts_only_legitimate_resume_env_and_excludes_env_forks() {
+    fn extracts_only_legitimate_resume_env() {
         for kind in ["claude", "codex", "grok", "claude-codex"] {
-            let mut env = resume_env(kind);
+            let env = resume_env(kind);
             assert_eq!(
                 requested_conversation("bash", &[], &env),
                 Some(request(kind))
             );
-            env.insert("MYCMUX_RESUME_FORK".to_string(), "1".to_string());
-            assert_eq!(requested_conversation("bash", &[], &env), None);
         }
         let mut env = resume_env("1");
         assert_eq!(requested_conversation("bash", &[], &env), None);

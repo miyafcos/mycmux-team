@@ -126,4 +126,64 @@ describe("pet display opt-in", () => {
       await act(async () => root.unmount());
     }
   });
+  it("S1R-012: translates Rust atlas validation warnings into Japanese with dimensions and documents 9-11 rows", async () => {
+    expect(petSettingsStrings.importHint).toContain("9〜11行");
+    vi.mocked(listPets).mockResolvedValue([
+      external,
+      {
+        id: "external:narrow",
+        name: "NarrowPet",
+        source: "external",
+        valid: false,
+        atlas_b64: null,
+        atlas_width: 1000,
+        atlas_height: 1872,
+        rows: null,
+        warning: "Atlas width must be 1536px, got 1000px",
+        folder: "narrow",
+      },
+      {
+        id: "external:badrows",
+        name: "RowsPet",
+        source: "external",
+        valid: false,
+        atlas_b64: null,
+        atlas_width: 1536,
+        atlas_height: 1664,
+        rows: null,
+        warning: "Atlas must contain 9 to 11 rows, got 8",
+        folder: "badrows",
+      },
+    ]);
+    vi.mocked(listQuarantinedPets).mockResolvedValue([
+      {
+        folder: "badheight",
+        name: "QuarantinedHeightPet",
+        rows: null,
+        warning: "Atlas height must be divisible by 208px, got 1900px",
+      },
+    ]);
+    const container = document.createElement("div");
+    const root = createRoot(container);
+    usePetSettingsStore.getState().setPetDisplayMode("ws");
+    try {
+      await act(async () => root.render(createElement(PetTab)));
+      const text = container.textContent ?? "";
+      expect(text).not.toContain("Atlas width must be");
+      expect(text).not.toContain("Atlas must contain");
+      expect(text).not.toContain("Atlas height must be");
+      expect(text).toContain("1536px");
+      expect(text).toContain("1000px");
+      expect(text).toContain("9〜11");
+      expect(text).toContain("8");
+      expect(text).toContain("208px");
+      expect(text).toContain("1900px");
+      const buttonLabels = [...container.querySelectorAll("button")].map((btn) => btn.textContent?.trim());
+      expect(buttonLabels).toContain("隔離する");
+      expect(buttonLabels).not.toContain("_disabled へ移す");
+      expect(petSettingsStrings.invalidHint).toContain("~/.codex/pets/_disabled/");
+    } finally {
+      await act(async () => root.unmount());
+    }
+  });
 });

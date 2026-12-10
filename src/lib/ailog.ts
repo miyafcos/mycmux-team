@@ -678,7 +678,7 @@ export interface IndexStatus {
 /** Why the full-text mirror paused. AI log indexing continues independently. */
 export const MIRROR_WARNING_LABELS: Record<string, string> = {
   "ailog.mirror.warning.tier2_low_space":
-    "全文の控えの保存先が残りわずかです。空きを作るまで全文の控えは止まります (AI ログの集計は続きます)",
+    "全文の控えの保存先に空き容量がほとんどありません。空きができるまで控えの保存は止まりますが、AI ログの集計は続きます。",
   "ailog.mirror.warning.tier2_space_unknown":
     "全文の控えの保存先の空き容量を確認できませんでした。設定 → AI → AI ログの全文の控え で保存先を確認してください",
 };

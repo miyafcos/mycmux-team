@@ -1,5 +1,6 @@
 import { applyTabAccountToLaunchEnv } from "../terminal/terminalLaunchParams";
 import { getTabDisplayLabel } from "../../lib/tabDisplayLabel";
+import { ClaudeSessionLaunchBadge } from "./ClaudeLaunchBadge";
 import { TabAccountBadge } from "./TabAccountBadge";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
@@ -19,10 +20,13 @@ import BrowserPane from "../workspace/BrowserPane";
 import WebPaneController, { isChildWebviewPreview } from "../workspace/WebPaneController";
 import WebPaneStatusBar from "../workspace/WebPaneStatusBar";
 import { useWorkspaceLayoutStore } from "../../stores/workspaceLayoutStore";
+import { tabScopedLaunchEnv } from "../../lib/terminalPaneLaunchEnv";
 import { buildLaunchArgs } from "../../lib/terminalLaunchArgs";
 import { buildTerminalPaneLaunch } from "../../lib/terminalPaneLaunch";
 import { buildThemeVars } from "./themeVars";
-import { closeWindowWorkspacesAndDestroy } from "./SocketListener";
+import { isMacPlatform } from "../../lib/keybindings";
+import { closePreparedTrialWindow, closeWindowWorkspacesAndDestroy, prepareTrialWindowClose } from "./SocketListener";
+import { agentWireTrialBoot, cancelTrialClose, trialClosePresentation } from "../../lib/agentWireProduct";
 import { useThemeStore } from "../../stores/themeStore";
 import { useUiStore } from "../../stores/uiStore";
 import { isRecoverablePaneSend, useComposerStore } from "../../stores/composerStore";
@@ -118,7 +122,7 @@ export default function DetachedPaneShell({ workspace }: { workspace: DetachedWo
       agent.command, agent.args, tab.agentId, savedSession, tab.id, tab.cwd ?? pane.cwd, tab.initialPrompt,
     );
     const launchEnv: Record<string, string> = {
-      ...(tab.launchEnv ?? pane.launchEnv),
+      ...tabScopedLaunchEnv(tab, pane),
       MYCMUX_PANE_SESSION_ID: tab.sessionId,
       MYCMUX_TAB_ID: tab.id,
     };
@@ -138,6 +142,7 @@ export default function DetachedPaneShell({ workspace }: { workspace: DetachedWo
   const themeVars = useMemo(() => buildThemeVars({
     ...themeState,
     background: themeState.themeTweaks.background,
+    isMac: isMacPlatform(),
     mediaActive: false,
   }), [themeState]);
 
@@ -318,6 +323,20 @@ export default function DetachedPaneShell({ workspace }: { workspace: DetachedWo
     if (closing) return;
     setClosing(true);
     try {
+      if (agentWireTrialBoot()) {
+        const plan = await prepareTrialWindowClose();
+        if (!plan) return;
+        try {
+          const { panes, targetLabels } = trialClosePresentation(
+            plan, useWorkspaceListStore.getState().workspaces, { kind: "window" },
+          );
+          if (targetLabels.length && !await confirmPaneClose(panes, "pane", { targetLabels })) return;
+          await closePreparedTrialWindow(plan);
+        } finally {
+          await cancelTrialClose(plan.operation).catch(() => {});
+        }
+        return;
+      }
       if (!await confirmPaneClose([pane], "pane")) return;
       await closeWindowWorkspacesAndDestroy();
     } catch (reason) {
@@ -344,6 +363,7 @@ export default function DetachedPaneShell({ workspace }: { workspace: DetachedWo
         }}>
           {title}
         </span>
+        <ClaudeSessionLaunchBadge kind={tab.agentKind} sessionId={tab.agentSessionId ?? tab.claudeSessionId} />
         <TabAccountBadge accountId={tab.agentAccountId} sessionId={tab.sessionId} />
         {!dashboardOpen ? <button type="button" title={dashboardStrings.buttonTitle} aria-label={dashboardStrings.buttonTitle} aria-pressed={dashboardOpen}
           onMouseDown={(event) => event.preventDefault()}
@@ -361,7 +381,7 @@ export default function DetachedPaneShell({ workspace }: { workspace: DetachedWo
           onMouseDown={(event) => event.preventDefault()}
           onClick={() => { void closePane(); }}
           aria-label="このタブを閉じる"
-          title="このタブを閉じます（元の窓へ戻すには、この帯を掴んで相手のタブの見出しへ）"
+          title="このタブを閉じます。戻すには、閉じる前に上部のバーを戻したいウィンドウのタブ欄へドラッグしてください。"
           style={{
             height: 22, width: 22, display: "flex", alignItems: "center", justifyContent: "center",
             fontSize: 13, lineHeight: 1, color: "var(--cmux-text-secondary)", background: "transparent",
@@ -375,7 +395,7 @@ export default function DetachedPaneShell({ workspace }: { workspace: DetachedWo
       </div>
       {error && <div role="alert" style={{ padding: "4px 10px", fontSize: 12, color: "var(--cmux-red)" }}>{error}</div>}
       {recoverableSends.length > 0 && <details style={{ padding: "4px 10px", fontSize: "var(--cmux-font-size-sm)" }}>
-        <summary>タブ移動時に送信結果を確認できなかった本文</summary>
+        <summary>タブを移動したときに送信を確認できなかった本文</summary>
         <span>タブの入力行を確認してから本文を使ってください。</span>
         {recoverableSends.map(({ id, text }, index) => <div key={id} className="cmux-composer-recovery">
           <textarea aria-label={`送信結果が未確認の本文 ${index + 1}`} readOnly value={text} rows={2}

@@ -62,7 +62,7 @@ export function TabAccountPanel({ tab, provider, onClose }: { tab: PaneTab; prov
     ? `5 時間 ${formatPct(row.five_hour.pct)}・週 ${formatPct(row.seven_day.pct)}` : "未取得";
   const fields = [
     ["指定したアカウント", profile?.email ? `${name} (${profile.email})` : name],
-    ["ログインの渡し方", provider === "claude" ? "登録した長期トークン (このタブだけに渡しています)" : "このアカウント専用のログイン (このタブだけが使います)"],
+    ["このタブのログイン方法", provider === "claude" ? "登録した長期トークン (このタブだけに渡しています)" : "このアカウント専用のログイン (このタブだけが使います)"],
     ["確認", confirmation],
     ["今の全体のアカウント", globalName],
     [`${name} の使用量`, usage],

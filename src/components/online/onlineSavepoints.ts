@@ -266,9 +266,13 @@ export function savepointPublishSuccessMessage(
     : result.updated
       ? onlineStrings.publishSuccessUpdate
       : onlineStrings.publishSuccessNew;
-  return result.warnings.length > 0
-    ? `${base} — ${result.warnings.length}${onlineStrings.publishWarningsSuffix}`
-    : base;
+  const [firstWarning] = result.warnings;
+  if (firstWarning === undefined) return base;
+
+  const count = result.warnings.length;
+  const first = onlineStrings.publishWarningText(firstWarning);
+  const more = count > 1 ? onlineStrings.moreWarnings(count - 1) + onlineStrings.warningCardHint : "";
+  return `${base} — ${count}${onlineStrings.publishWarningsSuffix}${first}${more}`;
 }
 
 /** Human-readable text for a savepoint publish that failed. */

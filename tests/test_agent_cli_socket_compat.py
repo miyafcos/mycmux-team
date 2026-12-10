@@ -117,6 +117,43 @@ def test_version_queries_system_version_once(tmp_path: Path) -> None:
     assert json.loads(result.stdout) == version
 
 
+@pytest.mark.parametrize(("window", "reloaded", "failed", "exit_code"), [
+    (None, ["main", "mycmux-w1"], {}, 0),
+    ("mycmux-w1", ["mycmux-w1"], {}, 0),
+    (None, ["main"], {"mycmux-w1": "renderer reload cooldown"}, 1),
+])
+def test_reload_ui_uses_one_native_request(tmp_path, window, reloaded, failed, exit_code) -> None:
+    argv = ["reload-ui"] if window is None else ["reload-ui", "--window", window]
+    outcome = {"reloaded": reloaded, "failed": failed}
+    result, requests = _run_with_replies(tmp_path, argv, [{"id": 0, "result": outcome, "error": None}])
+    assert requests == [{"cmd": "app.reload_ui", "args": {} if window is None else {"window": window}}]
+    assert result.returncode == exit_code
+    assert json.loads(result.stdout) == outcome
+
+
+def test_reload_ui_loss_consent_is_explicit_and_window_scoped(tmp_path: Path) -> None:
+    outcome = {"reloaded": ["mycmux-w1"], "failed": {}, "unsaved_drafts": ["mycmux-w1"]}
+    result, requests = _run_with_replies(tmp_path, ["reload-ui", "--window", "mycmux-w1", "--discard-unsaved-drafts"],
+                                         [{"id": 1, "result": outcome, "error": None}])
+    assert result.returncode == 0
+    assert requests == [{"cmd": "app.reload_ui", "args": {"window": "mycmux-w1", "discard_unsaved_drafts": True}}]
+    assert json.loads(result.stdout) == outcome
+
+
+def test_reload_ui_refuses_untargeted_draft_loss_before_connecting(tmp_path: Path) -> None:
+    result = _run_cli(tmp_path, ["reload-ui", "--discard-unsaved-drafts"])
+    assert result.returncode == 1
+    assert "--discard-unsaved-drafts requires --window" in result.stderr
+
+
+def test_reload_ui_help_names_the_windows_reloaded_by_default(tmp_path: Path) -> None:
+    result = _run_cli(tmp_path, ["reload-ui", "--help"])
+    assert result.returncode == 0
+    help_text = " ".join(result.stdout.split())
+    assert "visible and not minimized" in help_text
+    assert "reload all windows" not in help_text
+
+
 def test_hooks_status_requires_capability_then_reads_only(tmp_path: Path) -> None:
     snapshot = {"version": 2, "providers": [{"provider": "grok", "enabled": True,
                 "state": "needs-repair", "reason": "duplicate"}]}

@@ -443,6 +443,7 @@ fn read_optional(path: &Path) -> Result<Option<Vec<u8>>, String> {
 fn provider_events(provider: Provider) -> Vec<(&'static str, &'static str)> {
     match provider {
         Provider::Claude => vec![
+            ("SessionStart", "session_start"),
             ("UserPromptSubmit", "turn_active"),
             ("PermissionRequest", "attention_required"),
             ("Notification", "attention_required"),
@@ -1522,7 +1523,8 @@ mod tests {
         }});
         fs::write(&path, serde_json::to_vec(&original).unwrap()).unwrap();
         let events = provider_events(Provider::Claude);
-        assert_eq!(events.len(), 7);
+        assert_eq!(events.len(), 8);
+        assert!(events.contains(&("SessionStart", "session_start")));
         assert!(events.contains(&("PreToolUse", "pre_tool_use")));
         assert!(events.contains(&("PostToolUse", "turn_active")));
         for expected_status in [WriteStatus::Changed, WriteStatus::Unchanged] {
@@ -1540,7 +1542,7 @@ mod tests {
             );
             let installed: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
             assert_eq!(installed["theme"], "dark");
-            assert_eq!(installed["hooks"].as_object().unwrap().len(), 7);
+            assert_eq!(installed["hooks"].as_object().unwrap().len(), events.len());
             for (event, kind) in &events {
                 let groups = installed["hooks"][*event].as_array().unwrap();
                 let question = matches!(*event, "PreToolUse" | "PostToolUse");

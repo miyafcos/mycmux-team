@@ -31,6 +31,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
+from claude_launch_profile import session_profile
+
 SCHEMA_VERSION = 1
 DEFAULT_EXPIRE_HOURS = 48
 FINAL_RECORDS_DIR = "_records"
@@ -598,6 +600,7 @@ def publish(args: argparse.Namespace) -> dict[str, Any]:
             raise ValueError("Hybrid savepoint requires an exact UUID session id") from error
 
     jsonl_path, session_id = locate_transcript(projects_dir, cwd, args.session)
+    profile = session_profile(runtime_dir(), session_id) if agent_kind == "claude" else None
     digest = digest_transcript(jsonl_path, session_id)
     mapper = PathMapper(dropbox_root=dropbox_root)
     summary_line = build_summary_line(args.summary, digest)
@@ -685,6 +688,9 @@ def publish(args: argparse.Namespace) -> dict[str, Any]:
         "warnings": warnings,
         "lifecycle": lifecycle,
     }
+
+    if profile:
+        manifest["launch_profile"] = profile
 
     if args.record_kind == "final" and (
         previous_lifecycle["checkpoint_id"] is None or starts_new_generation

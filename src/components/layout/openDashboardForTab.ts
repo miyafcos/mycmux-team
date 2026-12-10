@@ -3,9 +3,12 @@ import { useUiStore } from "../../stores/uiStore";
 import { useWorkspaceListStore } from "../../stores/workspaceListStore";
 import type { Workspace } from "../../types";
 import { isDetachedDashboardHost } from "../../lib/dashboardHost";
+import { trialUiEnabled } from "../../lib/agentWireProduct";
+import { selectTrialDashboardTab } from "../../stores/trialConversationStore";
 
 /** Open the dashboard on a pane tab, clearing filters first so the card stays visible. */
 export function openDashboardForTab(tabId: string): void {
+  if (trialUiEnabled) selectTrialDashboardTab();
   const store = useDashboardViewStore.getState();
   store.setQuery("");
   store.setStateFilter(null);
@@ -28,6 +31,7 @@ function findTabIdBySessionId(workspaces: Workspace[], sessionId: string): strin
 
 /** Open the dashboard focused on the currently (or last) focused session's chat column. */
 export function openDashboardForActiveSession(): void {
+  if (trialUiEnabled) selectTrialDashboardTab();
   const store = useDashboardViewStore.getState();
   const { activePaneId, lastActivePaneId } = useUiStore.getState();
   const sessionId = activePaneId ?? lastActivePaneId;
@@ -43,11 +47,9 @@ export function openDashboardForActiveSession(): void {
   store.openView();
 }
 
-export interface DashboardTarget {
-  tabId?: string;
-  sessionId?: string;
-  turn?: "latest";
-}
+export type DashboardTarget =
+  | { kind: "trial"; tabId: string }
+  | { kind?: "normal"; tabId?: string; sessionId?: string; turn?: "latest" };
 
 /** Resolve the focused session lazily: shell mount must not read this store. */
 function activeDashboardTarget(): DashboardTarget {
@@ -67,7 +69,13 @@ function activeDashboardTarget(): DashboardTarget {
 /** Open in the current renderer. Compact shells own a visible, temporary view. */
 export function requestDashboard(target?: DashboardTarget): Promise<void> {
   const resolved = isDetachedDashboardHost() ? target ?? activeDashboardTarget() : target;
-  if (resolved?.tabId && resolved.turn) {
+  if (resolved?.kind === "trial") {
+    if (trialUiEnabled) {
+      selectTrialDashboardTab(resolved.tabId);
+      useDashboardViewStore.getState().openView();
+    }
+  } else if (resolved?.tabId && resolved.turn) {
+    if (trialUiEnabled) selectTrialDashboardTab();
     const store = useDashboardViewStore.getState();
     store.setQuery("");
     store.setStateFilter(null);

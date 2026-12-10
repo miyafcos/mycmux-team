@@ -52,6 +52,28 @@ fn workspaces_native_kind(workspaces: &[Value], decorated: Option<bool>) -> bool
         .unwrap_or(cfg!(target_os = "macos") && decorated == Some(false))
 }
 
+/// Native ownership survives a WebView reload, even after a child has drained
+/// its adoption queue but before its first fragment. Legacy rows have no label.
+fn existing_restore_owner(
+    registry: &crate::window_registry::WindowRegistry,
+    label: Option<&str>,
+    workspaces: &mut Vec<Value>,
+    is_live_peer: impl FnOnce(&str) -> bool,
+) -> Option<String> {
+    if let Some(label) = label.filter(|label| is_live_peer(label)) {
+        return Some(label.to_owned());
+    }
+    let mut owner = None;
+    workspaces.retain(|row| {
+        if let Some(label) = row["id"].as_str().and_then(|id| registry.window_for_workspace(id)) {
+            owner = Some(label);
+            return false;
+        }
+        true
+    });
+    if workspaces.is_empty() { owner } else { None }
+}
+
 /// Open a new window that will adopt `workspaces` on boot.
 ///
 /// The caller (the source window) serializes the workspaces first and drops
@@ -70,7 +92,7 @@ pub fn open_workspace_window(
     app: AppHandle,
     state: State<'_, AppState>,
     from_label: String,
-    workspaces: Vec<Value>,
+    mut workspaces: Vec<Value>,
     label: Option<String>,
     x: Option<f64>,
     y: Option<f64>,
@@ -78,6 +100,7 @@ pub fn open_workspace_window(
     height: Option<f64>,
     deferred_adoption: Option<bool>,
     creation_id: Option<String>,
+    startup_restore: Option<bool>,
 ) -> Result<String, String> {
     if crate::commands::quit::is_quitting(&app) {
         return Err("Application is preparing to quit".into());
@@ -85,12 +108,24 @@ pub fn open_workspace_window(
     if workspaces.is_empty() {
         return Err("open_workspace_window requires at least one workspace".to_string());
     }
-    let native = workspaces_native_kind(&workspaces, saved_window_decoration(label.as_deref(), &workspaces));
-    let workspace_ids = workspace_config_ids(&workspaces);
+    let mut workspace_ids = workspace_config_ids(&workspaces);
     if workspace_ids.len() != workspaces.len() {
         return Err("every workspace handed to open_workspace_window needs an id".to_string());
     }
-
+    // Ordinary moves and invalid labels must still go through the usual
+    // reservation and validation, including deferred-adoption checks.
+    if startup_restore == Some(true) && deferred_adoption != Some(true)
+        && label.as_deref().is_none_or(crate::commands::window::is_valid_child_window_label)
+    {
+        let spare = crate::tearout::idle_spare_label(&app);
+        if let Some(owner) = existing_restore_owner(&state.window_registry, label.as_deref(), &mut workspaces,
+            |label| Some(label) != spare.as_deref() && app.get_window(label).is_some())
+        {
+            return Ok(owner);
+        }
+        workspace_ids = workspace_config_ids(&workspaces);
+    }
+    let native = workspaces_native_kind(&workspaces, saved_window_decoration(label.as_deref(), &workspaces));
     let deferred = deferred_adoption.unwrap_or(false);
     if deferred && creation_id.as_ref().is_none_or(|id| id.is_empty() || id.len() > 128) {
         return Err("A deferred workspace window requires a creation request ID".into());
@@ -311,8 +346,69 @@ pub async fn release_workspaces(
 /// Read by main's `buildSnapshot` so `data.json` keeps every window's
 /// workspaces (one missing there is gone on the next launch).
 #[tauri::command(async)]
-pub async fn get_window_fragments(state: State<'_, AppState>) -> Result<Vec<WindowFragment>, String> {
+pub async fn get_window_fragments(
+    window: tauri::Window,
+    state: State<'_, AppState>,
+    current_window_only: Option<bool>,
+) -> Result<Vec<WindowFragment>, String> {
+    if current_window_only == Some(true) {
+        return Ok(state.window_registry.fragment(window.label()).into_iter().collect());
+    }
     Ok(state.window_registry.fragments())
+}
+
+/// One entry of `reload_drafts_load`.
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReloadDraftEntry {
+    tab_id: String,
+    payload: String,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReloadDraftsLoaded {
+    next_seq: u64,
+    entries: Vec<ReloadDraftEntry>,
+}
+
+/// Keep (or, with no payload, delete) one tab's unsent input-box draft in this
+/// process's memory, for the page that replaces this one after a renderer
+/// reload. Only the calling window's own entries are reachable. Nothing is
+/// written to disk. `Err` means the newest text was not stored (a size cap); the
+/// watchdog then leaves the window's automatic rebuild alone.
+#[tauri::command(async)]
+pub async fn reload_drafts_put(
+    window: tauri::Window,
+    state: State<'_, AppState>,
+    tab_id: String,
+    seq: u64,
+    payload: Option<String>,
+) -> Result<(), String> {
+    use crate::reload_drafts::{now_ms, PutOutcome};
+    if tab_id.is_empty() || tab_id.len() > 256 {
+        return Err("invalid tab id".into());
+    }
+    match state.window_registry.reload_drafts.put(window.label(), &tab_id, seq, payload, now_ms()) {
+        PutOutcome::Stored => Ok(()),
+        PutOutcome::Stale => Err("the draft was superseded".into()),
+        PutOutcome::TooLarge => Err("the draft is too large to keep for a reload".into()),
+    }
+}
+
+/// The calling window's drafts, for the page that follows a renderer reload.
+#[tauri::command(async)]
+pub async fn reload_drafts_load(
+    window: tauri::Window,
+    state: State<'_, AppState>,
+) -> Result<ReloadDraftsLoaded, String> {
+    let loaded = state.window_registry.reload_drafts.load(window.label(), crate::reload_drafts::now_ms());
+    Ok(ReloadDraftsLoaded {
+        next_seq: loaded.next_seq,
+        entries: loaded.entries.into_iter()
+            .map(|(tab_id, payload)| ReloadDraftEntry { tab_id, payload })
+            .collect(),
+    })
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -417,11 +513,18 @@ pub async fn set_window_close_intent(
             let window = app.get_window(&label).ok_or("window has been destroyed")?;
             let state = app.state::<AppState>();
             let registry = &state.window_registry;
-            registry.commit_publisher_destroy(&label, publication_id.as_deref(), document, sequence)?;
+            if let Some(wire) = registry.agent_wire() {
+                wire.verify_destroy(&label, &app, &state, || {
+                    registry.commit_publisher_destroy(&label, publication_id.as_deref(), document, sequence)
+                })?;
+            } else {
+                registry.commit_publisher_destroy(&label, publication_id.as_deref(), document, sequence)?;
+            }
             if let Err(error) = window.destroy() {
                 registry.publisher_destroy_failed(&label, publication_id.as_deref(), document, sequence);
                 return Err(error.to_string());
             }
+            if let Some(wire) = registry.agent_wire() { wire.finish_window_destroy(&label); }
             Ok(())
         }).await;
     }
@@ -481,6 +584,22 @@ mod saved_window_tests {
         assert!(!workspaces_native_kind(&[ordinary], Some(false)));
         assert!(workspaces_native_kind(&[native], Some(false)));
         assert!(!workspaces_native_kind(&[], Some(true)));
+    }
+
+    #[test]
+    fn startup_reload_skips_native_and_already_adopted_windows_before_any_fragment() {
+        use crate::window_registry::WindowRegistry;
+        let registry = WindowRegistry::new();
+        registry.queue_adoption("mycmux-w3", vec![json!({"id": "legacy"})]);
+        registry.take_pending_adoption("mycmux-w3");
+        assert!(registry.fragments().is_empty());
+        let mut legacy = vec![json!({"id": "legacy"})];
+        assert_eq!(super::existing_restore_owner(&registry, None, &mut legacy, |_| false).as_deref(), Some("mycmux-w3"));
+        let mut group = vec![json!({"id": "new"})];
+        assert_eq!(super::existing_restore_owner(&registry, Some("mycmux-w2"), &mut group, |_| true).as_deref(), Some("mycmux-w2"));
+        let mut missing = vec![json!({"id":"legacy"}), json!({"id":"new"})];
+        assert_eq!(super::existing_restore_owner(&registry, Some("mycmux-w7"), &mut missing, |_| false), None);
+        assert_eq!(missing, vec![json!({"id": "new"})]);
     }
 
     #[test]

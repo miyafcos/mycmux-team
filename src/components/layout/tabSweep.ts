@@ -21,7 +21,7 @@ export const TAB_NAMING_TAIL_LINES = 14;
 export const TAB_NAMING_LABEL_MAX = 20;
 export const TAB_SWEEP_OPEN_EVENT = "mycmux:tab-sweep-open";
 export const TAB_RESTORE_CLOSED_EVENT = "mycmux:restore-closed-tab";
-export const SWEEP_RESTORE_LIMIT_TEXT = "取り消しは記録の復元で、実行状態は戻りません。";
+export const SWEEP_RESTORE_LIMIT_TEXT = "取り消すとタブの記録を復元します。実行中だった処理の状態は戻りません。";
 
 /** Opens the only sweep surface, then waits for its dashboard-local listener. */
 export function openTabSweepInDashboard(): void {
@@ -235,11 +235,11 @@ export function lastMeaningfulTailLine(tail: readonly string[]): string {
     if (prompt && !prompt.input) continue;
     return line;
   }
-  return "待機プロンプト";
+  return "表示する出力なし";
 }
 
 export function formatLastOutputAge(lastOutputAt: number | null, now: number): string {
-  if (lastOutputAt === null) return "最終出力時刻不明";
+  if (lastOutputAt === null) return "最後の出力時刻は不明";
   const elapsedSeconds = Math.max(0, Math.floor((now - lastOutputAt) / 1000));
   if (elapsedSeconds < 60) return `最終出力から${elapsedSeconds}秒`;
   const elapsedMinutes = Math.floor(elapsedSeconds / 60);
@@ -374,7 +374,7 @@ export function formatSweepAiNote(
   if (!enabled) return aiSettingsStrings.disabledReason;
   const target = `${aiProviderDef(provider).label} (${model})`;
   return kind === "judge"
-    ? `各タブの画面末尾${TAB_SWEEP_TAIL_LINES}行と作業フォルダを ${target} に送って判定します（チェックの提案のみ）`
+    ? `入力待ちの候補（手動では作業中でも無名タブを含む）のID・名前・作業フォルダ・画面末尾${TAB_SWEEP_TAIL_LINES}行までを ${target} に送ります。`
     : `名前のないタブの画面末尾${TAB_NAMING_TAIL_LINES}行・作業フォルダ・タブの配置を ${target} に送って名前を付けます（自動で適用・元に戻せます）`;
 }
 

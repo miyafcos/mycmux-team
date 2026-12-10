@@ -174,7 +174,7 @@ describe("account UX helpers", () => {
     vi.stubGlobal("document", { documentElement: { lang: "ja" } });
     try {
       expect(cliAccountMessage(unavailable)).toContain("アクセス権");
-      expect(cliAccountMessage(timeout)).toContain("他のプロセス");
+      expect(cliAccountMessage(timeout)).toContain("別のプログラム");
       vi.stubGlobal("document", { documentElement: { lang: "en-US" } });
       expect(cliAccountMessage(unavailable)).toContain("access permissions");
     } finally {

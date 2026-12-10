@@ -50,7 +50,10 @@ vi.mock("../../src/stores/uiStore", () => ({ useUiStore: Object.assign((select: 
 vi.mock("../../src/stores/cliLoginStore", () => ({
   useCliLoginStore: { getState: () => ({ startAccountHome: mocks.home }) },
 }));
-vi.mock("../../src/lib/claudeCodexModels", () => ({ useLaunchModels: () => [] }));
+vi.mock("../../src/lib/claudeCodexModels", () => ({
+  useLaunchModels: () => [],
+  useLaunchModelCatalog: () => ({ choices: [], pending: false }),
+}));
 
 import LauncherPane from "../../src/components/workspace/LauncherPane";
 import { launcherStrings as S } from "../../src/components/workspace/launcherStrings";

@@ -194,6 +194,8 @@ $xml.LoadXml('<toast><visual><binding template="ToastGeneric"><text>Dispatch gua
     except (OSError, subprocess.TimeoutExpired):
         return False
 
+STATE_CHANGED = "state-changed"  # result["skipped"] of an action the ledger refused because the run changed
+
 class Actions:
     def __init__(self, bridge, *, root=None, ledger_path=ledger.DEFAULT_LEDGER,
                  input_scope="all", alert=None, now=time.time):
@@ -441,12 +443,13 @@ class Actions:
             if self.dispatch:
                 ledger.update_record(self.ledger_path, slug=slug, spawn_ts=self.dispatch.spawn_ts,
                     tab_session_id=self.session, status="closed", event="guard:reconcile-done",
-                    reason="tab closed after its DONE marker")
+                    reason="tab closed after its DONE marker", expect_status=self.dispatch.status)
             self.audit("guard:reconcile-done", reason=reason)
             return {"escalated": False, "completed": True}
         if self.dispatch:
             ledger.update_record(self.ledger_path, slug=slug, spawn_ts=self.dispatch.spawn_ts,
-                tab_session_id=self.session, status="lost", event="guard:reconcile", reason=reason)
+                tab_session_id=self.session, status="lost", event="guard:reconcile", reason=reason,
+                expect_status=self.dispatch.status)
         return self.escalate(self.session, "tab_gone", reason)
 
     def execute(self, session, verdict, obs, dispatch=None):
@@ -551,8 +554,13 @@ class Actions:
                 if action == "block" and dispatch and dispatch.status != "blocked":
                     ledger.update_record(self.ledger_path, slug=dispatch.slug,
                         spawn_ts=dispatch.spawn_ts, tab_session_id=session,
-                        status="blocked", event="guard:auth-blocked")
+                        status="blocked", event="guard:auth-blocked", expect_status=dispatch.status)
                 result = self.escalate(session, verdict.params.get("escalation", verdict.cls), verdict.reason)
+        except ledger.LedgerStateChanged as exc:
+            # The run changed between the read and the write: not done, judged again next cycle (SK-r3-11).
+            # dispatch_guard stores no terminal state for this result.
+            result = {"action": action, "reconciled": False, "skipped": STATE_CHANGED, "alerts": 0,
+                      "detail": str(exc)[:200]}
         except (RuntimeError, OSError, ValueError, KeyError, StopIteration) as exc:
             result = {"observed": False, "error": type(exc).__name__ + ": " + str(exc)[:200]}
         self.audit("guard:action-result", action=action, result=result)

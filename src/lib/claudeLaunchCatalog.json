@@ -1,0 +1,209 @@
+{
+  "subagentModels": [
+    {
+      "value": "fable",
+      "label": "Fable (flagship)"
+    },
+    {
+      "value": "opus",
+      "label": "Opus"
+    },
+    {
+      "value": "sonnet",
+      "label": "Sonnet"
+    },
+    {
+      "value": "haiku",
+      "label": "Haiku"
+    }
+  ],
+  "tools": [
+    {
+      "id": "codex",
+      "label": "codex",
+      "env": "CODEX_COLLAB",
+      "cli": "codex",
+      "provider": "codex",
+      "prompt": "codex",
+      "models": [
+        {
+          "value": "gpt-6.2-sol",
+          "label": "Sol (6.2)"
+        },
+        {
+          "value": "gpt-6.2-astra",
+          "label": "Astra (6.2)"
+        },
+        {
+          "value": "gpt-6.1-terra",
+          "label": "Terra (6.1)"
+        },
+        {
+          "value": "gpt-6.1-sol",
+          "label": "Sol (6.1)"
+        },
+        {
+          "value": "gpt-6-astra",
+          "label": "Astra (6 flagship)"
+        },
+        {
+          "value": "gpt-6-sol",
+          "label": "Sol (6)"
+        },
+        {
+          "value": "gpt-6-luna",
+          "label": "Luna (6 light)"
+        },
+        {
+          "value": "gpt-5.6-sol",
+          "label": "Sol (5.6)"
+        },
+        {
+          "value": "gpt-5.6-terra",
+          "label": "Terra (5.6)"
+        },
+        {
+          "value": "gpt-5.6-luna",
+          "label": "Luna (5.6)"
+        }
+      ],
+      "efforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max",
+        "ultra"
+      ]
+    },
+    {
+      "id": "agy",
+      "label": "agy",
+      "env": "AGY_COLLAB",
+      "cli": "agy",
+      "provider": "gemini",
+      "prompt": "agy",
+      "models": [
+        {
+          "value": "gemini-4-neon-high",
+          "label": "Gemini 4 Neon (High)"
+        },
+        {
+          "value": "gemini-4-neon-xhigh",
+          "label": "Gemini 4 Neon (XHigh)"
+        },
+        {
+          "value": "gemini-4-neon-medium",
+          "label": "Gemini 4 Neon (Medium)"
+        },
+        {
+          "value": "gemini-4-neon-low",
+          "label": "Gemini 4 Neon (Low)"
+        },
+        {
+          "value": "gemini-4-carbon-medium",
+          "label": "Gemini 4 Carbon (Medium)"
+        },
+        {
+          "value": "gemini-4-carbon-high",
+          "label": "Gemini 4 Carbon (High)"
+        },
+        {
+          "value": "gemini-4-carbon-low",
+          "label": "Gemini 4 Carbon (Low)"
+        },
+        {
+          "value": "gemini-4-hydrogen-high",
+          "label": "Gemini 4 Hydrogen (High)"
+        },
+        {
+          "value": "gemini-4-hydrogen-xhigh",
+          "label": "Gemini 4 Hydrogen (XHigh)"
+        },
+        {
+          "value": "gemini-4-hydrogen-medium",
+          "label": "Gemini 4 Hydrogen (Medium)"
+        },
+        {
+          "value": "gemini-4-hydrogen-low",
+          "label": "Gemini 4 Hydrogen (Low)"
+        },
+        {
+          "value": "gemini-pro-orchestrator-neon",
+          "label": "Orchestrator (Neon)"
+        },
+        {
+          "value": "gemini-pro-orchestrator",
+          "label": "Orchestrator (Carbon)"
+        },
+        {
+          "value": "gemini-pro-orchestrator-argon",
+          "label": "Orchestrator (Argon)"
+        },
+        {
+          "value": "claude-opus-5-5-low",
+          "label": "Claude Opus 5.5 (Low)"
+        },
+        {
+          "value": "claude-opus-5-5-medium",
+          "label": "Claude Opus 5.5 (Medium)"
+        },
+        {
+          "value": "claude-opus-5-5-high",
+          "label": "Claude Opus 5.5 (High)"
+        },
+        {
+          "value": "claude-sonnet-5-5-low",
+          "label": "Claude Sonnet 5.5 (Low)"
+        },
+        {
+          "value": "claude-sonnet-5-5-medium",
+          "label": "Claude Sonnet 5.5 (Medium)"
+        },
+        {
+          "value": "claude-sonnet-5-5-high",
+          "label": "Claude Sonnet 5.5 (High)"
+        }
+      ],
+      "efforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ]
+    },
+    {
+      "id": "grok",
+      "label": "grok",
+      "env": "GROK_COLLAB",
+      "cli": "grok",
+      "provider": "grok",
+      "prompt": "grok",
+      "models": [
+        {
+          "value": "grok-4.7",
+          "label": "Grok 4.7"
+        },
+        {
+          "value": "grok-4.7-build-fast",
+          "label": "Grok 4.7 Fast"
+        },
+        {
+          "value": "grok-4.6",
+          "label": "Grok 4.6"
+        },
+        {
+          "value": "grok-4.5",
+          "label": "Grok 4.5"
+        }
+      ],
+      "efforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh"
+      ]
+    }
+  ]
+}

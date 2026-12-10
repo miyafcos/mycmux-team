@@ -15,7 +15,7 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 PACK = ROOT / "skills" / "claude"
-NAMES = ("session-dispatch", "mycmux-bridge", "oracmux")
+NAMES = ("session-dispatch", "mycmux-bridge", "oracmux", "mycmux-collab")
 spec = importlib.util.spec_from_file_location("skillpack_sync", ROOT / "scripts/sync_claude_skills.py")
 sync = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(sync)
@@ -29,6 +29,15 @@ def run(*args: str) -> subprocess.CompletedProcess:
 
 def install(home, *args):
     return run("scripts/install_claude_skills.py", "install", "--home", home, *args)
+
+
+def test_mycmux_collab_uses_the_shared_agent_cli_resolution():
+    skill = (PACK / "mycmux-collab" / "SKILL.md").read_text(encoding="utf-8")
+    readme = (PACK / "README.md").read_text(encoding="utf-8")
+    assert skill.count('"<resolved-mycmux-agent-cli>" usage') == 2
+    assert "bin/mycmux_agent_cli.py" not in skill
+    assert re.search(r"(?m)^## 4 .* CLI ", readme)
+    assert "MYCMUX_AGENT_CLI" in readme and "<resolved-mycmux-agent-cli>" in readme
 
 
 def test_manifest_covers_exact_files_and_cli():
@@ -65,8 +74,8 @@ def test_bundled_ledger_uses_the_installed_cli_without_a_checkout(tmp_path, monk
         monkeypatch.setenv("MYCMUX_AGENT_CLI", str(alternate))
 
     def list_panes(argv, **kwargs):
-        assert Path(argv[3]) == (alternate if explicit else installed)
-        assert argv[4:] == ["panes", "--all"]
+        assert Path(argv[4]) == (alternate if explicit else installed)
+        assert argv[5:] == ["panes", "--all"]
         return SimpleNamespace(stdout='{"panes": [{"tabs": [{"sessionId": "sample"}]}]}')
 
     monkeypatch.setattr(subprocess, "run", list_panes)
@@ -277,7 +286,7 @@ def test_crlf_checkout_installs_lf_and_ignores_editor_newline_changes(tmp_path):
         path.write_bytes(path.read_bytes().replace(b"\n", b"\r\n"))
     assert run(installer, "check", "--home", home).returncode == 0
     result = run(installer, "install", "--home", home)
-    assert result.returncode == 0 and result.stdout.count("NORMALIZE") == 4, result.stderr
+    assert result.returncode == 0 and result.stdout.count("NORMALIZE") == len(NAMES) + 1, result.stderr
     assert all(b"\r" not in p.read_bytes() for p in installed)
 
 
@@ -297,7 +306,7 @@ def test_install_noop_local_edit_force_and_check(tmp_path):
     files = [p for p in home.rglob("*") if p.is_file()]
     before = {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in files}
     result = install(home)
-    assert result.returncode == 0 and result.stdout.count("SKIP") == 4, result.stderr
+    assert result.returncode == 0 and result.stdout.count("SKIP") == len(NAMES) + 1, result.stderr
     assert before == {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in files}
     assert run("scripts/install_claude_skills.py", "check", "--home", home).returncode == 0
     edited = home / ".claude/skills/oracmux/SKILL.md"
@@ -499,3 +508,234 @@ def test_guard_example_refuses_remaining_personal_paths(tmp_path, monkeypatch, s
 
     with pytest.raises(ValueError, match=r"personal path remains: oracmux/scripts/guard\.example\.json"):
         sync.live_view(live, "oracmux", source_user)
+
+
+# --- 2026-12-07 pre-distribution review (SK-r1-11, 12, 13) -----------------------
+
+
+def _resolver(tmp_path, monkeypatch, explicit=None):
+    """The CLI resolver every bundled script embeds, loaded from its source text."""
+    if explicit is None:
+        monkeypatch.delenv("MYCMUX_AGENT_CLI", raising=False)
+    else:
+        monkeypatch.setenv("MYCMUX_AGENT_CLI", explicit)
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+    namespace = {"Path": Path, "__file__": str(tmp_path / "elsewhere" / "scripts" / "script.py")}
+    exec(sync.RESOLVER, namespace)
+    return namespace["resolve_agent_cli"]
+
+
+def _installed_cli(tmp_path):
+    installed = tmp_path / ".mycmux/bin/mycmux_agent_cli.py"
+    installed.parent.mkdir(parents=True)
+    installed.touch()
+    return installed
+
+
+def test_sk_r1_12_an_unexpandable_explicit_cli_path_falls_through_to_the_next_candidate(tmp_path, monkeypatch):
+    installed = _installed_cli(tmp_path)
+    real_expanduser = Path.expanduser
+
+    def deleted_user(path):
+        if str(path).startswith("~ghost"):
+            raise RuntimeError("Could not determine home directory.")
+        return real_expanduser(path)
+
+    monkeypatch.setattr(Path, "expanduser", deleted_user)
+    assert _resolver(tmp_path, monkeypatch, "~ghost/bin/cli.py")() == installed
+
+
+@pytest.mark.parametrize("error", [PermissionError("denied"), OSError("broken"), ValueError("embedded null")])
+def test_sk_r1_12_a_candidate_that_cannot_be_checked_is_skipped(tmp_path, monkeypatch, error):
+    installed = _installed_cli(tmp_path)
+    broken = tmp_path / "broken" / "cli.py"
+    real_is_file = Path.is_file
+
+    def is_file(path):
+        if path == broken:
+            raise error
+        return real_is_file(path)
+
+    monkeypatch.setattr(Path, "is_file", is_file)
+    assert _resolver(tmp_path, monkeypatch, str(broken))() == installed
+
+
+def test_sk_r1_12_exit_7_only_when_no_candidate_is_usable(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(Path, "expanduser", lambda path: (_ for _ in ()).throw(RuntimeError("no home")))
+    resolve = _resolver(tmp_path, monkeypatch, "~ghost/cli.py")
+    with pytest.raises(SystemExit) as exit_info:
+        resolve()
+    assert exit_info.value.code == 7 and "not found" in capsys.readouterr().err
+
+
+def test_sk_r1_12_the_bundled_ledger_still_loads_when_the_explicit_cli_path_cannot_be_expanded(
+    tmp_path, monkeypatch,
+):
+    import runpy
+
+    location = tmp_path / ".claude/skills/session-dispatch/scripts/dispatch_ledger.py"
+    location.parent.mkdir(parents=True)
+    shutil.copyfile(PACK / "session-dispatch/scripts/dispatch_ledger.py", location)
+    installed = _installed_cli(tmp_path)
+    real_expanduser = Path.expanduser
+
+    def deleted_user(path):
+        if str(path).startswith("~ghost"):
+            raise RuntimeError("Could not determine home directory.")
+        return real_expanduser(path)
+
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+    monkeypatch.setattr(Path, "expanduser", deleted_user)
+    monkeypatch.setenv("MYCMUX_AGENT_CLI", "~ghost/cli.py")
+    assert runpy.run_path(str(location))["_MYCMUX_CLI"] == installed
+
+    real_is_file = Path.is_file
+    monkeypatch.setattr(Path, "is_file", lambda path: path.name != "mycmux_agent_cli.py" and real_is_file(path))
+    assert runpy.run_path(str(location))["_MYCMUX_CLI"] is None  # a list/append still starts; bind reports it
+
+
+def test_sk_r1_11_the_windows_launcher_note_covers_every_command_and_the_cleanup_guide():
+    skill = (PACK / "session-dispatch/SKILL.md").read_text(encoding="utf-8")
+    guide = (PACK / "session-dispatch/references/dispatch-guide.md").read_text(encoding="utf-8")
+    note = [line for line in skill.splitlines() if "py -3" in line]
+    assert len(note) == 1 and "\u4e0b\u8a18\u306e2\u3064" not in note[0]
+    # The note comes before the first command example so that it reads as a rule for all of them.
+    assert skill.index("py -3") < skill.index("python3 -X utf8")
+    cleanup = guide.split("## \u7247\u4ed8\u3051", 1)[1].split("\n## ", 1)[0]
+    assert "py -3" in cleanup and "python3" in cleanup
+    assert "python.exe" not in skill + guide
+
+
+FAKE_NAMES = ("sample-private-alpha", "sample-private-beta")
+
+
+@pytest.fixture
+def fake_policy(tmp_path, monkeypatch):
+    """A private policy folder with invented names, so these tests carry no real private name (SK-r2-09)."""
+    policy = tmp_path / "policy"
+    policy.mkdir()
+    names = policy / "pack_private_names.txt"
+    names.write_text("# invented names\n" + "\n".join(FAKE_NAMES) + "\n", encoding="utf-8")
+    monkeypatch.setattr(sync, "PRIVATE_POLICY_DIR", policy)
+    monkeypatch.setattr(sync, "PRIVATE_PACK_NAMES", names)
+    return names
+
+
+def test_sk_r1_13_the_pack_carries_none_of_the_listed_names(fake_policy):
+    assert sync.private_pack_names() == list(FAKE_NAMES)
+    assert sync.check_private_names() == []
+
+
+def test_sk_r1_13_a_listed_name_in_the_pack_stops_the_check(tmp_path, monkeypatch, capsys, fake_policy):
+    pack = tmp_path / "skills" / "claude"
+    shutil.copytree(PACK, pack)
+    monkeypatch.setattr(sync, "PACK", pack)
+    assert sync.check_private_names() == []
+    for name in FAKE_NAMES:
+        target = pack / "session-dispatch" / "references" / "dispatch-guide.md"
+        original = target.read_bytes()
+        target.write_bytes(original + f"\n- {name} を使う\n".encode("utf-8"))
+        errors = sync.check_private_names()
+        assert len(errors) == 1 and name in errors[0] and "dispatch-guide.md" in errors[0]
+        # the same stop through the command the maintainer runs
+        assert sync.main(["--check", "--home", str(tmp_path / "no-live")]) == 1
+        assert "private name" in capsys.readouterr().err
+        target.write_bytes(original)
+    assert sync.check_private_names() == []
+
+
+def test_sk_r1_13_the_names_file_is_in_the_private_policy_directory_the_export_withholds():
+    path = sync.PRIVATE_PACK_NAMES
+    assert path.parent == ROOT / "scripts" / "public_export"
+    denylist = ROOT / "scripts/public_export/denylist.txt"
+    if not denylist.is_file():
+        pytest.skip("private pack policy is not part of this checkout")
+    rules = [line.split("#", 1)[0].strip() for line in denylist.read_text(encoding="utf-8").splitlines()]
+    assert "scripts/public_export/**" in rules
+
+
+@pytest.mark.parametrize("content", [None, "", "# only a comment\n\n"])
+def test_sk_r2_12_a_missing_or_empty_list_in_a_private_checkout_is_an_error(tmp_path, monkeypatch, capsys, content):
+    policy = tmp_path / "policy"
+    policy.mkdir()
+    names = policy / "pack_private_names.txt"
+    if content is not None:
+        names.write_text(content, encoding="utf-8")
+    monkeypatch.setattr(sync, "PRIVATE_POLICY_DIR", policy)
+    monkeypatch.setattr(sync, "PRIVATE_PACK_NAMES", names)
+    with pytest.raises(ValueError):
+        sync.private_pack_names()
+    errors = sync.check_private_names()
+    assert len(errors) == 1 and "private pack name list" in errors[0]
+    assert sync.main(["--check", "--home", str(tmp_path / "no-live")]) == 1
+    assert "private pack name list" in capsys.readouterr().err
+
+
+def test_sk_r2_12_a_public_checkout_has_no_names_to_check(tmp_path, monkeypatch):
+    monkeypatch.setattr(sync, "PRIVATE_POLICY_DIR", tmp_path / "no-policy")
+    monkeypatch.setattr(sync, "PRIVATE_PACK_NAMES", tmp_path / "no-policy" / "pack_private_names.txt")
+    assert sync.private_pack_names() == []
+    assert sync.check_private_names() == []
+
+
+SKILL_ENV_TEST = ("skills/claude/session-dispatch/scripts/tests/test_dispatch_ledger_close.py::"
+                  "test_sk_r1_09_the_conftest_fixes_home_and_cli_before_any_skill_module_is_imported")
+DRIFT_TEST = "tests/test_claude_skills_pack_contract.py::test_live_drift_when_present[session-dispatch]"
+
+
+def _pytest_with_home(home, *targets):
+    env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1", PYTHONIOENCODING="utf-8",
+               HOME=str(home), USERPROFILE=str(home))
+    env.pop("MYCMUX_AGENT_CLI", None)
+    return subprocess.run(
+        [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", *map(str, targets)],
+        cwd=ROOT, env=env, capture_output=True, text=True, encoding="utf-8", timeout=300)
+
+
+@pytest.mark.parametrize("order", ["alone", "pack-first", "skill-first"])
+def test_sk_r2_10_the_skill_tests_fake_environment_does_not_hide_a_live_drift(tmp_path, order):
+    # An empty install of session-dispatch differs from the pack, so the drift test fails.
+    # Collecting the skill's own tests in the same process must not change that (before the
+    # fix their fake HOME made the drift test skip, and the run exited green).
+    home = tmp_path / "home"
+    (home / ".claude" / "skills" / "session-dispatch").mkdir(parents=True)
+    targets = {"alone": [DRIFT_TEST],
+               "pack-first": [DRIFT_TEST, SKILL_ENV_TEST],
+               "skill-first": [SKILL_ENV_TEST, DRIFT_TEST]}[order]
+    result = _pytest_with_home(home, *targets)
+    assert result.returncode == 1, result.stdout[-2000:] + result.stderr[-500:]
+    assert "1 failed" in result.stdout, result.stdout[-2000:]
+    assert "skipped" not in result.stdout.splitlines()[-1]
+
+
+def test_sk_r3_14_a_normal_import_after_the_skill_tests_gets_the_callers_ledger_and_cli(tmp_path):
+    # Running the bundled tests in the caller's process must not leave their fake home behind in
+    # the modules: a later test that imports the scripts normally reads the caller's ledger and CLI.
+    home = tmp_path / "home"
+    home.mkdir()
+    caller_cli = tmp_path / "caller_cli.py"
+    caller_cli.write_text("", encoding="utf-8")
+    scripts = ROOT / "skills" / "claude" / "session-dispatch" / "scripts"
+    outside = tmp_path / "test_outside.py"
+    outside.write_text(
+        "import sys\n\n\ndef test_a_normal_import_belongs_to_the_caller():\n"
+        f"    sys.path.insert(0, {str(scripts)!r})\n"
+        "    import dispatch_ledger\n"
+        "    import dispatch_send\n"
+        f"    assert str(dispatch_ledger.DEFAULT_LEDGER) == {str(home / '.claude' / 'dispatch' / 'ledger.jsonl')!r}\n"
+        f"    assert str(dispatch_send.AGENT_CLI) == {str(caller_cli)!r}\n",
+        encoding="utf-8")
+    env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1", PYTHONIOENCODING="utf-8",
+               HOME=str(home), USERPROFILE=str(home), MYCMUX_AGENT_CLI=str(caller_cli))
+    result = None
+    # SK-r4-01: the two targets are on D: and under %TEMP% on C: with no common ancestor, so without --rootdir the
+    # child walks C:\ and %TEMP% while collecting and trips over temp files other processes delete. Fix the root to
+    # this test's own folder, as the bundled _child_pytest does; the retry below stays for a race that still happens.
+    for _ in range(5):  # a collection that raced with another process deleting a temp file is run again
+        result = subprocess.run(
+            [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", f"--rootdir={tmp_path}",
+             SKILL_ENV_TEST, str(outside)],
+            cwd=ROOT, env=env, capture_output=True, text=True, encoding="utf-8", timeout=300)
+        if not ("ERROR collecting test session" in result.stdout and "FileNotFoundError" in result.stdout):
+            break
+    assert result.returncode == 0 and "2 passed" in result.stdout, result.stdout[-2500:] + result.stderr[-500:]

@@ -67,6 +67,27 @@ fn detect_with(platform: Platform, env: &SearchEnv, available: impl Fn(&Path) ->
     }).collect()
 }
 
+// Claude calls its collaborators from Bash. A tab may instead require a
+// fixed Windows shim, so keep these results independent of tab visibility.
+fn detect_collab_with(
+    platform: Platform, env: &SearchEnv, available: impl Fn(&Path) -> bool,
+) -> BTreeMap<String, bool> {
+    let suffixes: &[&str] = match platform {
+        Platform::Windows => &["", ".exe", ".com", ".cmd", ".bat"],
+        Platform::Posix => &[""],
+    };
+    ["codex", "agy", "grok"].into_iter().map(|id| {
+        let on_bash_path = env.paths.iter().any(|dir| suffixes.iter().any(|suffix| available(&dir.join(format!("{id}{suffix}")))));
+        let fallback = match (platform, id) {
+            (Platform::Windows, "codex") => at(&env.appdata, &["npm", crate::ai::CODEX_WINDOWS_SHIM], &available),
+            (Platform::Windows, "grok") => at(&env.home, &[".grok", "bin", "grok.exe"], &available),
+            (Platform::Posix, "grok") => at(&env.home, &[".grok", "bin", "grok"], &available),
+            _ => false,
+        };
+        (id.into(), on_bash_path || fallback)
+    }).collect()
+}
+
 fn executable(path: &Path) -> bool {
     let Ok(metadata) = std::fs::metadata(path) else { return false };
     if !metadata.is_file() { return false; }
@@ -83,7 +104,7 @@ fn executable(path: &Path) -> bool {
 #[serde(tag = "status", rename_all = "kebab-case")]
 pub enum AgentServiceDetectionReply {
     WaitingForPath,
-    Success { installed: BTreeMap<String, bool> },
+    Success { installed: BTreeMap<String, bool>, collab: BTreeMap<String, bool> },
 }
 
 // A missing confirmed macOS PATH is retryable readiness, not a failed probe.
@@ -122,7 +143,9 @@ fn detect_installed() -> Result<AgentServiceDetectionReply, String> {
         pathext: std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".into())
             .split(';').filter(|s| !s.is_empty()).map(|s| s.to_ascii_lowercase()).collect(),
     };
-    Ok(AgentServiceDetectionReply::Success { installed: detect_with(platform, &env, executable) })
+    let installed = detect_with(platform, &env, executable);
+    let collab = detect_collab_with(platform, &env, executable);
+    Ok(AgentServiceDetectionReply::Success { installed, collab })
 }
 
 #[tauri::command]
@@ -148,8 +171,8 @@ mod tests {
         assert_eq!(detection_path(true, Some("/opt/homebrew/bin:/usr/bin"), || panic!("already ready")),
             Ok(Some("/opt/homebrew/bin:/usr/bin".into())));
         let installed = BTreeMap::from([("claude".to_string(), true)]);
-        assert_eq!(serde_json::to_value(AgentServiceDetectionReply::Success { installed }).unwrap(),
-            serde_json::json!({ "status": "success", "installed": { "claude": true } }));
+        assert_eq!(serde_json::to_value(AgentServiceDetectionReply::Success { installed, collab: BTreeMap::new() }).unwrap(),
+            serde_json::json!({ "status": "success", "installed": { "claude": true }, "collab": {} }));
     }
 
     #[test]
@@ -183,6 +206,28 @@ mod tests {
         let aliases: HashSet<_> = ["claude", "claude-codex", "codex", "hermes", "omp"]
             .map(|name| PathBuf::from(format!("/tools/{name}.exe"))).into_iter().collect();
         assert!(detect_with(Platform::Windows, &env, |p| aliases.contains(p)).values().all(|v| !*v));
+    }
+
+    #[test]
+    fn collaboration_finds_bash_commands_and_grok_home_without_changing_tabs() {
+        let env = env();
+        for (platform, codex, grok) in [(Platform::Windows, "codex.exe", "grok.exe"), (Platform::Posix, "codex", "grok")] {
+            let files = [env.paths[0].join(codex), env.paths[0].join("agy"), env.home.as_ref().unwrap().join(".grok/bin").join(grok)];
+            let installed = detect_with(platform, &env, |p| files.contains(&p.to_path_buf()));
+            let collab = detect_collab_with(platform, &env, |p| files.contains(&p.to_path_buf()));
+            assert!(collab.values().all(|available| *available));
+            assert!(!installed["grok"]);
+            if matches!(platform, Platform::Windows) { assert!(!installed["codex"]); }
+        }
+    }
+
+    #[test]
+    fn powershell_only_peers_remain_visible_to_tabs_but_unavailable_to_bash() {
+        let mut env = env();
+        env.pathext.push(".ps1".into());
+        let only_script = |p: &Path| p == Path::new("/tools/agy.ps1");
+        assert!(detect_with(Platform::Windows, &env, only_script)["agy"]);
+        assert!(!detect_collab_with(Platform::Windows, &env, only_script)["agy"]);
     }
 
     #[test]

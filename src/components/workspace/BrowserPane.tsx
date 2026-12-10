@@ -1,5 +1,6 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { convertFileSrc } from "@tauri-apps/api/core";
+import { folderAwareAssetUrl } from "../../lib/localAssetUrl";
 import type { ArtifactSourceKind } from "../../types";
 import {
   openWithDefault,
@@ -77,7 +78,7 @@ function parentHrefFor(sourcePath: string | undefined): string | null {
   const normalized = sourcePath.replace(/\\/g, "/");
   const index = normalized.lastIndexOf("/");
   if (index < 0) return null;
-  return convertFileSrc(normalized.slice(0, index + 1));
+  return folderAwareAssetUrl(normalized.slice(0, index + 1));
 }
 
 function isOfficeEditorSource(sourceKind: ArtifactSourceKind | undefined): boolean {
@@ -504,7 +505,7 @@ function BrowserPaneImpl({
   const [readOnlyLoadFailed, setReadOnlyLoadFailed] = useState(false);
   const [localReloadKey, setLocalReloadKey] = useState(0);
   const resolvedPreviewPath = previewPath ?? htmlPath;
-  const src = useMemo(() => convertFileSrc(resolvedPreviewPath), [resolvedPreviewPath]);
+  const src = useMemo(() => folderAwareAssetUrl(resolvedPreviewPath), [resolvedPreviewPath]);
   const canUseInAppEditor =
     sourceKind === "html" || sourceKind === "markdown" || isEditableWordSource(sourceKind, sourcePath);
   const canEdit = Boolean(sourcePath && canUseInAppEditor);

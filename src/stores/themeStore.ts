@@ -2,7 +2,7 @@ import { create } from "zustand";
 import { hanabiRecommendedBackground, normalizeHanabiBackgroundRestore } from "../lib/themeBackgrounds";
 import type { ThemeBackgroundSettings, ThemeDefinition, ThemeTweakColorKey, ThemeTweaks } from "../types";
 import { DEFAULT_THEME_ID, getTheme, resolveThemeId } from "../components/theme/themeDefinitions";
-import { stackBreaksBoxDrawing, stackFallsBackEntirely } from "../lib/fontAvailability";
+import { stackBreaksBoxDrawing, stackFallsBackEntirely, type UiFontSource } from "../lib/fontAvailability";
 import {
   DEFAULT_THEME_TWEAKS,
   THEME_TWEAK_GROUPS,
@@ -32,6 +32,9 @@ export interface TerminalFontPreset {
 // box drawing by roughly 3px per character.
 export const DEFAULT_TERMINAL_FONT_FAMILY =
   "'UDEV Gothic NF', 'BIZ UDGothic', ui-monospace, 'MS Gothic', monospace";
+
+// The former Rust default was also the "JetBrains + Japanese" preset.
+// A saved copy of that stack may be an explicit choice, so keep it.
 
 const LEGACY_CASCADIA_FONT_FAMILY =
   "'Cascadia Mono', 'Cascadia Code', 'BIZ UDGothic', 'MS Gothic', monospace";
@@ -204,6 +207,8 @@ interface ThemeState {
   previousThemeSnapshot: ThemeSnapshot | null;
   uiDensity: UiDensity;
   uiFontScale: number;
+  /** The saved preference. Null follows the OS, and strings from newer versions round-trip. */
+  uiFontSource: string | null;
   /**
    * The stack hydration replaced because this machine can resolve none of it,
    * or null. Hydration runs before the autosave subscription is attached, so a
@@ -216,6 +221,7 @@ interface ThemeState {
   restoreThemeSnapshot: () => void;
   setUiDensity: (density: UiDensity) => void;
   setUiFontScale: (scale: number) => void;
+  setUiFontSource: (source: UiFontSource | null) => void;
   applyQuickSize: (size: "small" | "medium" | "large") => void;
   setFontSize: (size: number) => void;
   adjustFontSize: (delta: number) => void;
@@ -228,7 +234,7 @@ interface ThemeState {
   setThemeBackground: (background: Partial<ThemeBackgroundSettings>) => void;
   clearThemeTweakColor: (key: ThemeTweakColorKey) => void;
   resetThemeTweaks: () => void;
-  hydrateSettings: (settings: { themeId?: string; fontSize?: number; fontFamily?: unknown; lineHeight?: unknown; themeTweaks?: unknown; uiDensity?: unknown; uiFontScale?: unknown }) => void;
+  hydrateSettings: (settings: { themeId?: string; fontSize?: number; fontFamily?: unknown; lineHeight?: unknown; themeTweaks?: unknown; uiDensity?: unknown; uiFontScale?: unknown; uiFontSource?: unknown }) => void;
 }
 
 const ALL_THEME_TWEAK_COLOR_KEYS = Array.from(
@@ -329,10 +335,13 @@ export const useThemeStore = create<ThemeState>((set) => ({
   previousThemeSnapshot: null,
   uiDensity: "standard",
   uiFontScale: UI_FONT_SCALE_DEFAULT,
+  uiFontSource: null,
 
   setUiDensity: (density) => {
     set({ uiDensity: normalizeUiDensity(density) });
   },
+
+  setUiFontSource: (uiFontSource) => set({ uiFontSource }),
 
   setUiFontScale: (scale) => {
     set({ uiFontScale: normalizeUiFontScale(scale) });
@@ -562,6 +571,7 @@ export const useThemeStore = create<ThemeState>((set) => ({
       previousThemeSnapshot: null,
       uiDensity: normalizeUiDensity(settings.uiDensity),
       uiFontScale: normalizeUiFontScale(settings.uiFontScale),
+      uiFontSource: typeof settings.uiFontSource === "string" ? settings.uiFontSource : null,
       fontFamilyRepairedFrom: nextFontFamily === savedFontFamily ? null : savedFontFamily,
     });
   },

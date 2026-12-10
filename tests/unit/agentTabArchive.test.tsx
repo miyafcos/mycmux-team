@@ -38,7 +38,7 @@ beforeEach(() => {
     getSnapshot: () => state, subscribe: (listener: () => void) => { listeners.add(listener); return () => listeners.delete(listener); },
     get snapshot() { return state; }, visible: true,
     setBeforeMutation: (fn: (() => void) | null) => { beforeMutation = fn; },
-    setVisible: vi.fn(), setSelection: vi.fn(), cancelSearch: vi.fn(),
+    setVisible: vi.fn(), setSelection: vi.fn(), setAnchor: vi.fn(), cancelSearch: vi.fn(),
     setFollowing: (following: boolean) => update({ following }),
     find: vi.fn(async (predicate: (item: ArchiveItem) => boolean) => state.items.find(predicate) ?? null),
     latest: vi.fn(async () => update({ following: true, newTail: false })),
@@ -92,6 +92,7 @@ describe("archive layout confined to a tab", () => {
     expect(host.querySelector<HTMLDetailsElement>(".agent-tab-tool-group")!.open).toBe(true);
     const active = host.querySelector<HTMLElement>('[data-transcript-search-active="true"]')!;
     expect(active.dataset.archiveRow).toBe(state.items[2].occurrenceId);
+    expect(reader.setAnchor).toHaveBeenCalledWith(state.items[2].occurrenceId);
     expect(active.dataset.transcriptSearchMatch).toBeUndefined(); // Tool text is outside the existing body-only search.
     expect(report).toHaveBeenCalledWith(1, 1, false, null);
   });

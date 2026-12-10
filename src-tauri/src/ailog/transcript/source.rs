@@ -25,11 +25,11 @@ impl TranscriptError {
     }
     pub fn busy(timed_out: bool) -> Self {
         Self { code: "busy", retryable: true,
-            message: "別の会話を読み込み中です。終わってから再試行してください。",
+            message: "前の読み込みがまだ終わっていません。少し待ってから「再試行」を押してください。",
             technical: if timed_out { "A previous blocking transcript read exceeded 8 seconds and is still running." } else { "Another transcript reader is active." }.into() }
     }
     pub fn timeout() -> Self {
-        Self { code: "timeout", retryable: true, message: "控えの読み込みに時間がかかっています。時間をおいて再試行してください。",
+        Self { code: "timeout", retryable: true, message: "会話の記録の読み込みに時間がかかっています。少し待ってから「再試行」を押してください。",
             technical: "Transcript read exceeded 8 seconds; the blocking reader is still bounded to one worker.".into() }
     }
 }
@@ -263,19 +263,19 @@ pub fn load_paths(kind: &str, session_id: &str, child: bool, paths: &[PathBuf], 
     if denied || corrupt {
         return Err(TranscriptError {
             code: if denied { "access_denied" } else { "invalid_record" }, retryable: false,
-            message: if denied { "会話の記録を開く権限がありません。保存場所のアクセス権を確認してください。" } else { "会話の控えを読み取れませんでした。ファイルの状態を確認してください。" },
+            message: if denied { "会話の記録を開く権限がありません。保存場所のアクセス権を確認してください。" } else { "会話の記録を読み取れませんでした。ファイルの状態を確認してください。" },
             technical: io_error.unwrap_or_default(),
         });
     }
     if let Some(error) = io_error { return Err(TranscriptError::temporary(error)); }
     Err(TranscriptError { code: if wrong_identity { "identity_mismatch" } else { "not_found" }, retryable: false,
-        message: if wrong_identity { "控えは見つかりましたが、選んだ会話の記録と確認できませんでした。" } else { "この会話の元の記録と控えが見つかりません。使用量の集計は残っています。" },
+        message: if wrong_identity { "予備の記録が選んだ会話のものか確認できず、本文を表示できません。" } else { "この会話の元の記録と控えが見つかりません。使用量の集計は残っています。" },
         technical: format!("Checked {} known locations; identity mismatch: {wrong_identity}", candidates.len()) })
 }
 
 fn ambiguous_error() -> TranscriptError {
     TranscriptError { code: "ambiguousSource", retryable: false,
-        message: "同じ会話の記録が複数の保存場所にあるため、会話を特定できません。", technical: "Multiple record roots match the conversation".into() }
+        message: "選んだ会話を示す ID の記録が複数の保存場所にあり、どの本文を表示するか決められません。", technical: "Multiple record roots match the conversation".into() }
 }
 
 fn permission_error(error: &str) -> bool {

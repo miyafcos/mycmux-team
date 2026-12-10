@@ -224,6 +224,25 @@
         .unwrap()
     }
 
+    #[test]
+    fn publish_preserves_the_resolved_claude_collaboration_marker() {
+        let fixture = setup_fixture();
+        let now = Utc.with_ymd_and_hms(2026, 7, 11, 3, 0, 0).single().unwrap();
+        let runtime = crate::test_profile::runtime_dir_from(fixture.home.clone());
+        let unmarked = publish_fixture(&fixture, Some(&fixture.session_id), None, now);
+        let manifest_path = Path::new(&unmarked.bundle_dir).join("manifest.json");
+        let manifest: Value = read_json(&manifest_path).unwrap();
+        assert!(manifest.get("codex_collab").is_none());
+
+        let profile = serde_json::from_value(serde_json::json!({"collab":{"codex":{}}})).unwrap();
+        crate::claude_launch::record(&runtime, &fixture.session_id, &profile).unwrap();
+        let marked = publish_fixture(&fixture, Some(&fixture.session_id), None, now);
+        assert_eq!(unmarked.bundle_dir, marked.bundle_dir);
+        let manifest: Value = read_json(&manifest_path).unwrap();
+        assert!(manifest.get("codex_collab").is_none());
+        assert_eq!(manifest["launch_profile"], serde_json::json!({"collab":{"codex":{}}}));
+    }
+
     fn finalize_fixture(
         fixture: &PublishFixture,
         now: chrono::DateTime<Utc>,

@@ -16,19 +16,19 @@ import { useToastStore } from "../../stores/toastStore";
 const strings = {
   wordmark: "mycmux",
   firstRunTitle: "mycmux へようこそ",
-  firstRunBody: "ワークスペースを作るとターミナルが開きます。まずは作業フォルダを決めてください。",
+  firstRunBody: "作業フォルダを選ぶと、ワークスペースに端末が開きます。",
   returningTitle: "ワークスペースがありません",
-  returningBody: "開いているワークスペースはありません。下のどれかから再開できます。",
+  returningBody: "作業を始めるフォルダを選んでください。",
   homeAction: "ホームで新規ワークスペース",
-  homeActionHint: "ホームフォルダでターミナルタブを1個開きます",
+  homeActionHint: "ホームフォルダで端末のタブを1つ開きます",
   folderAction: "フォルダを選んで開始",
-  folderActionHint: "選んだフォルダを作業ディレクトリにします",
+  folderActionHint: "選んだフォルダで端末を開きます",
   folderDialogTitle: "ワークスペースの作業フォルダを選択",
   advancedAction: "詳しく設定して作成",
   shortcutHintPrefix: "いつでも ",
   shortcutHintSuffix: " で新規ワークスペースを作成できます",
-  homeError: "ホームフォルダを取得できませんでした。設定画面から作成してください。",
-  folderError: "フォルダを選択できませんでした。設定画面から作成してください。",
+  homeError: "ホームフォルダを取得できませんでした。開いた「新しいワークスペース」で作業フォルダを指定してください。",
+  folderError: "フォルダを選択できませんでした。開いた「新しいワークスペース」で作業フォルダを指定してください。",
 } as const;
 
 type PendingAction = "home" | "folder" | null;

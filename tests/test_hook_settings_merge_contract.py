@@ -32,6 +32,7 @@ REAL_SETTINGS = Path.home() / ".claude" / "settings.json"
 OWNERSHIP_MARKER = "mycmux_managed"
 MANAGED_HOOK_TIMEOUT_SECONDS = 5
 CLAUDE_EVENTS = {
+    "SessionStart": "session_start",
     "UserPromptSubmit": "turn_active",
     "PermissionRequest": "attention_required",
     "Notification": "attention_required",
@@ -253,7 +254,7 @@ def test_all_claude_events_replace_only_our_group(event: str) -> None:
     assert group["hooks"][0]["command"].endswith(f"--event-kind {CLAUDE_EVENTS[event]}")
     assert install(after, list(CLAUDE_EVENTS)) == after
     assert user_groups(uninstall(after)) == user_groups(before)
-    assert len(after["hooks"]) == 7
+    assert set(after["hooks"]) == set(CLAUDE_EVENTS)
 
 
 def test_old_question_pre_hook_is_upgraded_to_one_managed_group() -> None:

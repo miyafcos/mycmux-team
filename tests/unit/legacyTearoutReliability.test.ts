@@ -134,7 +134,7 @@ it("retries failed legacy attachment with fresh live terminal cache entries", as
   mocks.attachment.mockRejectedValueOnce(new Error("tearout_restore_attachment_timeout"));
   await expect(tearOutWorkspaceToNewWindow("source")).rejects.toThrow("tearout_receive_failed");
   expect(useToastStore.getState().toasts.some(toast => toast.message.includes("\u623b\u3057\u307e\u3057\u305f"))).toBe(false);
-  const failed = useToastStore.getState().toasts.find(toast => toast.actions?.some(a => a.label.includes("\u4ed8\u3051\u76f4\u3057")))!;
+  const failed = useToastStore.getState().toasts.find(toast => toast.actions?.some(a => a.label.includes("\u518d\u63a5\u7d9a")))!;
   const ids = ["pty-one", "pty-two", "pty-three"], disposed = vi.fn();
   for (const id of ids) termCache.set(id, { term: { dispose: disposed }, unlistenExit: null } as unknown as CachedTerm);
   mocks.attachment.mockImplementation((sessions: string[]) => sessions.some(id => termCache.has(id))

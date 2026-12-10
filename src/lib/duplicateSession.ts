@@ -2,6 +2,7 @@ import type { AgentSessionKind } from "../types";
 import type { PaneMetadata } from "../stores/paneMetadataStore";
 import type { DuplicateAgentSessionResult } from "./ipc";
 import { agentIdForSessionKind } from "./agentSessionConfig";
+import { liveHandoffLaunchSpecEnv } from "./handoffLaunchSpec";
 
 export interface DuplicateSessionSource {
   agentKind: AgentSessionKind;
@@ -32,6 +33,7 @@ export interface ClonedDuplicateSessionPaneOptions {
   cwd: string;
   agentKind: AgentSessionKind;
   agentSessionId: string;
+  launchEnv?: Record<string, string>;
 }
 
 export function buildClonedDuplicateSessionPaneOptions(
@@ -74,6 +76,9 @@ export function buildDuplicateSessionPaneOptions(
     MYCMUX_HANDOFF_FROM: source.agentKind,
     MYCMUX_HANDOFF_PROMPT_FILE: handoffPromptFile,
     MYCMUX_HANDOFF_FROM_SESSION: source.agentSessionId,
+    // The duplicate starts on the source seat's own model and effort when they are known.
+    ...liveHandoffLaunchSpecEnv(source.agentKind, source.agentKind, source.agentSessionId),
+    MYCMUX_HANDOFF_LAUNCH_KIND: "handoff",
   };
 
   return {

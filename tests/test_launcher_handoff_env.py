@@ -117,7 +117,9 @@ def test_bash_handoff_is_consumed_before_cli_and_retry(tmp_path: Path, kind: str
     branch = source[start:end]
     helper_start = source.index("\n__handoff_with_launch_spec() {")
     helper_end = source.index("\n__read_launch_spec_from_env", helper_start)
-    helper = source[helper_start:helper_end]
+    record_start = source.index("\n__mycmux_record_claude_launch() {")
+    record_end = source.index("\n}\n", record_start) + 3
+    helper = source[helper_start:helper_end] + source[record_start:record_end]
     script = helper + r"""
 __MYCMUX_LAUNCH_MODEL="$HANDOFF_TEST_MODEL"
 __MYCMUX_LAUNCH_EFFORT="$HANDOFF_TEST_EFFORT"
@@ -171,7 +173,7 @@ $src = Get-Content -LiteralPath $env:HANDOFF_TEST_LAUNCHER -Raw -Encoding UTF8
 $parseErrors = $null
 $ast = [System.Management.Automation.Language.Parser]::ParseInput($src, [ref]$null, [ref]$parseErrors)
 if ($parseErrors.Count) { throw "launcher parse failed: $parseErrors" }
-$want = @("Invoke-MycmuxHandoffFromEnv", "Invoke-MycmuxCommandArray", "Add-MycmuxLaunchSpecToCommandArray", "Get-MycmuxCommandLeaf")
+$want = @("Invoke-MycmuxHandoffFromEnv", "Invoke-MycmuxCommandArray", "Add-MycmuxLaunchSpecToCommandArray", "Get-MycmuxCommandLeaf", "Write-MycmuxClaudeLaunchRecord")
 $fns = $ast.FindAll({
   param($node)
   $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $want -contains $node.Name

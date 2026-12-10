@@ -1,5 +1,9 @@
-import { defineConfig, loadEnv } from "vite";
+import { fileURLToPath } from "node:url";
+import { defineConfig, loadEnv, normalizePath } from "vite";
 import react from "@vitejs/plugin-react";
+
+const appSource = normalizePath(fileURLToPath(new URL("./src/", import.meta.url)));
+const trackedCore = appSource + "lib/trackedTauriCore.ts";
 
 export default defineConfig(({ mode }) => {
   const env = loadEnv(mode, ".", "");
@@ -7,7 +11,14 @@ export default defineConfig(({ mode }) => {
   const isCmuxVariant = env.VITE_UI_VARIANT === "mycmux" || env.VITE_UI_VARIANT === "cmux";
 
   return {
-    plugins: [react()],
+    plugins: [{
+      name: "mycmux-track-app-invokes",
+      enforce: "pre",
+      resolveId(source, importer) {
+        if (source === "@tauri-apps/api/core" && importer?.startsWith(appSource)
+          && importer !== trackedCore) return trackedCore;
+      },
+    }, react()],
     clearScreen: false,
     build: {
       outDir: env.VITE_OUT_DIR || (mode === "production" && isCmuxVariant ? "dist-cmux-ui" : "dist"),

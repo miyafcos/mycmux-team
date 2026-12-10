@@ -20,7 +20,7 @@ function breakdownValueLabel(value: string, dimensionLabel: string): string {
   if (!value || value === "(none)") return "未指定";
   if (value === "(unknown)") return dimensionLabel === "案件" ? "案件未指定" : "不明";
   if (value === "(untitled)") return "主題なし";
-  if (value === "(main)") return "母艦";
+  if (value === "(main)") return "サブエージェント名なし";
   if (value === "unknown") return "不明";
   return value;
 }
@@ -51,7 +51,7 @@ export function ProjectTable({
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 8, minWidth: 0 }}>
       {report.dimension === "agent" ? (
-        <div role="note" style={noteStyle}>この内訳だけは「サブエージェントのターンも含める」がオフでもサブエージェントを含みます。{report.overlapping ? "関係するエージェントそれぞれに同じターンを計上するため、行同士が重複し合計できません。" : "この期間の行同士に重複はありません。"}</div>
+        <div role="note" style={noteStyle}>子の会話を一覧に表示していなくても、サブエージェントの使用量は集計に含まれます。{report.overlapping ? "同じターンを複数のエージェントに数えるため、各行の値は足し合わせられません。" : "この期間の行同士に重複はありません。"}</div>
       ) : null}
       <VScrollBox maxHeight={320} label={`${dimensionLabel}別の内訳`}>
         <table style={{ ...tableStyle, minWidth: 0 }}>

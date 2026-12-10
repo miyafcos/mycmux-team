@@ -78,6 +78,13 @@ pub(crate) fn guard_app_handler<R: tauri::Runtime>(
             };
         let caller = IpcCaller::from_message(command, &invoke.message, &invoke.acl);
         let resolver = invoke.resolver.clone();
+        let handler = |invoke: Invoke<R>| {
+            if let Err(reason) = crate::agent_wire::ipc::gate_invoke(&invoke) {
+                invoke.resolver.reject(reason);
+                return true;
+            }
+            handler(invoke)
+        };
         match dispatch_after_guard(&caller, || handler(invoke)) {
             Ok(handled) => handled,
             Err(error) => { resolver.reject(error); true }

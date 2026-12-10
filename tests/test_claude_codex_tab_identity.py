@@ -127,11 +127,18 @@ def test_management_commands_preserve_existing_mapping(shell: str, arguments: li
     assert mapping.read_bytes() == previous
 
 
-def test_claude_codex_wrappers_use_identity_helper_without_changing_claude() -> None:
+def test_claude_codex_wrappers_keep_their_identity_helper_separate_from_claude() -> None:
     powershell = (ROOT / "src-tauri/src/launcher.ps1").read_text(encoding="utf-8")
     bash = (ROOT / "src-tauri/src/launcher.sh").read_text(encoding="utf-8")
     assert "Get-MycmuxClaudeCodexLaunchArgs -AgentArgs @($args)" in powershell
     assert '__mycmux_claude_codex_with_hook "$HOME/bin/claude-codex.cmd" "$@"' in bash
     assert '__mycmux_claude_codex_with_hook "$executable" "$@"' in bash
-    assert 'claude() { __mycmux_with_hook_cap claude "$HOME/bin/claude.cmd" "$@"; }' in bash
-    assert re.search(r'function global:claude \{\s+Invoke-MycmuxAgentWithHook "claude"', powershell)
+    assert 'claude() { __mycmux_launch_claude __mycmux_run_claude_cmd "$HOME/bin/claude.cmd" "$@"; }' in bash
+    assert 'executable="$(type -P claude 2>/dev/null)" || return 127' in bash
+    assert "Get-MycmuxClaudeExecutable" not in powershell
+    ps_claude = re.search(r"(?ms)^function global:claude \{(.*?)^\}", powershell)
+    assert ps_claude
+    assert '$executable = Join-Path $HOME "bin\\claude.cmd"' in ps_claude[1]
+    assert '$launchArgs = @($args)' in ps_claude[1]
+    assert "Invoke-MycmuxAgentWithHook 'claude' $executable $launchArgs" in ps_claude[1]
+    assert "Get-MycmuxClaudeCodexLaunchArgs" not in ps_claude[1]
