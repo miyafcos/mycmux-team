@@ -905,6 +905,7 @@ function DashboardView({ onClose, trial }: { onClose: () => void; trial?: TrialD
   const selectFromMinimap = useCallback((tabId: string) => {
     if (viewState.query) viewState.setQuery("");
     viewState.toggleChatColumn(tabId);
+    return useDashboardViewStore.getState().selectedTabId;
   }, [viewState]);
   const cardForAttentionSession = useCallback((session: SessionRef) => cards.find((card) => (
     session.type === "pty"

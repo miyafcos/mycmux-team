@@ -360,8 +360,14 @@ __mycmux_record_claude_launch() {
   if [ ! -f "$root/profiles/$__MYCMUX_PROFILE/settings.json" ] ||
      [ ! -f "$root/profiles/$__MYCMUX_PROFILE/prompt.txt" ]; then
     unset __MYCMUX_PROFILE __MYCMUX_PROFILE_RECORD __MYCMUX_PROFILE_ENV
-    printf '%s\n' 'Claude launch profile is unavailable; starting without it.' >&2
-    return 0
+    # A resume fallback (in the shell or in Rust) inherits the previous conversation's profile.
+    if [ "${2:-}" = resume-fallback ] || [ "${__MYCMUX_CLAUDE_FRESH:-}" = 1 ]; then
+      printf '%s\n' 'Claude launch profile is unavailable; starting without it.' >&2
+      return 0
+    fi
+    rm -- "$root/claims/$id"
+    printf '%s\n' '組み合わせの設定ファイルが見つかりません。Claude Code の起動を中止しました。起動メニューで組み合わせを選び直してください。' >&2
+    return 1
   fi
   local staged target="$root/sessions/$id"
   if [ -n "${__MYCMUX_PROFILE_RECORD:-}" ] && mkdir -p "$root/sessions" "$root/required" &&
@@ -1478,7 +1484,7 @@ if [ -n "$MYCMUX_RESUME" ]; then
         __MYCMUX_PENDING_LAUNCH_KIND=new
         __trust_claude_cwd
         echo "  Previous conversation could not be restored; starting a new session."
-        if __sid="$(__stable_new_session_id "$(__get_claude_project_dir)" 1)" && __mycmux_record_claude_launch "$__sid"; then
+        if __sid="$(__stable_new_session_id "$(__get_claude_project_dir)" 1)" && __mycmux_record_claude_launch "$__sid" resume-fallback; then
           __write_session_mapping "$MYCMUX_PANE_SESSION_ID" "claude" "$__sid"
           eval "$(__add_launch_spec_to_cmd "claude --allow-dangerously-skip-permissions --permission-mode auto --session-id $__sid")"
         fi

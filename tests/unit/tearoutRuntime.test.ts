@@ -675,6 +675,12 @@ describe("tear-out failure and Esc at the actual transfer entry", () => {
       }
       const delivered = mocks.emitTo.mock.calls.find(([, event]) => event.endsWith("tearout-delivery"))![2];
       expect(delivered.configs[0].panes[0].tabs).toEqual([expect.objectContaining({ tab_id: "tab", session_id: "pty-original" })]);
+      if (shape === "whole-workspace") {
+        expect(delivered.configs[0]).toMatchObject({ id: source.id, name: source.name, detached_from: { workspace_id: source.id } });
+        expect(restoreWorkspaceConfigs(delivered.configs, { dockDetached: true }).restoredWorkspaceIds).toEqual([source.id]);
+        expect(state.getWorkspace(source.id)).toMatchObject({ name: source.name, panes: [{ id: "pane", tabs: [{ id: "tab", sessionId: "pty-original" }] }] });
+        expect(useWorkspaceListStore.getState().activeWorkspaceId).toBe(neighbor.id);
+      }
       expect(mocks.invoke).toHaveBeenCalledWith("tearout_settle", { label: "mycmux-w42" });
       expect(mocks.invoke.mock.calls.some(([cmd, args]) => cmd === "tearout_phase" && args.phase === "rolled_back")).toBe(false);
     },

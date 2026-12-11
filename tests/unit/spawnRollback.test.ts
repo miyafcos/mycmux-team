@@ -43,8 +43,7 @@ function workspace(): Workspace {
     gridTemplateId: "2x1",
     status: "running",
     createdAt: 1,
-    // A second pane exists so removePaneFromWorkspace is allowed to drop the
-    // rolled-back pane (it refuses to remove the last pane in a workspace).
+    // Keep an independent pane visible while the failed spawn is rolled back.
     panes: [
       terminalPane(paneId, originalTabId, originalSessionId),
       terminalPane(secondPaneId, "tab-second", "session-second"),

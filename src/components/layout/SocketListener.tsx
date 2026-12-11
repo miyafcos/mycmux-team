@@ -119,6 +119,7 @@ import { isMainWindow, windowLabel, hasWindowRole, setWindowRole, subscribeWindo
 import { coalesceSavedWorkspaceRows, detachedMetadata, detachedWorkspaceForWindow, isTransferableTab, partitionSavedWindows, type SavedWindow, type SavedWindowWorkspace } from "../../lib/detachedPane";
 import { mergeWindowFragmentWorkspaces } from "../../lib/windowFragments";
 import { flushReloadDrafts, reloadDraftGeneration } from "../../lib/reloadDrafts";
+import { adjacentWorkspace } from "../../lib/workspaceRemoval";
 import { workspaceLayoutShape } from "../../lib/layoutShape";
 import {
   filterAlreadyRestoredConfigs,
@@ -596,7 +597,8 @@ export function serializePersistentWorkspaceSet(
       .filter((config) => config.panes.length > 0),
     (options.windowFragments ?? []).map((fragment) => ({
       ...fragment,
-      workspaces: fragment.workspaces.map(toSavedWorkspaceConfig).filter((cfg) => cfg.panes.length > 0),
+      workspaces: fragment.workspaces.map(toSavedWorkspaceConfig)
+        .filter(cfg => cfg.panes.some(pane => pane.tabs == null || pane.tabs.length > 0)),
     })),
   );
   const safeMappings = filterConflictingAgentMappings(rawConfigs, options.agentMappings ?? {});
@@ -1874,15 +1876,19 @@ async function restorePublishedWindow(): Promise<boolean> {
   const fragment = fragments?.find(row => row.window_label === windowLabel());
   if (!fragment) return false;
   const { restoredWorkspaceIds, activePaneSessionId } = restoreWorkspaceConfigs(
-    filterAlreadyRestoredConfigs(fragment.workspaces), {
+    filterAlreadyRestoredConfigs(fragment.workspaces)
+      .map(dropEmptyTabPanesFromConfig)
+      .filter(cfg => cfg.panes.length > 0), {
       activeWorkspaceId: fragment.active_workspace_id,
       activePaneId: fragment.active_pane_id,
       activeTabId: fragment.active_tab_id,
     },
   );
   const listStore = useWorkspaceListStore.getState();
-  const workspace = (fragment.active_workspace_id && listStore.getWorkspace(fragment.active_workspace_id))
-    || listStore.getWorkspace(restoredWorkspaceIds[0]);
+  const workspace = fragment.active_workspace_id
+    ? listStore.getWorkspace(fragment.active_workspace_id)
+      ?? adjacentWorkspace(fragment.workspaces, listStore.workspaces, fragment.active_workspace_id)
+    : listStore.getWorkspace(restoredWorkspaceIds[0]);
   if (workspace) {
     listStore.setActiveWorkspace(workspace.id);
     focusController.request("programmatic", {
@@ -2166,7 +2172,9 @@ export function useWorkspacePersist() {
               restoredList._replaceWorkspaces(ordered, "restore");
             }
 
-            const fallbackWorkspaceId = restoredConfigs[restoredConfigs.length - 1]?.id ?? null;
+            const fallbackWorkspaceId = data.active_workspace_id
+              ? adjacentWorkspace(data.workspaces, restoredConfigs, data.active_workspace_id)?.id
+              : restoredConfigs[restoredConfigs.length - 1]?.id;
             const nextActiveWorkspaceId =
               data.active_workspace_id && restoredWorkspaceIds.has(data.active_workspace_id)
                 ? data.active_workspace_id

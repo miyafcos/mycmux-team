@@ -29,7 +29,12 @@ export function archiveWindow(tops: readonly number[], scrollTop: number, viewpo
 }
 export interface ArchiveAnchor { id:string; offset:number }
 export function anchoredScrollTop(anchor:ArchiveAnchor,items:readonly ArchiveItem[],tops:readonly number[]):number|null {
-  const index=items.findIndex((i)=>i.occurrenceId===anchor.id); return index<0?null:Math.max(0,tops[index]-anchor.offset);
+  const index = items.findIndex(item => item.occurrenceId === anchor.id);
+  if (index < 0) return null;
+  const top = Math.max(0, tops[index] - anchor.offset);
+  // A pixel deep inside an unmeasured row may lie beyond its entire estimate.
+  // Keep the row mounted so its DOM rect can restore the original offset.
+  return top < tops[index + 1] ? top : Math.max(tops[index], tops[index + 1] - 1);
 }
 export function archiveBodyBlocks(text:string):string[] {
   const blocks:string[]=[];

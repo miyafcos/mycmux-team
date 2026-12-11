@@ -1420,7 +1420,8 @@ export async function performNativePaneMove(
     zoom: useUiStore.getState().zoomedPaneId, lastActive: useWorkspaceListStore.getState().lastActivePaneByWorkspace[source.id] };
   const selectedSession = movedTabs.find(tab => tab.sessionId === sourceSelection.session)?.sessionId
     ?? movedTabs.find(tab => tab.sessionId === sourceSelection.lastActive)?.sessionId ?? movedTabs[0].sessionId;
-  const transfer = item.kind === "workspace" ? source : item.kind === "pane"
+  const carriesWorkspace = item.kind === "workspace" || (source.panes.length === 1 && movedTabs.length === pane.tabs.length);
+  const transfer = carriesWorkspace ? source : item.kind === "pane"
     ? { ...source, id: crypto.randomUUID(), panes: [pane], splitColumns: [[pane.id]],
       columnWidths: [1], rowHeightsPerCol: [[1]], columnDividerPins: [], rowDividerPinsPerCol: [[]] }
     : { ...source, id: crypto.randomUUID(), panes: [{ ...pane, id: crypto.randomUUID(), tabs: [tab!],

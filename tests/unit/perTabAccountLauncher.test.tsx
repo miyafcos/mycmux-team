@@ -103,6 +103,82 @@ const accountRow = () => host.querySelector<HTMLElement>("[data-launch-account-r
 const env = () => mocks.layout.addTabToPaneWithOptions.mock.calls.at(-1)?.[2]?.launchEnv;
 
 
+describe("launcher chip cursor", () => {
+  async function mouseClick(chip: HTMLButtonElement) {
+    await act(async () => {
+      chip.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, cancelable: true }));
+      chip.click();
+    });
+  }
+
+  const group = (id: string) => host.querySelector<HTMLElement>(`[data-profile-row="${id}"]`)!;
+
+  it.each([
+    ["subagent", "Sonnet", "Haiku"],
+    ["collab", "codex", "agy"],
+    ["collab:grok:model", "Grok 4.7", "Grok 4.7 Fast"],
+  ])("clears the %s outline on mouse deselection and restores it for the keyboard", async (id, label, nextLabel) => {
+    await open("claude");
+    if (id === "collab:grok:model") await click("grok", group("collab"));
+    const chip = button(label, group(id));
+    const next = button(nextLabel, group(id));
+
+    await mouseClick(chip);
+    expect(chip.getAttribute("aria-pressed")).toBe("true");
+    await mouseClick(chip);
+    expect(chip.getAttribute("aria-pressed")).toBe("false");
+    expect(["", "none"]).toContain(chip.style.outline);
+
+    await key("ArrowRight");
+    expect(next.getAttribute("aria-pressed")).toBe("false");
+    expect(next.style.outline).toContain("solid");
+    await key(" ");
+    expect(next.getAttribute("aria-pressed")).toBe("true");
+    expect(next.style.outline).toContain("solid");
+
+    await mouseClick(chip);
+    expect(chip.getAttribute("aria-pressed")).toBe("true");
+    expect(["", "none"]).toContain(chip.style.outline);
+    expect(["", "none"]).toContain(next.style.outline);
+
+    await key(" ");
+    expect(chip.getAttribute("aria-pressed")).toBe("false");
+    expect(chip.style.outline).toContain("solid");
+  });
+
+  it("shows the collaboration effort cursor on Tab and clears it on a click", async () => {
+    await open("claude");
+    await click("grok", group("collab"));
+    await mouseClick(button("Grok 4.7", group("collab:grok:model")));
+    await key("Tab");
+    const effort = group("collab:grok:effort");
+    expect(button(S.specDefault, effort).style.outline).toContain("solid");
+    const low = button("low", effort);
+    await mouseClick(low);
+    expect(low.getAttribute("aria-pressed")).toBe("true");
+    expect(["", "none"]).toContain(low.style.outline);
+  });
+
+  it("marks an unavailable account on the keyboard while keeping the account picked by mouse", async () => {
+    await open("codex");
+    const selected = button("codex ready", accountRow());
+    await mouseClick(selected);
+    expect(["", "none"]).toContain(selected.style.outline);
+
+    await mouseClick(button(S.modelManual));
+    const input = host.querySelector<HTMLInputElement>(`input[aria-label="${S.modelLabel}"]`)!;
+    await act(async () => {
+      input.dispatchEvent(new KeyboardEvent("keydown", { key: "Tab", shiftKey: true, bubbles: true, cancelable: true }));
+    });
+    expect(selected.style.outline).toContain("solid");
+    await key("ArrowRight");
+    const unavailable = button("codex needs_login", accountRow());
+    expect(unavailable.style.outline).toContain("solid");
+    expect(unavailable.getAttribute("aria-pressed")).toBe("false");
+    expect(selected.getAttribute("aria-pressed")).toBe("true");
+  });
+});
+
 describe("Claude Code launch profiles", () => {
   const flag = "MYCMUX_LAUNCH_COLLAB";
   const row = () => host.querySelector<HTMLElement>('[data-profile-row="collab"]')!;
@@ -177,6 +253,83 @@ describe("Claude Code launch profiles", () => {
     expect(saved.hasAttribute("data-nav")).toBe(true);
     await click("作業用");
     expect(env()?.[flag]).toBe("codex");
+  });
+
+  describe("pending combination save", () => {
+    const nameInput = () => host.querySelector<HTMLInputElement>('input[aria-label="' + S.combinationName + '"]');
+
+    async function typeName(value: string) {
+      const input = nameInput()!;
+      await act(async () => {
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, value);
+        input.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+    }
+
+    async function reopenName() {
+      await act(async () => {
+        nameInput()!.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+      });
+      expect(nameInput()).toBeNull();
+      await click(S.saveCombination);
+    }
+
+    async function startSave() {
+      let finish!: (saved: boolean) => void;
+      let fail!: (error: Error) => void;
+      mocks.settings.addSavedClaudeLaunch.mockReturnValueOnce(new Promise<boolean>((resolve, reject) => {
+        finish = resolve;
+        fail = reject;
+      }));
+      await open("claude");
+      await click(S.saveCombination);
+      await typeName("first");
+      await click(S.save);
+      expect(mocks.settings.addSavedClaudeLaunch).toHaveBeenCalledWith({ name: "first", model: "", effort: "", profile: {} });
+      return { finish, fail };
+    }
+
+    it.each(["edit", "edit back", "reopen"] as const)("keeps the next name and focus after a successful save (%s)", async change => {
+      const { finish } = await startSave();
+      if (change === "reopen") await reopenName();
+      await typeName("next");
+      if (change === "edit back") await typeName("first");
+      const expected = change === "edit back" ? "first" : "next";
+      const input = nameInput()!;
+
+      await click(S.save);
+      expect(mocks.settings.addSavedClaudeLaunch).toHaveBeenCalledTimes(1);
+      expect(document.activeElement).toBe(input);
+      await act(async () => finish(true));
+      expect(nameInput()).toBe(input);
+      expect(input.value).toBe(expected);
+      expect(document.activeElement).toBe(input);
+
+      if (change === "edit back") await typeName("next");
+      await click(S.save);
+      expect(mocks.settings.addSavedClaudeLaunch).toHaveBeenCalledTimes(2);
+      expect(mocks.settings.addSavedClaudeLaunch).toHaveBeenLastCalledWith(expect.objectContaining({ name: "next" }));
+      expect(nameInput()).toBeNull();
+    });
+
+    describe.each(["unchanged", "edited", "reopened"] as const)("with the name %s", change => {
+      it.each([
+        ["duplicate", S.combinationNameDuplicate],
+        ["write failure", S.combinationSaveFailed],
+      ] as const)("shows a %s error only for the submitted name", async (failure, message) => {
+        const { finish, fail } = await startSave();
+        if (change === "edited") await typeName("next");
+        if (change === "reopened") await reopenName();
+        const input = nameInput()!;
+        await act(async () => {
+          if (failure === "duplicate") finish(false);
+          else fail(new Error("write failed"));
+        });
+        expect(nameInput()).toBe(input);
+        expect(document.activeElement).toBe(input);
+        expect(host.querySelector("form [role=alert]")?.textContent).toBe(change === "unchanged" ? message : undefined);
+      });
+    });
   });
 
   it("reopens a stale combination and disables a missing tool", async () => {

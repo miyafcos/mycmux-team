@@ -16,7 +16,8 @@ import {
 import type { DashboardDisplayState } from "./dashboardModel";
 import { dashboardStrings } from "./dashboardStrings";
 import { MinimapWorkspaceBlock } from "./MinimapWorkspaceBlock";
-import { moveMinimapItemToNewWorkspace } from "./minimapWorkspaceActions";
+import { tabsInVisualOrder } from "../../lib/layoutMutation";
+import { minimapTabDragItem, moveMinimapItemToNewWorkspace } from "./minimapWorkspaceActions";
 import { buildGroups } from "../../lib/groupMembership";
 import { handleSocketCommand } from "../layout/socketCommands";
 import { TabSweepButton } from "../layout/TabSweepButton";
@@ -128,7 +129,8 @@ interface LayoutMinimapPanelProps {
   selectedTabId: string | null;
   openTabIds?: readonly string[];
   activePaneSessionId: string | null;
-  onSelect: (tabId: string) => void;
+  /** Toggling a chat column may select a different primary tab. */
+  onSelect: (tabId: string) => string | null | void;
   onJump?: (workspaceId: string, paneId: string, tabId: string) => void;
 }
 
@@ -156,7 +158,7 @@ function intersects(left: number, top: number, right: number, bottom: number, ca
 export const LayoutMinimapPanel = memo(function LayoutMinimapPanel({ workspaces, displayStateByTabId, selectedTabId, openTabIds = [], activePaneSessionId, onSelect, onJump }: LayoutMinimapPanelProps) {
   const stackRef = useRef<HTMLDivElement>(null);
   const pointerStateRef = useRef<MinimapPointerState>({ phase: "idle" });
-  const selectedTabIdRef = useRef(selectedTabId);
+  const selectedTabIdRef = useRef<string | null>(null);
   const minimapSelectionIntentRef = useRef<string | null>(null);
   const pulseTimerRef = useRef<ReturnType<typeof window.setTimeout> | null>(null);
   const closeInFlightRef = useRef(false);
@@ -178,26 +180,21 @@ export const LayoutMinimapPanel = memo(function LayoutMinimapPanel({ workspaces,
     setPointerState(next);
   }, []);
 
-  const tabIdsInVisualOrder = useMemo(() => workspaces.flatMap((workspace) => workspace.panes.flatMap((pane) => pane.tabs.map((tab) => tab.id))), [workspaces]);
+  const tabIdsInVisualOrder = useMemo(() => tabsInVisualOrder(workspaces).map(tab => tab.id), [workspaces]);
   const knownTabIds = useMemo(() => new Set(tabIdsInVisualOrder), [tabIdsInVisualOrder]);
   const selectedWorkspaceId = useMemo(() => workspaces.find((workspace) => workspace.panes.some((pane) => pane.tabs.some((tab) => tab.id === selectedTabId)))?.id ?? null, [workspaces, selectedTabId]);
   const selectedItem = useMemo<PaneDragItem | null>(() => {
-    if (!selectedTabId) return null;
+    const anchorId = selectionAnchorTabId && selectedTabIds.has(selectionAnchorTabId)
+      ? selectionAnchorTabId : tabIdsInVisualOrder.find(id => selectedTabIds.has(id));
+    if (!anchorId) return null;
     for (const workspace of workspaces) {
       for (const pane of workspace.panes) {
-        const tab = pane.tabs.find((candidate) => candidate.id === selectedTabId);
-        if (tab) return {
-          kind: "tab",
-          surface: "minimap",
-          workspaceId: workspace.id,
-          paneId: pane.id,
-          tabId: tab.id,
-          label: getTabDisplayLabel(tab),
-        };
+        const tab = pane.tabs.find(candidate => candidate.id === anchorId);
+        if (tab) return minimapTabDragItem(workspace.id, pane.id, tab.id, getTabDisplayLabel(tab), selectedTabIds);
       }
     }
     return null;
-  }, [selectedTabId, workspaces]);
+  }, [selectedTabIds, selectionAnchorTabId, tabIdsInVisualOrder, workspaces]);
   const groupTabIdsByTabId = useMemo(() => {
     const byTabId = new Map<string, string[]>();
     for (const members of buildGroups([...workspaces]).values()) {
@@ -209,29 +206,29 @@ export const LayoutMinimapPanel = memo(function LayoutMinimapPanel({ workspaces,
   const isMinimapDragging = usePaneDragStore((state) => state.item?.surface === "minimap");
 
   useEffect(() => {
-    const selectionChangedOutsideMinimap = selectedTabIdRef.current !== selectedTabId;
-    const selectionCameFromMinimap = selectionChangedOutsideMinimap
-      && minimapSelectionIntentRef.current === selectedTabId;
-    selectedTabIdRef.current = selectedTabId;
-    minimapSelectionIntentRef.current = null;
-    setSelectedTabIds((current) => {
-      const next = new Set([...current].filter((tabId) => knownTabIds.has(tabId)));
-      if (selectionChangedOutsideMinimap && !selectionCameFromMinimap) {
-        // Inbox focus and empty chat columns pass null. Do not wipe a marquee.
-        if (selectedTabId && knownTabIds.has(selectedTabId)) return new Set([selectedTabId]);
-        return next;
-      }
-      if (selectedTabId && !next.has(selectedTabId)) next.add(selectedTabId);
-      return next;
+    const primary = selectedTabId && knownTabIds.has(selectedTabId) ? selectedTabId : null;
+    const externalSelection = selectedTabIdRef.current !== primary && minimapSelectionIntentRef.current !== primary;
+    if (selectedTabIdRef.current !== primary) minimapSelectionIntentRef.current = null;
+    selectedTabIdRef.current = primary;
+    if (externalSelection && primary) {
+      setSelectedTabIds(new Set([primary]));
+      setSelectionAnchorTabId(primary);
+      return;
+    }
+    // Layout updates can reparent a chip. Keep exactly the local selection,
+    // including a marquee or a drag that excludes the primary chat tab.
+    setSelectedTabIds(current => {
+      const remaining = new Set([...current].filter(id => knownTabIds.has(id)));
+      return remaining.size === current.size ? current : remaining;
     });
-    setSelectionAnchorTabId((current) => {
-      if (selectionChangedOutsideMinimap && !selectionCameFromMinimap) {
-        if (selectedTabId && knownTabIds.has(selectedTabId)) return selectedTabId;
-        return current && knownTabIds.has(current) ? current : selectedTabId;
-      }
-      return current && knownTabIds.has(current) ? current : selectedTabId;
-    });
+    setSelectionAnchorTabId(current => current && knownTabIds.has(current) ? current : null);
   }, [knownTabIds, selectedTabId]);
+
+  useEffect(() => usePaneDragStore.subscribe(({ item }, previous) => {
+    if (item === previous.item || item?.surface !== "minimap" || item.kind !== "tab") return;
+    setSelectedTabIds(new Set([item.tabId]));
+    setSelectionAnchorTabId(item.tabId);
+  }), []);
 
   useEffect(() => {
     if (!selectedWorkspaceId) return;
@@ -298,6 +295,12 @@ export const LayoutMinimapPanel = memo(function LayoutMinimapPanel({ workspaces,
     };
   }, [cancelMarquee]);
 
+  const selectInDashboard = useCallback((tabId: string, keepLocalSelection: boolean) => {
+    minimapSelectionIntentRef.current = tabId;
+    const primary = onSelect(tabId);
+    if (keepLocalSelection && primary !== undefined) minimapSelectionIntentRef.current = primary;
+  }, [onSelect]);
+
   const selectTab = useCallback((tabId: string, event: ReactMouseEvent<HTMLButtonElement>) => {
     const additive = event.ctrlKey || event.metaKey;
     const visualIndex = tabIdsInVisualOrder.indexOf(tabId);
@@ -316,9 +319,8 @@ export const LayoutMinimapPanel = memo(function LayoutMinimapPanel({ workspaces,
       return new Set([tabId]);
     });
     if (!event.shiftKey) setSelectionAnchorTabId(tabId);
-    minimapSelectionIntentRef.current = tabId;
-    onSelect(tabId);
-  }, [onSelect, selectionAnchorTabId, tabIdsInVisualOrder]);
+    selectInDashboard(tabId, additive || event.shiftKey);
+  }, [selectInDashboard, selectionAnchorTabId, tabIdsInVisualOrder]);
 
   const selectGroup = useCallback((anchorTabId: string) => {
     const members = groupTabIdsByTabId.get(anchorTabId) ?? [anchorTabId];
@@ -327,9 +329,8 @@ export const LayoutMinimapPanel = memo(function LayoutMinimapPanel({ workspaces,
     setGroupPulseTabIds(new Set(members));
     if (pulseTimerRef.current) window.clearTimeout(pulseTimerRef.current);
     pulseTimerRef.current = window.setTimeout(() => setGroupPulseTabIds(new Set()), GROUP_PULSE_MS);
-    minimapSelectionIntentRef.current = anchorTabId;
-    onSelect(anchorTabId);
-  }, [groupTabIdsByTabId, onSelect]);
+    selectInDashboard(anchorTabId, true);
+  }, [groupTabIdsByTabId, selectInDashboard]);
 
   const handlePointerDown = useCallback((event: ReactPointerEvent<HTMLDivElement>) => {
     if (event.button !== 0) return;

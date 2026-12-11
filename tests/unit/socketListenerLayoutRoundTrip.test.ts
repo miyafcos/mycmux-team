@@ -22,6 +22,7 @@ vi.mock("../../src/components/terminal/terminalTurnMarkers", () => ({
 import {
   applyMappingsToConfig,
   bindPersistRequestData,
+  serializePersistentWorkspaceSet,
   dedupeAgentSessionsInConfigs,
   toConfig,
 } from "../../src/components/layout/SocketListener";
@@ -107,6 +108,20 @@ describe("SocketListener layout persistence", () => {
     expect(saved.column_divider_pins).toEqual([false]);
     expect(saved.row_heights_per_col).toEqual([[4], [6]]);
     expect(saved.row_divider_pins_per_col).toEqual([[], []]);
+  });
+
+  it("drops zero-tab peer workspaces on save while retaining a legacy terminal without a tabs field", () => {
+    const row = { id: "legacy", name: "Legacy", grid_template_id: "1x1", created_at: 1 };
+    const pane = { pane_id: "peer-pane", agent_id: "shell", label: null };
+    const { configs } = serializePersistentWorkspaceSet({
+      sourceWorkspaces: [], preferredSelection: {},
+      windowFragments: [{ window_label: "peer", workspaces: [
+        { ...row, id: "empty", panes: [{ ...pane, tabs: [] }] },
+        { ...row, panes: [pane] },
+      ] }],
+    });
+    expect(configs.map(ws => ws.id)).toEqual(["legacy"]);
+    expect(configs[0].panes[0].pane_id).toBe("peer-pane");
   });
 
   it("omits browser, online, and ephemeral tabs without creating empty terminal panes", () => {

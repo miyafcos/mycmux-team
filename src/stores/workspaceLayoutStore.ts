@@ -1,6 +1,7 @@
 import { isPreparingLayoutQuit } from "../lib/layoutQuit";
 import { isAutomaticNameTarget } from "../lib/autoNamePolicy";
 import { create } from "zustand";
+import { lostLastWorkspaceTab } from "../lib/workspaceRemoval";
 import { confirm } from "../lib/appConfirmation";
 import { getTabDisplayLabel } from "../lib/tabDisplayLabel";
 import { v4 as uuid } from "uuid";
@@ -22,6 +23,7 @@ import { makeSessionId } from "../lib/constants";
 import { portableSessionId } from "../lib/detachedPane";
 import { normalizeReadableSplitColumns, reconcileSplitColumnsForPanes } from "../lib/layoutColumns";
 import type { SplitInsertHint } from "../lib/layoutMetrics";
+import { paneColumnsInVisualOrder, selectedTabColumns } from "../lib/layoutMutation";
 import { useWorkspaceListStore } from "./workspaceListStore";
 import { usePaneMetadataStore } from "./paneMetadataStore";
 import { useUiStore } from "./uiStore";
@@ -270,14 +272,15 @@ function activeSessionIdForPane(pane: Pane | undefined): string | null {
   return activeTab?.sessionId ?? pane.sessionId ?? null;
 }
 
-function removeTabFromPane(pane: Pane, tabId: string): Pane | null {
-  const remaining = pane.tabs.filter((tab) => tab.id !== tabId);
-  if (remaining.length === 0) return null;
-  const preferredActiveId = pane.activeTabId === tabId
-    ? remaining[remaining.length - 1].id
-    : pane.activeTabId;
-  const activeTab = remaining.find((tab) => tab.id === preferredActiveId) ?? remaining[0];
+function paneWithRemainingTabs(pane: Pane, remaining: PaneTab[]): Pane | null {
+  if (!remaining.length) return null;
+  const activeTab = remaining.find(tab => tab.id === pane.activeTabId)
+    ?? (pane.tabs.some(tab => tab.id === pane.activeTabId) ? remaining[remaining.length - 1] : remaining[0]);
   return clearPinIfMissing(applyActiveTabFields({ ...pane, tabs: remaining }, activeTab));
+}
+
+function removeTabFromPane(pane: Pane, tabId: string): Pane | null {
+  return paneWithRemainingTabs(pane, pane.tabs.filter(tab => tab.id !== tabId));
 }
 
 interface DetachedTabPanes {
@@ -304,21 +307,30 @@ function detachTabFromPanes(panes: Pane[], sourcePaneId: string, tabId: string):
   return { panes: nextPanes, removedSourcePane };
 }
 
-/** A workspace that just lost its last pane to another workspace is discarded. */
+/** Only an occupied workspace can become empty. A new workspace may still be starting. */
 function removeWorkspaceIfEmpty(
-  listStore: { removeWorkspace: (workspaceId: string) => void },
-  workspaceId: string,
-  remainingPanes: Pane[],
-): void {
-  if (remainingPanes.length === 0) {
-    listStore.removeWorkspace(workspaceId);
-  }
+  listStore: ReturnType<typeof useWorkspaceListStore.getState>,
+  before: Workspace,
+  remainingPanes = listStore.getWorkspace(before.id)?.panes,
+): boolean {
+  if (!remainingPanes || !lostLastWorkspaceTab(before, { panes: remainingPanes })) return false;
+  listStore.removeWorkspace(before.id);
+  return true;
 }
 
 function appendTabsToPane(pane: Pane, tabs: PaneTab[], activeTabId: string): Pane {
   const nextTabs = [...pane.tabs, ...tabs];
   const activeTab = nextTabs.find((tab) => tab.id === activeTabId) ?? tabs[0] ?? nextTabs[0];
   return applyActiveTabFields({ ...pane, tabs: nextTabs }, activeTab);
+}
+
+interface NewWorkspaceMoveOptions {
+  activate?: boolean;
+  nameSource?: "auto";
+  /** Only local minimap selection can include tabs outside the grabbed pane. */
+  includeOtherPanes?: boolean;
+  /** A detached child can dock back into its source even when it took the last tab. */
+  keepSourceForDock?: boolean;
 }
 
 function moveTabsToNewWorkspaceInStore(
@@ -328,52 +340,56 @@ function moveTabsToNewWorkspaceInStore(
   anchorTabId: string,
   targetWorkspaceId: string,
   workspaceName: string,
-  options?: { activate?: boolean; nameSource?: "auto" },
+  options?: NewWorkspaceMoveOptions,
 ): boolean {
   const listStore = useWorkspaceListStore.getState();
   const sourceWorkspace = listStore.getWorkspace(sourceWorkspaceId);
-  if (!sourceWorkspace) return false;
+  if (!sourceWorkspace || listStore.getWorkspace(targetWorkspaceId)) return false;
 
   const sourcePane = sourceWorkspace.panes.find((pane) => pane.id === sourcePaneId);
   if (!sourcePane) return false;
 
   const requestedTabIds = new Set(tabIds);
-  const movedTabs = sourcePane.tabs.filter((tab) => requestedTabIds.has(tab.id));
-  if (movedTabs.length === 0) return false;
+  const includeOtherPanes = options?.includeOtherPanes;
+  if (includeOtherPanes && (!requestedTabIds.has(anchorTabId) || !sourcePane.tabs.some(tab => tab.id === anchorTabId))) return false;
+  const columns = includeOtherPanes ? paneColumnsInVisualOrder(listStore.workspaces) : [[sourcePane]];
+  const selected = selectedTabColumns(columns, tab => requestedTabIds.has(tab.id), anchorTabId);
+  const movedTabs = selected.flatMap(column => column.flatMap(group => group.tabs));
+  if (!movedTabs.length || new Set(movedTabs.map(tab => tab.id)).size !== movedTabs.length) return false;
 
-  let sourcePanes = sourceWorkspace.panes;
-  let removedSourcePane = false;
-  for (const tab of movedTabs) {
-    const detached = detachTabFromPanes(sourcePanes, sourcePaneId, tab.id);
-    sourcePanes = detached.panes;
-    removedSourcePane ||= detached.removedSourcePane;
+  const moved = new Set(movedTabs);
+  const remainingPanesByWorkspace = new Map<string, Pane[]>();
+  for (const workspace of includeOtherPanes ? listStore.workspaces : [sourceWorkspace]) {
+    let changed = false;
+    const panes = workspace.panes.flatMap(pane => {
+      if (!includeOtherPanes && pane !== sourcePane) return [pane];
+      const remaining = pane.tabs.filter(tab => !moved.has(tab));
+      if (remaining.length === pane.tabs.length) return [pane];
+      changed = true;
+      const updated = paneWithRemainingTabs(pane, remaining);
+      return updated ? [updated] : [];
+    });
+    if (changed) remainingPanesByWorkspace.set(workspace.id, panes);
   }
-  const sourceSplitColumns = removedSourcePane
-    ? removePaneIdFromColumns(cloneSplitColumns(sourceWorkspace), sourcePaneId)
-    : undefined;
-  const activeTabId = movedTabs.some((tab) => tab.id === anchorTabId)
-    ? anchorTabId
-    : movedTabs[0].id;
-  const newPane = appendTabsToPane(
-    makePaneFromTab(uuid(), movedTabs[0]),
-    movedTabs.slice(1),
-    activeTabId,
-  );
+  const newColumns = selected.map(column => column.map(({ tabs, activeTab }) =>
+    appendTabsToPane(makePaneFromTab(uuid(), tabs[0]), tabs.slice(1), activeTab.id)));
 
-  listStore._updateWorkspacePanes(
-    sourceWorkspaceId,
-    sourcePanes,
-    sourceSplitColumns ? normalizeWorkspaceSplitColumns(sourceSplitColumns) : sourceSplitColumns,
-    removedSourcePane,
-  );
   listStore.createWorkspace(
     workspaceName,
     "1x1",
-    [newPane],
-    [[newPane.id]],
-    { id: targetWorkspaceId, activate: options?.activate, nameSource: options?.nameSource },
+    newColumns.flat(),
+    newColumns.map(column => column.map(pane => pane.id)),
+    { id: targetWorkspaceId, activate: options?.activate, nameSource: options?.nameSource, remainingPanesByWorkspace },
   );
-  removeWorkspaceIfEmpty(listStore, sourceWorkspaceId, sourcePanes);
+  // Merge of A3 (multi-pane minimap moves) and A4 (remove workspaces that lost their last tab):
+  // every source workspace the move emptied goes through A4's removal, judged against its state before the move,
+  // except when a detached child takes the last pane and must be able to dock back (A4 keepSourceForDock).
+  if (!options?.keepSourceForDock) {
+    for (const [id, panes] of remainingPanesByWorkspace) {
+      const before = listStore.workspaces.find(workspace => workspace.id === id);
+      if (before) removeWorkspaceIfEmpty(listStore, before, panes);
+    }
+  }
   return true;
 }
 
@@ -686,7 +702,7 @@ interface WorkspaceLayoutState {
     tabId: string,
     targetWorkspaceId: string,
     workspaceName: string,
-    options?: { activate?: boolean; nameSource?: "auto" },
+    options?: NewWorkspaceMoveOptions,
   ) => boolean;
   moveTabsToNewWorkspace: (
     sourceWorkspaceId: string,
@@ -695,14 +711,14 @@ interface WorkspaceLayoutState {
     anchorTabId: string,
     targetWorkspaceId: string,
     workspaceName: string,
-    options?: { activate?: boolean; nameSource?: "auto" },
+    options?: NewWorkspaceMoveOptions,
   ) => boolean;
   movePaneToNewWorkspace: (
     sourceWorkspaceId: string,
     sourcePaneId: string,
     targetWorkspaceId: string,
     workspaceName: string,
-    options?: { activate?: boolean; nameSource?: "auto" },
+    options?: NewWorkspaceMoveOptions,
   ) => boolean;
   
   // Helper to build initial panes for new workspace
@@ -899,14 +915,14 @@ export const useWorkspaceLayoutStore = create<WorkspaceLayoutState>(() => ({
   removePaneFromWorkspace: (workspaceId, paneId) => {
     const workspace = useWorkspaceListStore.getState().getWorkspace(workspaceId);
     if (!workspace) return;
-    if (workspace.panes.length <= 1) return; // never remove last pane
+    const newPanes = workspace.panes.filter(pane => pane.id !== paneId);
+    if (newPanes.length === workspace.panes.length) return;
+    if (removeWorkspaceIfEmpty(useWorkspaceListStore.getState(), workspace, newPanes) || newPanes.length === 0) return;
 
     const uiState = useUiStore.getState();
     if (uiState.zoomedPaneId === paneId) {
       uiState.setZoomedPaneId(null);
     }
-
-    const newPanes = workspace.panes.filter((p) => p.id !== paneId);
 
     // Update splitColumns if present
     let newSplitColumns = workspace.splitColumns;
@@ -1356,19 +1372,16 @@ export const useWorkspaceLayoutStore = create<WorkspaceLayoutState>(() => ({
     let nextActivePaneId: string | null | undefined;
     const currentActivePaneId = useUiStore.getState().activePaneId;
     const sourcePaneIndex = workspace.panes.findIndex((pane) => pane.id === paneId);
+    const removedTab = workspace.panes[sourcePaneIndex]?.tabs.find(tab => tab.id === tabId);
+    if (!removedTab) return;
     const newPanes = workspace.panes.flatMap((p) => {
       if (p.id !== paneId) return [p];
-      const removedTab = p.tabs.find((t) => t.id === tabId);
       const removedActiveTarget = Boolean(
         currentActivePaneId
-        && removedTab
         && (removedTab.sessionId === currentActivePaneId || p.sessionId === currentActivePaneId),
       );
       const remaining = p.tabs.filter((t) => t.id !== tabId);
       if (remaining.length === 0) {
-        if (workspace.panes.length <= 1) {
-          return [p];
-        }
         removedPane = true;
         return [];
       }
@@ -1380,6 +1393,7 @@ export const useWorkspaceLayoutStore = create<WorkspaceLayoutState>(() => ({
       return [clearPinIfMissing(applyActiveTabFields({ ...p, tabs: remaining }, activeTab))];
     });
 
+    if (removedPane && removeWorkspaceIfEmpty(useWorkspaceListStore.getState(), workspace, newPanes)) return;
     const nextSplitColumns = removedPane && workspace.splitColumns
       ? workspace.splitColumns
           .map((col) => col.filter((id) => id !== paneId))
@@ -1479,7 +1493,7 @@ export const useWorkspaceLayoutStore = create<WorkspaceLayoutState>(() => ({
       removedSourcePane,
     );
     listStore._updateWorkspacePanes(targetWorkspaceId, targetPanes);
-    removeWorkspaceIfEmpty(listStore, sourceWorkspaceId, sourcePanes);
+    removeWorkspaceIfEmpty(listStore, sourceWorkspace);
   },
 
   moveTabToSplit: (sourceWorkspaceId, sourcePaneId, tabId, targetWorkspaceId, targetPaneId, direction) => {
@@ -1547,7 +1561,7 @@ export const useWorkspaceLayoutStore = create<WorkspaceLayoutState>(() => ({
       true,
       splitInsertHint(cloneSplitColumns(targetWorkspace), targetPaneId, newPane.id, direction),
     );
-    removeWorkspaceIfEmpty(listStore, sourceWorkspaceId, sourcePanes);
+    removeWorkspaceIfEmpty(listStore, sourceWorkspace);
   },
 
   movePaneToPosition: (workspaceId, paneId, toColumn, toRow) => {
@@ -1635,7 +1649,7 @@ export const useWorkspaceLayoutStore = create<WorkspaceLayoutState>(() => ({
       true,
     );
     listStore._updateWorkspacePanes(targetWorkspaceId, targetPanes);
-    removeWorkspaceIfEmpty(listStore, sourceWorkspaceId, sourcePanes);
+    removeWorkspaceIfEmpty(listStore, sourceWorkspace);
   },
 
   insertRestoredPaneToSplit: (workspaceId, targetPaneId, pane, direction) => {
@@ -1703,7 +1717,7 @@ export const useWorkspaceLayoutStore = create<WorkspaceLayoutState>(() => ({
       true,
       splitInsertHint(cloneSplitColumns(targetWorkspace), targetPaneId, sourcePaneId, direction),
     );
-    removeWorkspaceIfEmpty(listStore, sourceWorkspaceId, sourcePanes);
+    removeWorkspaceIfEmpty(listStore, sourceWorkspace);
   },
 
   moveTabToNewWorkspace: (sourceWorkspaceId, sourcePaneId, tabId, targetWorkspaceId, workspaceName, options) => {
@@ -1762,7 +1776,7 @@ export const useWorkspaceLayoutStore = create<WorkspaceLayoutState>(() => ({
       [[sourcePane.id]],
       { id: targetWorkspaceId, activate: options?.activate, nameSource: options?.nameSource },
     );
-    removeWorkspaceIfEmpty(listStore, sourceWorkspaceId, sourcePanes);
+    if (!options?.keepSourceForDock) removeWorkspaceIfEmpty(listStore, sourceWorkspace);
     return true;
   },
 

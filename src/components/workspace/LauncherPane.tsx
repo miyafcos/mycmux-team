@@ -367,6 +367,8 @@ function LauncherTab({
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
   const [specTarget, setSpecTarget] = useState<string | null>(null);
   const [specRow, setSpecRow] = useState<SpecRow>("model");
+  // DOM focus stays in the search box while the user navigates the chips.
+  const [showChipCursor, setShowChipCursor] = useState(false);
   const [model, setModel] = useState("");
   const [specOpening, setSpecOpening] = useState(0);
   const [manualModel, setManualModel] = useState(false);
@@ -378,6 +380,13 @@ function LauncherTab({
   const [name, setName] = useState<string | null>(null);
   const [saveError, setSaveError] = useState<string | null>(null);
   const nameRef = useRef<HTMLInputElement>(null);
+  // A reopened field or an edit back to the same text is still a new draft.
+  const nameGeneration = useRef(0);
+  const updateName = useCallback((next: string | null) => {
+    nameGeneration.current += 1;
+    setName(next);
+    setSaveError(null);
+  }, []);
   const saveButtonRef = useRef<HTMLButtonElement>(null);
   const detection = useAgentServiceDetectionStore((state) => state.detection);
   const toolMissing = (id: string) => detection.status !== "success" || (detection.collab ?? detection.installed)?.[id] !== true;
@@ -858,8 +867,7 @@ function LauncherTab({
     pendingSaved.current = null;
     setSpecTarget(target);
     if (target === "claude") void useAgentServiceDetectionStore.getState().refresh();
-    setName(null);
-    setSaveError(null);
+    updateName(null);
     setSpecOpening((opening) => opening + 1);
     setSpecRow(specRowsFor(entry, isLaunchAccountTarget(target))[0]);
     setManualModel(false);
@@ -871,7 +879,7 @@ function LauncherTab({
     setSelectedAccount(previous => previous.id ? { id: "" } : previous);
     setAccountCursor("");
     clearAccountError();
-  }, [serviceVisible, clearAccountError]);
+  }, [serviceVisible, clearAccountError, updateName]);
 
   const activate = useCallback(
     async (item: LauncherItem) => {
@@ -944,18 +952,21 @@ function LauncherTab({
     if (name === null || specLaunchBlocked || saving.current) return;
     const normalized = normalizeClaudeLaunchName(name);
     if (!normalized) { setSaveError(S.combinationNameLength); return; }
+    const generation = nameGeneration.current;
+    let error: string | null = null;
     saving.current = true;
     try {
-      if (!await addSaved({ name: normalized, model, effort, profile })) {
-        setSaveError(S.combinationNameDuplicate);
-        return;
-      }
+      const added = await addSaved({ name: normalized, model, effort, profile });
+      if (!added) error = S.combinationNameDuplicate;
     } catch {
-      setSaveError(S.combinationSaveFailed);
-      return;
+      error = S.combinationSaveFailed;
     } finally { saving.current = false; }
-    setName(null);
-    setSaveError(null);
+    if (generation !== nameGeneration.current || !nameRef.current) return;
+    if (error) {
+      setSaveError(error);
+      return;
+    }
+    updateName(null);
     inputRef.current?.focus();
   };
 
@@ -981,6 +992,7 @@ function LauncherTab({
     } else {
       const step = event.key === "ArrowUp" || (event.key === "Tab" && event.shiftKey) ? -1 : 1;
       const next = moveSpecRow(specRows, "model", step);
+      setShowChipCursor(true);
       setSpecRow(next);
       if (next !== "model") inputRef.current?.focus();
     }
@@ -989,6 +1001,9 @@ function LauncherTab({
   const onKeyDown = (event: React.KeyboardEvent | KeyboardEvent) => {
     const native = "nativeEvent" in event ? event.nativeEvent : event;
     if (native.isComposing || native.keyCode === 229) return;
+    if (["ArrowDown", "ArrowUp", "ArrowLeft", "ArrowRight", "Tab", " ", "Enter"].includes(event.key)) {
+      setShowChipCursor(true);
+    }
     if (commandError && event.key === "Enter" && !specTarget) {
       event.preventDefault();
       return;
@@ -999,7 +1014,7 @@ function LauncherTab({
         if (native.target instanceof Element && native.target.closest("[data-save-combination]")) return;
         if (specRow === "save") {
           event.preventDefault();
-          if (!specLaunchBlocked) setName("");
+          if (!specLaunchBlocked) updateName("");
           return;
         }
       }
@@ -1400,7 +1415,11 @@ function LauncherTab({
       //
       // Bubbles up from the chips: each one suppresses the default to keep the
       // caret, and the pane still learns it was clicked.
-      onMouseDown={() => { hoverFocusGuardRef.current = null; claimFocus(); }}
+      onMouseDown={() => {
+        setShowChipCursor(false);
+        hoverFocusGuardRef.current = null;
+        claimFocus();
+      }}
       style={{
         position: "absolute",
         inset: 0,
@@ -1487,7 +1506,8 @@ function LauncherTab({
             <LaunchAccountRow key={specTarget} accounts={launchAccounts} value={account} cursorId={accountCursor} error={accountCheck.error}
               onChange={id => { setAccount(id); setAccountCursor(id); setSpecRow("account"); clearAccountError(); }}
               onOpenManagement={accountCheck.cancel}
-              highlighted={isActive && specRow === "account"} cursorChipRef={accountCursorChipRef} labelRef={accountLabelRef} onMouseDown={keepFocus} />
+              highlighted={isActive && specRow === "account"} showCursor={showChipCursor}
+              cursorChipRef={accountCursorChipRef} labelRef={accountLabelRef} onMouseDown={keepFocus} />
             <div ref={modelLabelRef} style={{ ...specLabel, ...(isActive && specRow === "model" ? { color: "var(--cmux-accent-text)" } : null) }}>{S.modelLabel}</div>
             {specModels.length > 0 && (
               <div onKeyDown={onManualModelKeyDown} style={{ display: "flex", flexWrap: "wrap", gap: 4, maxHeight: 104, overflowY: "auto" }}>
@@ -1576,8 +1596,9 @@ function LauncherTab({
             )}
             {specTarget === "claude" && (
               <>
-                <ClaudeLaunchRows profile={profile} activeRow={isActive ? specRow : null} cursors={profileCursors}
-                  localCodexModels={localCodexModels} missing={toolMissing} onSelect={selectProfileOption} keepFocus={keepFocus}
+                <ClaudeLaunchRows profile={profile} activeRow={isActive ? specRow : null} showCursor={showChipCursor}
+                  cursors={profileCursors} localCodexModels={localCodexModels} missing={toolMissing}
+                  onSelect={selectProfileOption} keepFocus={keepFocus}
                   labelStyle={specLabel} chipStyle={specChip} pressedStyle={specChipOn} />
                 {(detection.status === "failed" || detection.status === "waiting-for-path") &&
                   <button type="button" onClick={() => void useAgentServiceDetectionStore.getState().refresh()}>{S.detectToolsAgain}</button>}
@@ -1592,11 +1613,11 @@ function LauncherTab({
           {specTarget === "claude" && name !== null && (
             <form onSubmit={(event) => { event.preventDefault(); saveCombination(); }}>
               <input ref={nameRef} value={name} placeholder={S.combinationName} aria-label={S.combinationName}
-                onChange={(event) => { setName(event.target.value); setSaveError(null); }}
+                onChange={(event) => updateName(event.target.value)}
                 onKeyDown={(event) => {
                   if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
                   if (event.key === "Enter") { event.preventDefault(); saveCombination(); }
-                  if (event.key === "Escape") { event.preventDefault(); setName(null); inputRef.current?.focus(); }
+                  if (event.key === "Escape") { event.preventDefault(); updateName(null); inputRef.current?.focus(); }
                 }}
                 style={{ ...specControl, width: "100%" }} />
               <button type="submit" onMouseDown={keepFocus} style={moreButton}>{S.save}</button>
@@ -1615,7 +1636,7 @@ function LauncherTab({
             </button>
             {specTarget === "claude" && name === null && (
               <button type="button" data-save-combination ref={saveButtonRef} disabled={specLaunchBlocked} onMouseDown={keepFocus}
-                onFocus={() => setSpecRow("save")} onClick={() => setName("")}
+                onFocus={() => setSpecRow("save")} onClick={() => updateName("")}
                 style={{ ...specControl, width: "auto", ...(isActive && specRow === "save" ? { backgroundColor: "var(--cmux-selected)" } : null) }}>
                 {S.saveCombination}
               </button>

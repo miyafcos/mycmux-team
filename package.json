@@ -1,7 +1,7 @@
 {
   "name": "mycmux",
   "private": true,
-  "version": "0.90.19",
+  "version": "0.90.20",
   "type": "module",
   "scripts": {
     "dev": "vite",

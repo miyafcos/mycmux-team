@@ -168,6 +168,40 @@ describe("SocketListener production autosave subscriptions", () => {
     host = null;
   });
 
+  it.each([false, true])("cleans saved zero-tab workspaces on startup (legacy pane present: %s)", async keepLegacy => {
+    const { restoreWorkspaceConfigs: restore } =
+      await vi.importActual<typeof import("../../src/lib/workspaceRestore")>("../../src/lib/workspaceRestore");
+    vi.mocked(restoreWorkspaceConfigs).mockImplementationOnce(restore);
+    const row = { id: "old-empty", name: "Old", grid_template_id: "1x1", created_at: 1 };
+    const pane = { pane_id: "p", agent_id: "shell", label: null };
+    const workspaces = [
+      { ...row, panes: [] },
+      { ...row, id: "old-empty-pane", panes: [{ ...pane, tabs: [] }] },
+      ...(keepLegacy ? [{ ...row, id: "legacy", panes: [pane] }] : []),
+    ];
+    useWorkspaceListStore.setState({ workspaces: [], activeWorkspaceId: null });
+    productionRaceMocks.readAgentSessionMappings.mockResolvedValue({});
+    productionRaceMocks.loadPersistentData.mockResolvedValue({ supported: true, schemaVersion: 1,
+      data: { schema_version: 1, settings: { theme_id: "default" }, workspaces, active_workspace_id: row.id },
+    });
+
+    const Harness = () => { useWorkspacePersist(); return null; };
+    host = document.body.appendChild(document.createElement("div"));
+    root = createRoot(host);
+    await act(async () => root?.render(createElement(Harness)));
+
+    const expected = keepLegacy ? ["legacy"] : [];
+    const state = useWorkspaceListStore.getState();
+    expect(state.workspaces.map(ws => ws.id)).toEqual(expected);
+    expect(state.activeWorkspaceId).toBe(keepLegacy ? "legacy" : null);
+    if (keepLegacy) expect(state.workspaces[0].panes[0].tabs).toHaveLength(1);
+    await vi.waitFor(() => {
+      const saved = productionRaceMocks.savePersistentData.mock.calls.at(-1)?.[0];
+      expect(saved?.workspaces.map((ws: { id: string }) => ws.id)).toEqual(expected);
+    }, { timeout: 4000 });
+    expect(productionRaceMocks.killSession).not.toHaveBeenCalled();
+  });
+
   it("restores all four main workspaces when startup already shows only one persistable tab", async () => {
     const { restoreWorkspaceConfigs: restore } =
       await vi.importActual<typeof import("../../src/lib/workspaceRestore")>("../../src/lib/workspaceRestore");
@@ -351,7 +385,7 @@ describe("SocketListener production autosave subscriptions", () => {
         tabs: [{ tab_id: "live-tab", session_id: "pty-live", agent_id: "shell", type: "terminal" }] }],
     };
     productionRaceMocks.getWindowFragments.mockResolvedValue([{
-      window_label: label, workspaces: [saved], active_workspace_id: saved.id,
+      window_label: label, workspaces: [saved, { ...saved, id: "old-empty", panes: [{ ...saved.panes[0], tabs: [] }] }], active_workspace_id: saved.id,
       active_pane_id: "live-pane", active_tab_id: "live-tab",
     }, {
       window_label: label === "main" ? "mycmux-w1" : "main",

@@ -1704,7 +1704,7 @@ describe("TabGroupingPanel mounted interaction", () => {
   });
 
   it("keeps the runtime report and footer actions without showing post-apply notices after a remount", async () => {
-    const emptyWorkspaceMessage = `${tabGroupingStrings.emptyWorkspaces(2)} ${tabGroupingStrings.notDeleted}`;
+    const emptyWorkspaceMessage = tabGroupingStrings.emptyWorkspaces(2);
     setRuntimeUndo("available", { movedTabCount: 4, emptyWorkspaceIds: ["wsA", "wsB"] });
     await mountPanel();
     const record = useGroupingRuntimeStore.getState().undo;

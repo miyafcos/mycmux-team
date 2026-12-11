@@ -898,7 +898,7 @@ function PreviewWorkspaces({
               ) : null}
               <span>{workspace.name}</span>
               {isNew ? <span className="cmux-tab-grouping-badge">{tabGroupingStrings.newBadge}</span> : null}
-              {empty ? <span className="cmux-tab-grouping-badge">{tabGroupingStrings.notDeleted}</span> : null}
+              {empty ? <span className="cmux-tab-grouping-badge">{tabGroupingStrings.emptyWorkspaceBadge}</span> : null}
             </div>
             <div className="cmux-tab-grouping-columns">
               {(workspace.splitColumns ?? [workspace.panes.map((pane) => pane.id)]).map((column, columnIndex) => (
@@ -3388,7 +3388,7 @@ export function TabGroupingPanel({ open, visible, closing = false, intent = null
                   </div>
                   <div>{tabGroupingStrings.confirmSummaryNote}</div>
                   {displayedCompiled.transaction.expected.emptyWorkspaceIds.length > 0 ? (
-                    <div>{tabGroupingStrings.emptyWorkspaces(displayedCompiled.transaction.expected.emptyWorkspaceIds.length)} {tabGroupingStrings.notDeleted}</div>
+                    <div>{tabGroupingStrings.emptyWorkspaces(displayedCompiled.transaction.expected.emptyWorkspaceIds.length)}</div>
                   ) : null}
                 </div>
               ) : null}

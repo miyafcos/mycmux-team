@@ -18,6 +18,7 @@ SPACED_HOME = "sample home"
 JAPANESE_HOME = "例の作業 ' home"
 SAMPLE_PROJECT = "sample project"
 LAUNCHERS = {"bash": "launcher.sh", "powershell": "launcher.ps1"}
+LAUNCH_TIMEOUT_SECONDS = 50
 CLAUDE_NEW = ["--session-id", SESSION_ID, "--allow-dangerously-skip-permissions", "--permission-mode", "auto"]
 SUBAGENT_PROMPT = (
     "Subagent model candidates: sonnet, haiku. When you start a subagent, pass one of these as its model, "
@@ -70,6 +71,7 @@ def capture_launch(
     spaced_home: bool = False, marked: bool = False, guard_probe: bool = False,
     home_name: str | None = None, parent_zsh: bool = False, start_at_parent: bool = False,
     expect_launch: bool = True, runtime_name: str = "runtime", handoff_name: str = "handoff.md", tab_id: str = SESSION_ID,
+    missing_profile_path: str | None = None, timeout: int = LAUNCH_TIMEOUT_SECONDS,
 ) -> dict:
     launcher = launcher or ROOT / "src-tauri/src" / LAUNCHERS[shell]
     if (windows_bash or shell == "powershell") and os.name != "nt":
@@ -85,8 +87,9 @@ def capture_launch(
     bin_dir = root / "bin"
     home_bin = home / "bin"
     cwd = root / SAMPLE_PROJECT
-    for directory in (home_bin, bin_dir, root / runtime_name, cwd):
+    for directory in (home_bin, bin_dir, cwd):
         directory.mkdir(parents=True)
+    (root / runtime_name).mkdir(parents=True, exist_ok=True)
     env = {k: os.environ[k] for k in (
         "PATH", "SystemRoot", "SystemDrive", "WINDIR", "PATHEXT", "COMSPEC", "TEMP", "TMP",
     ) if k in os.environ}
@@ -116,12 +119,13 @@ def capture_launch(
     if selected:
         profile_name = "v3-1845f888d18ebfdc578622c1" if flag == "subagent" else PROFILE_NAME
         profile_dir = runtime / "profiles" / profile_name
-        if flag != "missing":
-            profile_dir.mkdir(parents=True)
-            settings = PROFILE_ENV if flag != "subagent" else {"MYCMUX_SUBAGENT_MODELS": "sonnet,haiku"}
-            (profile_dir / "settings.json").write_text(json.dumps({"env": settings}), encoding="utf-8")
-            (profile_dir / "prompt.txt").write_text(PROMPT if flag != "subagent" else SUBAGENT_PROMPT, encoding="utf-8")
-            env.update(settings)
+        profile_dir.mkdir(parents=True)
+        settings = PROFILE_ENV if flag != "subagent" else {"MYCMUX_SUBAGENT_MODELS": "sonnet,haiku"}
+        (profile_dir / "settings.json").write_text(json.dumps({"env": settings}), encoding="utf-8")
+        (profile_dir / "prompt.txt").write_text(PROMPT if flag != "subagent" else SUBAGENT_PROMPT, encoding="utf-8")
+        env.update(settings)
+        if missing_profile_path is not None:
+            (profile_dir / missing_profile_path).rename(root / "unavailable-profile")
         markers.mkdir(parents=True)
         env["TEST_PROFILE_MARKERS"] = str(markers)
         parent_modes = {"resume", "resume-target", "fallback", "missing-transcript", "downgrade", "manual-resume"}
@@ -256,6 +260,7 @@ printf '\nAFTER:%s\nNO_COLOR_AFTER:%s\n' "${CODEX_COLLAB-unset}" "${NO_COLOR-uns
     else:
         command = [exe, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", r'''
 if ($HOME -ne $env:USERPROFILE) { throw 'PowerShell home is outside the fixture' }
+[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
 . $env:TEST_LAUNCHER
 if ($env:TEST_MANUAL_RESUME) { claude --resume $env:TEST_MANUAL_RESUME }
 $after = if ($env:CODEX_COLLAB) { $env:CODEX_COLLAB } else { "unset" }
@@ -268,7 +273,7 @@ $after = if ($env:CODEX_COLLAB) { $env:CODEX_COLLAB } else { "unset" }
         assert shell == "powershell"
         command[-1] = "Set-Location -LiteralPath $env:TEST_CWD\n" + command[-1]
     result = subprocess.run(command, cwd=root if start_at_parent else cwd, env=env, capture_output=True, text=True, encoding="utf-8",
-                            errors="replace", timeout=50)
+                            errors="replace", timeout=timeout)
     assert result.returncode == 0, (result.stdout, result.stderr)
     if not expect_launch:
         assert not capture.exists(), "Claude was launched with a record it could not apply"
@@ -350,8 +355,8 @@ def test_launch_profile_argv_and_record(shell, windows_bash, mode, launch_root):
 
 
 @pytest.mark.parametrize(("shell", "windows_bash"), SHELLS)
-@pytest.mark.parametrize("selection", [None, "subagent", "missing"])
-def test_default_subagent_only_and_missing_profile(shell, windows_bash, selection, tmp_path):
+@pytest.mark.parametrize("selection", [None, "subagent"])
+def test_default_and_subagent_only_profile(shell, windows_bash, selection, tmp_path):
     actual = capture_launch(shell, tmp_path / "case", selection, windows_bash=windows_bash)
     assert actual["CODEX_COLLAB"] == "unset"
     if selection == "subagent":
@@ -360,12 +365,42 @@ def test_default_subagent_only_and_missing_profile(shell, windows_bash, selectio
         assert actual["MYCMUX_SUBAGENT_MODELS"] == "sonnet,haiku"
         assert actual["CLAUDE_CODE_SUBAGENT_MODEL"] == "inherited"
     else:
-        expected = list(CLAUDE_NEW)
-        if selection == "missing":
-            assert (actual["stderr"] + actual["stdout"]).count("Claude launch profile is unavailable") == 1
-        assert actual["argv"] == expected
-        if selection is None:
-            assert actual["CLAUDE_CODE_SUBAGENT_MODEL"] == "inherited"
+        assert actual["argv"] == CLAUDE_NEW
+        assert actual["CLAUDE_CODE_SUBAGENT_MODEL"] == "inherited"
+
+
+@pytest.mark.parametrize(("shell", "windows_bash"), SHELLS)
+@pytest.mark.parametrize("missing", ["settings.json", "prompt.txt", pytest.param(".", id="profile-directory")])
+def test_missing_profile_stops_selected_new_launch(shell, windows_bash, missing, launch_root):
+    result = capture_launch(shell, launch_root, "1", windows_bash=windows_bash,
+                            missing_profile_path=missing, expect_launch=False)
+    notice = result["stdout"] + result["stderr"]
+    assert notice.count("設定ファイルが見つかりません") == 1
+    assert "起動を中止しました" in notice
+    assert "組み合わせを選び直して" in notice
+    runtime = launch_root / "runtime"
+    records = runtime / "claude-launch"
+    assert not list((records / "claims").iterdir())
+    assert not (records / "sessions" / SESSION_ID).exists()
+    assert not (records / "required" / SESSION_ID).exists()
+    assert not (runtime / "pane-sessions" / f"{SESSION_ID}.txt").exists()
+
+
+@pytest.mark.parametrize(("shell", "windows_bash"), SHELLS)
+@pytest.mark.parametrize("mode", ["resume", "missing-transcript", "downgrade"])
+def test_missing_profile_keeps_resume_behavior(shell, windows_bash, mode, launch_root):
+    result = capture_launch(shell, launch_root, "1", mode=mode, windows_bash=windows_bash,
+                            missing_profile_path="settings.json")
+    assert (result["stdout"] + result["stderr"]).count("Claude launch profile is unavailable") == 1
+    assert "--settings" not in result["argv"]
+    assert result["MYCMUX_COLLAB"] == "unset"
+    assert result["saved_session_ids"] == [SESSION_ID]
+    if mode == "resume":
+        assert result["argv"][-2:] == ["--resume", SESSION_ID]
+    else:
+        sid = result["argv"][result["argv"].index("--session-id") + 1]
+        assert sid != SESSION_ID
+        assert (launch_root / "runtime/claude-launch/claims" / sid).is_file()
 
 
 @pytest.mark.parametrize(("target", "model", "effort"), [
@@ -525,10 +560,15 @@ def test_simultaneous_reader_sees_only_the_completed_conversation_record(shell, 
     case = tmp_path / "case"
     runtime = case / "runtime"
     record = runtime / "claude-launch/sessions" / SESSION_ID
+    # Allow for slow shell startup and give the launcher its usual budget after staging.
+    staging_timeout = 60
     with ThreadPoolExecutor(max_workers=1) as pool:
-        writer = pool.submit(capture_launch, shell, case, "1", windows_bash=windows_bash, launcher=launcher)
+        writer = pool.submit(
+            capture_launch, shell, case, "1", windows_bash=windows_bash, launcher=launcher,
+            timeout=staging_timeout + LAUNCH_TIMEOUT_SECONDS,
+        )
         try:
-            deadline = monotonic() + 12
+            deadline = monotonic() + staging_timeout
             while not (runtime / "writing").is_file():
                 if writer.done(): writer.result()
                 assert monotonic() < deadline, "writer did not reach its staging point"
@@ -541,26 +581,29 @@ def test_simultaneous_reader_sees_only_the_completed_conversation_record(shell, 
     assert raw.endswith(b"\n") and len(raw.splitlines()) == 1 and json.loads(raw) == PROFILE_RECORD
 
 @pytest.mark.parametrize(("shell", "windows_bash"), SHELLS)
-def test_recreated_settings_cannot_change_the_committed_new_launch(shell, windows_bash, tmp_path):
+def test_profile_returning_after_missing_check_does_not_restart_launch(shell, windows_bash, tmp_path):
     original = (ROOT / "src-tauri/src" / LAUNCHERS[shell]).read_text(encoding="utf-8")
     if shell == "bash":
-        anchor = "__write_session_mapping() {"
-        restore = '\n  local p="$MYCMUX_RUNTIME_DIR/claude-launch/profiles/' + PROFILE_NAME + '"; mkdir -p "$p"; echo "{}" > "$p/settings.json"; echo restored > "$p/prompt.txt"\n'
-        changed = original.replace(anchor, anchor + restore, 1)
+        anchor = '[ ! -f "$root/profiles/$__MYCMUX_PROFILE/prompt.txt" ]; then'
+        restore = '    mv -- "$MYCMUX_RUNTIME_DIR/../unavailable-profile" "$root/profiles/$__MYCMUX_PROFILE"'
     else:
-        begin = original.index("function Write-MycmuxSessionMapping {")
-        end = original.index("\n", original.index(")", original.index("  param(", begin)))
-        restore = '\n  $fixtureProfile = Join-Path $env:MYCMUX_RUNTIME_DIR "claude-launch/profiles/' + PROFILE_NAME + '"; [void][IO.Directory]::CreateDirectory($fixtureProfile); [IO.File]::WriteAllText((Join-Path $fixtureProfile "settings.json"), "{}"); [IO.File]::WriteAllText((Join-Path $fixtureProfile "prompt.txt"), "restored")\n'
-        changed = original[:end] + restore + original[end:]
-    assert changed != original
+        anchor = "-not [IO.File]::Exists((Join-Path $profileDir 'prompt.txt'))) {"
+        restore = '    [IO.Directory]::Move((Join-Path $env:MYCMUX_RUNTIME_DIR "../unavailable-profile"), $profileDir)'
+    assert original.count(anchor) == 1
     launcher = tmp_path / LAUNCHERS[shell]
-    launcher.write_bytes(changed.encode("utf-8"))
+    launcher.write_bytes(original.replace(anchor, anchor + "\n" + restore).encode("utf-8"))
     case = tmp_path / "case"
-    result = capture_launch(shell, case, "missing", windows_bash=windows_bash, launcher=launcher)
-    assert (case / "runtime/claude-launch/profiles" / PROFILE_NAME / "settings.json").is_file()
-    assert "--settings" not in result["argv"] and result["MYCMUX_COLLAB"] == "unset"
-    assert not result["launch_record"]
-    assert not (case / "runtime/claude-launch/sessions" / SESSION_ID).exists()
+    records = case / "runtime/claude-launch"
+    claims = records / "claims"
+    claims.mkdir(parents=True)
+    previous_claim = claims / SESSION_ID
+    previous_claim.write_text("previous launch", encoding="ascii")
+    capture_launch(shell, case, "1", windows_bash=windows_bash, launcher=launcher,
+                   missing_profile_path=".", expect_launch=False)
+    assert (records / "profiles" / PROFILE_NAME / "settings.json").is_file()
+    assert list(claims.iterdir()) == [previous_claim]
+    assert previous_claim.read_text(encoding="ascii") == "previous launch"
+    assert not list((records / "sessions").iterdir())
 
 
 def test_bash_publishes_one_complete_record_on_a_filesystem_without_links(tmp_path):

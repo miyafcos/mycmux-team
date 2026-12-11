@@ -199,7 +199,7 @@ function global:claude {
 }
 
 function Write-MycmuxClaudeLaunchRecord {
-  param([string]$Id)
+  param([string]$Id, [switch]$ResumeFallback)
   if ($script:MycmuxProfile -cnotmatch '^v3-[0-9a-f]{24}$') { return $true }
   if ($Id -cnotmatch '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$') { return $false }
   $runtime = if ($env:MYCMUX_RUNTIME_DIR) { $env:MYCMUX_RUNTIME_DIR } else { Join-Path $HOME '.mycmux' }
@@ -210,8 +210,14 @@ function Write-MycmuxClaudeLaunchRecord {
     $script:MycmuxProfile = $null
     $script:MycmuxProfileRecord = $null
     $script:MycmuxProfileEnv = @{}
-    Write-Warning 'Claude launch profile is unavailable; starting without it.'
-    return $true
+    # A resume fallback (in the shell or in Rust) inherits the previous conversation's profile.
+    if ($ResumeFallback -or $script:MycmuxClaudeFresh -ceq '1') {
+      Write-Warning 'Claude launch profile is unavailable; starting without it.'
+      return $true
+    }
+    [IO.File]::Delete((Join-Path (Join-Path $root 'claims') $Id))
+    Write-Warning '組み合わせの設定ファイルが見つかりません。Claude Code の起動を中止しました。起動メニューで組み合わせを選び直してください。'
+    return $false
   }
   try {
     if (-not $script:MycmuxProfileRecord) { throw 'Missing launch record' }
@@ -1150,7 +1156,7 @@ function Invoke-MycmuxResumeFromEnv {
         $script:MycmuxPendingLaunchKind = "new"
         Write-Host "  Previous conversation could not be restored; starting a new session."
         $sid = Get-MycmuxStableSessionId (Get-MycmuxClaudeProjectDir) -Fresh
-        if (-not (Write-MycmuxClaudeLaunchRecord $sid)) { return $true }
+        if (-not (Write-MycmuxClaudeLaunchRecord $sid -ResumeFallback)) { return $true }
         Write-MycmuxSessionMapping $env:MYCMUX_PANE_SESSION_ID "claude" $sid
         Invoke-MycmuxCommandArray -Command (Add-MycmuxLaunchSpecToCommandArray @("claude", "--allow-dangerously-skip-permissions", "--permission-mode", "auto", "--session-id", $sid))
       }

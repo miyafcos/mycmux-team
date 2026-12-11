@@ -59,7 +59,7 @@ export interface RestoreResult {
 /**
  * Restore configs into the list/layout stores. Explicit header/center merges
  * select the incoming tab without changing the active workspace. Call sites
- * decide workspace selection (startup restores it; adoption keeps it).
+ * decide workspace selection. A returning detached pane selects its origin if no workspace is active.
  */
 export function restoreWorkspaceConfigs(
   configs: WorkspaceConfig[],
@@ -69,6 +69,14 @@ export function restoreWorkspaceConfigs(
   const layoutStore = useWorkspaceLayoutStore.getState();
   const restoredWorkspaceIds: string[] = [];
   let activePaneSessionId: string | null = null;
+
+  function recordRestored(cfg: WorkspaceConfig, workspaceId: string): void {
+    restoredWorkspaceIds.push(workspaceId);
+    if (selection.dockDetached && !cfg.preserve_workspace_identity
+      && cfg.detached_from?.workspace_id === workspaceId && !listStore.getActiveWorkspace()) {
+      listStore.setActiveWorkspace(workspaceId);
+    }
+  }
 
   for (const cfg of configs) {
     const currentWorkspaces = useWorkspaceListStore.getState().workspaces;
@@ -101,7 +109,7 @@ export function restoreWorkspaceConfigs(
       const returnedPane = layoutStore.restorePanes(workspace.id,
         [{ ...paneConfig, pane_id: paneId }], [[0]], "1x1").panes[0];
       if (returnedPane?.tabs.length && layoutStore.insertRestoredPaneToSplit(workspace.id, target.paneId, returnedPane, target.zone)) {
-        restoredWorkspaceIds.push(workspace.id);
+        recordRestored(cfg, workspace.id);
         if (cfg.id === selection.activeWorkspaceId) activePaneSessionId = returnedPane.sessionId;
         continue;
       }
@@ -119,7 +127,7 @@ export function restoreWorkspaceConfigs(
       if (target.newColumn || column === columns.length) columns.splice(column, 0, [returnedPane.id]);
       else columns[column].splice(Math.min(target.row, columns[column].length), 0, returnedPane.id);
       listStore._updateWorkspacePanes(workspace.id, [...workspace.panes, returnedPane], columns, true);
-      restoredWorkspaceIds.push(workspace.id);
+      recordRestored(cfg, workspace.id);
       if (cfg.id === selection.activeWorkspaceId) activePaneSessionId = returnedPane.tabs[0].sessionId;
       continue;
     }
@@ -142,7 +150,7 @@ export function restoreWorkspaceConfigs(
         candidate.id === pane.id ? returnedPane : candidate));
       const returnedActiveTab = tabs.find((tab) => tab.id === restored.panes[0]?.activeTabId) ?? tabs[0];
       if (selectMergedTab) selectPaneHeaderTab(workspace.id, pane.id, returnedActiveTab.id);
-      restoredWorkspaceIds.push(workspace.id);
+      recordRestored(cfg, workspace.id);
       if (cfg.id === selection.activeWorkspaceId) activePaneSessionId = selectMergedTab ? returnedActiveTab.sessionId : tabs[0].sessionId;
       continue;
     }
@@ -183,7 +191,7 @@ export function restoreWorkspaceConfigs(
       current._replaceWorkspaces(current.workspaces.map((workspace) =>
         workspace.id === cfg.id ? { ...workspace, ...detachedMetadata(cfg) } : workspace));
     }
-    restoredWorkspaceIds.push(cfg.id);
+    recordRestored(cfg, cfg.id);
 
     if (cfg.id === selection.activeWorkspaceId) {
       const activePane = selection.activePaneId

@@ -103,6 +103,8 @@ export interface GroupingGroup {
 export interface GroupingPlan {
   /** Registered/user evidence may contain punctuation or English generic words. */
   nameSource?: "evidence";
+  /** A fixed-attribute plan preserves the user's existing named desks. */
+  preserveNamedWorkspaces?: true;
   planId: string;
   title: string;
   rationale: string;
