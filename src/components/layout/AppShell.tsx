@@ -1,6 +1,8 @@
-import { useState, useCallback, useEffect, useRef, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent } from "react";
+import { useState, useCallback, useEffect, useMemo, useRef, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent } from "react";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import type { ThemeBackgroundSettings, Workspace } from "../../types";
+import { readingPlan } from "../../lib/theme/readingSurfaces";
+import "../theme/themeBackground.css";
 import {
   useWorkspaceListStore,
   useWorkspaceLayoutStore,
@@ -37,7 +39,7 @@ import { connectAppShellRequests, refusePendingAccountManagementRequests } from 
 import { DashboardView } from "../dashboard/DashboardView";
 import { GroupingFlightHost } from "./GroupingFlightHost";
 import { GroupingStatusBar } from "../dashboard/GroupingStatusBar";
-import { useThemeStore } from "../../stores/themeStore";
+import { displayedBackground, useThemeStore } from "../../stores/themeStore";
 import ErrorBoundary from "../common/ErrorBoundary";
 import { resolveCompositionPolicy } from "../../lib/theme/resolveTheme";
 import {
@@ -51,6 +53,7 @@ import { focusController } from "../../lib/focusController";
 import { OVERLAY_EXIT_MS, useDeferredUnmount } from "../../hooks/useDeferredUnmount";
 import { closePaneOperation } from "../../lib/paneCloseOperation";
 import { beginLayoutOperation, isPreparingLayoutQuit } from "../../lib/layoutQuit";
+import type { ArtifactDiscardConsent } from "../../stores/artifactDraftStore";
 import { confirmPaneClose } from "../../lib/paneCloseConfirmation";
 import { closeWorkspaceAfterConfirmation, prepareTrialWorkspaceClose } from "../../lib/workspaceClose";
 import { agentWireTrialBoot, cancelTrialClose, trialClosePresentation } from "../../lib/agentWireProduct";
@@ -192,7 +195,13 @@ function AppBackgroundLayer({
     <div style={{ position: "absolute", inset: 0, overflow: "hidden", pointerEvents: "none", zIndex: 0 }}>
       <div style={{ position: "absolute", inset: 0, background: "var(--cmux-bg-solid)" }} />
       {background.mode === "scene" && (
-        <WinterNightBackground terminalColor={terminalColor} terminalOpacity={background.terminalOpacity} sceneId={background.sceneId} fireworksEnabled={background.completionFireworks ?? true} sidebarWidth={sidebarWidth} />
+        <WinterNightBackground
+          terminalColor={terminalColor}
+          terminalOpacity={terminalColor ? background.terminalOpacity : undefined}
+          sceneId={background.sceneId}
+          fireworksEnabled={background.completionFireworks ?? true}
+          sidebarWidth={sidebarWidth}
+        />
       )}
       {background.mode !== "scene" && hasVisualBackground && (
         <>
@@ -548,7 +557,7 @@ export default function AppShell({ uiVariant = "default" }: AppShellProps) {
   );
   const getActionsForEvent = useKeybindingStore((s) => s.getActionsForEvent);
   const currentTheme = useThemeStore((s) => s.theme);
-  const themeBackground = useThemeStore((s) => s.themeTweaks.background);
+  const themeBackground = useThemeStore(displayedBackground);
   const fontFamily = useThemeStore((s) => s.fontFamily);
   const fontSize = useThemeStore((s) => s.fontSize);
   const lineHeight = useThemeStore((s) => s.lineHeight);
@@ -596,10 +605,15 @@ export default function AppShell({ uiVariant = "default" }: AppShellProps) {
   // one surface cannot end up translucent while another stays opaque — and a
   // download's percent ticks cannot re-render every mounted terminal.
   const mediaActive = useEffectiveMediaActive(themeBackground, wallpaperCache);
+  const readable = themeBackground.surfacePolicy === "readable-v1";
+  const reading = useMemo(
+    () => readable ? readingPlan(currentTheme, themeBackground, mediaActive) : undefined,
+    [readable, currentTheme, themeBackground, mediaActive],
+  );
 
   const themeVars = buildThemeVars({
     theme: currentTheme,
-    background: themeBackground,
+    background: reading?.paint ?? themeBackground,
     uiDensity,
     fontFamily,
     fontSize,
@@ -715,6 +729,7 @@ export default function AppShell({ uiVariant = "default" }: AppShellProps) {
       const finish = beginLayoutOperation();
       if (!finish) return;
       try {
+        const approvedDrafts: ArtifactDiscardConsent = new Set();
         const workspaceName = requestedWorkspace.name ?? "ワークスペース";
         if (agentWireTrialBoot()) {
           const plan = await prepareTrialWorkspaceClose(id);
@@ -722,14 +737,14 @@ export default function AppShell({ uiVariant = "default" }: AppShellProps) {
             const latest = useWorkspaceListStore.getState();
             const { panes, targetLabels } = trialClosePresentation(plan, latest.workspaces, { kind: "workspace", workspaceId: id });
             const currentName = latest.getWorkspace(id)?.name ?? workspaceName;
-            if (!await confirmPaneClose(panes, "workspace", { workspaceName: currentName, targetLabels })) return;
-            await closeWorkspaceAfterConfirmation(id, plan);
+            if (!await confirmPaneClose(panes, "workspace", { workspaceName: currentName, targetLabels, approvedDrafts })) return;
+            await closeWorkspaceAfterConfirmation(id, plan, approvedDrafts);
           } finally {
             await cancelTrialClose(plan.operation).catch(() => {});
           }
           return;
         }
-        if (!await confirmPaneClose(requestedWorkspace.panes, "workspace", { workspaceName })) return;
+        if (!await confirmPaneClose(requestedWorkspace.panes, "workspace", { workspaceName, approvedDrafts })) return;
 
         // Re-read fresh from the store (not the `workspaces` closure) — panes
         // can be added to this workspace while confirm() was awaited (drag-and-
@@ -739,8 +754,8 @@ export default function AppShell({ uiVariant = "default" }: AppShellProps) {
         const ws = listState.workspaces.find((w) => w.id === id);
         if (ws && ws.panes.flatMap((pane) => pane.tabs).map((tab) => tab.sessionId).join("\0")
           !== requestedWorkspace.panes.flatMap((pane) => pane.tabs).map((tab) => tab.sessionId).join("\0")
-          && !await confirmPaneClose(ws.panes, "workspace", { workspaceName })) return;
-        await closeWorkspaceAfterConfirmation(id);
+          && !await confirmPaneClose(ws.panes, "workspace", { workspaceName, approvedDrafts })) return;
+        await closeWorkspaceAfterConfirmation(id, undefined, approvedDrafts);
       } finally {
         finish();
       }
@@ -1128,6 +1143,7 @@ export default function AppShell({ uiVariant = "default" }: AppShellProps) {
       className={uiVariant === "cmux" ? "ui-cmux" : undefined}
       data-cmux-themed-root="true"
       data-cmux-theme={currentTheme.id}
+      data-bg-reading={readable || undefined}
       data-hanabi-glass={themeBackground.mode === "scene" && !themeBackground.solidSurfaces ? "true" : undefined}
       data-cmux-zoom-active={zoomedPaneId && !dashboardOpen ? "true" : undefined}
       style={{
@@ -1147,8 +1163,8 @@ export default function AppShell({ uiVariant = "default" }: AppShellProps) {
       }}
     >
       <AppBackgroundLayer
-        background={themeBackground}
-        terminalColor={currentTheme.id === "hanabi" && !themeBackground.solidSurfaces ? currentTheme.terminal.background : undefined}
+        background={reading && !mediaActive ? { ...themeBackground, mode: "solid" } : themeBackground}
+        terminalColor={!readable && currentTheme.id === "hanabi" && !themeBackground.solidSurfaces ? currentTheme.terminal.background : undefined}
         presetImagePath={presetImagePath}
         tone={backgroundComposition.wallpaperTone}
         toneColor={backgroundComposition.wallpaperToneColor}
@@ -1188,6 +1204,7 @@ export default function AppShell({ uiVariant = "default" }: AppShellProps) {
         <div
           data-cmux-hide-during-pane-zoom={zoomedPaneId ? "true" : undefined}
           style={{
+            ...reading?.vars,
             width: sidebarCollapsed ? 0 : sidebarWidth,
             overflow: "hidden",
             flexShrink: 0,
@@ -1219,7 +1236,7 @@ export default function AppShell({ uiVariant = "default" }: AppShellProps) {
           }}
         >
           <div inert={showSetup || accountsPanelVisible || dashboardOpen}
-            style={{ position: "absolute", inset: 0, visibility: dashboardOpen ? "hidden" : "visible", pointerEvents: dashboardOpen ? "none" : "auto" }}>
+            style={{ ...reading?.vars, position: "absolute", inset: 0, visibility: dashboardOpen ? "hidden" : "visible", pointerEvents: dashboardOpen ? "none" : "auto" }}>
             <LauncherCoveredContext.Provider value={showSetup || accountsPanelVisible || settingsMounted || dashboardOpen}>
               <WorkspaceView />
             </LauncherCoveredContext.Provider>

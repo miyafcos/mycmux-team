@@ -94,8 +94,8 @@ describe("modelForProviderSwitch", () => {
 
 describe("current model presets", () => {
   it("offers current models while preserving the configured defaults and legacy presets", () => {
-    expect(aiProviderDef("codex").presets.slice(0, 2).map(({ id }) => id)).toEqual(["gpt-6.2-sol", "gpt-6.2-astra"]);
-    for (const model of ["gpt-6.2-sol", "gpt-6.2-astra", "gpt-6-astra", "gpt-6.1-sol", "gpt-6-sol", "gpt-6-luna"]) {
+    expect(aiProviderDef("codex").presets.slice(0, 2).map(({ id }) => id)).toEqual(["gpt-6.2-sol", "gpt-6.3-astra"]);
+    for (const model of ["gpt-6.2-sol", "gpt-6.3-astra", "gpt-6.2-astra", "gpt-6-astra", "gpt-6.1-sol", "gpt-6-sol", "gpt-6-luna"]) {
       expect(classifyModelForProvider("codex", model)).toBe("preset");
     }
     for (const model of ["claude-fable-5-2", "claude-haiku-5-5", "claude-fable-5-1", "claude-opus-5-5", "claude-sonnet-5-5"]) {

@@ -129,10 +129,15 @@ describe("single background preset segment and tweak reset contract", () => {
     expect(picker).not.toContain("<BackgroundPresetSegment");
     expect(panel).toContain("<BackgroundPresetSegment");
     expect(picker).not.toContain("solidSurfacesLabel");
-    // Both background-only reset and full tweak reset live together in ThemeTweakPanel, never duplicated in ThemeBackgroundPanel.
-    expect(tweak).toContain("onClick={() => setThemeBackground(DEFAULT_THEME_BACKGROUND)}");
+    // The background-only reset lives once in the heading and clears the edit mark.
+    // A full reset remains a separate action with the colour controls.
+    expect(tweak.match(/<ThemeBackgroundPanel\b/g)).toHaveLength(1);
+    expect(tweak).not.toContain("resetThemeBackground");
+    expect(tweak).not.toContain("setThemeBackground(DEFAULT_THEME_BACKGROUND)");
+    expect(panel.match(/state\.resetThemeBackground/g)).toHaveLength(1);
+    expect(panel).toContain("appearanceStrings.resetBackgroundTitle");
+    expect(panel.match(/背景を初期化/g)).toHaveLength(1);
     expect(tweak).toContain("onClick={resetThemeTweaks}");
-    expect(tweak).toContain("appearanceStrings.resetBackgroundLabel");
     expect(tweak).toContain("appearanceStrings.resetAllTweaksLabel");
     expect(panel).not.toContain("resetThemeTweaks");
     expect(panel).not.toContain(">リセット<");

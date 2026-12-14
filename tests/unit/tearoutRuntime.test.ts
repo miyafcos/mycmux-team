@@ -675,6 +675,12 @@ describe("tear-out failure and Esc at the actual transfer entry", () => {
       }
       const delivered = mocks.emitTo.mock.calls.find(([, event]) => event.endsWith("tearout-delivery"))![2];
       expect(delivered.configs[0].panes[0].tabs).toEqual([expect.objectContaining({ tab_id: "tab", session_id: "pty-original" })]);
+      if (shape === "whole-workspace") {
+        expect(delivered.configs[0]).toMatchObject({ id: source.id, name: source.name, detached_from: { workspace_id: source.id } });
+        expect(restoreWorkspaceConfigs(delivered.configs, { dockDetached: true }).restoredWorkspaceIds).toEqual([source.id]);
+        expect(state.getWorkspace(source.id)).toMatchObject({ name: source.name, panes: [{ id: "pane", tabs: [{ id: "tab", sessionId: "pty-original" }] }] });
+        expect(useWorkspaceListStore.getState().activeWorkspaceId).toBe(neighbor.id);
+      }
       expect(mocks.invoke).toHaveBeenCalledWith("tearout_settle", { label: "mycmux-w42" });
       expect(mocks.invoke.mock.calls.some(([cmd, args]) => cmd === "tearout_phase" && args.phase === "rolled_back")).toBe(false);
     },
@@ -1299,6 +1305,64 @@ describe("mixed-session transfer reliability", () => {
     try { expect(rejected).toMatchObject({ failure_reason: "tearout_move_busy", failure_phase: "restoring", released_at: null, released: false }); }
     finally { attached(); await first; }
   });
+  it.each(["retired", "reply lost"])("COR-004 reconnects without touching a replacement child (%s)", async status => {
+    const { useToastStore } = await import("../../src/stores/toastStore");
+    useToastStore.setState({ toasts: [] });
+    const base = mocks.invoke.getMockImplementation()!;
+    const label = "mycmux-w42";
+    const successor = { label, token: "other-operation", closing: false, workspaces: ["other"], draft: "unsent" };
+    const original = { ...successor, token: "", workspaces: ["source"] };
+    let current = original;
+    let retired = 0;
+    let rollbackCount = 0;
+    let reserved = false;
+    mocks.invoke.mockImplementation(async (command: string, args: any) => {
+      if (command === "tearout_take_spare") original.token = args?.rollbackToken;
+      if (command === "tearout_prepare") reserved = true;
+      if (command === "tearout_phase" && args.phase === "rolled_back") {
+        rollbackCount++;
+        reserved = false;
+      }
+      if (command === "tearout_forget") return !reserved;
+      if (command === "tearout_retire" && args.label === label) {
+        retired++;
+        if (!args.rollbackToken || args.rollbackToken === current.token) {
+          current.closing = true;
+          current.workspaces = [];
+          current.draft = "";
+        }
+        if (retired === 1 && status === "reply lost") throw new Error("reply lost");
+        return;
+      }
+      return base(command, args);
+    });
+    let fail!: (error: Error) => void;
+    if (status === "retired") mocks.attachmentReady = new Promise<void>((_, reject) => { fail = reject; });
+    const first = tearoutTab(item, gap, { x: 10, y: 10 });
+    if (status === "retired") {
+      await vi.waitFor(() => expect(mocks.attachments).toHaveBeenCalledOnce());
+      fail(new Error("tearout_restore_attachment_timeout"));
+    }
+    await first;
+    expect(original.closing).toBe(true);
+    const notice = useToastStore.getState().toasts.find(toast => toast.kind === "error")!;
+    current = successor;
+    mocks.attachmentReady = Promise.resolve();
+    mocks.attachments.mockClear();
+    notice.actions!.find(action => action.label === "再接続する")!.run();
+    await vi.waitFor(() => expect(tearoutOperationBusy()).toBe(false));
+    expect(mocks.attachments).toHaveBeenCalledExactlyOnceWith(["pty-original"]);
+    expect(useWorkspaceListStore.getState().getWorkspace("source")?.panes[0].sessionId).toBe("pty-original");
+    expect(successor).toMatchObject({ closing: false, workspaces: ["other"], draft: "unsent" });
+    expect(original.token).toBeTruthy();
+    expect(retired).toBe(status === "retired" ? 1 : 2);
+    expect(rollbackCount).toBe(1);
+    expect(reserved).toBe(false);
+    for (const [, args] of mocks.invoke.mock.calls.filter(([cmd]) => cmd === "tearout_retire")) {
+      expect(args.rollbackToken).toBe(original.token);
+    }
+  });
+
   it("does not claim restoration before attachment and shows a retry on failure", async () => {
     const { useToastStore } = await import("../../src/stores/toastStore");
     useToastStore.setState({ toasts: [] });
@@ -1770,4 +1834,80 @@ it.each([false, true])("regrabs received agent tabs without publishing context, 
   expect(mocks.invoke.mock.calls.some(([cmd]) => cmd === "publish_savepoint")).toBe(false);
   expect(mocks.invoke).toHaveBeenCalledWith("tearout_restore_geometry", { label: "main", geometry: { x: 0, y: 0, width: 600, height: 400 } });
   expect(useWorkspaceListStore.getState().workspaces[0].panes[0].tabs[0]).toMatchObject({ id: "tab", sessionId: "pty-original" });
+});
+
+describe("editor R2 draft during transfer", () => {
+  const key = "tab-draft";
+  const draft = { owner: "tab", sourcePath: "/docs/a.md", sourceMtimeMs: 1, revision: 1, content: "keep", dirty: true };
+  it("asks before taking either reservation and keeps the draft on Escape rollback", async () => {
+    const drafts = await import("../../src/stores/artifactDraftStore");
+    const dialogs = await import("../../src/lib/appConfirmation");
+    const layout = await import("../../src/lib/layoutQuit");
+    const { useComposerStore } = await import("../../src/stores/composerStore");
+    const { executePaneMove, createPaneMoveRequest } = await import("../../src/lib/paneMoveOperation");
+    const claim = vi.spyOn(useComposerStore.getState(), "startPaneSendTransfer");
+    const lock = vi.spyOn(layout, "beginLayoutOperation");
+    const ask = vi.spyOn(dialogs, "confirm").mockResolvedValue(true);
+    drafts.putArtifactDraft(key, draft);
+    try {
+      const result = await executePaneMove(createPaneMoveRequest(item, { kind: "native-window", gap, offset: { x: 10, y: 10 } }));
+      expect(ask).toHaveBeenCalledTimes(1);
+      expect(mocks.invoke.mock.calls.some(([command]) => command === "tearout_start_move")).toBe(true);
+      expect(result.status).not.toBe("moved");
+      expect(useWorkspaceListStore.getState().workspaces[0].panes[0].tabs[0].id).toBe("tab");
+      expect(drafts.getArtifactDraft(key)).toBe(draft);
+      expect(ask).toHaveBeenCalledBefore(lock);
+      expect(ask).toHaveBeenCalledBefore(claim);
+    } finally {
+      drafts.discardArtifactDrafts(["tab"]);
+      claim.mockRestore(); lock.mockRestore(); ask.mockRestore();
+    }
+  });
+
+  it("refuses without prompting when a draft appears during native tear-out preparation", async () => {
+    const drafts = await import("../../src/stores/artifactDraftStore");
+    const dialogs = await import("../../src/lib/appConfirmation");
+    const { useToastStore } = await import("../../src/stores/toastStore");
+    const { executePaneMove, createPaneMoveRequest } = await import("../../src/lib/paneMoveOperation");
+    const ask = vi.spyOn(dialogs, "confirm").mockResolvedValue(false);
+    const base = mocks.invoke.getMockImplementation()!;
+    mocks.invoke.mockImplementation(async (command: string, args: any) => {
+      if (command === "tearout_prepare") drafts.putArtifactDraft(key, draft);
+      return base(command, args);
+    });
+    try {
+      const result = await executePaneMove(createPaneMoveRequest(item, { kind: "native-window", gap, offset: { x: 10, y: 10 } }));
+      expect(result).toMatchObject({ status: "refused", reason: "unsaved" });
+      expect(ask).not.toHaveBeenCalled();
+      expect(mocks.invoke.mock.calls.some(([command]) => command === "tearout_start_move")).toBe(false);
+      expect(useToastStore.getState().toasts.map(t => t.message))
+        .toContain("保存していない資料があるため、移動しませんでした。保存してからもう一度お試しください。");
+      expect(drafts.getArtifactDraft(key)).toBe(draft);
+      expect(useWorkspaceListStore.getState().workspaces[0].panes[0].tabs[0].id).toBe("tab");
+    } finally {
+      drafts.discardArtifactDrafts(["tab"]);
+      ask.mockRestore();
+    }
+  });
+
+  it("refuses a dock in progress with unsaved and a notice, without a dialog", async () => {
+    const drafts = await import("../../src/stores/artifactDraftStore");
+    const dialogs = await import("../../src/lib/appConfirmation");
+    const { useToastStore } = await import("../../src/stores/toastStore");
+    const ask = vi.spyOn(dialogs, "confirm").mockResolvedValue(false);
+    drafts.putArtifactDraft(key, draft);
+    try {
+      dispatch("mycmux://tearout-outgoing", { token: "dirty", deliveryToken: "dirty", requester: "parent",
+        approval: { receiver: "peer", token: "painted", target: { kind: "workspace" } } }, "main");
+      await vi.waitFor(() => expect(mocks.emitTo).toHaveBeenCalledWith("parent", "mycmux://tearout-receipt",
+        expect.objectContaining({ token: "dirty", ok: false, error: "unsaved" })));
+      expect(ask).not.toHaveBeenCalled();
+      expect(useToastStore.getState().toasts.map(t => t.message))
+        .toContain("保存していない資料があるため、移動しませんでした。保存してからもう一度お試しください。");
+      expect(drafts.getArtifactDraft(key)).toBe(draft);
+    } finally {
+      drafts.discardArtifactDrafts(["tab"]);
+      ask.mockRestore();
+    }
+  });
 });

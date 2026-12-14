@@ -58,6 +58,7 @@ struct WriterSlot {
 pub(super) struct HistoryStore {
     path: PathBuf,
     writer: Mutex<WriterSlot>,
+    pub(super) pending: super::pending::Pending,
     schema_ready: AtomicBool,
     #[cfg(test)]
     opens: std::sync::atomic::AtomicUsize,
@@ -68,6 +69,7 @@ impl HistoryStore {
         Self {
             path,
             writer: Mutex::new(WriterSlot::default()),
+            pending: Default::default(),
             schema_ready: AtomicBool::new(false),
             #[cfg(test)]
             opens: Default::default(),
@@ -114,7 +116,9 @@ impl HistoryStore {
     }
 
     pub(super) fn ingest(&self, inputs: &[IngestInput<'_>]) -> Result<IngestStats, HistoryError> {
-        self.ingest_with(inputs, &self.path, Instant::now, file_identity)
+        self.pending.ingest(&self.path, inputs, |batch| {
+            self.ingest_with(batch, &self.path, Instant::now, file_identity)
+        })
     }
 
     pub(super) fn ingest_with(
@@ -287,10 +291,32 @@ fn ingest_input(
     open_turns: &mut OpenTurns,
 ) -> Result<IngestStats, HistoryError> {
     let source_log = input.source_log.to_string_lossy().into_owned();
-    let new_events = new_events_after(
+    let mut new_events = new_events_after(
         input.events,
         high_water_mark(connection, input.logical_session_id, &source_log)?,
     );
+    if new_events.first().is_some_and(|e| e.replay) {
+        // One lookup per batch inside the writer transaction. A native ID
+        // names a whole input row; keep every sibling of a newly seen row.
+        // Byte-offset fallback IDs are local to a file, not the conversation.
+        let native = |e: &super::model::JournalEvent| {
+            let event = &e.envelope;
+            let (id, _) = event.event_id.rsplit_once(':')?;
+            (id != format!("{}:{}", event.source_byte_start, event.source_byte_end))
+                .then(|| format!("{id}:0"))
+        };
+        let ids: Vec<_> = new_events.iter().filter_map(|e| native(e)).collect();
+        if !ids.is_empty() {
+            let mut statement = connection.prepare_cached(
+                "SELECT event_id FROM events WHERE logical_session_id=?1 \
+                 AND event_id IN (SELECT value FROM json_each(?2))",
+            )?;
+            let ids = serde_json::to_string(&ids).map_err(|e| HistoryError::Serialization(e.to_string()))?;
+            let seen = statement.query_map(params![input.logical_session_id, ids], |row| row.get::<_, String>(0))?
+                .collect::<Result<std::collections::HashSet<_>, _>>()?;
+            new_events.retain(|e| !native(e).is_some_and(|id| seen.contains(&id)));
+        }
+    }
     if new_events.is_empty() {
         return Ok(IngestStats::default());
     }

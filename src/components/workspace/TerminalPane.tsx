@@ -671,6 +671,7 @@ const TerminalPane = memo(function TerminalPane({
     refreshBrowserTabPreview(workspaceId, pane.id, activeTabId, {
       previewPath: result.previewPath,
       sourcePath: result.sourcePath,
+      sourceMtimeMs: result.sourceMtimeMs,
       sourceKind: activeTabSourceKind ?? "html",
     });
   }, [workspaceId, pane.id, activeTabId, activeTabSourceKind, refreshBrowserTabPreview]);

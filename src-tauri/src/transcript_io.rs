@@ -20,6 +20,12 @@ fn counter(module: &'static str, path: &Path) -> Arc<AtomicU64> {
     files.entry(path.to_owned()).or_default().clone()
 }
 
+#[cfg(test)]
+pub(crate) fn bytes_read(path: &Path) -> u64 {
+    MODULES.get_or_init(Mutex::default).lock().unwrap().values()
+        .filter_map(|files| files.get(path)).map(|n| n.load(Ordering::Relaxed)).sum()
+}
+
 pub(crate) struct TranscriptFile {
     file: File,
     bytes: Option<Arc<AtomicU64>>,

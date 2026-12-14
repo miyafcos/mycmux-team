@@ -1,7 +1,7 @@
 //! What a document is allowed to point at on this machine.
 //!
-//! Both preview renderers turn text a document supplied into a path the pane
-//! will open, and both have to refuse the same things: a path that climbs out
+//! Preview renderers turn text a document supplied into a path the pane
+//! will open. They share the rules for refusing a path that climbs out
 //! of its own root, a Windows device name, an alternate data stream, and a
 //! target that names another machine. The rules lived in each renderer, written
 //! out twice, with a comment in each saying the duplication was deliberate.
@@ -13,6 +13,8 @@
 
 use std::path::{Component, Path, PathBuf};
 
+use super::path_resolve::decode_file_uri;
+
 /// Whether a target begins with two separators in any mix of slashes.
 ///
 /// `\\server\share` and `//host/x` reach another machine, and `/\x` is the same
@@ -22,6 +24,59 @@ use std::path::{Component, Path, PathBuf};
 pub(super) fn starts_with_two_separators(value: &str) -> bool {
     let bytes = value.as_bytes();
     bytes.len() >= 2 && matches!(bytes[0], b'/' | b'\\') && matches!(bytes[1], b'/' | b'\\')
+}
+
+/// Keep a file URL's authority as a UNC prefix so it goes through the same
+/// local-host check as a bare path. Keep the leading slash of a hostless URL
+/// too: another slash (even encoded) can make a UNC path.
+pub(super) fn decode_local_file_target(target: &str) -> Option<String> {
+    let decoded = match target.split_once("://") {
+        Some((scheme, path)) if scheme.eq_ignore_ascii_case("file") => {
+            let mut decoded = decode_file_uri(path);
+            if !path.starts_with('/') {
+                decoded.insert_str(0, "//");
+            } else if cfg!(windows)
+                && matches!(decoded.as_bytes(), [b'/', drive, b':', ..] if drive.is_ascii_alphabetic())
+            {
+                decoded.remove(0);
+            }
+            decoded
+        }
+        Some(_) => return None,
+        None => decode_file_uri(target),
+    };
+    is_local_file_target(&decoded).then_some(decoded)
+}
+
+fn has_local_windows_prefix(value: &str) -> bool {
+    if !starts_with_two_separators(value) {
+        return true;
+    }
+    // Only a rooted drive may follow the verbatim prefix. In particular,
+    // verbatim UNC and device namespaces must not reach a file lookup.
+    if let Some(rest) = value.strip_prefix(r"\\?\") {
+        return matches!(rest.as_bytes(), [drive, b':', b'\\', ..] if drive.is_ascii_alphabetic());
+    }
+    // Compare the entire host, never a prefix of a longer server name.
+    value[2..].split_once(['/', '\\']).is_some_and(|(host, _)| {
+        host.eq_ignore_ascii_case("wsl$") || host.eq_ignore_ascii_case("wsl.localhost")
+    })
+}
+
+/// Check the spelling that will actually reach the file system, including
+/// after any repairs to a path copied from terminal output.
+pub(super) fn is_local_file_target(value: &str) -> bool {
+    let local_prefix = if cfg!(windows) {
+        has_local_windows_prefix(value)
+    } else {
+        !starts_with_two_separators(value)
+    };
+    local_prefix
+        && !value.contains("://")
+        && Path::new(value).components().all(|component| match component {
+            Component::Normal(segment) => is_safe_path_segment(&segment.to_string_lossy()),
+            _ => true,
+        })
 }
 
 /// Resolves `.` and `..` without touching the disk, and refuses a path that
@@ -100,6 +155,98 @@ mod tests {
         for value in ["/x", r"\x", "x", "", "/"] {
             assert!(!starts_with_two_separators(value), "{value}");
         }
+    }
+
+    #[test]
+    fn wsl_dollar_share_is_local_only_on_windows() {
+        for path in [
+            r"\\wsl$\Ubuntu\home\a.md",
+            "//WsL$/Ubuntu/a.pdf",
+            r"\/WSL$/Ubuntu\a.png",
+        ] {
+            assert!(has_local_windows_prefix(path), "{path}");
+            assert_eq!(is_local_file_target(path), cfg!(windows), "{path}");
+        }
+    }
+
+    #[test]
+    fn wsl_localhost_share_is_local_only_on_windows() {
+        for path in [
+            r"\\wsl.localhost\Ubuntu\home\a.md",
+            "//WSL.LocalHost/Ubuntu/a.html",
+            r"/\Wsl.localhost/Ubuntu\a.png",
+        ] {
+            assert!(has_local_windows_prefix(path), "{path}");
+            assert_eq!(is_local_file_target(path), cfg!(windows), "{path}");
+        }
+    }
+
+    #[test]
+    fn verbatim_drive_is_local_only_on_windows() {
+        for path in [r"\\?\X:\docs\a.png", r"\\?\c:\docs\a.md"] {
+            assert!(has_local_windows_prefix(path), "{path}");
+            assert_eq!(is_local_file_target(path), cfg!(windows), "{path}");
+        }
+    }
+
+    #[test]
+    fn remote_hosts_and_wsl_lookalikes_stay_blocked() {
+        for path in [
+            r"\\host\share\a.png",
+            "//host/share/a.pdf",
+            r"\\wsl$.example\Ubuntu\a.md",
+            "//wsl.localhost.example/Ubuntu/a.md",
+            r"\\wsl.localhost@host\share\a.png",
+            r"\\wsl$",
+            "//wsl.localhost",
+        ] {
+            assert!(!has_local_windows_prefix(path), "{path}");
+            assert!(!is_local_file_target(path), "{path}");
+        }
+    }
+
+    #[test]
+    fn verbatim_unc_and_non_drive_devices_stay_blocked() {
+        for path in [
+            r"\\?\UNC\host\share\a.png",
+            r"\\?\UNC\wsl$\Ubuntu\a.md",
+            "//?/unc/host/share/a.pdf",
+            r"\\?\GLOBALROOT\Device\a.png",
+            r"\\.\C:\a.png",
+            r"\\?\1:\a.png",
+            r"\\?\XY:\a.png",
+            r"\\?\C:relative.png",
+        ] {
+            assert!(!has_local_windows_prefix(path), "{path}");
+            assert!(!is_local_file_target(path), "{path}");
+        }
+    }
+
+    #[test]
+    fn preview_targets_reject_hosts_and_encoded_shares() {
+        for target in [
+            "file://host/share/a.html",
+            "FILE://%68ost/share/a.md",
+            "file://%2Fhost/share/a.pdf",
+            "file:%2F%2Fhost/share/a.pdf",
+            "%2F%5Chost/share/a.html",
+        ] {
+            assert!(decode_local_file_target(target).is_none(), "{target}");
+        }
+    }
+
+    #[test]
+    fn local_file_targets_are_decoded_once() {
+        assert_eq!(
+            decode_local_file_target("pictures/photo%2520one.png").as_deref(),
+            Some("pictures/photo%20one.png")
+        );
+        let (uri, path) = if cfg!(windows) {
+            ("file:///C%3A/docs/a%20b.md", "C:/docs/a b.md")
+        } else {
+            ("file:///tmp/a%20b.md", "/tmp/a b.md")
+        };
+        assert_eq!(decode_local_file_target(uri).as_deref(), Some(path));
     }
 
     #[test]

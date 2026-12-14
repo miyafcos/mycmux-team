@@ -1,4 +1,5 @@
 import { confirm } from "./appConfirmation";
+import { pendingArtifactDiscard, type ArtifactDiscardConsent } from "../stores/artifactDraftStore";
 import type { Pane } from "../types";
 import { usePaneMetadataStore } from "../stores/paneMetadataStore";
 import { collectLiveAgentTabs, collectPaneCloseVictims, paneCloseImpactMessage } from "./paneCloseImpact";
@@ -18,6 +19,9 @@ export interface PaneCloseConfirmOptions {
    */
   peerWindowCount?: number;
   targetLabels?: readonly string[];
+  /** A detached window may present its contents as a single pane. */
+  closingWindow?: boolean;
+  approvedDrafts?: ArtifactDiscardConsent;
 }
 
 export async function confirmPaneClose(
@@ -25,6 +29,12 @@ export async function confirmPaneClose(
   scope: "tab" | "pane" | "workspace" | "window",
   options: PaneCloseConfirmOptions = {},
 ): Promise<boolean> {
+  const pending = scope === "window" || options.closingWindow
+    ? pendingArtifactDiscard(undefined, options.approvedDrafts)
+    : scope === "workspace"
+      ? pendingArtifactDiscard(panes.flatMap(pane => pane.tabs.map(tab => tab.id)), options.approvedDrafts)
+      : undefined;
+  if (pending && options.targetLabels?.length === 0 && !pending.files) return true;
   const metadata = usePaneMetadataStore.getState().metadata;
   const volatileMetadata = usePaneMetadataStore.getState().volatileMetadata;
   const victims = collectPaneCloseVictims(panes, metadata, volatileMetadata);
@@ -32,7 +42,7 @@ export async function confirmPaneClose(
   // A pane holding nothing live closes unprompted, the way it always has.
   // A workspace never did: it asked every time, and it keeps asking even when
   // no tab looks busy, because the close takes every pane in it.
-  if (!options.targetLabels?.length && victims.length === 0 && (scope === "pane" || scope === "tab")) return true;
+  if (!pending?.files && !options.targetLabels?.length && victims.length === 0 && (scope === "pane" || scope === "tab")) return true;
 
   const body = scope === "tab"
     ? `「${victims[0].label}」は稼働中です。このタブを閉じて終了しますか？`
@@ -63,7 +73,8 @@ export async function confirmPaneClose(
   const listed = options.targetLabels?.length
     ? named + "\n\n" + options.targetLabels.join("\n")
     : named;
-  return confirm(listed, {
+  const message = pending?.files ? listed + "\n\n保存していない資料の変更は失われます。\n「" + pending.files + "」" : listed;
+  const accepted = await confirm(message, {
     ...((scope === "pane" || scope === "tab")
       ? agentCloseDialogOptions(title)
       : {
@@ -74,5 +85,7 @@ export async function confirmPaneClose(
           okLabel: "閉じる",
           cancelLabel: "やめる",
         }),
+    ...(pending?.files ? { okLabel: "破棄して閉じる", cancelLabel: "戻る" } : {}),
   }).catch(() => false);
+  return accepted && (!pending || pending.accept());
 }

@@ -1,12 +1,12 @@
 import { describe, expect, it } from "vitest";
 import { createHanabiScene, scenerySkyColor } from "../../src/lib/hanabiScenery";
-import { HANABI_SCENES } from "../../src/lib/hanabiScenes";
+import { HANABI_SCENES, ILLUSTRATIONS } from "../../src/lib/hanabiScenes";
 import { createNightFireworks, createWinterNightScene } from "../../src/lib/hanabiScene";
 import { DEFAULT_THEME_BACKGROUND, normalizeThemeBackground } from "../../src/lib/themeBackgrounds";
 import { contrastRatio } from "../../src/components/theme/colorContrast";
 import { getTheme } from "../../src/components/theme/themeDefinitions";
 
-describe("five seeded Hanabi scenes", () => {
+describe("seeded Hanabi scenes", () => {
   it.each(HANABI_SCENES)("reproduces $id for the same seed and viewport", ({ id }) => {
     for (const [w, h] of [[1280,800], [900,1400], [240,150]]) {
       const a = createHanabiScene(id, w, h, 42);
@@ -20,9 +20,11 @@ describe("five seeded Hanabi scenes", () => {
     expect(createHanabiScene("winter-night", 1280,800,123,layout)).toEqual(createWinterNightScene(1280,800,123,layout));
     expect(createHanabiScene("future-scene",1280,800)).toEqual(createWinterNightScene(1280,800));
   });
-  it("gives all four additions distinct deterministic landmark geometry", () => {
+  it("gives the four original additions and three waterside scenes distinct landmark geometry", () => {
     const scenes = HANABI_SCENES.slice(1).map(({id}) => createHanabiScene(id,1280,800));
-    expect(new Set(scenes.map(s => JSON.stringify(s.scenery))).size).toBe(4);
+    expect(new Set(scenes.slice(0, 4).map(s => JSON.stringify(s.scenery))).size).toBe(4);
+    expect(new Set(scenes.slice(0, 7).map(s => JSON.stringify(s.scenery))).size).toBe(7);
+    expect(new Set(scenes.map(s => JSON.stringify(s.scenery))).size).toBe(7 + ILLUSTRATIONS.length);
     const sakura = scenes[1].scenery!;
     expect(sakura.branches.length).toBeGreaterThan(20);
     expect(sakura.marks.some(m=>m.color === "#f4bad0")).toBe(true);

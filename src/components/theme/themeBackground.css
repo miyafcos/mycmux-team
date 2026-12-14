@@ -1,0 +1,282 @@
+/* Opaque settings stay legible while the examples and workspace change. */
+.theme-background {
+  --bg-paper: var(--cmux-surface-solid);
+  --bg-rule: color-mix(in srgb, var(--cmux-text) 17%, var(--bg-paper));
+  --bg-quiet: color-mix(in srgb, var(--cmux-text) 80%, var(--bg-paper));
+  --bg-inset: color-mix(in srgb, var(--cmux-text) 5%, var(--bg-paper));
+  --bg-picked: color-mix(in srgb, var(--cmux-accent-text) 12%, var(--bg-paper));
+  --bg-key: color-mix(in srgb, var(--cmux-accent-text) 68%, var(--cmux-text));
+  container: background / inline-size;
+  background: var(--bg-paper);
+  color: var(--cmux-text);
+  border: 1px solid var(--bg-rule);
+  border-radius: 10px;
+  line-height: 1.55;
+  font-size: max(12px, var(--cmux-font-size-sm));
+  margin: 0 0 18px;
+  overflow-wrap: anywhere;
+}
+.theme-background *, .theme-background *::before, .theme-background *::after { box-sizing: border-box; min-width: 0; }
+.theme-background :is(button, input, summary, .bg-choice) { color: inherit; font: inherit; }
+.theme-background :is(button, summary, .bg-choice) { cursor: pointer; touch-action: manipulation; }
+.theme-background button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  border-radius: 6px;
+  padding: 5px 9px;
+  min-height: 30px;
+}
+.theme-background button:disabled, .theme-background :has(> input:disabled) { color: var(--bg-quiet); cursor: default; }
+.theme-background button:disabled { border-style: dashed; }
+.theme-background :is(button:not(:disabled), .bg-choice, summary):hover { background: var(--bg-inset); border-color: var(--bg-key); }
+.theme-background :is(button, summary, input):focus-visible, .theme-background .bg-choice:has(:focus-visible) {
+  outline: 2px solid var(--bg-key); outline-offset: 2px;
+}
+.theme-background button[aria-pressed="true"], .theme-background .bg-choice:is([data-active="true"], [aria-checked="true"]) {
+  background: var(--bg-picked);
+  border-color: var(--bg-key);
+  box-shadow: inset 0 0 0 1px var(--bg-key);
+  font-weight: 700;
+}
+.theme-background :is(h2, h3, p) { margin: 0; color: inherit; }
+.theme-background h2 { font-size: max(15px, var(--cmux-font-size-md)); font-weight: 700; }
+.theme-background h3 { font-size: max(13px, var(--cmux-font-size-sm)); font-weight: 700; }
+.theme-background :is(small, p) { color: var(--bg-quiet); font-size: max(12px, var(--cmux-font-size-xs)); }
+.theme-background svg { flex-shrink: 0; vertical-align: middle; }
+.theme-background :is(.bg-row, .bg-title, .bg-filters > div, h3, summary, .bg-fireworks label) {
+  display: flex; align-items: center; gap: 7px; flex-wrap: wrap;
+}
+.theme-background .bg-row { justify-content: space-between; }
+.theme-background .bg-filters, .theme-background .bg-file, .bg-results {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 6px 16px;
+}
+.bg-results { color: var(--bg-quiet); }
+.bg-wallpapers:empty { display: none; }
+.theme-background .bg-heading { padding: 11px 18px; border-bottom: 1px solid var(--bg-rule); }
+.theme-background .bg-title { display: grid; grid-template-columns: max-content minmax(0,1fr); gap: 12px; }
+.bg-title > span { color: var(--bg-quiet); }
+.theme-background .bg-link { color: var(--bg-key); border-color: var(--bg-rule); font-weight: 600; }
+.theme-background .bg-link:disabled { color: var(--bg-quiet); border-style: dashed; }
+.theme-background :is(.bg-sources, .bg-surfaces) { display: flex; flex-direction: column; gap: 10px; padding: 14px 18px; }
+.bg-surfaces { border-top: 1px solid var(--bg-rule); }
+.bg-surface-heading { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 14px; }
+.bg-surface-heading > span { color: var(--bg-quiet); border-inline-start: 1px solid var(--bg-rule); padding-inline-start: 14px; }
+.bg-status { margin-inline-start: 4px; color: var(--cmux-text); }
+.bg-categories, .bg-modes { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+.theme-background :where(.bg-categories) button, .theme-background .bg-choice {
+  display: flex; gap: 6px; align-items: center; justify-content: center; background: var(--bg-inset);
+  padding: 6px; min-height: 35px; border-radius: 7px; border: 1px solid var(--bg-rule);
+}
+.bg-choice { position: relative; text-align: center; }
+.bg-choice input {
+  position: absolute; inset: 0; clip-path: inset(50%); width: 100%; height: 100%; overflow: hidden; margin: 0;
+}
+.theme-background .bg-check {
+  background: var(--bg-key); color: var(--bg-paper); border-radius: 50%;
+  width: 16px; height: 16px; padding: 2px;
+  box-shadow: 0 0 0 1px var(--bg-paper);
+}
+/* Keep the same slots when filtering. In particular a single match must
+   retain its crop. Six columns give both eleven-item catalogs two rows. */
+.bg-scenes, .bg-wallpapers {
+  display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 8px;
+}
+.theme-background .bg-scenes .bg-choice, .theme-background .bg-wallpapers button {
+  position: relative; flex-direction: column; padding: 4px 4px 5px; gap: 5px;
+}
+.theme-background :where(.bg-wallpapers) button { border-color: var(--bg-rule); background: var(--bg-inset); }
+.bg-scene-art, .bg-wallpapers img {
+  display: block; width: 100%; aspect-ratio: 8 / 5; object-fit: cover; border-radius: 4px; overflow: hidden;
+}
+.bg-choice-name {
+  display: flex; align-items: center; justify-content: center; gap: 4px; line-height: 1.45; text-wrap: balance;
+}
+.theme-background .bg-fireworks { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 22px; }
+.theme-background .bg-fireworks label { font-weight: 600; cursor: pointer; }
+.theme-background input:is([type=checkbox], [type=range]) { accent-color: var(--bg-key); margin: 0; }
+.theme-background input[type=checkbox] { width: 15px; height: 15px; }
+.theme-background .bg-solid { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 14px; }
+.theme-background .bg-solid button { padding: 8px 10px; gap: 9px; }
+.bg-solid button > span { background: var(--cmux-bg-solid); border-radius: 5px; border: 1px solid var(--bg-rule); width: 52px; height: 34px; }
+.bg-solid p { flex: 1 1 20em; }
+.bg-sample {
+  position: relative; isolation: isolate; display: grid; border-radius: 5px;
+  container: sample / inline-size;
+  font-weight: 400; color: var(--cmux-text); text-align: start;
+  border: 1px solid var(--bg-rule); overflow: hidden; min-height: 108px;
+}
+.bg-sample-art, .bg-sample-art > * { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
+.bg-sample-art canvas { object-position: center 85%; }
+.theme-background .bg-modes .bg-choice {
+  display: grid; grid-template-columns: minmax(0, 1fr); grid-template-rows: auto 1fr auto; align-items: stretch;
+}
+.bg-modes .bg-choice-name { font-size: max(13px, var(--cmux-font-size-md)); font-weight: 700; }
+.bg-pair {
+  display: grid; grid-template-columns: 1fr 1fr; font-weight: 400; font-variant-numeric: tabular-nums;
+}
+.bg-pair > span { display: flex; align-items: baseline; justify-content: center; gap: 0.35em; }
+.bg-pair b { min-width: 4ch; text-align: end; font-size: max(14px, var(--cmux-font-size-md)); }
+.bg-current { display: grid; gap: 6px; }
+.bg-sample-content { position: relative; display: grid; grid-template-columns: 1fr 1fr; }
+.bg-sample-content > span { display: flex; flex-direction: column; gap: 3px; padding: 10px 12px; }
+.bg-sample-content b { margin-bottom: 3px; }
+.bg-terminal { font-family: var(--cmux-font-mono); }
+.bg-chat { border-left: 1px solid var(--bg-rule); }
+.theme-background .bg-draft {
+  margin-top: auto; padding: 4px 8px; background: var(--bg-paper); border-radius: 5px;
+  border: 1px solid var(--bg-quiet); color: var(--bg-quiet); font-size: max(11px, var(--cmux-font-size-xs));
+}
+/* Stack the terminal and conversation inside a small sample, so the same
+   three choices can stay side by side even in a medium-width dialog. */
+@container sample (max-width: 23em) {
+  .bg-sample-content > span { padding: 7px 8px; gap: 2px; }
+  .bg-sample-content b { margin-bottom: 0; }
+}
+@container sample (max-width: 20em) {
+  .bg-sample-content { grid-template-columns: minmax(0, 1fr); }
+  .bg-chat { border-left: 0; border-top: 1px solid var(--bg-rule); }
+}
+@container sample (min-width: 12em) and (max-width: 20em) {
+  .bg-sample-content > span { display: grid; grid-template-columns: auto 1fr; column-gap: 7px; align-content: center; }
+  .bg-sample-content b { grid-row: 1 / 3; }
+}
+.bg-adjust, .bg-file { border-top: 1px solid var(--bg-rule); padding-top: 10px; }
+.theme-background .bg-adjust { column-gap: 14px; }
+.theme-background .bg-adjust > p { margin-inline-end: auto; }
+.bg-adjust > b { font-size: max(13px, var(--cmux-font-size-sm)); }
+.theme-background .bg-sliders { display: grid; grid-template-columns: repeat(2, minmax(0,1fr)); gap: 24px; }
+.bg-range { display: flex; align-items: center; flex-wrap: wrap; gap: 2px 10px; }
+.bg-range output { font-weight: 700; font-size: max(14px, var(--cmux-font-size-md)); }
+.bg-range, .bg-meta { font-variant-numeric: tabular-nums; }
+.theme-background .bg-range input { width: 100%; cursor: pointer; height: 20px; }
+.theme-background .bg-range input:disabled { cursor: default; }
+.bg-bounds { width: 100%; display: flex; justify-content: space-between; color: var(--bg-quiet); }
+.bg-meta { display: flex; flex-wrap: wrap; column-gap: 0.4em; }
+.bg-meta b { color: var(--cmux-text); }
+.theme-background .bg-filters button { padding: 3px 8px; }
+.theme-background .bg-filters > div { gap: 3px; }
+.bg-filters label { flex: 1 1 145px; max-width: 360px; position: relative; }
+.bg-filters label svg { position: absolute; left: 9px; top: 50%; transform: translateY(-50%); }
+.theme-background input:is([type=search],[type=text]) {
+  width: 100%; min-width: 0; padding: 6px 10px; font-size: inherit; line-height: 1.4;
+  background: var(--bg-paper); border: 1px solid var(--bg-quiet); border-radius: 6px;
+}
+.theme-background input[type=search] { padding-inline-start: 30px; }
+.theme-background input::placeholder { color: var(--bg-quiet); }
+.bg-wallpapers .bg-badge {
+  position: absolute; left: 8px; top: 8px; background: var(--bg-paper); color: var(--cmux-text);
+  padding: 3px 4px; border-radius: 4px; line-height: 1.15; font-size: max(11px, var(--cmux-font-size-xs));
+}
+.theme-background .bg-detail summary { list-style: none; padding: 5px 0; font-weight: 600; width: fit-content; max-width: 100%; }
+.theme-background .bg-detail summary span { color: var(--bg-quiet); font-weight: 400; }
+.theme-background .bg-detail summary svg { color: var(--bg-key); }
+.bg-detail:not([open]) summary svg { transform: rotate(-90deg); }
+.bg-detail[open] > * + * { margin-top: 8px; }
+.bg-detail small { display: block; }
+.bg-file .bg-detail[open] { width: 100%; }
+.bg-file input { flex: 1 1 100px; }
+.theme-background .bg-categories { max-width: 450px; }
+.theme-background .bg-trial {
+  padding: 12px 18px;
+  background: var(--bg-inset);
+  border-block-end: 1px solid var(--bg-rule);
+}
+.theme-background .bg-trial.is-active {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: var(--bg-picked);
+}
+.bg-trial.is-active > span { flex: 1 1 19em; }
+.theme-background .bg-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.theme-background button.bg-adopt { color: var(--bg-paper); background: var(--bg-key); font-weight: 700; }
+.theme-background button.bg-adopt:not(:disabled):hover { color: var(--bg-paper); background: var(--cmux-text); }
+.theme-background:has(.bg-trial.is-active) :is(input, button, summary) { scroll-margin-top: calc(6em + 48px); }
+@media (max-height: 500px) {
+  .theme-background .bg-trial.is-active { position: static; }
+}
+@container background (max-width: 43em) {
+  .bg-adjust > p { order: 1; width: 100%; }
+  .theme-background .bg-modes, .theme-background .bg-sliders { grid-template-columns: minmax(0, 1fr); gap: 8px; }
+  .bg-modes .bg-sample { min-height: 88px; }
+}
+@container background (min-width: 22em) and (max-width: 43em) {
+  .theme-background .bg-modes .bg-choice { grid-template-columns: auto 1fr; grid-template-rows: auto 1fr; }
+  .bg-modes .bg-sample { grid-row: 2; grid-column: 1 / -1; }
+  .bg-modes .bg-pair { justify-self: end; gap: 12px; }
+}
+/* Use the available panel width in the user's text size, not the window. */
+@container background (max-width: 67em) {
+  .bg-scenes, .bg-wallpapers { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+}
+@container background (max-width: 45em) {
+  .bg-scenes, .bg-wallpapers { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+}
+@container background (max-width: 32em) {
+  .bg-scenes, .bg-wallpapers { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 5px 6px; }
+}
+@container background (min-width: 23em) and (max-width: 32em) {
+  .theme-background .bg-scenes .bg-choice, .theme-background .bg-wallpapers button { padding: 3px; gap: 2px; }
+  .bg-scene-art, .bg-wallpapers img { aspect-ratio: 16 / 9; }
+}
+@container background (max-width: 23em) {
+  .bg-scenes, .bg-wallpapers { grid-template-columns: minmax(0, 1fr); }
+  .theme-background .bg-scenes .bg-choice, .theme-background .bg-wallpapers button {
+    display: grid; grid-template-columns: minmax(44px, 32%) 1fr; padding: 4px; gap: 6px;
+    justify-items: start; text-align: start;
+  }
+}
+@container background (max-width: 480px) {
+  .theme-background :is(.bg-sources, .bg-surfaces, .bg-trial) { padding: 12px; }
+  .theme-background .bg-heading { padding: 7px 12px; }
+  .bg-trial.is-active b { display: block; }
+  .theme-background .bg-categories button { gap: 4px; padding-inline: 2px; }
+}
+@container background (max-width: 310px) {
+  .theme-background .bg-categories svg { display: none; }
+  .theme-background .bg-actions { gap: 4px; }
+  .theme-background .bg-actions button { padding-inline: 5px; }
+}
+@container background (max-width: 20em) {
+  .theme-background .bg-trial.is-active { position: static; }
+  .bg-surface-heading > span { border: 0; padding: 0; }
+}
+
+/* Make sure a conversation gets the same single coat in each theme and a
+   stable, distinct edge to write into. Only main windows with readable surfaces opt in. */
+[data-cmux-themed-root][data-bg-reading] .terminal-transcript-panel.terminal-transcript-panel--tab {
+  background: var(--cmux-surface);
+  backdrop-filter: none;
+}
+[data-cmux-themed-root][data-bg-reading] .cmux-terminal-grid-fit .cmux-composer-shell {
+  background: var(--cmux-surface-solid);
+  backdrop-filter: none;
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--cmux-text) 72%, var(--cmux-surface-solid));
+}
+[data-cmux-themed-root][data-bg-reading] .cmux-terminal-grid-fit .cmux-composer-shell.is-focused {
+  box-shadow: inset 0 0 0 2px var(--cmux-accent-text);
+}
+
+/* Only the drag handle is a painted separator. Allotment's two full-size
+   containers also match the legacy [class*="sash"] rule. A coat on each
+   turns the panel preference into a second and third terminal opacity. */
+[data-bg-reading] .cmux-terminal-grid-fit [class*="sashContainer"] {
+  background: transparent !important;
+}
+/* The inset focus glow overlapped the first and last xterm columns. Keep
+   the original 1px frame and outer glow, plus a stronger top/bottom edge. */
+[data-bg-reading] .terminal-pane-border[data-active-pane="true"]:not([data-pane-zoomed="true"])::after {
+  box-shadow:
+    inset 0 1px color-mix(in srgb, var(--cmux-accent) 55%, transparent),
+    inset 0 -1px color-mix(in srgb, var(--cmux-accent) 55%, transparent),
+    0 0 0 3px color-mix(in srgb, var(--cmux-accent) 12%, transparent);
+}
+/* A full-tab transcript keeps its live terminal for the return trip. Hide
+   that whole layer (including any old ink), leaving dimensions intact. */
+[data-bg-reading] [data-hanabi-terminal-surface][aria-hidden="true"] {
+  visibility: hidden;
+}

@@ -3,7 +3,7 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ThemeBackgroundPanel } from "../../src/components/theme/ThemeBackgroundPanel";
-import { HANABI_SCENES } from "../../src/lib/hanabiScenes";
+import { HANABI_SCENES, ILLUSTRATIONS } from "../../src/lib/hanabiScenes";
 import { DEFAULT_THEME_BACKGROUND } from "../../src/lib/themeBackgrounds";
 import { useThemeStore } from "../../src/stores/themeStore";
 
@@ -25,8 +25,14 @@ beforeEach(()=>{
 });
 afterEach(()=>{act(()=>root.unmount());host.remove();vi.restoreAllMocks();vi.unstubAllGlobals();});
 describe("thumbnail choices in the actual background panel",()=>{
-  it("shows exactly five static scene cards and writes each selection to the store",()=>{
+  it("shows the original eight and all registered static illustration cards and writes each selection to the store",()=>{
     const cards=[...host.querySelectorAll<HTMLButtonElement>('[data-scene-id]')];
+    expect(cards).toHaveLength(8 + ILLUSTRATIONS.length);
+    expect(cards.map(card=>card.dataset.sceneId)).toEqual([
+      "winter-night","summer-seaside","sakura-night","harbor-night","onsen-autumn",
+      "harbor-dawn","lantern-river","firefly-marsh",
+      ...ILLUSTRATIONS.map(item => item.id),
+    ]);
     expect(cards.map(card=>card.textContent)).toEqual(HANABI_SCENES.map(scene=>scene.label));
     expect(cards.every(card=>card.querySelector('canvas[data-scene-thumbnail]'))).toBe(true);
     for(const [index,card] of cards.entries()){
@@ -44,7 +50,18 @@ describe("thumbnail choices in the actual background panel",()=>{
     expect(document.activeElement).toBe(cards[1]);
     expect(useThemeStore.getState().themeTweaks.background.sceneId).toBe("summer-seaside");
     act(()=>cards[1].dispatchEvent(new KeyboardEvent("keydown",{key:"End",bubbles:true})));
+    expect(document.activeElement).toBe(cards[cards.length - 1]);
+    expect(useThemeStore.getState().themeTweaks.background.sceneId).toBe(HANABI_SCENES.at(-1)!.id);
+    for (let i = cards.length - 1; i > 7; i--) {
+      act(()=>cards[i].dispatchEvent(new KeyboardEvent("keydown",{key:"ArrowLeft",bubbles:true})));
+      expect(document.activeElement).toBe(cards[i - 1]);
+      expect(useThemeStore.getState().themeTweaks.background.sceneId).toBe(HANABI_SCENES[i - 1].id);
+    }
+    expect(document.activeElement).toBe(cards[7]);
+    expect(useThemeStore.getState().themeTweaks.background.sceneId).toBe("firefly-marsh");
+    for (const index of [7,6,5]) act(()=>cards[index].dispatchEvent(new KeyboardEvent("keydown",{key:"ArrowLeft",bubbles:true})));
     expect(document.activeElement).toBe(cards[4]);
+    expect(useThemeStore.getState().themeTweaks.background.sceneId).toBe("onsen-autumn");
     act(()=>cards[4].dispatchEvent(new KeyboardEvent("keydown",{key:"Home",bubbles:true})));
     expect(document.activeElement).toBe(cards[0]);
     expect(useThemeStore.getState().themeTweaks.background).toMatchObject({terminalOpacity:0.25,panelOpacity:0.55,completionFireworks:false});
@@ -52,7 +69,11 @@ describe("thumbnail choices in the actual background panel",()=>{
   it("selects all three surface illustrations and removes the long legend",()=>{
     const group=host.querySelector<HTMLElement>('[aria-label="背景の見え方"]')!;
     expect(group.querySelectorAll('[data-surface-thumbnail]')).toHaveLength(3);
-    const click=(id:string)=>act(()=>group.querySelector<HTMLElement>(`[data-surface-thumbnail=${id}]`)!.closest('button')!.click());
+    const click=(id:string)=>{
+      const card=group.querySelector<HTMLElement>(`[data-surface-thumbnail=${id}]`)!.closest('label')!;
+      act(()=>card.click());
+      expect(card.querySelector<HTMLInputElement>('input[type="radio"]')!.checked).toBe(true);
+    };
     click("clear");expect(useThemeStore.getState().themeTweaks.background).toMatchObject({solidSurfaces:false,panelOpacity:0.25,terminalOpacity:0.15});
     click("solid");expect(useThemeStore.getState().themeTweaks.background.solidSurfaces).toBe(true);
     click("frosted");expect(useThemeStore.getState().themeTweaks.background).toMatchObject({solidSurfaces:false,panelOpacity:0.68,terminalOpacity:0.62});

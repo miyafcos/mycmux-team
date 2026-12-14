@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { createHanabiScene, sceneryPlacement } from "../../src/lib/hanabiScenery";
-import { HANABI_SCENES } from "../../src/lib/hanabiScenes";
+import { HANABI_SCENES, ILLUSTRATIONS } from "../../src/lib/hanabiScenes";
 import { createNightFireworks, createWinterNightScene, type NightRect } from "../../src/lib/hanabiScene";
 
 const layout = {
@@ -44,7 +44,9 @@ describe("round 2 scenery in visible work-area gutters", () => {
   });
   it("separates star seeds, adds a summer band and reduces harbor stars", () => {
     const scenes = HANABI_SCENES.map(({ id }) => createHanabiScene(id, 1280, 800, 42));
-    expect(new Set(scenes.map(scene => JSON.stringify(scene.stars))).size).toBe(5);
+    expect(new Set(scenes.slice(0, 5).map(scene => JSON.stringify(scene.stars))).size).toBe(5);
+    expect(new Set(scenes.slice(0, 8).map(scene => JSON.stringify(scene.stars))).size).toBe(8);
+    expect(new Set(scenes.map(scene => JSON.stringify(scene.stars))).size).toBe(8 + ILLUSTRATIONS.length);
     expect(scenes[1].stars.length).toBeGreaterThan(scenes[0].stars.length);
     expect(scenes[3].stars.length).toBeLessThanOrEqual(Math.ceil(scenes[0].stars.length * 0.6));
   });

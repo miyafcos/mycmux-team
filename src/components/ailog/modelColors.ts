@@ -18,7 +18,7 @@ export const PROVIDER_HUE: Record<string, number> = {
 
 export const TIER_LADDER: Record<string, readonly string[]> = {
   anthropic: ["fable-5.2", "opus-5.5", "sonnet-5.5", "haiku-5.5"],
-  openai: ["gpt-6.2-astra", "gpt-6.2-sol", "gpt-6-luna"],
+  openai: ["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6-luna"],
   xai: ["grok-4.7"],
   google: ["gemini-4-carbon", "gemini-4-hydrogen", "gemini-3.5-flash-lite"],
 };
@@ -41,7 +41,8 @@ export const LEGACY_FAMILIES: Record<string, string> = {
   "sonnet-4.5": "sonnet-5.5",
   "sonnet-4.0": "sonnet-5.5",
   "haiku-4.5": "haiku-5.5",
-  "gpt-6-astra": "gpt-6.2-astra",
+  "gpt-6.2-astra": "gpt-6.3-astra",
+  "gpt-6-astra": "gpt-6.3-astra",
   "gpt-6.1-sol": "gpt-6.2-sol",
   "gpt-6-sol": "gpt-6.2-sol",
   "gpt-5.6-sol": "gpt-6.2-sol",
@@ -61,7 +62,9 @@ export const LEGACY_FAMILIES: Record<string, string> = {
 
 /** Collapsed display families resolve to an explicitly chosen generation. */
 export const FAMILY_REPRESENTATIVE: Record<string, string> = {
-  "gpt-6.2": "gpt-6.2-astra",
+  "gpt-6.3": "gpt-6.3-astra",
+  // 6.2 Sol stays a current rung after 6.3 Astra took the top one (2026-12-12).
+  "gpt-6.2": "gpt-6.2-sol",
   "gpt-6": "gpt-6-astra",
   "gpt-6.1": "gpt-6.1-sol",
   "gpt-5.6": "gpt-5.6-terra",
@@ -90,6 +93,7 @@ export const FAMILY_STEMS: readonly (readonly [string, string])[] = [
   ["claude-sonnet-4-0", "sonnet-4.0"],
   ["claude-haiku-5-5", "haiku-5.5"],
   ["claude-haiku-4-5", "haiku-4.5"],
+  ["gpt-6.3", "gpt-6.3"],
   ["gpt-6.2", "gpt-6.2"],
   ["gpt-6.1", "gpt-6.1"],
   ["gpt-6", "gpt-6"],

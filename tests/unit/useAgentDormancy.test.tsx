@@ -202,3 +202,16 @@ describe("completed process save ordering", () => {
     await start(true); await advance(70); expect(mocks.save).not.toHaveBeenCalled(); expect(mocks.kill).not.toHaveBeenCalled();
   });
 });
+
+it("storage_r2 reports low disk space in the dormancy toast and keeps unread work", async () => {
+  __resetToastStoreForTests();
+  try {
+    attention("done");
+    mocks.save.mockRejectedValue("控えの保存先に十分な空き容量がないため、休止を見送りました。保存後に 3 GiB 以上の空きが必要です。");
+    await start(true); await advance(60);
+    expect(mocks.kill).not.toHaveBeenCalled();
+    expect(useToastStore.getState().toasts.map((t) => t.message)).toContain("空きが少ないため、休止を見送りました。");
+    const state = useSessionAttentionStore.getState();
+    expect(isAttentionUnseen("tab", state.attentionBySession.pty, state.seenAttentionByTab)).toBe(true);
+  } finally { __resetToastStoreForTests(); }
+});

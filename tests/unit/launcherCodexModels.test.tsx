@@ -101,6 +101,7 @@ function launchedEnv() {
 
 describe("Codex launch choices", () => {
   it.each([
+    ["Astra (6.3)", "gpt-6.3-astra"],
     ["Sol (6.2)", "gpt-6.2-sol"],
     ["Astra (6.2)", "gpt-6.2-astra"],
     ["Sol (6)", "gpt-6-sol"],
@@ -164,13 +165,13 @@ describe("Codex cache in the launchers", () => {
     });
   });
 
-  it("shows all ten fixed Codex models when the cache has no valid rows", async () => {
+  it("shows all eleven fixed Codex models when the cache has no valid rows", async () => {
     // The Rust reader returns [] when every malformed row is discarded.
     mocks.codexChoices.mockResolvedValueOnce([]);
     await openCodex();
     const choices = [...host.querySelectorAll<HTMLButtonElement>("[data-launcher-spec] button[title]:not([data-launch-account-management])")];
     expect(choices.map((choice) => choice.title)).toEqual(getCatalogEntry("codex")!.models.map(({ value }) => value));
-    expect(choices).toHaveLength(10);
+    expect(choices).toHaveLength(11);
   });
 
   it("starts each Codex opening with fixed models and requires reselecting a removed model", async () => {

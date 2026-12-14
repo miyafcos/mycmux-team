@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { folderAwareAssetUrl } from "../../lib/localAssetUrl";
 import type { ArtifactSourceKind } from "../../types";
@@ -9,6 +9,12 @@ import {
   saveEditableArtifact,
   type SaveEditableArtifactResult,
 } from "../../lib/ipc";
+import { confirm } from "../../lib/appConfirmation";
+import { sameArtifactPath } from "../../lib/artifactSourceKind";
+import {
+  artifactDraftKey, beginArtifactEdit, dashboardDraftOwner, discardArtifactDraft,
+  getArtifactDraft, putArtifactDraft, useArtifactDraft,
+} from "../../stores/artifactDraftStore";
 import { useKeybindingStore } from "../../stores/keybindingStore";
 import { useThemeStore } from "../../stores/themeStore";
 import {
@@ -87,7 +93,7 @@ function isOfficeEditorSource(sourceKind: ArtifactSourceKind | undefined): boole
 
 function getOfficePage(body: HTMLElement): HTMLElement | null {
   return Array.from(body.children).find((child): child is HTMLElement => {
-    return child instanceof HTMLElement && child.classList.contains(OFFICE_PAGE_CLASS);
+    return child.classList.contains(OFFICE_PAGE_CLASS);
   }) ?? null;
 }
 
@@ -470,7 +476,15 @@ function runTableCommand(doc: Document, command: ArtifactEditorCommand): boolean
   return false;
 }
 
+function BrowserPane(props: BrowserPaneProps) {
+  const owner = props.tabId ?? (props.isDashboardPreview ? dashboardDraftOwner : "tabless");
+  const draftKey = artifactDraftKey(owner, props.sourcePath ?? props.htmlPath);
+  return <BrowserPaneImpl key={draftKey} {...props} owner={owner} draftKey={draftKey} />;
+}
+
 function BrowserPaneImpl({
+  owner,
+  draftKey,
   tabId,
   isDashboardPreview = false,
   htmlPath,
@@ -483,24 +497,26 @@ function BrowserPaneImpl({
   onSaved,
   onZoomToggle,
   onOpenLocalPath,
-}: BrowserPaneProps) {
+}: BrowserPaneProps & { owner: string; draftKey: string }) {
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
   const markdownEditorRef = useRef<HTMLTextAreaElement | null>(null);
   const inputCleanupRef = useRef<(() => void) | null>(null);
   const selectionRangeRef = useRef<Range | null>(null);
-  const preserveEditAfterSaveRef = useRef(false);
-  const lastSavedSourcePathRef = useRef<string | null>(null);
   const saveCurrentArtifactRef = useRef<() => void>(() => {});
   const editLoadRequestRef = useRef(0);
   const onDirtyChangeRef = useRef(onDirtyChange);
-  const onSavedRef = useRef(onSaved);
-  const [isEditing, setIsEditing] = useState(false);
+  const draft = useArtifactDraft(draftKey);
+  const isEditing = !!draft;
   const browserRootRef = useRef<HTMLDivElement>(null);
-  const [dirty, setDirty] = useState(isDirty);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [markdownDraft, setMarkdownDraft] = useState("");
-  const [editableSrcDoc, setEditableSrcDoc] = useState<string>("");
+  const dirty = draft?.dirty ?? isDirty;
+  const [loading, setLoading] = useState(false);
+  const busy = loading || !!draft?.saving;
+  const [localError, setError] = useState<string | null>(null);
+  const error = localError ?? draft?.error;
+  // Seed the frame only on entry. Feeding each keystroke back into srcDoc
+  // would reload the live DOM and lose selection and undo history.
+  const [editableSrcDoc, setEditableSrcDoc] = useState(() =>
+    draft && sourceKind !== "markdown" ? buildEditableSrcDoc(draft.content, draft.sourcePath, sourceKind) : "");
   const [readOnlySrcDoc, setReadOnlySrcDoc] = useState<string>("");
   const [readOnlyLoadFailed, setReadOnlyLoadFailed] = useState(false);
   const [localReloadKey, setLocalReloadKey] = useState(0);
@@ -550,87 +566,83 @@ function BrowserPaneImpl({
     onDirtyChangeRef.current = onDirtyChange;
   }, [onDirtyChange]);
 
-  useEffect(() => {
-    onSavedRef.current = onSaved;
-  }, [onSaved]);
+  const updateContent = useCallback((content?: string) => {
+    const current = getArtifactDraft(draftKey);
+    if (!current) return;
+    putArtifactDraft(draftKey, {
+      ...current, content: content ?? current.content, revision: current.revision + 1,
+      editId: Symbol(), dirty: true, warning: undefined,
+    });
+    if (!current.dirty) onDirtyChangeRef.current(true);
+  }, [draftKey]);
 
-  const updateDirty = useCallback((nextDirty: boolean) => {
-    setDirty(nextDirty);
-    onDirtyChangeRef.current(nextDirty);
-  }, []);
+  // Capture while the iframe is still attached. Serializing a large document
+  // on every input (including IME composition) would stall the terminal.
+  const editedFrame = useRef<Document | null>(null);
+  const snapshotTimer = useRef<number | undefined>(undefined);
+  const captureFrame = useCallback(() => {
+    window.clearTimeout(snapshotTimer.current);
+    snapshotTimer.current = undefined;
+    const doc = editedFrame.current;
+    const current = getArtifactDraft(draftKey);
+    if (!doc || !current?.dirty) return;
+    const content = sourceKind === "office" ? serializeEditableBodyHtml(doc, sourceKind) : serializeEditableHtml(doc);
+    putArtifactDraft(draftKey, { ...current, content });
+  }, [draftKey, sourceKind]);
+
+  const recordFrameChange = useCallback((doc: Document) => {
+    editedFrame.current = doc;
+    updateContent();
+    window.clearTimeout(snapshotTimer.current);
+    snapshotTimer.current = window.setTimeout(captureFrame, 300);
+  }, [captureFrame, updateContent]);
+
+  useLayoutEffect(() => () => {
+    captureFrame();
+    editedFrame.current = null;
+  }, [captureFrame, isEditing]);
 
   useEffect(() => {
-    setDirty(isDirty);
-  }, [isDirty]);
+    if (draft && draft.dirty !== isDirty) onDirtyChangeRef.current(draft.dirty);
+  }, [draft?.dirty, isDirty]);
 
   useEffect(() => {
-    if (
-      preserveEditAfterSaveRef.current
-      && lastSavedSourcePathRef.current
-      && sourcePath === lastSavedSourcePathRef.current
-    ) {
-      preserveEditAfterSaveRef.current = false;
-      lastSavedSourcePathRef.current = null;
-      setError(null);
-      updateDirty(false);
-      return;
-    }
-    inputCleanupRef.current?.();
-    inputCleanupRef.current = null;
     editLoadRequestRef.current += 1;
-    setIsEditing(false);
-    setMarkdownDraft("");
-    setEditableSrcDoc("");
-    setReadOnlySrcDoc("");
-    selectionRangeRef.current = null;
+    setLoading(false);
     setError(null);
-    updateDirty(false);
-  }, [htmlPath, resolvedPreviewPath, reloadKey, sourceKind, sourcePath, updateDirty]);
+    setReadOnlySrcDoc("");
+  }, [reloadKey, resolvedPreviewPath]);
 
-  useEffect(() => {
-    return () => {
-      inputCleanupRef.current?.();
-    };
-  }, []);
-
-  useEffect(() => {
-    const handleBeforeUnload = (event: BeforeUnloadEvent) => {
-      if (!dirty) return;
-      event.preventDefault();
-      event.returnValue = "";
-    };
-    window.addEventListener("beforeunload", handleBeforeUnload);
-    return () => window.removeEventListener("beforeunload", handleBeforeUnload);
-  }, [dirty]);
+  useEffect(() => () => {
+    editLoadRequestRef.current += 1;
+    inputCleanupRef.current?.();
+  }, [isEditing]);
 
   const startEdit = useCallback(async () => {
     if (!sourcePath || !canUseInAppEditor) return;
     const requestId = editLoadRequestRef.current + 1;
     editLoadRequestRef.current = requestId;
-    setBusy(true);
+    const previous = getArtifactDraft(draftKey);
+    setLoading(true);
     setError(null);
     try {
       const source = await readEditableArtifact(sourcePath);
-      if (editLoadRequestRef.current !== requestId) return;
-      if (source.sourceKind === "markdown") {
-        setMarkdownDraft(source.rawContent ?? "");
-        setEditableSrcDoc("");
-      } else {
-        setMarkdownDraft("");
-        setEditableSrcDoc(buildEditableSrcDoc(source.content, source.sourcePath, source.sourceKind));
-      }
-      setIsEditing(true);
+      if (editLoadRequestRef.current !== requestId || getArtifactDraft(draftKey) !== previous) return;
+      setEditableSrcDoc(source.sourceKind === "markdown" ? ""
+        : buildEditableSrcDoc(source.content, source.sourcePath, source.sourceKind));
+      window.clearTimeout(snapshotTimer.current);
+      editedFrame.current = null;
+      beginArtifactEdit(draftKey, owner, source);
+      if (previous) setLocalReloadKey(value => value + 1);
       selectionRangeRef.current = null;
-      updateDirty(false);
+      onDirtyChangeRef.current(false);
     } catch (caught) {
       if (editLoadRequestRef.current !== requestId) return;
       setError(caught instanceof Error ? caught.message : String(caught));
     } finally {
-      if (editLoadRequestRef.current === requestId) {
-        setBusy(false);
-      }
+      if (editLoadRequestRef.current === requestId) setLoading(false);
     }
-  }, [canUseInAppEditor, sourcePath, updateDirty]);
+  }, [canUseInAppEditor, draftKey, owner, sourcePath]);
 
   useEffect(() => {
     if (isEditing || !sourcePath || !loadsRenderedDocument) {
@@ -760,7 +772,7 @@ function BrowserPaneImpl({
       ) {
         event.preventDefault();
         event.stopPropagation();
-        if (doc.execCommand("bold")) updateDirty(true);
+        if (doc.execCommand("bold")) recordFrameChange(doc);
         return;
       }
 
@@ -772,7 +784,7 @@ function BrowserPaneImpl({
       ) {
         event.preventDefault();
         event.stopPropagation();
-        if (doc.execCommand("italic")) updateDirty(true);
+        if (doc.execCommand("italic")) recordFrameChange(doc);
         return;
       }
 
@@ -844,7 +856,8 @@ function BrowserPaneImpl({
       return;
     }
 
-    const markDirty = () => updateDirty(true);
+    editedFrame.current = doc;
+    const markDirty = () => recordFrameChange(doc);
     const rememberSelection = () => {
       const selection = doc?.getSelection();
       if (!selection || selection.rangeCount === 0) return;
@@ -871,7 +884,7 @@ function BrowserPaneImpl({
       doc.removeEventListener("paste", markDirty);
     };
     doc.body.focus();
-  }, [getActionsForEvent, isDashboardPreview, isEditing, onZoomToggle, sourceKind, tabId, updateDirty]);
+  }, [getActionsForEvent, isDashboardPreview, isEditing, onZoomToggle, sourceKind, tabId, recordFrameChange]);
 
   const getEditableDocument = useCallback((): Document | null => {
     return iframeRef.current?.contentDocument ?? null;
@@ -950,35 +963,57 @@ function BrowserPaneImpl({
         break;
     }
 
-    if (changed) updateDirty(true);
-  }, [getEditableDocument, updateDirty]);
+    if (changed) recordFrameChange(doc);
+  }, [getEditableDocument, recordFrameChange]);
 
   const handleSave = useCallback(async () => {
-    if (!sourcePath || !sourceKind || !canUseInAppEditor || busy || !dirty) return;
-    setBusy(true);
+    captureFrame();
+    const sent = getArtifactDraft(draftKey);
+    if (!sourcePath || !sourceKind || !canUseInAppEditor || loading || !sent?.dirty || sent.saving) return;
+    const saving = Symbol();
+    putArtifactDraft(draftKey, { ...sent, saving, error: undefined, warning: undefined });
     setError(null);
     try {
-      let content: string;
-      if (sourceKind === "markdown") {
-        content = markdownDraft;
-      } else {
-        const doc = getEditableDocument();
-        if (!doc) return;
-        content = sourceKind === "office"
-          ? serializeEditableBodyHtml(doc, sourceKind)
-          : serializeEditableHtml(doc);
+      const format = sent.markdownFormat;
+      const content = (format?.bom ? "\uFEFF" : "")
+        + (format?.crlf ? sent.content.replace(/\r?\n/g, "\r\n") : sent.content);
+      let result: SaveEditableArtifactResult;
+      try {
+        result = await saveEditableArtifact(sourcePath, sourceKind, content, resolvedPreviewPath, sent.sourceMtimeMs ?? undefined);
+      } catch (error) {
+        if ((error instanceof Error ? error.message : String(error)) !== "原本が変わった") throw error;
+        if (getArtifactDraft(draftKey)?.saving !== saving) return;
+        const overwrite = await confirm("原本がほかで変更されています。上書きしますか？", {
+          kind: "warning", okLabel: "上書きする", cancelLabel: "やめる",
+        });
+        const latest = getArtifactDraft(draftKey);
+        if (latest?.saving !== saving) return;
+        if (!overwrite) {
+          putArtifactDraft(draftKey, { ...latest, saving: undefined });
+          return;
+        }
+        result = await saveEditableArtifact(sourcePath, sourceKind, content, resolvedPreviewPath);
       }
-      const result = await saveEditableArtifact(sourcePath, sourceKind, content);
-      preserveEditAfterSaveRef.current = true;
-      lastSavedSourcePathRef.current = result.sourcePath;
-      updateDirty(false);
-      onSavedRef.current(result);
+      const current = getArtifactDraft(draftKey);
+      if (current?.saving !== saving) return;
+      if (!sameArtifactPath(result.sourcePath, sent.sourcePath)) {
+        throw new Error("保存先が元の資料と異なるため、未保存の変更を残しました。");
+      }
+      const stillDirty = current.revision !== sent.revision;
+      putArtifactDraft(draftKey, {
+        ...current, saving: undefined, dirty: stillDirty, sourceMtimeMs: result.sourceMtimeMs ?? null,
+        warning: result.previewWarning ? "保存しました。プレビューを作れませんでした。" : undefined,
+      });
+      // Capture this tab's callbacks, even when another tab is now displayed.
+      if (!result.previewWarning) onSaved(result);
+      onDirtyChange(stillDirty);
     } catch (caught) {
-      setError(caught instanceof Error ? caught.message : String(caught));
-    } finally {
-      setBusy(false);
+      const current = getArtifactDraft(draftKey);
+      if (current?.saving === saving) {
+        putArtifactDraft(draftKey, { ...current, saving: undefined, error: String(caught) });
+      }
     }
-  }, [busy, canUseInAppEditor, dirty, getEditableDocument, markdownDraft, sourceKind, sourcePath, updateDirty]);
+  }, [canUseInAppEditor, captureFrame, draftKey, loading, onDirtyChange, onSaved, resolvedPreviewPath, sourceKind, sourcePath]);
 
   useEffect(() => {
     saveCurrentArtifactRef.current = () => {
@@ -987,7 +1022,7 @@ function BrowserPaneImpl({
   }, [handleSave]);
 
   const handleCancel = useCallback(() => {
-    if (dirty && !window.confirm("Discard unsaved edits?")) return;
+    if (dirty && !window.confirm("未保存の変更を破棄しますか？")) return;
     const root = browserRootRef.current;
     // Toolbar mousedown deliberately keeps focus in the editor. Cancel removes
     // Markdown's textarea and replaces the edit iframe (its React key changes).
@@ -1000,16 +1035,15 @@ function BrowserPaneImpl({
     }
     inputCleanupRef.current?.();
     inputCleanupRef.current = null;
-    setIsEditing(false);
-    setMarkdownDraft("");
+    discardArtifactDraft(draftKey);
     setEditableSrcDoc("");
     selectionRangeRef.current = null;
     setError(null);
-    updateDirty(false);
-  }, [dirty, updateDirty]);
+    onDirtyChangeRef.current(false);
+  }, [dirty, draftKey]);
 
   const handleReload = useCallback(() => {
-    if (dirty && !window.confirm("Discard unsaved edits and reload?")) return;
+    if (dirty && !window.confirm("未保存の変更を破棄して読み直しますか？")) return;
     if (isEditing) {
       void startEdit();
       return;
@@ -1086,7 +1120,7 @@ function BrowserPaneImpl({
           reloadKey={`${reloadKey}:${localReloadKey}`}
         />
       )}
-      {error && (
+      {(error || draft?.warning) && (
         <div
           style={{
             flex: "0 0 auto",
@@ -1100,7 +1134,7 @@ function BrowserPaneImpl({
             borderBottom: "1px solid color-mix(in srgb, var(--status-error) 35%, transparent)",
           }}
         >
-          {error}
+          {error ?? draft?.warning}
         </div>
       )}
       {/* PDFs use the native viewer. A read-only HTML preview is a child
@@ -1138,13 +1172,10 @@ function BrowserPaneImpl({
       ) : isEditing && sourceKind === "markdown" ? (
         <textarea
           ref={markdownEditorRef}
-          value={markdownDraft}
+          value={draft.content}
           spellCheck
           title={sourcePath ?? htmlPath}
-          onChange={(event) => {
-            setMarkdownDraft(event.currentTarget.value);
-            updateDirty(true);
-          }}
+          onChange={(event) => updateContent(event.currentTarget.value)}
           onKeyDown={(event) => {
             if ((event.ctrlKey || event.metaKey) && !event.altKey && event.key.toLowerCase() === "s") {
               event.preventDefault();
@@ -1182,7 +1213,7 @@ function BrowserPaneImpl({
         data-browser-pane-tab-id={tabId}
         key={
           isEditing
-            ? `${sourcePath ?? htmlPath}#edit#${reloadKey}`
+            ? "edit-" + localReloadKey
             : `${resolvedPreviewPath}#${reloadKey}#${localReloadKey}`
         }
         src={iframeSources.src}
@@ -1208,4 +1239,4 @@ function BrowserPaneImpl({
   );
 }
 
-export default memo(BrowserPaneImpl);
+export default memo(BrowserPane);

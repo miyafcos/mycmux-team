@@ -83,6 +83,26 @@ fn all_registered_commands_are_allowed_on_local_primary_webviews() {
 }
 
 #[test]
+fn tauri_211_defaults_do_not_expand_local_core_access() {
+    for target in [Target::Windows, Target::MacOS, Target::Linux] {
+        let authority = policy(target);
+        for label in ["main", "mycmux-w1"] {
+            for command in ["plugin:app|version", "plugin:tray|get_by_id", "plugin:window|is_maximized"] {
+                assert!(authority.resolve_access(command, label, label, &Origin::Local).is_some(),
+                    "{target}: {label} lost {command}");
+            }
+            for command in [
+                "plugin:app|supports_multiple_windows", "plugin:tray|set_icon_with_as_template",
+                "plugin:window|activity_name", "plugin:window|scene_identifier",
+            ] {
+                assert!(authority.resolve_access(command, label, label, &Origin::Local).is_none(),
+                    "{target}: {label} gained {command}");
+            }
+        }
+    }
+}
+
+#[test]
 fn children_have_only_reply_permissions_even_at_local_app_urls() {
     for target in [Target::Windows, Target::MacOS, Target::Linux] {
         let authority = policy(target);

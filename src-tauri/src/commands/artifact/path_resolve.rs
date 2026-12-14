@@ -10,12 +10,14 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 
+use super::local_path::{decode_local_file_target, is_local_file_target};
 use super::markdown_preview::markdown_to_static_html;
 use super::office::office_to_static_html;
 use super::text_preview::text_to_static_html;
 use super::{
     artifact_source_kind, ensure_artifact_file_within_read_limit, is_allowed_artifact_path,
-    is_allowed_external_artifact_path, is_previewable_artifact, sidetab_session_dir,
+    is_allowed_external_artifact_path, is_previewable_artifact, require_local_artifact_path,
+    sidetab_session_dir,
 };
 fn hex_digit(byte: u8) -> Option<u8> {
     match byte {
@@ -175,17 +177,11 @@ fn artifact_path_from_decoded_uri(value: &str) -> PathBuf {
 }
 
 pub(crate) fn artifact_path_from_uri(uri: &str) -> Result<PathBuf, String> {
-    let mut value = uri
+    let value = uri
         .trim()
         .trim_end_matches(['.', ',', ';', ':', ')', ']', '}', '+', '＋']);
-    if value.starts_with("file://") {
-        value = &value[7..];
-        if cfg!(windows) && value.starts_with('/') && value.len() > 2 && value.as_bytes()[2] == b':'
-        {
-            value = &value[1..];
-        }
-    }
-    let decoded = decode_file_uri(value);
+    let decoded = decode_local_file_target(value)
+        .ok_or_else(|| "Artifact path must be local".to_string())?;
     let primary = artifact_path_from_decoded_uri(&decoded);
     if primary.is_file() {
         return Ok(primary);
@@ -200,7 +196,7 @@ pub(crate) fn artifact_path_from_uri(uri: &str) -> Result<PathBuf, String> {
         collapsed_spaces,
         collapsed_without_separator_padding,
     ] {
-        if candidate == decoded {
+        if candidate == decoded || !is_local_file_target(&candidate) {
             continue;
         }
         let path = artifact_path_from_decoded_uri(&candidate);
@@ -219,21 +215,22 @@ pub(crate) fn artifact_path_from_uri(uri: &str) -> Result<PathBuf, String> {
     Ok(primary)
 }
 
-pub(super) fn external_markdown_preview_path(session_dir: &Path, path: &Path) -> Result<PathBuf, String> {
-    external_artifact_preview_path(session_dir, path, "")
+pub(super) fn external_markdown_preview_path(session_dir: &Path, path: &Path, identity: &Path) -> Result<PathBuf, String> {
+    external_artifact_preview_path(session_dir, path, identity, "")
 }
 
-pub(super) fn external_office_preview_path(session_dir: &Path, path: &Path) -> Result<PathBuf, String> {
-    external_artifact_preview_path(session_dir, path, "office")
+pub(super) fn external_office_preview_path(session_dir: &Path, path: &Path, identity: &Path) -> Result<PathBuf, String> {
+    external_artifact_preview_path(session_dir, path, identity, "office")
 }
 
-pub(super) fn external_text_preview_path(session_dir: &Path, path: &Path) -> Result<PathBuf, String> {
-    external_artifact_preview_path(session_dir, path, "text")
+pub(super) fn external_text_preview_path(session_dir: &Path, path: &Path, identity: &Path) -> Result<PathBuf, String> {
+    external_artifact_preview_path(session_dir, path, identity, "text")
 }
 
 fn external_artifact_preview_path(
     session_dir: &Path,
     path: &Path,
+    identity: &Path,
     preview_kind: &str,
 ) -> Result<PathBuf, String> {
     let previews_dir = session_dir.join("artifacts").join("previews");
@@ -257,7 +254,7 @@ fn external_artifact_preview_path(
         safe_stem = "artifact".to_string();
     }
     let mut hasher = DefaultHasher::new();
-    path.to_string_lossy()
+    identity.to_string_lossy()
         .to_ascii_lowercase()
         .hash(&mut hasher);
     let preview_suffix = if preview_kind.is_empty() {
@@ -278,7 +275,10 @@ pub(super) fn preview_path_for_artifact(
     path: &Path,
     allow_external: bool,
 ) -> Result<String, String> {
+    // The session check below canonicalizes both paths and may access the disk.
+    require_local_artifact_path(path)?;
     let session_dir = sidetab_session_dir(session_id)?;
+    require_local_artifact_path(&session_dir)?;
     let is_session_artifact = is_allowed_artifact_path(&session_dir, path);
     let is_external_artifact = allow_external && is_allowed_external_artifact_path(path);
     if (!is_session_artifact && !is_external_artifact) || !is_previewable_artifact(path) {
@@ -289,18 +289,40 @@ pub(super) fn preview_path_for_artifact(
     }
     let source_kind =
         artifact_source_kind(path).ok_or_else(|| "Unsupported artifact source kind".to_string())?;
+    if matches!(source_kind, "pdf" | "html") {
+        return Ok(path.to_string_lossy().to_string());
+    }
+
+    // Give every renderer a fresh output root, separate even from documents
+    // inside this session. Publish only the finished file by same-volume rename.
+    let canonical = dunce::canonicalize(path)
+        .map_err(|error| format!("Failed to resolve preview source: {error}"))?;
+    super::checked_artifact_source(path, &canonical)?;
+    let previews = session_dir.join("artifacts").join("previews");
+    std::fs::create_dir_all(&previews)
+        .map_err(|error| format!("Failed to create preview directory: {error}"))?;
+    let staging = tempfile::tempdir_in(&previews)
+        .map_err(|error| format!("Failed to stage preview: {error}"))?;
+    let staged = PathBuf::from(render_staged_preview(staging.path(), path, &canonical, source_kind)?);
+    let name = staged.file_name().ok_or("Missing preview file name")?;
+    let destination = previews.join(name);
+    std::fs::rename(&staged, &destination)
+        .map_err(|error| format!("Failed to replace preview: {error}"))?;
+    Ok(destination.to_string_lossy().into_owned())
+}
+
+fn render_staged_preview(
+    session_dir: &Path,
+    path: &Path,
+    identity: &Path,
+    source_kind: &str,
+) -> Result<String, String> {
     match source_kind {
-        "pdf" => Ok(path.to_string_lossy().to_string()),
-        "html" => Ok(path.to_string_lossy().to_string()),
         "markdown" => {
             ensure_artifact_file_within_read_limit(path, "preview")?;
             let markdown = std::fs::read_to_string(path)
                 .map_err(|error| format!("Failed to read markdown artifact: {error}"))?;
-            let preview_path = if is_session_artifact {
-                path.with_extension("preview.html")
-            } else {
-                external_markdown_preview_path(&session_dir, path)?
-            };
+            let preview_path = external_markdown_preview_path(session_dir, path, identity)?;
             std::fs::write(&preview_path, markdown_to_static_html(&markdown, Some(path)))
                 .map_err(|error| format!("Failed to write markdown preview: {error}"))?;
             Ok(preview_path.to_string_lossy().to_string())
@@ -309,24 +331,14 @@ pub(super) fn preview_path_for_artifact(
             ensure_artifact_file_within_read_limit(path, "preview")?;
             let raw = std::fs::read(path)
                 .map_err(|error| format!("Failed to read text artifact: {error}"))?;
-            // Not `preview.html`: a report.md and a report.txt sitting in one
-            // folder would otherwise fight over the same preview file.
-            let preview_path = if is_session_artifact {
-                path.with_extension("text.preview.html")
-            } else {
-                external_text_preview_path(&session_dir, path)?
-            };
+            let preview_path = external_text_preview_path(session_dir, path, identity)?;
             std::fs::write(&preview_path, text_to_static_html(&raw, Some(path))?)
                 .map_err(|error| format!("Failed to write text preview: {error}"))?;
             Ok(preview_path.to_string_lossy().to_string())
         }
         "office" => {
             ensure_artifact_file_within_read_limit(path, "preview")?;
-            let preview_path = if is_session_artifact {
-                path.with_extension("office.preview.html")
-            } else {
-                external_office_preview_path(&session_dir, path)?
-            };
+            let preview_path = external_office_preview_path(session_dir, path, identity)?;
             std::fs::write(&preview_path, office_to_static_html(path))
                 .map_err(|error| format!("Failed to write Office preview: {error}"))?;
             Ok(preview_path.to_string_lossy().to_string())

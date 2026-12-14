@@ -204,6 +204,7 @@ export function bundleAttributeGrouping(scan: GroupingScan, judgement: Attribute
   const rationale = accepted.map(group => `${group.name} / ${group.attribute}: ${group.units.map(unit => `${unit.name} (${unit.movable.length})`).join("・")}。 ${group.how}`
     + (group.renameHint ? `。付け直すなら候補「${group.renameHint}」(名前は変えません)` : "")).join("\n");
   const plan: GroupingPlan = { nameSource: "evidence", planId: "attribute-grouping", title: "属性でまとめる", strategy: "attribute",
+    ...(fallbackReason ? { preserveNamedWorkspaces: true as const } : {}),
     rationale: (fallbackReason ? `AI の判定なし (${fallbackReason})。\n` : "") + (rationale || "まとめられるグループがないため、すべてのタブを今の場所に残します。"),
     groups: applicable, unassignedTabIds: [], warnings: [] };
   return { tabs, projects, issues, groups: accepted, moves, plan, ...(fallbackReason ? { fallbackReason } : {}) };

@@ -19,6 +19,7 @@ use std::time::{Instant, UNIX_EPOCH};
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use serde::Serialize;
 
+use crate::util::disk_space;
 use crate::ailog::metrics::{self, ToolClass};
 use crate::ailog::price::{self, PriceTable};
 use crate::ailog::rollup;
@@ -74,7 +75,7 @@ pub(crate) fn default_roots_for_test() -> Vec<(&'static str, PathBuf)> {
 
 #[derive(Debug, Clone)]
 pub struct IndexOptions {
-    /// Re-read every file from byte zero and discard the existing rows.
+    /// Re-read from byte zero, replacing only sessions with recoverable sources.
     pub full: bool,
     /// `(kind, root)` pairs. Empty means the two default roots.
     pub roots: Vec<(&'static str, PathBuf)>,
@@ -84,6 +85,12 @@ pub struct IndexOptions {
     /// Optional read-only mirror of Claude's projects root.
     pub claude_fallback_root: Option<PathBuf>,
     pub db_path: PathBuf,
+    #[cfg(test)]
+    pub(crate) reingest_free_bytes: Option<u64>,
+    #[cfg(test)]
+    pub(crate) reingest_test_order: Option<bool>,
+    #[cfg(test)]
+    pub(crate) reingest_test_limit: Option<u64>,
 }
 
 impl IndexOptions {
@@ -94,6 +101,12 @@ impl IndexOptions {
             archive_root: None,
             claude_fallback_root: None,
             db_path,
+            #[cfg(test)]
+            reingest_free_bytes: None,
+            #[cfg(test)]
+            reingest_test_order: None,
+            #[cfg(test)]
+            reingest_test_limit: None,
         }
     }
 }
@@ -127,6 +140,7 @@ pub struct IndexPhaseTimings {
 #[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct IndexReport {
+    pub(crate) storage_hold: Option<IndexHold>,
     pub files_total: usize,
     pub files_done: usize,
     pub files_skipped: usize,
@@ -137,6 +151,56 @@ pub struct IndexReport {
     pub timings: IndexPhaseTimings,
     pub cancelled: bool,
     pub errors: Vec<String>,
+    pub reimport: ReimportSummary,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct ReimportSummary {
+    pub missing: usize,
+    pub unreadable: usize,
+    pub details: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct IndexHold {
+    reason: disk_space::Reason,
+    last_finished_at: Option<i64>,
+    #[serde(flatten)]
+    volume: disk_space::Volume,
+    #[serde(skip)]
+    pub(crate) full: bool,
+}
+
+impl IndexHold {
+    pub(crate) fn can_resume(self, bytes: Option<u64>) -> bool {
+        disk_space::hold(bytes, self.reason == disk_space::Reason::Low,
+            disk_space::FLOOR, disk_space::RESUME).is_none()
+    }
+}
+
+static SPACE: std::sync::LazyLock<disk_space::Watch> = std::sync::LazyLock::new(Default::default);
+
+pub(super) fn space_hold(path: &Path) -> Option<disk_space::Reason> {
+    SPACE.check(path, disk_space::available(path), disk_space::FLOOR, disk_space::RESUME)
+}
+
+fn checkpoint_after_hold(conn: &Connection) {
+    match conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get::<_, i64>(0)) {
+        Ok(0) => {}
+        Ok(_) => crate::diag_warn!("ailog", "WAL checkpoint busy after storage hold"),
+        Err(error) => crate::diag_warn!("ailog", "WAL checkpoint after storage hold: {error}"),
+    }
+}
+
+fn deferred(path: &Path, reason: disk_space::Reason, full: bool) -> IndexReport {
+    // A cold start must not initialize/migrate the DB just to report its age.
+    let last_finished_at = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .ok().and_then(|conn| conn.query_row(
+            "SELECT value FROM index_state WHERE key='last_finished_at'", [], |r| r.get::<_, String>(0),
+        ).ok()).and_then(|s| s.parse().ok());
+    let volume = disk_space::volume(path, disk_space::available(path));
+    IndexReport { storage_hold: Some(IndexHold { reason, last_finished_at, volume, full }), ..Default::default() }
 }
 
 pub type ProgressSink = Arc<dyn Fn(IndexProgress) + Send + Sync>;
@@ -293,6 +357,47 @@ fn default_roots() -> Vec<(&'static str, PathBuf)> {
     roots
 }
 
+fn reingest_free_space(options: &IndexOptions) -> Option<u64> {
+    #[cfg(test)]
+    if let Some(bytes) = options.reingest_free_bytes {
+        return Some(bytes);
+    }
+
+    // The shared probe also resolves junctions and missing DB parents.
+    crate::ailog::mirror::available_on_mount(&options.db_path, std::iter::empty())
+}
+
+fn check_reingest_space(options: &IndexOptions) -> Result<(), String> {
+    fn size(path: &Path) -> Result<u64, String> {
+        match path.metadata() {
+            Ok(meta) => Ok(meta.len()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(0),
+            Err(e) => {
+                crate::diag_warn!("ailog", "reimport size {}: {e}", path.display());
+                Err("空きを確かめられなかったため、取り込み直しを始めませんでした。".into())
+            }
+        }
+    }
+
+    const GIB: u64 = 1024 * 1024 * 1024;
+    let mut wal = options.db_path.as_os_str().to_owned();
+    wal.push("-wal");
+    let required = size(&options.db_path)?
+        .saturating_add(size(Path::new(&wal))?)
+        .saturating_add(3 * GIB);
+    let available = reingest_free_space(options)
+        .ok_or("空きを確かめられなかったため、取り込み直しを始めませんでした。")?;
+    if available < required {
+        // Round up to a tenth of a decimal GB, never down to zero.
+        let tenths = (required - available).div_ceil(100_000_000);
+        return Err(format!(
+            "空きが足りないため、取り込み直しを始めませんでした。あと {}.{} GB の空きが要ります。\n取り込み直しには {:.2} GiB（{required} バイト）の空きが必要です。現在の空きは {:.2} GiB（{available} バイト）です。空きを増やしてからやり直してください。",
+            tenths / 10, tenths % 10, required as f64 / GIB as f64, available as f64 / GIB as f64,
+        ));
+    }
+    Ok(())
+}
+
 /// Run one indexing pass. Returns once every file has been written or the
 /// cancel flag has been observed.
 pub async fn run_index(
@@ -301,6 +406,17 @@ pub async fn run_index(
     progress: Option<ProgressSink>,
 ) -> Result<IndexReport, String> {
     let started = Instant::now();
+    // Gate before discovery, repair, or opening a writer (including a full
+    // rebuild). A held pass cannot consume any source_file.parsed_bytes.
+    if let Some(reason) = space_hold(&options.db_path) {
+        return Ok(deferred(&options.db_path, reason, options.full));
+    }
+    if options.full {
+        let config = options.clone();
+        tokio::task::spawn_blocking(move || check_reingest_space(&config))
+            .await
+            .map_err(|e| format!("check reimport space: {e}"))??;
+    }
     let scan_started = Instant::now();
     let using_default_roots = options.roots.is_empty();
     let roots = if using_default_roots {
@@ -328,10 +444,8 @@ pub async fn run_index(
         repair_errors = repair_report.errors;
     }
     {
-        let mut conn = crate::ailog::open_db(&options.db_path)?;
-        if options.full {
-            clear_all(&mut conn)?;
-        } else {
+        if !options.full {
+            let conn = crate::ailog::open_db(&options.db_path)?;
             let mut stmt = conn
                 .prepare(
                     "SELECT path, kind, size_bytes, mtime_ns, parsed_bytes, session_id FROM source_file",
@@ -403,6 +517,7 @@ pub async fn run_index(
             }
         }
     }
+    let mut alternates = HashMap::new();
     let configured_archive_root = options.archive_root.clone().or_else(|| {
         using_default_roots.then(crate::ailog::archive_root).flatten()
     });
@@ -427,9 +542,12 @@ pub async fn run_index(
                 let Some(original_path) = archive_original_path(&archive_kind_root, &path, &live_root) else {
                     continue;
                 };
-                if original_path.exists()
-                    || known.contains_key(&original_path.to_string_lossy().to_string())
-                {
+                let live = original_path.exists();
+                if options.full {
+                    let (current, old) = if live { (&original_path, &path) } else { (&path, &original_path) };
+                    alternates.insert(current.clone(), old.clone());
+                }
+                if live || known.contains_key(&original_path.to_string_lossy().to_string()) {
                     skipped += 1;
                     continue;
                 }
@@ -450,16 +568,36 @@ pub async fn run_index(
         }
     }
 
+    let full = options.full;
+    let mut replacements = HashMap::new();
+    if full {
+        for job in &jobs {
+            let path = job.path.to_string_lossy().into_owned();
+            if let Some(old) = alternates.get(&job.path) {
+                replacements.insert(old.to_string_lossy().into_owned(), path.clone());
+            }
+            replacements.insert(path.clone(), path);
+        }
+    }
     let files_total = jobs.len();
     let scan_ms = scan_started.elapsed().as_millis() as u64;
     let (tx, rx) = mpsc::channel::<WriteMsg>();
+    let (budgets_tx, budgets_rx) = tokio::sync::oneshot::channel();
+    let limit = SHARED_REIMPORT_LIMIT;
+    #[cfg(test)]
+    let limit = options.reingest_test_limit.unwrap_or(limit);
 
     // --- writer ----------------------------------------------------------
     let db_path = options.db_path.clone();
     let writer_progress = progress.clone();
-    let writer =
-        tokio::task::spawn_blocking(move || -> Result<(usize, Vec<String>, u64, u64), String> {
+    let writer_cancel = cancel.clone();
+    let write_index =
+        move || -> Result<(usize, Vec<String>, u64, u64, ReimportSummary), String> {
             let conn = crate::ailog::open_db(&db_path)?;
+            if full {
+                let budgets = shared_read_budgets(&conn, &replacements, limit)?;
+                let _ = budgets_tx.send(budgets);
+            }
             let mut touched: HashSet<(String, String)> = HashSet::new();
             let mut errors = Vec::new();
             let mut db_write_ms = 0u64;
@@ -473,8 +611,26 @@ pub async fn run_index(
             #[cfg(test)]
             crate::ailog::db::write_checkpoint(&conn, "index-first-message");
             let first = rx.recv().ok();
+            // A rebuild now replaces rows inside this same transaction.
+            // Stop its readers too, but report a hold ahead of cancellation.
+            let held = || {
+                let held = space_hold(&db_path).is_some();
+                if held { writer_cancel.store(true, Ordering::Relaxed); }
+                held
+            };
+            let mut last_check = Instant::now();
+            let mut paused = false;
+            if held() || (full && writer_cancel.load(Ordering::Relaxed)) {
+                return Ok((0, errors, db_write_ms, 0, ReimportSummary::default()));
+            }
             let tx = crate::ailog::db::write_transaction(&conn)
                 .map_err(|err| format!("begin index transaction: {err}"))?;
+            let mut reingest = full.then(|| Reingest::load(&tx, &replacements)).transpose()?;
+            if full && files_total == 0 {
+                let summary = reingest.map(|plan| plan.summary).unwrap_or_default();
+                return Ok((0, errors, db_write_ms, 0, summary));
+            }
+            let mut received = 0;
             let prices = PriceTable::load(&tx)?;
             let mut source_file_upsert = tx
                 .prepare_cached(
@@ -507,7 +663,31 @@ pub async fn run_index(
                 )
                 .map_err(|err| format!("prepare source_file metadata: {err}"))?;
 
-            for message in first.into_iter().chain(rx.iter()) {
+            let mut messages = first.into_iter().chain(rx.iter());
+            let mut ready = std::collections::VecDeque::new();
+            loop {
+                if last_check.elapsed().as_secs() >= 1 {
+                    last_check = Instant::now();
+                    if held() {
+                        paused = true;
+                        break;
+                    }
+                }
+                if full && writer_cancel.load(Ordering::Relaxed) {
+                    return Ok((0, errors, db_write_ms, 0, ReimportSummary::default()));
+                }
+                let message = if let Some(message) = ready.pop_front() {
+                    message
+                } else if let Some(message) = messages.next() {
+                    received += 1;
+                    if let Some(plan) = &mut reingest {
+                        plan.receive(message, &mut errors, &mut ready);
+                        continue;
+                    }
+                    message
+                } else {
+                    break;
+                };
                 let write_started = Instant::now();
                 match message {
                     WriteMsg::Metadata {
@@ -538,6 +718,9 @@ pub async fn run_index(
                         codex_end_state,
                         content_fp,
                     } => {
+                        if let Some(plan) = &mut reingest {
+                            plan.prepare_chunk(&tx, &job_path, kind, &data)?;
+                        }
                         let destructive_blocked = reset
                             && had_previous
                             && (data.parse_errors > 0
@@ -609,11 +792,27 @@ pub async fn run_index(
                 db_write_ms += write_started.elapsed().as_millis() as u64;
             }
 
-            let post_process_started = Instant::now();
-            let count = touched.len();
+            #[cfg(test)]
+            crate::ailog::db::write_checkpoint(&tx, "index-before-storage-commit");
             drop(source_file_metadata);
             drop(source_file_error);
             drop(source_file_upsert);
+            if paused || held() {
+                // Release all statements and roll back before checkpointing.
+                drop(tx);
+                checkpoint_after_hold(&conn);
+                return Ok((0, errors, db_write_ms, 0, ReimportSummary::default()));
+            }
+            if full {
+                if writer_cancel.load(Ordering::Relaxed) {
+                    return Ok((0, errors, db_write_ms, 0, ReimportSummary::default()));
+                }
+                if received != files_total {
+                    return Err("すべての記録を読み取れなかったため、取り込み直しを中止しました。".into());
+                }
+            }
+            let post_process_started = Instant::now();
+            let count = touched.len();
             if touched.iter().any(|(kind,_)|kind==KIND_CODEX) {
                 crate::ailog::accounting::reconcile_codex_copies(&tx, &mut touched)?;
             }
@@ -644,6 +843,16 @@ pub async fn run_index(
             )
             .map_err(|err| format!("write index_state: {err}"))?;
             crate::ailog::heavy_aggregate::record_source_mark(&tx)?;
+            // Dropping this transaction rolls back the raw rows, cursors and
+            // daily aggregates together, even for cancellation during rollup.
+            if held() {
+                drop(tx);
+                checkpoint_after_hold(&conn);
+                return Ok((0, errors, db_write_ms, 0, ReimportSummary::default()));
+            }
+            if full && writer_cancel.load(Ordering::Relaxed) {
+                return Ok((0, errors, db_write_ms, 0, ReimportSummary::default()));
+            }
             tx.commit()
                 .map_err(|err| format!("commit finalize: {err}"))?;
             crate::ailog::heavy_aggregate::schedule(&db_path);
@@ -652,16 +861,41 @@ pub async fn run_index(
                 errors,
                 db_write_ms,
                 post_process_started.elapsed().as_millis() as u64,
+                reingest.map(|plan| plan.summary).unwrap_or_default(),
             ))
-        });
+        };
+    let stop_readers = cancel.clone();
+    let writer = tokio::task::spawn_blocking(move || {
+        let result = write_index();
+        if full && result.is_err() {
+            stop_readers.store(true, Ordering::Relaxed);
+        }
+        result
+    });
 
     // --- readers ---------------------------------------------------------
     let workers = std::thread::available_parallelism()
         .map(|value| value.get().saturating_sub(2).max(1))
         .unwrap_or(1)
         .min(8);
+    #[cfg(test)]
+    let workers = if let Some(reverse) = options.reingest_test_order {
+        // One worker and ordered dispatch make both arrival orders deterministic.
+        jobs.sort_by(|a, b| a.path.cmp(&b.path));
+        if reverse {
+            jobs.reverse();
+        }
+        1
+    } else {
+        workers
+    };
     let semaphore = Arc::new(tokio::sync::Semaphore::new(workers));
 
+    let mut budgets = if full {
+        budgets_rx.await.unwrap_or_default()
+    } else {
+        HashMap::new()
+    };
     let parse_started = Instant::now();
     let mut handles = Vec::with_capacity(jobs.len());
     let mut cancelled = false;
@@ -675,7 +909,12 @@ pub async fn run_index(
             .acquire_owned()
             .await
             .map_err(|err| format!("acquire worker permit: {err}"))?;
+        if cancel.load(Ordering::Relaxed) {
+            cancelled = true;
+            break;
+        }
         let tx = tx.clone();
+        let budget = if full { budgets.remove(job.path.to_string_lossy().as_ref()) } else { None };
         #[cfg(test)]
         let reader_db = options.db_path.clone();
         handles.push(tokio::task::spawn_blocking(move || {
@@ -696,7 +935,7 @@ pub async fn run_index(
                     message,
                 }
             } else {
-                match read_and_parse(&job) {
+                match read_and_parse(&job, budget.as_ref()) {
                     Ok((data, end_state, actual_start, actual_reset, content_fp)) => WriteMsg::Chunk {
                         job_path,
                         kind: job.kind,
@@ -757,12 +996,16 @@ pub async fn run_index(
     }
 
     let parse_ms = parse_started.elapsed().as_millis() as u64;
-    let (sessions, mut errors, db_write_ms, post_process_ms) = writer
+    let (sessions, mut errors, db_write_ms, post_process_ms, reimport) = writer
         .await
         .map_err(|err| format!("writer task: {err}"))??;
+    if let Some(reason) = SPACE.reason(&options.db_path) {
+        return Ok(deferred(&options.db_path, reason, options.full));
+    }
     errors.extend(repair_errors);
 
     let report = IndexReport {
+        storage_hold: None,
         files_total,
         files_done,
         files_skipped: skipped,
@@ -776,6 +1019,7 @@ pub async fn run_index(
             db_write_ms,
             post_process_ms,
         },
+        reimport,
         cancelled: cancelled || cancel.load(Ordering::Relaxed),
         errors,
     };
@@ -1424,6 +1668,64 @@ fn apply_plain_chunk(
     Ok(())
 }
 
+const SHARED_REIMPORT_LIMIT: u64 = 512 * 1024 * 1024;
+type SharedBudget = Arc<std::sync::Mutex<u64>>;
+
+// Only the shared sources need a budget. Resolve live/archive aliases before
+// dispatch, without holding the write transaction while the first reader runs.
+fn shared_read_budgets(
+    conn: &Connection,
+    replacements: &HashMap<String, String>,
+    limit: u64,
+) -> Result<HashMap<String, SharedBudget>, String> {
+    let mut stmt = conn.prepare(
+        "SELECT path, kind, session_id FROM source_file WHERE (kind, session_id) IN (
+         SELECT kind, session_id FROM source_file WHERE session_id IS NOT NULL
+         GROUP BY kind, session_id HAVING count(*) > 1)",
+    ).map_err(|e| format!("prepare shared reimport: {e}"))?;
+    let rows = stmt.query_map([], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?))
+    }).map_err(|e| format!("query shared reimport: {e}"))?;
+    let mut sessions = HashMap::new();
+    let mut budgets = HashMap::new();
+    for row in rows {
+        let (path, kind, id) = row.map_err(|e| format!("read shared reimport: {e}"))?;
+        if let Some(job) = replacements.get(&path) {
+            let budget = sessions.entry((kind, id))
+                .or_insert_with(|| Arc::new(std::sync::Mutex::new(limit)));
+            budgets.insert(job.clone(), budget.clone());
+        }
+    }
+    Ok(budgets)
+}
+
+// Count decompressed bytes. A shared reader may look one byte past the
+// remaining allowance to distinguish an exact fit from an oversized stream.
+fn read_source_bytes(
+    mut reader: impl std::io::Read,
+    budget: Option<&SharedBudget>,
+    stage: &str,
+    plain_size: Option<u64>,
+) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    let mut buffer = Vec::new();
+    let error = |e| format!("{stage}: {e}");
+    if let Some(shared) = budget {
+        let mut left = shared.lock().unwrap_or_else(|e| e.into_inner());
+        if !plain_size.is_some_and(|size| size > *left) {
+            reader.take(*left + 1).read_to_end(&mut buffer).map_err(error)?;
+            if buffer.len() as u64 <= *left {
+                *left -= buffer.len() as u64;
+                return Ok(buffer);
+            }
+        }
+        *left = 0;
+        return Err("shared reimport exceeds 512 MiB".into());
+    }
+    reader.read_to_end(&mut buffer).map_err(error)?;
+    Ok(buffer)
+}
+
 /// Read the requested byte range and hand it to the format's parser.
 ///
 /// Only whole newline-terminated lines are consumed, so a transcript that is
@@ -1432,6 +1734,7 @@ fn apply_plain_chunk(
 /// record start so a valid record is never discarded while progress advances.
 fn read_and_parse(
     job: &FileJob,
+    budget: Option<&SharedBudget>,
 ) -> Result<
     (
         ChunkData,
@@ -1442,15 +1745,12 @@ fn read_and_parse(
     ),
     String,
 > {
-    use std::io::{Read, Seek, SeekFrom};
+    use std::io::{Seek, SeekFrom};
 
     let (start, buffer) = if job.archive {
         let file = crate::transcript_io::TranscriptFile::open("ailog.index", &job.path).map_err(|err| format!("open archive: {err}"))?;
-        let mut decoder = flate2::read::GzDecoder::new(file);
-        let mut buffer = Vec::new();
-        decoder
-            .read_to_end(&mut buffer)
-            .map_err(|err| format!("read archive: {err}"))?;
+        let decoder = flate2::read::GzDecoder::new(file);
+        let buffer = read_source_bytes(decoder, budget, "read archive", None)?;
         (0, buffer)
     } else {
         let mut start = job.start;
@@ -1465,9 +1765,7 @@ fn read_and_parse(
             file.seek(SeekFrom::Start(0))
                 .map_err(|err| format!("seek: {err}"))?;
         }
-        let mut buffer = Vec::new();
-        file.read_to_end(&mut buffer)
-            .map_err(|err| format!("read: {err}"))?;
+        let buffer = read_source_bytes(file, budget, "read", Some(job.size))?;
         (start, buffer)
     };
 
@@ -1517,7 +1815,7 @@ fn read_and_parse(
         replay.codex_seed = Some(parse_codex::CodexParseState::default());
         replay.codex_content_fp = None;
         replay.codex_seed_trusted = false;
-        return read_and_parse(&replay);
+        return read_and_parse(&replay, budget);
     }
 
     let stem = job
@@ -1874,42 +2172,200 @@ fn hex_digit(byte: u8) -> Option<u8> {
     }
 }
 
-fn clear_all(conn: &mut Connection) -> Result<(), String> {
-    let tx = crate::ailog::db::write_transaction(conn)
-        .map_err(|err| format!("begin clear transaction: {err}"))?;
-    for table in [
-        "source_file",
-        "session",
-        "turn",
-        "tool_event",
-        "file_touch",
-        "rework",
-        "rollup_turn_session_day",
-        "rollup_dirty",
-        "usage_occurrence",
-        "usage_checkpoint",
-        "session_identity_alias",
-        "usage_repair_group",
-        "rollup_turn_session_day_v2",
-        "heavy_aggregate_day",
-        "heavy_aggregate_dirty",
-        "heavy_session_day",
-        "heavy_handoff_chunk",
-        "heavy_handoff_pair",
-        "heavy_tool_day",
-        "heavy_file_session",
-        "heavy_file_ready",
-        "heavy_rhythm_day",
-    ] {
-        tx.execute(&format!("DELETE FROM {table}"), [])
-            .map_err(|err| format!("clear {table}: {err}"))?;
+/// Hold only chunks awaiting siblings. All replacements use the same
+/// transaction; failed sessions never detach their original source rows.
+#[derive(Default)]
+struct Reingest {
+    // A live file and its gzip archive are two locations for the same source.
+    expected: HashMap<String, Vec<(String, String, u64)>>,
+    sources: HashMap<(String, String), Vec<String>>,
+    incomplete: HashSet<(String, String)>,
+    failed: HashSet<(String, String)>,
+    remaining: HashMap<(String, String), usize>,
+    pending: HashMap<(String, String), Vec<WriteMsg>>,
+    summary: ReimportSummary,
+}
+
+impl Reingest {
+    fn load(tx: &Transaction<'_>, replacements: &HashMap<String, String>) -> Result<Self, String> {
+        let mut plan = Self::default();
+        let mut stmt = tx.prepare(
+            "SELECT path, kind, session_id, parsed_lines FROM source_file WHERE session_id IS NOT NULL",
+        ).map_err(|e| format!("prepare reimport sources: {e}"))?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, u64>(3)?,
+                ))
+            })
+            .map_err(|e| format!("query reimport sources: {e}"))?;
+        for row in rows {
+            let (path, kind, id, lines) = row.map_err(|e| format!("read reimport source: {e}"))?;
+            if let Some(job) = replacements.get(&path) {
+                plan.expected.entry(job.clone()).or_default().push((
+                    kind.clone(),
+                    id.clone(),
+                    lines,
+                ));
+                plan.sources.entry((kind, id)).or_default().push(path);
+            } else {
+                plan.incomplete.insert((kind, id));
+            }
+        }
+        // The live and archived path of a single job count only once.
+        for expected in plan.expected.values() {
+            let mut seen = HashSet::new();
+            for (kind, id, _) in expected {
+                if seen.insert((kind, id)) {
+                    *plan.remaining.entry((kind.clone(), id.clone())).or_default() += 1;
+                }
+            }
+        }
+        plan.summary.missing = plan.incomplete.len();
+        Ok(plan)
     }
-    tx.execute("DELETE FROM index_state WHERE key IN ('heavy_aggregate_cursor','heavy_aggregate_lower_day','heavy_aggregate_reset')", [])
-        .map_err(|err| format!("clear heavy aggregate cursor: {err}"))?;
-    crate::ailog::heavy_aggregate::record_source_mark(&tx)?;
-    tx.commit()
-        .map_err(|err| format!("commit clear transaction: {err}"))?;
-    Ok(())
+
+    // Wait for the known sources of each session before detaching any old
+    // cursors. A failed sibling drops the entire pending set in either order.
+    fn receive(
+        &mut self,
+        message: WriteMsg,
+        errors: &mut Vec<String>,
+        ready: &mut std::collections::VecDeque<WriteMsg>,
+    ) {
+        let path = match &message {
+            WriteMsg::Chunk { job_path, .. } | WriteMsg::Failed { job_path, .. } => job_path,
+            WriteMsg::Metadata { .. } => {
+                ready.push_back(message);
+                return;
+            }
+        };
+        let previous = self.expected.remove(path).unwrap_or_default();
+        let reason = match &message {
+            WriteMsg::Failed { message, .. } => {
+                crate::diag_warn!("ailog", "reimport {path}: {message}");
+                Some(if matches!(Path::new(path).try_exists(), Ok(false)) {
+                    "見つからない"
+                } else if message.starts_with("read archive:") {
+                    "壊れている"
+                } else {
+                    "読めない"
+                })
+            }
+            WriteMsg::Chunk { kind, data, .. } => {
+                // Individual invalid lines still go through apply_plain_chunk.
+                if previous.iter().any(|(_, _, lines)| data.lines < *lines) {
+                    Some("途中で短くなった")
+                } else if previous.iter().any(|(old, id, _)| *kind != old || !data.sessions.contains_key(id)) {
+                    Some("壊れている")
+                } else {
+                    None
+                }
+            }
+            WriteMsg::Metadata { .. } => unreachable!(),
+        };
+        let keys: HashSet<_> = previous.into_iter().map(|(kind, id, _)| (kind, id)).collect();
+        if let Some(reason) = reason {
+            if keys.is_empty() {
+                self.summary.unreadable += 1;
+            } else if keys.iter().all(|key| self.incomplete.contains(key)) {
+                return;
+            }
+            for key in keys {
+                self.pending.remove(&key);
+                if !self.incomplete.contains(&key) && self.failed.insert(key) {
+                    self.summary.unreadable += 1;
+                }
+            }
+            // Diagnostics keep the originating path. Only the safe summary is
+            // sent to the panel; raw read errors go to the log above.
+            errors.push(path.clone());
+            let file = Path::new(path).file_name().unwrap_or_default().to_string_lossy();
+            self.summary.details.push(format!("{file}（{reason}）"));
+            return;
+        }
+        for key in keys {
+            if let Some(remaining) = self.remaining.get_mut(&key) {
+                *remaining -= 1;
+                if *remaining == 0 {
+                    self.remaining.remove(&key);
+                    for held in self.pending.remove(&key).unwrap_or_default() {
+                        self.queue_if_complete(held, ready);
+                    }
+                }
+            }
+        }
+        self.queue_if_complete(message, ready);
+    }
+
+    fn queue_if_complete(
+        &mut self,
+        message: WriteMsg,
+        ready: &mut std::collections::VecDeque<WriteMsg>,
+    ) {
+        if let WriteMsg::Chunk { kind, data, .. } = &message {
+            let mut waiting = None;
+            for id in data.sessions.keys() {
+                let key = (kind.to_string(), id.clone());
+                if self.incomplete.contains(&key) || self.failed.contains(&key) {
+                    return;
+                }
+                if self.remaining.contains_key(&key) {
+                    waiting = Some(key);
+                }
+            }
+            if let Some(key) = waiting {
+                self.pending.entry(key).or_default().push(message);
+                return;
+            }
+        }
+        ready.push_back(message);
+    }
+
+    fn prepare_chunk(
+        &mut self,
+        tx: &Transaction<'_>,
+        path: &str,
+        kind: &str,
+        data: &ChunkData,
+    ) -> Result<(), String> {
+        for id in data.sessions.keys() {
+            let key = (kind.to_string(), id.clone());
+            let Some(sources) = self.sources.remove(&key) else {
+                continue;
+            };
+            // A normal single-source reset is already handled by apply_plain_chunk.
+            // For a shared or relocated source, detach the previous cursors once:
+            // the first chunk resets the session and later chunks add their share.
+            if sources.len() == 1 && sources[0] == path {
+                continue;
+            }
+            for old in sources {
+                for table in [
+                    "usage_occurrence",
+                    "usage_checkpoint",
+                    "session_identity_alias",
+                ] {
+                    tx.execute(
+                        &format!("DELETE FROM {table} WHERE kind=?1 AND source_path=?2"),
+                        params![kind, old],
+                    )
+                    .map_err(|e| format!("replace {table}: {e}"))?;
+                }
+                tx.execute("DELETE FROM source_file WHERE path=?1", [&old])
+                    .map_err(|e| format!("replace source: {e}"))?;
+                tx.execute(
+                    "DELETE FROM index_state WHERE key=?1",
+                    [format!("{CODEX_PARSE_STATE_PREFIX}{old}")],
+                )
+                .map_err(|e| format!("replace source cursor: {e}"))?;
+            }
+        }
+        Ok(())
+    }
 }
 
 fn delete_session(tx: &Transaction<'_>, kind: &str, session_id: &str) -> Result<(), String> {

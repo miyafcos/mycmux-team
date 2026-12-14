@@ -7,7 +7,7 @@ use std::{cell::RefCell, collections::HashMap, fs};
 #[cfg(windows)]
 use std::os::windows::io::{AsHandle, AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle};
 #[cfg(unix)]
-use std::sync::Arc;
+use std::{process::Stdio, sync::Arc};
 const ID: &str = "claude-1a2b3c4d";
 
 #[derive(Default)]
@@ -1932,10 +1932,12 @@ fn setup_token_stop_child_checks_the_group_after_an_accepted_signal() {
     use std::os::unix::process::{CommandExt, ExitStatusExt};
     use std::process::Command;
 
-    let leader = Command::new("/bin/sleep").arg("5").process_group(0).spawn().unwrap();
+    let leader = Command::new("/bin/sleep").arg("5").process_group(0)
+        .stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
     let group = i32::try_from(leader.id()).unwrap();
     let mut pty = pty_for_stop_test(leader);
-    let mut member = Command::new("/bin/sleep").arg("5").process_group(group).spawn().unwrap();
+    let mut member = Command::new("/bin/sleep").arg("5").process_group(group)
+        .stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
 
     // Keep a direct child of the test unreaped so the group can still be
     // observed after stop_child reaps its own child. Reap it before asserting.
@@ -3581,7 +3583,10 @@ async fn setup_token_l0d_child_wait_failed() {
     let ((_, events), log) = setup_l0d_log(|| run_0915_stream_with_pty(
         |_| {}, "time.sleep(15)", RunOptions::default(), |_, _| {},
         |_, _, pty| {
-            let mut child: Box<dyn Child + Send + Sync> = Box::new(std::process::Command::new("/usr/bin/true").spawn().unwrap());
+            let mut child: Box<dyn Child + Send + Sync> = Box::new(
+                std::process::Command::new("/usr/bin/true")
+                    .stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap(),
+            );
             child.wait().unwrap();
             std::mem::swap(&mut pty.child, &mut child);
             pty.child = Box::new(RejectWait(child));

@@ -38,9 +38,9 @@ def test_close_routes_use_shared_impact_confirmation() -> None:
     assert WORKSPACE_CLOSE.search(app_shell)
     workspace_close = (REPO_ROOT / "src/lib/workspaceClose.ts").read_text(encoding="utf-8")
     assert "killSession(" in workspace_close
-    assert "await closeWorkspaceAfterConfirmation(id)" in app_shell
-    assert 'confirmPaneClose(requestedWorkspace.panes, "workspace", { workspaceName })' in app_shell
-    assert 'confirmPaneClose(ws.panes, "workspace", { workspaceName })' in app_shell
+    assert "await closeWorkspaceAfterConfirmation(id, undefined, approvedDrafts)" in app_shell
+    assert 'confirmPaneClose(requestedWorkspace.panes, "workspace", { workspaceName, approvedDrafts })' in app_shell
+    assert 'confirmPaneClose(ws.panes, "workspace", { workspaceName, approvedDrafts })' in app_shell
 
 
 def test_confirmation_is_imported_where_the_kills_happen() -> None:
@@ -72,7 +72,7 @@ def test_the_socket_close_route_is_the_only_unconfirmed_one() -> None:
     assert "setActiveWorkspace(" not in close
     assert "killSession(" not in close
     assert 'await import("../../lib/workspaceClose")' in close
-    assert "await closeWorkspaceAfterConfirmation(workspaceId)" in close
+    assert 'await closeWorkspaceAfterConfirmation(workspaceId, undefined, "cli")' in close
     # All three spawn rollbacks kill their PTY; workspace.close adds no direct kill.
     assert re.findall(r"killSession\(([^)]*)\)", source) == [
         "newTab.sessionId", "newTab.sessionId", "newTab.sessionId",

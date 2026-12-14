@@ -1,3 +1,7 @@
+import {
+  confirmArtifactDiscard, dashboardDraftOwner, discardArtifactDrafts, hasDirtyArtifactDrafts,
+  observeArtifactDirty, unsavedMoveNotice, type ArtifactDiscardConsent,
+} from "../../stores/artifactDraftStore";
 import { persistenceStrings } from "../../lib/persistenceStrings";
 import {
   agentWireTrialBoot, cancelTrialClose, confirmTrialClose, prepareTrialClose,
@@ -43,6 +47,7 @@ import {
   takePendingAdoption,
   confirmDetachedDockAdoptions,
   openWorkspaceWindow,
+  type QuitEvent,
   quitPrepared,
   quitSaved,
   QUIT_PREPARE_EVENT,
@@ -69,6 +74,7 @@ import {
 import { loadPetCatalog } from "../../lib/petCatalog";
 import type { AgentSessionKind, SuppressedAgentSession, TurnMarkPersistSnapshot, Workspace } from "../../types";
 import { useThemeStore } from "../../stores/themeStore";
+import { themeTweaksForLoad } from "../../lib/themeBackgrounds";
 import { useKeybindingStore } from "../../stores/keybindingStore";
 import { usePetSettingsStore } from "../../stores/petSettingsStore";
 import {
@@ -112,13 +118,14 @@ import {
 } from "../../lib/sessionRestoreSafety";
 import { handleSocketCommand, isSocketLayoutMutation, listenForPeerSocketCommands, listenForPeerSpawns, startLocalTabSession } from "./socketCommands";
 import { listenForPeerTabStarts } from "../../lib/socketTabWindows";
-import { beginLayoutOperation, isPreparingLayoutQuit, pauseLayoutForReload, resetLayoutQuitForTests, stopNewLayoutOperations } from "../../lib/layoutQuit";
+import { beginLayoutOperation, isPreparingLayoutQuit, pauseLayoutForReload, resetLayoutQuitForTests, resumeLayoutAfterQuitCancel, stopNewLayoutOperations } from "../../lib/layoutQuit";
 import { IS_MAC } from "../../lib/keybindings";
 import { handleWorkOrderSpawnRequest, type SpawnRequest } from "../../lib/workOrderBridge";
 import { isMainWindow, windowLabel, hasWindowRole, setWindowRole, subscribeWindowRole } from "../../lib/windowContext";
 import { coalesceSavedWorkspaceRows, detachedMetadata, detachedWorkspaceForWindow, isTransferableTab, partitionSavedWindows, type SavedWindow, type SavedWindowWorkspace } from "../../lib/detachedPane";
 import { mergeWindowFragmentWorkspaces } from "../../lib/windowFragments";
 import { flushReloadDrafts, reloadDraftGeneration } from "../../lib/reloadDrafts";
+import { adjacentWorkspace } from "../../lib/workspaceRemoval";
 import { workspaceLayoutShape } from "../../lib/layoutShape";
 import {
   filterAlreadyRestoredConfigs,
@@ -596,7 +603,8 @@ export function serializePersistentWorkspaceSet(
       .filter((config) => config.panes.length > 0),
     (options.windowFragments ?? []).map((fragment) => ({
       ...fragment,
-      workspaces: fragment.workspaces.map(toSavedWorkspaceConfig).filter((cfg) => cfg.panes.length > 0),
+      workspaces: fragment.workspaces.map(toSavedWorkspaceConfig)
+        .filter(cfg => cfg.panes.some(pane => pane.tabs == null || pane.tabs.length > 0)),
     })),
   );
   const safeMappings = filterConflictingAgentMappings(rawConfigs, options.agentMappings ?? {});
@@ -1508,7 +1516,7 @@ async function waitForWindowClose<T>(pending: Promise<T>, step: string): Promise
       new Promise<T>((_resolve, reject) => {
         timer = setTimeout(() => {
           const error = new WindowCloseTimeoutError(`${step} timed out after ${WINDOW_CLOSE_TIMEOUT_MS}ms`);
-          console.warn("[window-close] Continuing after timeout:", error.message);
+          console.warn("[window-close] Timed out:", error.message);
           reject(error);
         }, WINDOW_CLOSE_TIMEOUT_MS);
       }),
@@ -1874,15 +1882,19 @@ async function restorePublishedWindow(): Promise<boolean> {
   const fragment = fragments?.find(row => row.window_label === windowLabel());
   if (!fragment) return false;
   const { restoredWorkspaceIds, activePaneSessionId } = restoreWorkspaceConfigs(
-    filterAlreadyRestoredConfigs(fragment.workspaces), {
+    filterAlreadyRestoredConfigs(fragment.workspaces)
+      .map(dropEmptyTabPanesFromConfig)
+      .filter(cfg => cfg.panes.length > 0), {
       activeWorkspaceId: fragment.active_workspace_id,
       activePaneId: fragment.active_pane_id,
       activeTabId: fragment.active_tab_id,
     },
   );
   const listStore = useWorkspaceListStore.getState();
-  const workspace = (fragment.active_workspace_id && listStore.getWorkspace(fragment.active_workspace_id))
-    || listStore.getWorkspace(restoredWorkspaceIds[0]);
+  const workspace = fragment.active_workspace_id
+    ? listStore.getWorkspace(fragment.active_workspace_id)
+      ?? adjacentWorkspace(fragment.workspaces, listStore.workspaces, fragment.active_workspace_id)
+    : listStore.getWorkspace(restoredWorkspaceIds[0]);
   if (workspace) {
     listStore.setActiveWorkspace(workspace.id);
     focusController.request("programmatic", {
@@ -1901,7 +1913,7 @@ async function hydrateChildWindow(): Promise<void> {
     fontSize: settings.font_size,
     lineHeight: settings.line_height,
     fontFamily: settings.font_family,
-    themeTweaks: settings.theme_tweaks,
+    themeTweaks: themeTweaksForLoad(settings.theme_tweaks),
     uiDensity: settings.ui_density,
     uiFontScale: settings.ui_font_scale,
     uiFontSource: settings.ui_font_source,
@@ -1972,7 +1984,7 @@ export function useWorkspacePersist() {
   const layoutHydrated = useRef(false);
   const quitting = useRef(false);
   const quitFragmentPublished = useRef(false);
-  const quitFragmentSealing = useRef(false);
+  const republishAfterCancel = useRef<(() => void) | undefined>(undefined);
   const windowFragmentGeneration = useRef(0);
   const selectionChangedAfterRestore = useRef(false);
   const isLeader = useRef(hasWindowRole());
@@ -2081,7 +2093,7 @@ export function useWorkspacePersist() {
             fontSize: data.settings.font_size,
             lineHeight: data.settings.line_height,
             fontFamily: data.settings.font_family,
-            themeTweaks: data.settings.theme_tweaks,
+            themeTweaks: themeTweaksForLoad(data.settings.theme_tweaks),
             uiDensity: data.settings.ui_density,
             uiFontScale: data.settings.ui_font_scale,
             uiFontSource: data.settings.ui_font_source,
@@ -2166,7 +2178,9 @@ export function useWorkspacePersist() {
               restoredList._replaceWorkspaces(ordered, "restore");
             }
 
-            const fallbackWorkspaceId = restoredConfigs[restoredConfigs.length - 1]?.id ?? null;
+            const fallbackWorkspaceId = data.active_workspace_id
+              ? adjacentWorkspace(data.workspaces, restoredConfigs, data.active_workspace_id)?.id
+              : restoredConfigs[restoredConfigs.length - 1]?.id;
             const nextActiveWorkspaceId =
               data.active_workspace_id && restoredWorkspaceIds.has(data.active_workspace_id)
                 ? data.active_workspace_id
@@ -2221,6 +2235,7 @@ export function useWorkspacePersist() {
     let syncInFlight: Promise<boolean | PersistAck | null> | null = null;
     let closing = false;
     let closePromptOpen = false;
+    let quitAttempt = 0;
     let saveFailureStreak = 0;
     let cachedAgentMappings: Record<string, AgentSessionMapping> = {};
     let cachedMappingSessionIds = "";
@@ -2337,10 +2352,12 @@ export function useWorkspacePersist() {
       retryGeneration?: number,
       trialSave?: TrialWindowSave,
     ): Promise<boolean | PersistAck | null> {
+      const attempt = quitAttempt;
+      const staleQuit = () => force === "quit" && (!quitting.current || quitAttempt !== attempt);
       const ticket = (syncInFlight ?? Promise.resolve())
         .catch(() => {})
         .then(async (): Promise<boolean | PersistAck | null> => {
-          if (!isPersistenceWriteAllowed() || (quitting.current && force !== "quit")) {
+          if (staleQuit() || !isPersistenceWriteAllowed() || (quitting.current && force !== "quit")) {
             return request ? null : false;
           }
           if (request && hashCanonical(request.snapshot) !== request.snapshotDigest) return null;
@@ -2386,7 +2403,7 @@ export function useWorkspacePersist() {
             if (disposed || windowClosing) return request ? null : false;
           } catch (err) {
             console.warn("[persist] Failed to read other windows' workspaces:", err);
-            if (force === "quit" || trialSave) return false;
+            if (force === "quit" || trialSave || (closing && force === true)) return false;
           }
           const trialFragment = trialSave && windowFragments.find(fragment => !fragment.pending
             && fragment.window_label === trialSave.label && closeSaveSignature(fragment.workspaces) === trialSave.signature);
@@ -2406,7 +2423,7 @@ export function useWorkspacePersist() {
           const snapshotToSave = request
             ? buildSnapshot(agentMappings, windowFragments, request.snapshot.workspaces, liveSessionIds)
             : buildCurrentSnapshot();
-          if (!isPersistenceWriteAllowed()) {
+          if (staleQuit() || !isPersistenceWriteAllowed()) {
             return request ? null : false;
           }
           const snapshot = snapshotToSave;
@@ -2629,12 +2646,36 @@ export function useWorkspacePersist() {
     // data.json writes the union. Rust waits for both, with a deadline —
     // commands/quit.rs.
     let restoreQuitInput: (() => void) | undefined;
-    const unlistenPrepareQuit = listen<"seal" | null>(QUIT_PREPARE_EVENT, ({ payload }) => {
-      const sealing = payload === "seal";
-      if (sealing ? !quitting.current || quitFragmentSealing.current : quitting.current) return;
-      if (sealing) quitFragmentSealing.current = true;
+    let quitSealing = false;
+    const activeQuit = (attempt: number) => !disposed && quitting.current && quitAttempt === attempt;
+    const unlistenPrepareQuit = listen<QuitEvent>(QUIT_PREPARE_EVENT, ({ payload }) => {
+      const { attempt, phase } = payload;
+      if (disposed || attempt < quitAttempt) return;
+      if (phase === "cancel") {
+        // Remember even a cancellation that overtook this window's prepare.
+        quitAttempt = attempt;
+        if (!quitting.current) return;
+        quitting.current = false;
+        quitFragmentPublished.current = false;
+        resumeLayoutAfterQuitCancel();
+        restoreQuitInput?.();
+        restoreQuitInput = undefined;
+        republishAfterCancel.current?.();
+        markDirty();
+        return;
+      }
+      const sealing = phase === "seal";
+      if (sealing) {
+        if (!activeQuit(attempt) || quitSealing) return;
+        quitSealing = true;
+      } else {
+        if (attempt <= quitAttempt) return;
+        quitAttempt = attempt;
+        quitSealing = false;
+        quitFragmentPublished.current = false;
+        quitting.current = true;
+      }
       const deadline = performance.now() + QUIT_PREPARE_BUDGET_MS;
-      quitting.current = true;
       const settled = stopNewLayoutOperations();
       if (!sealing) refusePendingAccountManagementRequests();
       void (async () => {
@@ -2647,13 +2688,13 @@ export function useWorkspacePersist() {
             debounceTimer = null;
           }
           clearSaveRetry();
-          if (!sealing) restoreQuitInput = blockQuitInput();
+          if (!sealing) restoreQuitInput ??= blockQuitInput();
           const timeout = new Promise<false>((resolve) => {
             timer = setTimeout(() => { expired = true; resolve(false); },
               Math.max(0, deadline - performance.now()));
           });
           const ready = () => !expired && performance.now() < deadline
-            && !disposed && !windowClosing && layoutHydrated.current && isPersistenceWriteAllowed();
+            && activeQuit(attempt) && !windowClosing && layoutHydrated.current && isPersistenceWriteAllowed();
           const publish = async () => {
             await Promise.all([persistLoaded, settled]);
             while (ready()) {
@@ -2674,19 +2715,18 @@ export function useWorkspacePersist() {
           console.warn("[quit] Failed to prepare this window:", error);
         } finally {
           clearTimeout(timer);
-          if (sealing) await quitPrepared(fragmentPublished, true);
-          else {
-            quitFragmentPublished.current = fragmentPublished;
-            await quitPrepared(fragmentPublished);
+          if (activeQuit(attempt)) {
+            if (!sealing) quitFragmentPublished.current = fragmentPublished;
+            await quitPrepared(attempt, fragmentPublished, sealing, expired || performance.now() >= deadline);
           }
         }
       })().catch((error) => console.warn("[quit] Failed to acknowledge preparation:", error));
     }, { target: { kind: "Window", label: windowLabel() } });
-    const unlistenSaveQuit = listen(QUIT_SAVE_EVENT, () => {
-      if (!isLeader.current) return;
+    const unlistenSaveQuit = listen<number>(QUIT_SAVE_EVENT, ({ payload: attempt }) => {
+      if (!isLeader.current || !activeQuit(attempt)) return;
       void syncBound("quit")
         .then((saved) => {
-          if (saved && isLeader.current) return quitSaved();
+          if (saved && isLeader.current && activeQuit(attempt)) return quitSaved(attempt);
         })
         .catch((error) => console.warn("[quit] Final save failed:", error));
     });
@@ -2706,25 +2746,25 @@ export function useWorkspacePersist() {
       }),
     });
 
-    const promptAfterFinalSaveFailure = async (): Promise<"retry" | "quit-anyway"> => {
-      const retry = await confirm(
-        "The final workspace save failed. Retry saving before quitting?",
-        {
-          title: "mycmux workspace save failed",
-          kind: "warning",
-          okLabel: "Retry",
-          cancelLabel: "Quit anyway",
-        },
-      );
-      return retry ? "retry" : "quit-anyway";
-    };
+    const finalSaveWarning = "ワークスペースの保存を確認できませんでした。保存せずにこのウィンドウを閉じますか？";
+    const promptAfterFinalSaveFailure = (): Promise<boolean> => confirm(
+      finalSaveWarning,
+      {
+        title: "ワークスペースの保存",
+        kind: "warning",
+        okLabel: "保存せずに閉じる",
+        cancelLabel: "戻る",
+      },
+    );
 
+    const quarantineWarning = (state: ReturnType<typeof getPersistentSchemaState>) =>
+      state.status === "quarantined" && state.reason === "unsupportedSchema"
+        ? dashboardStrings.futureSchemaUnsavedQuitPrompt
+        : persistenceStrings.unsavedQuit;
     const confirmUnsavedQuarantineQuit = (
       state: ReturnType<typeof getPersistentSchemaState>,
     ): Promise<boolean> => confirm(
-      state.status === "quarantined" && state.reason === "unsupportedSchema"
-        ? dashboardStrings.futureSchemaUnsavedQuitPrompt
-        : persistenceStrings.unsavedQuit,
+      quarantineWarning(state),
       {
         title: "mycmux 保存停止",
         kind: "warning",
@@ -2764,7 +2804,10 @@ export function useWorkspacePersist() {
           "system",
         );
     };
-    const unsubTheme = useThemeStore.subscribe(() => {
+    const unsubTheme = useThemeStore.subscribe((state, previous) => {
+      // A local background trial must not schedule a save. Even concurrent
+      // workspace saves only ever serialize the committed themeTweaks.
+      if (state.backgroundPreview !== previous.backgroundPreview && state.themeTweaks === previous.themeTweaks) return;
       markDirty();
       flushFontRepair();
     });
@@ -2809,6 +2852,10 @@ export function useWorkspacePersist() {
       ) markDirty();
     });
 
+    // macOS Quit bypasses the window close event. Send only the dirty bit.
+    const stopArtifactDirty = IS_MAC ? observeArtifactDirty(dirty => {
+      void emit("mycmux://artifact-dirty", [windowLabel(), dirty]).catch(error => console.warn("[quit] artifact state", error));
+    }) : undefined;
     const handleBeforeUnload = () => {
       if (dirty && isPersistenceWriteAllowed()) {
         // Flush synchronously on unload — debounce timer won't fire in time.
@@ -2851,6 +2898,7 @@ export function useWorkspacePersist() {
       }
       event.preventDefault();
       let shouldQuitAfterSave = false;
+      const approvedDrafts: ArtifactDiscardConsent = new Set();
       let trialPlan: TrialCloseResult | undefined;
       try {
         closePromptOpen = true;
@@ -2873,21 +2921,22 @@ export function useWorkspacePersist() {
               .map((fragment) => fragment.window_label)
               .filter((label) => label && label !== windowLabel())).size;
           } catch (error) {
-            if (error instanceof WindowCloseTimeoutError) throw error;
+            if (error instanceof WindowCloseTimeoutError || !agentWireTrialBoot()) throw error;
           }
           if (agentWireTrialBoot()) trialPlan = await prepareTrialWindowClose();
+          const options = hasDirtyArtifactDrafts() ? { peerWindowCount, approvedDrafts } : { peerWindowCount };
           if (trialPlan) {
             const selected = trialClosePresentation(trialPlan, useWorkspaceListStore.getState().workspaces, { kind: "window" });
-            if (selected.targetLabels.length && !await confirmPaneClose(selected.panes, "window",
-              { peerWindowCount, targetLabels: selected.targetLabels })) return;
-          } else if (panes.length > 0
-            && !await confirmPaneClose(panes, "window", { peerWindowCount })) return;
+            if (!await confirmPaneClose(selected.panes, "window",
+              { ...options, targetLabels: selected.targetLabels })) return;
+          } else if ((panes.length > 0 || options.approvedDrafts)
+            && !await confirmPaneClose(panes, "window", options)) return;
         } finally {
           closePromptOpen = false;
         }
 
         if (trialPlan) {
-          if (await confirmFeedbackWindowClose()) await closePreparedTrialWindow(trialPlan);
+          if (await confirmFeedbackWindowClose()) await closePreparedTrialWindow(trialPlan, approvedDrafts);
           return;
         }
         closePromptOpen = false;
@@ -2898,7 +2947,8 @@ export function useWorkspacePersist() {
           debounceTimer = null;
         }
         clearSaveRetry();
-        while (!isPreparingLayoutQuit()) {
+        if (isPreparingLayoutQuit()) return;
+        try {
           try {
             await flushPtyMetadataSnapshotForPersistence();
           } catch (err) {
@@ -2906,97 +2956,46 @@ export function useWorkspacePersist() {
             console.warn("[persist] Failed to flush pty metadata snapshot:", err);
           }
           if (isPreparingLayoutQuit()) return;
-          const schemaStateBeforeSave = getPersistentSchemaState();
-          if (schemaStateBeforeSave.status === "pending"
-            || (schemaStateBeforeSave.status === "quarantined"
-              && schemaStateBeforeSave.requiresUnsavedConfirmation)) {
-            closePromptOpen = true;
-            try {
-              if (await confirmUnsavedQuarantineQuit(schemaStateBeforeSave)) {
-                shouldQuitAfterSave = true;
-                break;
-              }
+          if (getPersistentSchemaState().status === "supported") {
+            const saved = await sync(true);
+            if (isPreparingLayoutQuit()) return;
+            if (saved) {
+              shouldQuitAfterSave = true;
               return;
-            } catch (err) {
-              if (err instanceof WindowCloseTimeoutError) throw err;
-              console.warn("[persist] Failed to show unsaved workspace prompt:", err);
-              return;
-            } finally {
-              closePromptOpen = false;
             }
           }
-          if (schemaStateBeforeSave.status === "quarantined") {
-            shouldQuitAfterSave = true;
-            break;
-          }
-          const saved = await sync(true);
-          if (isPreparingLayoutQuit()) return;
-          if (saved) {
-            shouldQuitAfterSave = true;
-            break;
-          }
-
-          const schemaState = getPersistentSchemaState();
-          if (schemaState.status === "pending"
-            || (schemaState.status === "quarantined" && schemaState.requiresUnsavedConfirmation)) {
-            closePromptOpen = true;
-            try {
-              if (await confirmUnsavedQuarantineQuit(schemaState)) {
-                shouldQuitAfterSave = true;
-                break;
-              }
-              return;
-            } catch (err) {
-              if (err instanceof WindowCloseTimeoutError) throw err;
-              console.warn("[persist] Failed to show unsaved workspace prompt:", err);
-              return;
-            } finally {
-              closePromptOpen = false;
-            }
-          }
-          if (schemaState.status === "quarantined") {
-            shouldQuitAfterSave = true;
-            break;
-          }
-
-          closePromptOpen = true;
-          let choice: "retry" | "quit-anyway";
-          try {
-            choice = await promptAfterFinalSaveFailure();
-          } catch (err) {
-            if (err instanceof WindowCloseTimeoutError) throw err;
-            console.warn("[persist] Failed to show final save failure prompt:", err);
-            return;
-          } finally {
-            closePromptOpen = false;
-          }
-          if (choice === "quit-anyway") {
-            shouldQuitAfterSave = true;
-            break;
-          }
+        } catch (error) {
+          console.warn("[window-close] Final save not confirmed:", error);
+        }
+        if (isPreparingLayoutQuit()) return;
+        const schema = getPersistentSchemaState();
+        if (schema.status === "supported") {
+          shouldQuitAfterSave = await promptAfterFinalSaveFailure();
+        } else if (schema.status === "pending" || schema.requiresUnsavedConfirmation) {
+          shouldQuitAfterSave = await confirmUnsavedQuarantineQuit(schema);
+        } else {
+          // An unchanged read-only layout needs no new write.
+          shouldQuitAfterSave = true;
         }
       } catch (error) {
-        if (error instanceof WindowCloseTimeoutError) {
-          // An unanswered close operation must not permanently disable the X.
-          closing = true;
-          setAppShellClosing(true);
-          if (debounceTimer) {
-            clearTimeout(debounceTimer);
-            debounceTimer = null;
-          }
-          clearSaveRetry();
-          shouldQuitAfterSave = !agentWireTrialBoot();
-        } else {
-          console.warn("[window-close] Failed to prepare this window:", error);
-          // A refused trial close keeps the window; say so instead of ignoring the X.
-          if (agentWireTrialBoot()) useToastStore.getState().pushToast("窓を閉じませんでした。" + trialError(error), "error");
+        console.warn("[window-close] Failed to prepare this window:", error);
+        const trial = agentWireTrialBoot();
+        if (!trial && !closing && error instanceof WindowCloseTimeoutError) {
+          useToastStore.getState().pushToast(
+            "ウィンドウの状態を確認できなかったため、閉じませんでした。もう一度 × を押してください。",
+            "warning",
+          );
+        } else if (trial && !(error instanceof WindowCloseTimeoutError)) {
+          useToastStore.getState().pushToast("窓を閉じませんでした。" + trialError(error), "error");
         }
       } finally {
         try {
           if (shouldQuitAfterSave) {
-            shouldQuitAfterSave = await confirmFeedbackWindowClose();
+            shouldQuitAfterSave = !isPreparingLayoutQuit() && await confirmFeedbackWindowClose() && !isPreparingLayoutQuit();
             if (shouldQuitAfterSave) {
-              await closeWindowWorkspacesAndDestroy();
+              shouldQuitAfterSave = approvedDrafts.size
+                ? await closeWindowWorkspacesAndDestroy(approvedDrafts)
+                : await closeWindowWorkspacesAndDestroy();
             }
           }
         } catch (error) {
@@ -3004,8 +3003,10 @@ export function useWorkspacePersist() {
         } finally {
           if (trialPlan) await cancelTrialClose(trialPlan.operation).catch(() => {});
           if (closing && (!shouldQuitAfterSave || agentWireTrialBoot())) setAppShellClosing(false);
+          const resumeSave = closing && !shouldQuitAfterSave && !agentWireTrialBoot();
           closing = false;
           closePromptOpen = false;
+          if (resumeSave) markDirty();
         }
       }
     });
@@ -3033,6 +3034,7 @@ export function useWorkspacePersist() {
       void unlistenSaveQuit.then((stop) => stop()).catch(() => {});
       if (debounceTimer) clearTimeout(debounceTimer);
       clearSaveRetry();
+      stopArtifactDirty?.();
       window.removeEventListener("beforeunload", handleBeforeUnload);
       unlistenCloseRequested.then((f) => f()).catch(() => {});
     };
@@ -3107,7 +3109,8 @@ export function useWorkspacePersist() {
         while (activeReply === reply) {
           const layoutRevision = windowFragmentGeneration.current;
           const draftRevision = reloadDraftGeneration();
-          const [layout, drafts] = await Promise.all([publishNow(), flushReloadDrafts()]);
+          const [layout, composerDrafts] = await Promise.all([publishNow(), flushReloadDrafts()]);
+          const drafts = composerDrafts && !hasDirtyArtifactDrafts();
           if (activeReply !== reply) return;
           if (layoutRevision !== windowFragmentGeneration.current || draftRevision !== reloadDraftGeneration()) continue;
           const currentLayout = layout && !quitting.current && !windowClosing && isPersistenceWriteAllowed();
@@ -3184,6 +3187,7 @@ export function useWorkspacePersist() {
         && state.activeWorkspaceId !== previous.activeWorkspaceId) selectionChangedAfterRestore.current = true;
       markDirty();
     });
+    republishAfterCancel.current = markDirty;
     const unsubLayout = useWorkspaceLayoutStore.subscribe(markDirty);
     const unsubMeta = subscribePersistedPaneMetadata(markDirty);
     const unsubUi = useUiStore.subscribe((state, previousState) => {
@@ -3197,6 +3201,7 @@ export function useWorkspacePersist() {
 
     return () => {
       disposed = true;
+      republishAfterCancel.current = undefined;
       clearPublishTimer();
       releasePreparation?.();
       stopDraftChanges();
@@ -3373,6 +3378,10 @@ function destroyLegacyDockSource(): Promise<void> {
 /** Drag-only transfer. It preserves PTYs and targets the receiving window. */
 export async function transferWindowWorkspacesAndClose(toLabel: string): Promise<void> {
   if (toLabel === windowLabel() || windowClosing) return;
+  if (hasDirtyArtifactDrafts()) {
+    useToastStore.getState().pushToast(unsavedMoveNotice, "warning");
+    return;
+  }
   const finish = beginLayoutOperation();
   if (!finish) return;
   const source = windowLabel();
@@ -3474,8 +3483,12 @@ export async function saveTrialRecoveredLayout(): Promise<void> {
   await saveTrialPublication(fragment, closeSaveSignature(fragment.workspaces));
 }
 
-export async function closePreparedTrialWindow(plan: TrialCloseResult): Promise<void> {
+export async function closePreparedTrialWindow(plan: TrialCloseResult, approvedDrafts?: ArtifactDiscardConsent): Promise<void> {
   if (windowClosing || trialWindowSaveInProgress) throw new Error("trial_window_close_busy");
+  if (hasDirtyArtifactDrafts(undefined, approvedDrafts) && !await confirmArtifactDiscard(undefined, approvedDrafts)) {
+    await cancelTrialClose(plan.operation).catch(() => {});
+    return;
+  }
   const finish = beginLayoutOperation();
   if (!finish) throw new Error("trial_window_close_busy");
   trialWindowSaveInProgress = true;
@@ -3501,13 +3514,17 @@ export async function closePreparedTrialWindow(plan: TrialCloseResult): Promise<
   }
 }
 
-/** Confirmation belongs to the caller; only this webview's PTYs are victims. */
-export async function closeWindowWorkspacesAndDestroy(): Promise<void> {
-  if (legacyDockReturned) return destroyLegacyDockSource();
+/** The caller confirms the window. Recheck any draft edited since then. */
+export async function closeWindowWorkspacesAndDestroy(approvedDrafts?: ArtifactDiscardConsent): Promise<boolean> {
+  if (legacyDockReturned) {
+    await destroyLegacyDockSource();
+    return true;
+  }
   if (agentWireTrialBoot()) throw new Error("trial_window_close_unconfirmed");
-  if (windowClosing) return;
+  if (windowClosing) return false;
+  if (hasDirtyArtifactDrafts(undefined, approvedDrafts) && !await confirmArtifactDiscard(undefined, approvedDrafts)) return false;
   const finish = beginLayoutOperation();
-  if (!finish) return;
+  if (!finish) return false;
   windowClosing = true;
   setAppShellClosing(true);
   try {
@@ -3540,8 +3557,13 @@ export async function closeWindowWorkspacesAndDestroy(): Promise<void> {
       focusController.clearSession(sessionId);
       usePaneMetadataStore.getState().removeMetadata(sessionId);
     }
-    for (const workspace of workspaces) useWorkspaceListStore.getState().removeWorkspace(workspace.id);
+    for (const workspace of workspaces) {
+      useWorkspaceListStore.getState().removeWorkspace(workspace.id);
+      discardArtifactDrafts(workspace.panes.flatMap(pane => pane.tabs.map(tab => tab.id)));
+    }
+    discardArtifactDrafts([dashboardDraftOwner]);
     await waitForWindowClose(setWindowCloseIntent(true, true), "destroy window");
+    return true;
   } catch (error) {
     // A timed-out destroy may still finish later. Keep its explicit-close
     // intent so the registry does not misclassify it as a crash and rescue it.

@@ -65,6 +65,34 @@ describe("browser window transfer", () => {
     expect(pane.pinnedTabId).toBe("pdf");
   });
 
+  it("asks before transferring a tab whose artifact edits cannot cross windows", async () => {
+    const { artifactDraftKey, discardArtifactDrafts, getArtifactDraft, putArtifactDraft } =
+      await import("../../src/stores/artifactDraftStore");
+    const dialogs = await import("../../src/lib/appConfirmation");
+    const answer = vi.spyOn(dialogs, "confirm").mockResolvedValue(false);
+    const ws = workspace();
+    const tab = ws.panes[0].tabs[1];
+    Object.assign(tab, { sourceKind: "markdown", sourcePath: "C:/docs/edited.md", isDirty: true });
+    useWorkspaceListStore.getState()._replaceWorkspaces([ws]);
+    const key = artifactDraftKey(tab.id, tab.sourcePath!);
+    const draft = { owner: tab.id, sourcePath: tab.sourcePath!, sourceMtimeMs: 1,
+      dirty: true, content: "only in this window", revision: 2 };
+    putArtifactDraft(key, draft);
+    const open = vi.spyOn(ipc, "openWorkspaceWindow").mockResolvedValue("child");
+    try {
+      await expect(tearOutWorkspaceToNewWindow(ws.id)).resolves.toBeNull();
+      expect(answer).toHaveBeenCalledOnce();
+      expect(open).not.toHaveBeenCalled();
+      expect(getArtifactDraft(key)).toBe(draft);
+      answer.mockResolvedValue(true);
+      await expect(tearOutWorkspaceToNewWindow(ws.id)).resolves.toBe("child");
+      expect(getArtifactDraft(key)).toBeUndefined();
+      expect(JSON.stringify(open.mock.calls)).not.toContain(draft.content);
+    } finally {
+      discardArtifactDrafts([tab.id]);
+    }
+  });
+
   it("hands off before evicting local renderers and focus without killing PTYs", async () => {
     const ws = workspace();
     useWorkspaceListStore.getState()._replaceWorkspaces([ws]);

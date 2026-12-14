@@ -456,6 +456,28 @@
     }
 
     #[test]
+    fn records_r3_online_manifest_requires_the_same_hybrid_uuid_as_publish() {
+        let cases: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../tests/fixtures/savepoint-heads.json"
+        )).unwrap();
+        let temp = tempdir().unwrap();
+        let bundle = temp.path().join("hybrid");
+        copy_fixture_bundle(&bundle);
+        let mut manifest: SavepointManifest = read_json(&bundle.join("manifest.json")).unwrap();
+        manifest.agent_kind = Some(SavepointAgentKind::ClaudeCodex);
+        manifest.claude_session_id = None;
+        let valid = cases["first"].as_str().unwrap();
+        for id in [valid.to_owned(), valid.to_ascii_uppercase()] {
+            manifest.agent_session_id = Some(id.clone());
+            assert_eq!(manifest.identity().unwrap().session_id, id);
+        }
+        for id in cases["invalid_hybrid_uuids"].as_array().unwrap() {
+            manifest.agent_session_id = Some(id.as_str().unwrap().to_owned());
+            assert!(manifest.identity().is_err(), "{id}");
+        }
+    }
+
+    #[test]
     fn hybrid_full_join_keeps_wrapper_root_and_rejects_legacy_identity_mix() {
         let temp = tempdir().unwrap();
         let home = temp.path().join("home");

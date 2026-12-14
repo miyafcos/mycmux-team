@@ -7,7 +7,6 @@ import type {
   ThemeTweaks,
 } from "../../types";
 import {
-  DEFAULT_THEME_BACKGROUND,
   THEME_TWEAK_GROUPS,
   THEME_TWEAK_PRESETS,
   hasThemeTweak,
@@ -16,6 +15,7 @@ import {
 } from "../../lib/themeTweaks";
 import { appearanceStrings } from "../../lib/appearanceStrings";
 import { ThemeBackgroundPanel } from "./ThemeBackgroundPanel";
+import { useThemeStore } from "../../stores/themeStore";
 import { ThemeFontSettings } from "./ThemeFontSettings";
 
 interface ThemeTweakPanelProps {
@@ -338,8 +338,8 @@ export function ThemeTweakPanel({
     return themeTweaks.colors[key] ?? readThemeColor(baseTheme, key);
   };
 
-  const backgroundResetDisabled = isDefaultThemeBackground(themeTweaks.background);
-  const resetDisabled = changedCount === 0 && backgroundResetDisabled;
+  const previewing = useThemeStore(state => state.backgroundPreview !== null);
+  const resetDisabled = previewing || (changedCount === 0 && isDefaultThemeBackground(themeTweaks.background));
 
   return (
     <div style={embedded ? undefined : { height: "100%", overflowY: "auto", padding: 18 }}>
@@ -354,6 +354,7 @@ export function ThemeTweakPanel({
         mode="controls"
       />
 
+      <ThemeBackgroundPanel background={themeTweaks.background} setThemeBackground={setThemeBackground} />
       <section style={{ marginBottom: 14 }}>
         <div
           style={{
@@ -413,25 +414,6 @@ export function ThemeTweakPanel({
             <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
               <button
                 type="button"
-                onClick={() => setThemeBackground(DEFAULT_THEME_BACKGROUND)}
-                disabled={backgroundResetDisabled}
-                title={appearanceStrings.resetBackgroundTitle}
-                style={{
-                  height: 32,
-                  padding: "0 10px",
-                  border: "1px solid var(--cmux-border)",
-                  borderRadius: 7,
-                  background: "transparent",
-                  color: backgroundResetDisabled ? "var(--cmux-text-dim)" : "var(--cmux-text-secondary)",
-                  cursor: backgroundResetDisabled ? "default" : "pointer",
-                  fontSize: 11,
-                  whiteSpace: "nowrap",
-                }}
-              >
-                {appearanceStrings.resetBackgroundLabel}
-              </button>
-              <button
-                type="button"
                 onClick={resetThemeTweaks}
                 disabled={resetDisabled}
                 title={appearanceStrings.resetTweaksTitle}
@@ -469,8 +451,6 @@ export function ThemeTweakPanel({
           ))}
         </div>
       </section>
-
-      <ThemeBackgroundPanel background={themeTweaks.background} setThemeBackground={setThemeBackground} />
 
       <section
         style={{

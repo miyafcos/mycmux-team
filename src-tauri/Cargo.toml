@@ -1,6 +1,6 @@
 [package]
 name = "mycmux"
-version = "0.90.19"
+version = "0.91.1"
 description = "mycmux - AI agent terminal workspace"
 authors = ["miyafcos"]
 edition = "2021"
@@ -16,12 +16,13 @@ crate-type = ["lib", "cdylib", "staticlib"]
 e2e = []
 
 [build-dependencies]
-tauri-build = { version = "2", features = [] }
+tauri-build = { version = "~2.6.3", features = [] }
 
 [dependencies]
-tauri = { version = "2", features = ["protocol-asset", "unstable"] }
-tauri-plugin-shell = "2"
-tauri-plugin-window-state = "2"
+# Keep the existing Linux feature set without the new default D-Bus dependency.
+tauri = { version = "~2.11.6", default-features = false, features = ["wry", "compression", "common-controls-v6", "dynamic-acl", "x11", "protocol-asset", "unstable"] }
+tauri-plugin-shell = "~2.3.6"
+tauri-plugin-window-state = "~2.4.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml_edit = { version = "=0.25.5", default-features = false, features = ["parse"] }
@@ -68,20 +69,21 @@ rand = "0.8.5"
 hex = "0.4"
 base64 = "0.22"
 sha2 = "0.10"
-tauri-plugin-dialog = "2.7.0"
-tauri-plugin-updater = "2"
-tauri-plugin-process = "2"
+tauri-plugin-dialog = "~2.7.3"
+# Keep the existing updater transport without opting into system proxy discovery.
+tauri-plugin-updater = { version = "~2.12.0", default-features = false, features = ["rustls-tls", "zip"] }
+tauri-plugin-process = "~2.3.1"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
 # Linux-specific dependencies (GTK + WebKitGTK for browser pane)
 [target.'cfg(target_os = "linux")'.dependencies]
-wry = { version = "0.54", features = [] }
+wry = { version = "0.55.1", features = [] }
 
 # macOS-specific dependencies (WKWebView via wry)
 [target.'cfg(target_os = "macos")'.dependencies]
-wry = { version = "0.54", features = [] }
+wry = { version = "0.55.1", features = [] }
 # AppKit / WebKit bindings. All of these are already in the tree through tao
 # and wry; naming them here only adds the few classes the app calls directly.
 objc2 = "0.6"
@@ -92,7 +94,7 @@ objc2-web-kit = { version = "0.3", default-features = false, features = ["std", 
 
 # Windows-specific dependencies (WebView2 via wry)
 [target.'cfg(target_os = "windows")'.dependencies]
-wry = { version = "0.54", features = [] }
+wry = { version = "0.55.1", features = [] }
 windows = { version = "0.58", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Credentials", "Win32_System_IO", "Win32_System_JobObjects", "Win32_System_Registry", "Win32_System_Threading", "Win32_UI_Accessibility", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_Graphics_Gdi", "Win32_UI_HiDpi"] }
 
 [target.'cfg(windows)'.dependencies]

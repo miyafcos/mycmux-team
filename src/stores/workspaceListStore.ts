@@ -12,6 +12,7 @@ import {
   rowHeightsMatch,
   type SplitInsertHint,
 } from "../lib/layoutMetrics";
+import { adjacentWorkspace, lostLastWorkspaceTab } from "../lib/workspaceRemoval";
 import { normalizeWorkspaceColor } from "../lib/workspaceColors";
 import { isPreparingLayoutQuit } from "../lib/layoutQuit";
 import {
@@ -216,7 +217,39 @@ export function __resetLiveAgentSessionConflictReporterForTests(): void {
   reportedLiveAgentSessionConflicts.clear();
 }
 
+function withWorkspacePanes(
+  w: Workspace,
+  panes: Workspace["panes"],
+  splitColumns?: string[][],
+  resetLayoutMetrics = false,
+  insertHint?: SplitInsertHint,
+): Workspace {
+  const paneIds = panes.map((pane) => pane.id);
+  const panesChanged = paneIdsChanged(w.panes, panes);
+  const previousSplitColumns = fallbackColumns(w.splitColumns, w.panes.map((pane) => pane.id));
+  const normalizedSplitColumns = normalizeSplitColumns(
+    splitColumns ?? previousSplitColumns,
+    paneIds,
+  );
+  const splitLayoutChanged = splitColumnsChanged(previousSplitColumns, normalizedSplitColumns);
+  const layoutMetrics = reconcileLayoutMetrics(
+    previousSplitColumns,
+    w,
+    normalizedSplitColumns,
+    resetLayoutMetrics || panesChanged || splitLayoutChanged,
+    insertHint,
+  );
+  return {
+    ...w,
+    panes,
+    splitColumns: normalizedSplitColumns,
+    ...(layoutMetrics ?? {}),
+  };
+}
+
 interface CreateWorkspaceOptions {
+  /** Publish both sides of a tab move together so observers always see one PTY owner. */
+  remainingPanesByWorkspace?: ReadonlyMap<string, Workspace["panes"]>;
   nameSource?: "auto";
   id?: string;
   createdAt?: number;
@@ -385,6 +418,44 @@ interface WorkspaceListState {
   ) => PaneAgentSessionUpdateResult;
 }
 
+function reconcileWorkspaceList(state: WorkspaceListState, replacement: Workspace[]) {
+  const previousById = new Map(state.workspaces.map(workspace => [workspace.id, workspace]));
+  const retained = replacement.filter(workspace => !lostLastWorkspaceTab(previousById.get(workspace.id), workspace));
+  const workspaces = retained.length === replacement.length ? replacement : retained;
+  const nextIds = new Set(workspaces.map(workspace => workspace.id));
+  const removed = state.workspaces.filter(workspace => !nextIds.has(workspace.id));
+  const removedActive = removed.find(workspace => workspace.id === state.activeWorkspaceId);
+  const activeWorkspaceId = removedActive
+    ? adjacentWorkspace(state.workspaces, workspaces, removedActive.id)?.id ?? null
+    : state.activeWorkspaceId;
+  const lastActivePaneByWorkspace = removed.length
+    ? Object.fromEntries(Object.entries(state.lastActivePaneByWorkspace).filter(([id]) => nextIds.has(id)))
+    : state.lastActivePaneByWorkspace;
+
+  return {
+    patch: { workspaces, activeWorkspaceId, lastActivePaneByWorkspace },
+    created: workspaces.filter(workspace => !previousById.has(workspace.id)),
+    hasRemovals: removed.length > 0,
+    activeRemoved: removedActive !== undefined,
+  };
+}
+
+function syncFocusAfterWorkspaceRemoval(
+  state: WorkspaceListState,
+  change: ReturnType<typeof reconcileWorkspaceList>,
+): void {
+  if (!change.hasRemovals) return;
+  const workspace = state.getActiveWorkspace();
+  if (change.activeRemoved) {
+    const remembered = workspace && change.patch.lastActivePaneByWorkspace[workspace.id];
+    const session = remembered && workspaceContainsSession(workspace, remembered)
+      ? remembered : workspace?.panes[0]?.sessionId ?? null;
+    if (session === useUiStore.getState().activePaneId) useUiStore.getState().bumpFocusRevision();
+    else applyStructuralActivation(session);
+  }
+  clearZoomIfMissingFromWorkspace(workspace);
+}
+
 export const useWorkspaceListStore = create<WorkspaceListState>((set, get) => ({
   workspaces: [],
   layoutRevision: 0,
@@ -422,12 +493,27 @@ export const useWorkspaceListStore = create<WorkspaceListState>((set, get) => ({
       rowDividerPinsPerCol: options?.rowDividerPinsPerCol,
     });
 
+    const before = get().workspaces;
+    const remaining = options?.remainingPanesByWorkspace;
+    const sources = remaining ? before.map(source => {
+      const panes = remaining.get(source.id);
+      if (!panes) return source;
+      // Resolve unlisted panes in saved layouts before removing a column's listed pane.
+      const columns = panes.length < source.panes.length
+        ? reconcileSplitColumnsForPanes(source.splitColumns, source.panes.map(pane => pane.id))
+        : undefined;
+      return withWorkspacePanes(source, panes, columns);
+    }) : before;
+    const activeSessionId = useUiStore.getState().activePaneId;
+    const sourceFocusChanged = sources !== before
+      && activeFocusTargetSignature(before, previousActiveWorkspaceId, activeSessionId)
+        !== activeFocusTargetSignature(sources, previousActiveWorkspaceId, activeSessionId);
     commitLayoutMutation(set, (state) => ({
-      workspaces: [...state.workspaces, workspace],
+      workspaces: [...sources, workspace],
       activeWorkspaceId: options?.activate === false ? state.activeWorkspaceId : id,
     }), "workspace-action", false, { drawnBag: assignment.bag, preserve: options?.restorePet });
 
-    if (options?.activate !== false && previousActiveWorkspaceId !== id) {
+    if (sourceFocusChanged || (options?.activate !== false && previousActiveWorkspaceId !== id)) {
       useUiStore.getState().bumpFocusRevision();
     }
 
@@ -439,21 +525,11 @@ export const useWorkspaceListStore = create<WorkspaceListState>((set, get) => ({
   },
 
   removeWorkspace: (id) => {
-    const previousActiveWorkspaceId = get().activeWorkspaceId;
-    commitLayoutMutation(set, (state) => {
-      const remaining = state.workspaces.filter((w) => w.id !== id);
-      const newActiveId =
-        state.activeWorkspaceId === id
-          ? remaining[remaining.length - 1]?.id ?? null
-          : state.activeWorkspaceId;
-      const { [id]: _removed, ...lastActivePaneByWorkspace } = state.lastActivePaneByWorkspace;
-      return { workspaces: remaining, activeWorkspaceId: newActiveId, lastActivePaneByWorkspace };
-    });
-    const { workspaces, activeWorkspaceId } = get();
-    if (previousActiveWorkspaceId !== activeWorkspaceId) {
-      useUiStore.getState().bumpFocusRevision();
-    }
-    clearZoomIfMissingFromWorkspace(workspaces.find((w) => w.id === activeWorkspaceId));
+    const state = get();
+    const remaining = state.workspaces.filter(workspace => workspace.id !== id);
+    const change = reconcileWorkspaceList(state, remaining);
+    commitLayoutMutation(set, () => change.patch);
+    syncFocusAfterWorkspaceRemoval(get(), change);
   },
 
   setActiveWorkspace: (id) => {
@@ -633,30 +709,7 @@ export const useWorkspaceListStore = create<WorkspaceListState>((set, get) => ({
       activeSessionId,
     );
     commitLayoutMutation(set, (state) => ({
-      workspaces: state.workspaces.map((w) => {
-        if (w.id !== id) return w;
-        const paneIds = panes.map((pane) => pane.id);
-        const panesChanged = paneIdsChanged(w.panes, panes);
-        const previousSplitColumns = fallbackColumns(w.splitColumns, w.panes.map((pane) => pane.id));
-        const normalizedSplitColumns = normalizeSplitColumns(
-          splitColumns ?? previousSplitColumns,
-          paneIds,
-        );
-        const splitLayoutChanged = splitColumnsChanged(previousSplitColumns, normalizedSplitColumns);
-        const layoutMetrics = reconcileLayoutMetrics(
-          previousSplitColumns,
-          w,
-          normalizedSplitColumns,
-          resetLayoutMetrics || panesChanged || splitLayoutChanged,
-          insertHint,
-        );
-        return {
-          ...w,
-          panes,
-          splitColumns: normalizedSplitColumns,
-          ...(layoutMetrics ?? {}),
-        };
-      }),
+      workspaces: state.workspaces.map(w => w.id === id ? withWorkspacePanes(w, panes, splitColumns, resetLayoutMetrics, insertHint) : w),
     }));
     const afterState = get();
     const afterFocusTarget = activeFocusTargetSignature(
@@ -669,20 +722,24 @@ export const useWorkspaceListStore = create<WorkspaceListState>((set, get) => ({
     }
   },
 
-  _replaceWorkspaces: (workspaces, source = "workspace-action", capability) => {
-    const before = get().workspaces;
-    const oldIds = new Set(before.map((workspace) => workspace.id));
-    const created = workspaces.filter((workspace) => !oldIds.has(workspace.id));
-    const drawnBag = source === "grouping-commit" && created.length > 0
-      ? recordPetAssignmentPlan(petAssignmentSettings(), before.map((workspace) => workspace.pet), created.map((workspace) => workspace.pet))
+  _replaceWorkspaces: (replacement, source = "workspace-action", capability) => {
+    const state = get();
+    const change = reconcileWorkspaceList(state, replacement);
+    const drawnBag = source === "grouping-commit" && change.created.length > 0
+      ? recordPetAssignmentPlan(
+          petAssignmentSettings(),
+          state.workspaces.map(workspace => workspace.pet),
+          change.created.map(workspace => workspace.pet),
+        )
       : undefined;
     commitLayoutMutation(
       set,
-      () => ({ workspaces }),
+      () => change.patch,
       source,
       capability === workspaceGroupingMutationCapability,
       { drawnBag },
     );
+    syncFocusAfterWorkspaceRemoval(get(), change);
   },
 
   _restoreGroupingLayout: (workspaces, selection, source, capability) => {

@@ -216,6 +216,377 @@ fn a_forced_full_reindex_replaces_rather_than_appends() {
     assert_eq!(fixture.count("tool_event"), tools);
 }
 
+fn saved_costs(f: &Fixture) -> (f64, f64, i64, i64) {
+    f.conn().query_row(
+        "SELECT session.cost_usd, sum(r.cost_usd), sum(r.turns), sum(r.output_tokens)
+         FROM session JOIN rollup_turn_session_day_v2 r USING(kind,session_id)
+         WHERE session.kind='claude' AND session.session_id='S1' GROUP BY session.session_id",
+        [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+    ).unwrap()
+}
+
+#[test]
+fn full_reingest_replaces_readable_sources_and_preserves_missing_history() {
+    let f = Fixture::new();
+    let missing = f.write("S1.jsonl", CLAUDE_SPLIT_REQUEST);
+    f.write("S2.jsonl", CLAUDE_IO_SESSION);
+    f.index(KIND_CLAUDE, false);
+    let before = ["source_file", "session", "turn", "tool_event", "usage_occurrence",
+        "rollup_turn_session_day_v2"].map(|table| (table, f.count(table)));
+    let costs = saved_costs(&f);
+    std::fs::rename(missing, f.archive.join("unavailable")).unwrap();
+    let changed = CLAUDE_IO_SESSION.join("\n").replace("最初の指示です", "次の指示です");
+    f.write("S2.jsonl", &[&changed]);
+
+    for _ in 0..2 {
+        let report = f.index(KIND_CLAUDE, true);
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert_eq!(report.files_done, 1);
+        for (table, count) in before {
+            assert_eq!(f.count(table), count, "{table}");
+        }
+        let prompt: String = f.conn().query_row(
+            "SELECT first_prompt FROM session WHERE session_id='S2'", [], |r| r.get(0),
+        ).unwrap();
+        assert_eq!(prompt, "次の指示です");
+        assert_eq!(saved_costs(&f), costs);
+    }
+}
+
+#[test]
+fn records_r2_full_reingest_skips_only_the_malformed_record() {
+    let f = Fixture::new();
+    f.write("S1.jsonl", &[CLAUDE_SPLIT_REQUEST[0], "{"]);
+    f.index(KIND_CLAUDE, false);
+    assert_eq!(f.count("tool_event"), 0);
+    f.append("S1.jsonl", &CLAUDE_SPLIT_REQUEST[1..]);
+
+    for _ in 0..2 {
+        let report = f.index(KIND_CLAUDE, true);
+        assert!(!report.cancelled && report.errors.is_empty(), "{report:?}");
+        assert_eq!(f.count("turn"), 1);
+        assert_eq!(f.count("tool_event"), 1);
+        let (lines, error): (i64, String) = f.conn().query_row(
+            "SELECT parsed_lines, parse_error FROM source_file WHERE session_id='S1'",
+            [], |r| Ok((r.get(0)?, r.get(1)?)),
+        ).unwrap();
+        assert_eq!(lines, 3);
+        assert_eq!(error, "complete invalid JSON/UTF-8 records skipped (1)");
+    }
+}
+
+#[tokio::test]
+async fn records_r2_writer_failure_stops_dispatching_reads() {
+    use crate::ailog::index::{self, IndexOptions};
+    use std::sync::{Arc, OnceLock, atomic::{AtomicBool, AtomicUsize, Ordering}};
+    use std::time::{Duration, Instant};
+
+    let f = Fixture::new();
+    for i in 0..48 {
+        f.write(&format!("{i}.jsonl"), CLAUDE_SPLIT_REQUEST);
+    }
+    f.conn().execute_batch("CREATE TRIGGER fail_write BEFORE INSERT ON source_file
+        BEGIN SELECT RAISE(ABORT,'injected source write failure'); END;").unwrap();
+    let mut options = IndexOptions::new(f.db.clone());
+    options.full = true;
+    options.roots = vec![(KIND_CLAUDE, f.logs.clone())];
+    let cancel = Arc::new(AtomicBool::new(false));
+    let reads = Arc::new(AtomicUsize::new(0));
+    let (flag, count) = (cancel.clone(), reads.clone());
+    let first = OnceLock::new();
+    let _hook = index::observe_reader(&f.db, Arc::new(move || {
+        // Let the first file reach the writer. Hold the subsequent readers
+        // briefly so the failing writer gets a turn even on a fast machine.
+        let start = first.get_or_init(Instant::now);
+        if count.fetch_add(1, Ordering::SeqCst) > 0 {
+            while !flag.load(Ordering::SeqCst) && start.elapsed() < Duration::from_secs(2) {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+    }));
+    let err = index::run_index(options, cancel.clone(), None).await.unwrap_err();
+    assert!(err.contains("injected source write failure"), "{err}");
+    assert!(cancel.load(Ordering::SeqCst));
+    assert!(reads.load(Ordering::SeqCst) < 48);
+    assert_eq!(f.count("session"), 0);
+}
+
+#[test]
+fn records_r2_one_failed_source_keeps_its_rows_and_warns_while_others_refresh() {
+    for scene in ["archive", "truncated", "different_id", "unindexed"] {
+        let f = Fixture::new();
+        let archive = scene == "archive";
+        let first = if archive {
+            f.write_gzip(KIND_CLAUDE, "S1.jsonl.gz", CLAUDE_SPLIT_REQUEST)
+        } else {
+            f.write("S1.jsonl", CLAUDE_SPLIT_REQUEST)
+        };
+        f.index_with_archive(KIND_CLAUDE, false);
+        let costs = saved_costs(&f);
+        let cursor = || f.conn().query_row(
+            "SELECT path, parsed_bytes, parsed_lines, last_indexed, parse_error FROM source_file
+             WHERE session_id='S1'", [], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?,
+                r.get::<_, i64>(2)?, r.get::<_, i64>(3)?, r.get::<_, Option<String>>(4)?)),
+        ).unwrap();
+        let old = cursor();
+        let failed = match scene {
+            "archive" => {
+                std::fs::write(&first, b"not gzip").unwrap();
+                first
+            }
+            "truncated" => f.write("S1.jsonl", &CLAUDE_SPLIT_REQUEST[..1]),
+            "different_id" => f.write("S1.jsonl", &[&CLAUDE_SPLIT_REQUEST.join("\n").replace("S1", "foreign")]),
+            _ => {
+                let path = f.write_gzip(KIND_CLAUDE, "new.jsonl.gz", CLAUDE_SPLIT_REQUEST);
+                std::fs::write(&path, b"not gzip").unwrap();
+                path
+            }
+        };
+        f.write("S2.jsonl", CLAUDE_IO_SESSION);
+        let report = f.index_with_archive(KIND_CLAUDE, true);
+        assert!(!report.cancelled);
+        assert_eq!(report.errors.len(), 1, "{scene}: {report:?}");
+        assert!(report.errors[0].contains(failed.to_str().unwrap()));
+        assert_eq!(f.count("session"), 2, "{scene}");
+        assert_eq!(f.count("source_file"), 2, "{scene}");
+        assert_eq!(saved_costs(&f), costs, "{scene}");
+        if scene != "unindexed" {
+            assert_eq!(cursor(), old, "{scene}");
+        }
+        assert_eq!(f.conn().query_row("SELECT count(*) FROM session WHERE session_id='S2'",
+            [], |r| r.get::<_, i64>(0)).unwrap(), 1);
+    }
+}
+
+fn shared_snapshot(f: &Fixture) -> (Vec<(String, i64, i64, i64)>, f64, i64, i64) {
+    let db = f.conn();
+    let cursors = db.prepare("SELECT path, parsed_bytes, parsed_lines, last_indexed FROM source_file
+        WHERE session_id='S2' ORDER BY path").unwrap().query_map([], |r|
+        Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).unwrap()
+        .collect::<Result<Vec<_>, _>>().unwrap();
+    let (cost, tools, turns) = db.query_row("SELECT cost_usd,
+        (SELECT count(*) FROM tool_event WHERE session_id='S2'),
+        (SELECT count(*) FROM turn WHERE session_id='S2')
+        FROM session WHERE session_id='S2'", [],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap();
+    (cursors, cost, tools, turns)
+}
+
+#[test]
+fn records_r2_shared_source_mismatch_never_commits_half_a_session() {
+    use crate::ailog::index::{self, IndexOptions};
+    use std::sync::{Arc, atomic::AtomicBool};
+
+    for reverse in [false, true] {
+        let f = Fixture::new();
+        f.write("a.jsonl", &CLAUDE_IO_SESSION[..2]);
+        f.write("b.jsonl", &CLAUDE_IO_SESSION[2..]);
+        f.write("c.jsonl", &CLAUDE_SPLIT_REQUEST[..1]);
+        f.index(KIND_CLAUDE, false);
+        let before = shared_snapshot(&f);
+        assert_eq!(before.0.len(), 2);
+        assert!(before.2 > 0);
+        f.write("a.jsonl", &CLAUDE_IO_SESSION[..1]);
+        f.append("c.jsonl", &CLAUDE_SPLIT_REQUEST[1..]);
+        let mut opts = IndexOptions::new(f.db.clone());
+        opts.roots = vec![(KIND_CLAUDE, f.logs.clone())];
+        opts.full = true;
+        opts.reingest_test_order = Some(reverse);
+        let report = tokio::runtime::Runtime::new().unwrap().block_on(index::run_index(
+            opts, Arc::new(AtomicBool::new(false)), None,
+        )).unwrap();
+        assert!(!report.cancelled);
+        assert_eq!(report.reimport.unreadable, 1);
+        assert_eq!(report.reimport.details, ["a.jsonl（途中で短くなった）"]);
+        assert_eq!(shared_snapshot(&f), before);
+        assert_eq!(f.count("session"), 2);
+        assert_eq!(f.count("source_file"), 3);
+        assert_eq!(f.count("tool_event"), before.2 + 1);
+    }
+}
+
+#[test]
+fn records_r3_shared_limit_counts_inflated_bytes_and_keeps_other_sessions() {
+    use crate::ailog::index::{self, IndexOptions};
+    use std::sync::{Arc, atomic::AtomicBool};
+
+    let f = Fixture::new();
+    let a = f.write("a.jsonl", &CLAUDE_IO_SESSION[..2]);
+    let tail = &CLAUDE_IO_SESSION[2..];
+    f.write_gzip(KIND_CLAUDE, "b.jsonl.gz", tail);
+    f.index_with_archive(KIND_CLAUDE, false);
+    let before = shared_snapshot(&f);
+    assert_eq!(before.0.len(), 2);
+    f.append("a.jsonl", &[CLAUDE_IO_SESSION[0]]);
+    f.write("other.jsonl", CLAUDE_SPLIT_REQUEST);
+    let total = a.metadata().unwrap().len() + tail.join("\n").len() as u64 + 1;
+    let run = |limit| {
+        let mut opts = IndexOptions::new(f.db.clone());
+        opts.roots = vec![(KIND_CLAUDE, f.logs.clone())];
+        opts.archive_root = Some(f.archive.clone());
+        opts.full = true;
+        opts.reingest_test_limit = Some(limit);
+        tokio::runtime::Runtime::new().unwrap().block_on(index::run_index(
+            opts, Arc::new(AtomicBool::new(false)), None,
+        )).unwrap()
+    };
+    let skipped = run(total - 1);
+    assert!(!skipped.cancelled);
+    assert_eq!(skipped.reimport.unreadable, 1);
+    assert_eq!(shared_snapshot(&f), before);
+    assert_eq!(f.count("session"), 2);
+    let refreshed = run(total);
+    assert_eq!(refreshed.reimport.unreadable, 0);
+    let updated = shared_snapshot(&f);
+    let refreshed_a = updated.0.iter().find(|row| row.0 == a.to_string_lossy()).unwrap();
+    assert_eq!(refreshed_a.1 as u64, a.metadata().unwrap().len());
+    assert_eq!(shared_snapshot(&f).2, before.2);
+}
+
+#[test]
+fn records_r3_distinguishes_missing_sessions_and_hides_archive_paths_and_errors() {
+    let f = Fixture::new();
+    let missing = f.write("a.jsonl", &CLAUDE_IO_SESSION[..2]);
+    f.write("b.jsonl", &CLAUDE_IO_SESSION[2..]);
+    let archive = f.write_gzip(KIND_CLAUDE, "c.jsonl.gz", CLAUDE_SPLIT_REQUEST);
+    f.index_with_archive(KIND_CLAUDE, false);
+    let before = shared_snapshot(&f);
+    let costs = saved_costs(&f);
+    std::fs::rename(&missing, f.archive.join("unavailable")).unwrap();
+    std::fs::write(archive, b"bad gzip").unwrap();
+    for _ in 0..2 {
+        let report = f.index_with_archive(KIND_CLAUDE, true);
+        assert_eq!(report.reimport.missing, 1);
+        assert_eq!(report.reimport.unreadable, 1);
+        assert_eq!(report.reimport.details, ["c.jsonl.gz（壊れている）"]);
+        assert_eq!(shared_snapshot(&f), before);
+        assert_eq!(saved_costs(&f), costs);
+    }
+    std::fs::rename(f.logs.join("b.jsonl"), f.archive.join("gone-too")).unwrap();
+    let report = f.index(KIND_CLAUDE, true);
+    assert_eq!(report.reimport.missing, 2);
+    assert_eq!(report.reimport.unreadable, 0);
+    assert!(report.reimport.details.is_empty());
+}
+
+#[tokio::test]
+async fn records_r3_space_failure_leads_with_the_missing_decimal_gb() {
+    use crate::ailog::index::{self, IndexOptions};
+    use std::sync::{Arc, atomic::AtomicBool};
+
+    let f = Fixture::new();
+    let mut opts = IndexOptions::new(f.db.clone());
+    opts.full = true;
+    opts.roots = vec![(KIND_CLAUDE, f.logs.clone())];
+    let db = f.db.metadata().map(|m| m.len()).unwrap_or(0);
+    let wal = f.db.with_extension("db-wal").metadata().map(|m| m.len()).unwrap_or(0);
+    opts.reingest_free_bytes = Some(db + wal + 3 * 1024 * 1024 * 1024 - 1_200_000_000);
+    let err = index::run_index(opts, Arc::new(AtomicBool::new(false)), None).await.unwrap_err();
+    assert_eq!(err.lines().next(), Some("空きが足りないため、取り込み直しを始めませんでした。あと 1.2 GB の空きが要ります。"));
+}
+
+#[tokio::test]
+async fn records_r2_full_checks_db_and_wal_plus_three_gib_before_reading() {
+    use crate::ailog::index::{self, IndexOptions};
+    use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+
+    let f = Fixture::new();
+    f.write("S1.jsonl", CLAUDE_SPLIT_REQUEST);
+    let conn = f.conn();
+    conn.execute("INSERT INTO index_state(key,value) VALUES ('space-fixture', '1')", []).unwrap();
+    let wal = f.db.with_extension("db-wal").metadata().unwrap().len();
+    assert!(wal > 0);
+    let needed = f.db.metadata().unwrap().len() + wal + 3 * 1024 * 1024 * 1024;
+    let read = Arc::new(AtomicBool::new(false));
+    let seen = read.clone();
+    let _hook = index::observe_reader(&f.db, Arc::new(move || seen.store(true, Ordering::SeqCst)));
+    let mut options = IndexOptions::new(f.db.clone());
+    options.roots = vec![(KIND_CLAUDE, f.logs.clone())];
+    options.full = true;
+    options.reingest_free_bytes = Some(needed - 1);
+    let run = |options| index::run_index(options, Arc::new(AtomicBool::new(false)), None);
+    let error = run(options.clone()).await.unwrap_err();
+    assert!(error.contains(&needed.to_string()) && error.contains(&(needed - 1).to_string()), "{error}");
+    assert!(!read.load(Ordering::SeqCst));
+    assert_eq!(f.count("source_file"), 0);
+    options.reingest_free_bytes = Some(needed);
+    assert_eq!(run(options.clone()).await.unwrap().files_done, 1);
+    assert!(read.load(Ordering::SeqCst));
+    options.full = false;
+    options.reingest_free_bytes = Some(0);
+    assert!(run(options).await.is_ok());
+}
+
+#[test]
+fn full_reingest_rolls_back_on_late_cancel() {
+    use crate::ailog::index::{self, IndexOptions};
+    use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+
+    let f = Fixture::new();
+    f.write("S1.jsonl", CLAUDE_SPLIT_REQUEST);
+    f.index(KIND_CLAUDE, false);
+    let before = ["source_file", "session", "turn", "tool_event", "usage_occurrence",
+        "rollup_turn_session_day_v2"].map(|table| (table, f.count(table)));
+    f.write("S2.jsonl", CLAUDE_IO_SESSION);
+    let mut options = IndexOptions::new(f.db.clone());
+    options.roots = vec![(KIND_CLAUDE, f.logs.clone())];
+    options.full = true;
+    let costs = saved_costs(&f);
+    let cancel = Arc::new(AtomicBool::new(false));
+    let flag = cancel.clone();
+    let sink: index::ProgressSink = Arc::new(move |progress| {
+        if progress.phase == "rollup" {
+            flag.store(true, Ordering::SeqCst);
+        }
+    });
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let report = runtime.block_on(index::run_index(options, cancel, Some(sink))).unwrap();
+    assert!(report.cancelled);
+    for (table, count) in before {
+        assert_eq!(f.count(table), count, "{table}");
+    }
+    assert_eq!(saved_costs(&f), costs);
+    assert_eq!(f.conn().query_row("SELECT session_id FROM session", [],
+        |r| r.get::<_, String>(0)).unwrap(), "S1");
+}
+
+#[test]
+fn full_reingest_preserves_an_incomplete_shared_session_and_refreshes_its_neighbors() {
+    let f = Fixture::new();
+    let missing = f.write("a.jsonl", &CLAUDE_IO_SESSION[..1]);
+    f.write("b.jsonl", &CLAUDE_IO_SESSION[1..]);
+    f.index(KIND_CLAUDE, false);
+    let before = f.count("tool_event");
+    assert!(before > 0);
+    f.index(KIND_CLAUDE, true);
+    assert_eq!(f.count("tool_event"), before);
+    std::fs::rename(missing, f.archive.join("unavailable")).unwrap();
+    f.write("c.jsonl", CLAUDE_SPLIT_REQUEST);
+    f.index(KIND_CLAUDE, true);
+    assert_eq!(f.count("session"), 2);
+    assert_eq!(f.count("source_file"), 3);
+    assert_eq!(f.count("tool_event"), before + 1);
+    let prompt: String = f.conn().query_row(
+        "SELECT first_prompt FROM session WHERE session_id='S2'", [], |r| r.get(0),
+    ).unwrap();
+    assert_eq!(prompt, "最初の指示です");
+}
+
+#[test]
+fn full_reingest_tracks_a_live_source_moved_to_gzip_once() {
+    let f = Fixture::new();
+    let path = f.write("S1.jsonl", &CLAUDE_SPLIT_REQUEST[..1]);
+    f.index(KIND_CLAUDE, false);
+    std::fs::rename(&path, f.archive.join("unavailable")).unwrap();
+    f.write_gzip(KIND_CLAUDE, "S1.jsonl.gz", CLAUDE_SPLIT_REQUEST);
+    for _ in 0..2 {
+        f.index_with_archive(KIND_CLAUDE, true);
+        assert_eq!(f.count("source_file"), 1);
+        assert_eq!(f.count("turn"), 1);
+        assert_eq!(f.count("tool_event"), 1);
+    }
+}
+
 #[test]
 fn appended_lines_resume_from_the_previous_offset() {
     let fixture = Fixture::new();
@@ -1192,4 +1563,135 @@ fn price_edits_reprice_the_stored_costs() {
     assert!((overview.totals.cost_usd - 5_000.0).abs() < 1e-6);
     assert_eq!(overview.price_coverage.covered_token_ratio, 1.0);
     assert_eq!(overview.price_source, "mixed");
+}
+
+#[test]
+fn storage_ailog_low_space_keeps_the_committed_cursor_until_recovery() {
+    use crate::util::disk_space::simulate;
+    let f = Fixture::new();
+    let path = f.write("S1.jsonl", &CLAUDE_SPLIT_REQUEST[..1]);
+    let cursor = || f.conn().query_row("SELECT parsed_bytes FROM source_file", [], |r| r.get::<_, i64>(0)).unwrap();
+    f.index(KIND_CLAUDE, false);
+    let before = cursor();
+    f.append("S1.jsonl", &CLAUDE_SPLIT_REQUEST[1..]);
+    let input = std::fs::read(&path).unwrap();
+    for free in [Some((3 << 30) - 1), Some((4 << 30) - 1), None] {
+        simulate(&f.db, free);
+        assert_eq!(f.index(KIND_CLAUDE, false).files_done, 0);
+        assert_eq!(cursor(), before);
+        assert_eq!(f.count("turn"), 1);
+        assert_eq!(f.count("tool_event"), 0);
+    }
+    simulate(&f.db, Some(4 << 30));
+    assert_eq!(f.index(KIND_CLAUDE, false).files_done, 1);
+    assert_eq!(cursor(), input.len() as i64);
+    assert_eq!(f.count("tool_event"), 1);
+    assert_eq!(f.index(KIND_CLAUDE, false).files_done, 0);
+    assert_eq!(std::fs::read(&path).unwrap(), input);
+}
+
+#[test]
+fn storage_ailog_space_lost_during_parse_keeps_the_previous_pass() {
+    use crate::util::disk_space::simulate;
+    let f = Fixture::new();
+    f.write("S1.jsonl", &CLAUDE_SPLIT_REQUEST[..1]);
+    f.index(KIND_CLAUDE, false);
+    let snapshot = || f.conn().query_row(
+        "SELECT parsed_bytes, (SELECT value FROM index_state WHERE key='last_finished_at') FROM source_file",
+        [], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
+    ).unwrap();
+    let before = snapshot();
+    f.append("S1.jsonl", &CLAUDE_SPLIT_REQUEST[1..]);
+    let db = f.db.clone();
+    let _hook = crate::ailog::index::observe_reader(&f.db, std::sync::Arc::new(move || {
+        simulate(&db, Some(1 << 30));
+    }));
+    f.index(KIND_CLAUDE, false);
+    assert_eq!(snapshot(), before);
+    assert_eq!(f.count("tool_event"), 0);
+}
+
+#[test]
+fn storage_r2_held_writer_truncates_wal_with_another_connection_open() {
+    let f = Fixture::new();
+    f.write("S1.jsonl", &CLAUDE_SPLIT_REQUEST[..1]);
+    f.index(KIND_CLAUDE, false);
+    let other = f.conn();
+    other.execute("UPDATE index_state SET value='100' WHERE key='last_finished_at'", []).unwrap();
+    let wal = f.db.with_file_name("ailog.db-wal");
+    assert!(wal.metadata().unwrap().len() > 0);
+    let db = f.db.clone();
+    let _hook = crate::ailog::db::observe_write(&f.db, std::sync::Arc::new(move |conn, stage| {
+        if stage == "index-before-storage-commit" {
+            assert!(!conn.is_autocommit());
+            crate::util::disk_space::simulate(&db, Some(0));
+        }
+    }));
+    f.append("S1.jsonl", &CLAUDE_SPLIT_REQUEST[1..]);
+    assert!(f.index(KIND_CLAUDE, false).storage_hold.is_some());
+    assert_eq!(wal.metadata().unwrap().len(), 0);
+    assert_eq!(other.query_row("SELECT COUNT(*) FROM tool_event", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+}
+
+#[test]
+fn storage_r2_index_unknown_space_does_not_latch_the_low_space_threshold() {
+    let f = Fixture::new();
+    f.write("S1.jsonl", CLAUDE_SPLIT_REQUEST);
+    crate::util::disk_space::simulate(&f.db, None);
+    assert!(f.index(KIND_CLAUDE, false).storage_hold.is_some());
+    crate::util::disk_space::simulate(&f.db, Some(3 << 30));
+    assert_eq!(f.index(KIND_CLAUDE, false).files_done, 1);
+}
+
+#[test]
+fn storage_r2_requested_rebuild_survives_a_storage_pause() {
+    let f = Fixture::new();
+    crate::util::disk_space::simulate(&f.db, Some(0));
+    for full in [false, true] {
+        let hold = f.index(KIND_CLAUDE, full).storage_hold;
+        assert!(hold.is_some());
+        assert_eq!(crate::ailog::mirror::retry_args(hold).full, full);
+    }
+}
+
+#[test]
+fn storage_merge_reimport_held_during_rollup_retries_as_a_full_pass() {
+    use crate::ailog::{index, mirror};
+    use crate::util::disk_space::{simulate, GIB};
+    use std::sync::{Arc, atomic::AtomicBool};
+
+    let f = Fixture::new();
+    f.write("S1.jsonl", &CLAUDE_SPLIT_REQUEST[..1]);
+    f.index(KIND_CLAUDE, false);
+    let snapshot = || f.conn().query_row(
+        "SELECT parsed_bytes, (SELECT value FROM index_state WHERE key='last_finished_at') FROM source_file",
+        [], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+    ).unwrap();
+    let before = snapshot();
+    f.append("S1.jsonl", &CLAUDE_SPLIT_REQUEST[1..]);
+    let mut options = index::IndexOptions::new(f.db.clone());
+    options.roots = vec![(KIND_CLAUDE, f.logs.clone())];
+    options.full = true;
+    let db = f.db.clone();
+    let sink: index::ProgressSink = Arc::new(move |progress| {
+        if progress.phase == "rollup" {
+            simulate(&db, Some(2 * GIB));
+        }
+    });
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let report = runtime.block_on(index::run_index(options, Arc::new(AtomicBool::new(false)), Some(sink))).unwrap();
+    let hold = report.storage_hold.expect("reimport must pause even during rollup");
+    assert!(!report.cancelled);
+    assert_eq!(snapshot(), before);
+    assert_eq!(f.count("tool_event"), 0);
+    assert!(!hold.can_resume(Some(4 * GIB - 1)));
+    assert!(hold.can_resume(Some(4 * GIB)));
+    simulate(&f.db, Some(4 * GIB));
+    let retry = mirror::retry_args(Some(hold));
+    assert!(retry.full);
+    let done = f.index(KIND_CLAUDE, retry.full);
+    assert!(done.storage_hold.is_none() && !done.cancelled);
+    assert_eq!(done.files_done, 1);
+    assert!(snapshot().0 > before.0);
+    assert_eq!(f.count("tool_event"), 1);
 }

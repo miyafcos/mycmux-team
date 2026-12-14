@@ -47,3 +47,12 @@ export function sourceKindLabel(kind: ArtifactSourceKind): string {
       return "HTML";
   }
 }
+
+/** Preserve case in file names. Only the Windows drive letter is folded. */
+export function artifactPathKey(path: string): string {
+  return path.replace(/\\/g, "/").replace(/^(?:\/\/\?\/)?[A-Za-z]:/, drive => drive.toUpperCase());
+}
+
+export function sameArtifactPath(left: string | undefined, right: string | undefined): boolean {
+  return left !== undefined && right !== undefined && artifactPathKey(left) === artifactPathKey(right);
+}

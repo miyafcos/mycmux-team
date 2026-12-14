@@ -297,6 +297,9 @@ export function useAgentDormancy(enabled: boolean): void {
               if (cancelled) return;
               savedRecords.set(target.sessionId, receipt);
             } catch (error) {
+              if (!cancelled && String(error).includes("控えの保存先に十分な空き容量がないため")) {
+                useToastStore.getState().pushToast("空きが少ないため、休止を見送りました。", "warning", undefined, undefined, undefined, "system");
+              }
               console.warn("[mycmux] completed conversation could not be saved for dormancy", target.sessionId, error);
               continue;
             }

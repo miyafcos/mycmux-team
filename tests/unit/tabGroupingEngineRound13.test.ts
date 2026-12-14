@@ -194,7 +194,7 @@ function applyFirstMove() {
   expect(result.ok).toBe(true);
   if (!result.ok) throw new Error(result.kind);
   expect(result.report.emptyWorkspaceIds).toEqual(["ws-a"]);
-  return store;
+  return { ...store, engine };
 }
 
 beforeEach(() => {
@@ -202,16 +202,19 @@ beforeEach(() => {
 });
 
 describe("Gate 3 L1b engine contracts", () => {
-  it("clears stale session identity from the pane of an emptied workspace", () => {
+  it("removes the emptied workspace and its remembered session on grouping commit", () => {
     const store = applyFirstMove();
-    const emptied = store.workspaces().find((item) => item.id === "ws-a");
-
-    expect(emptied?.panes).toHaveLength(1);
-    expect(emptied?.panes[0]?.id).toBe("pane-a");
-    expect(emptied?.panes[0]?.tabs).toEqual([]);
-    expect(emptied?.panes[0]?.sessionId).toBe("");
-    expect(emptied?.panes[0]?.activeTabId).toBe("");
-    expect(emptied?.panes[0]?.agentId).toBe("");
+    expect(store.workspaces().some(workspace => workspace.id === "ws-a")).toBe(false);
+    expect(store.selection().lastActivePaneByWorkspace).not.toHaveProperty("ws-a");
+    expect(store.selection()).toMatchObject({ activeWorkspaceId: "ws-b", activeSessionId: "session-t3" });
+    expect(store.engine.restoreGroupingUndo(store.deps).ok).toBe(true);
+    expect(store.workspaces().map(ws => ws.id)).toEqual(["ws-a", "ws-b"]);
+    expect(store.workspaces()[0]).toMatchObject({
+      splitColumns: [["pane-a"]],
+      panes: [{ id: "pane-a", tabs: [
+        { id: "t1", sessionId: "session-t1" }, { id: "t2", sessionId: "session-t2" },
+      ] }],
+    });
   });
 
   it("merges two tabs into an existing workspace with fixed engine output", () => {
@@ -240,7 +243,6 @@ describe("Gate 3 L1b engine contracts", () => {
       t3: { workspaceId: "ws-b", paneId: "pane-b", sessionId: "session-t3" },
     });
     expect(ticket.transaction.expected.splitColumns).toEqual({
-      "ws-a": [["pane-a"]],
       "ws-b": [["pane-b"], ["tg-b25e3393f2d69909c17a4ae6"]],
     });
 
@@ -268,10 +270,7 @@ describe("Gate 3 L1b engine contracts", () => {
       splitColumns: [["pane-b"], ["tg-b25e3393f2d69909c17a4ae6"]],
     });
     const source = store.workspaces().find((item) => item.id === "ws-a");
-    expect(source?.panes.map((itemPane) => ({
-      id: itemPane.id,
-      tabIds: itemPane.tabs.map((itemTab) => itemTab.id),
-    }))).toEqual([{ id: "pane-a", tabIds: [] }]);
+    expect(source).toBeUndefined();
     expect(result.report.moved).toEqual([
       {
         tabId: "t1",
@@ -303,7 +302,7 @@ describe("Gate 2 round 13 engine fixes", () => {
   it("commits with null active session when the active workspace is empty", () => {
     vi.spyOn(console, "warn").mockImplementation(() => undefined);
     const firstStore = applyFirstMove();
-    const current = firstStore.workspaces();
+    const current = [...firstStore.workspaces().filter(ws => ws.id !== "ws-a"), workspace("ws-a", "Pending", [pane("pending-pane", [])])];
     const selection: GroupingSelectionState = {
       activeWorkspaceId: "ws-a",
       activeSessionId: "session-t3",
@@ -361,7 +360,7 @@ describe("Gate 2 round 13 engine fixes", () => {
   it("does not report a workspace that was already empty on the second apply", () => {
     vi.spyOn(console, "warn").mockImplementation(() => undefined);
     const firstStore = applyFirstMove();
-    const current = firstStore.workspaces();
+    const current = [...firstStore.workspaces(), workspace("pending", "Pending", [pane("pending-pane", [])])];
     const selection = firstStore.selection();
     const store = harness(current, selection);
     const engine = createGroupingEngine();
@@ -372,6 +371,7 @@ describe("Gate 2 round 13 engine fixes", () => {
 
     expect(result.ok).toBe(true);
     if (!result.ok) return;
+    expect(store.workspaces().find(ws => ws.id === "pending")?.panes[0].tabs).toEqual([]);
     expect(result.transaction.expected.emptyWorkspaceIds).toEqual([]);
     expect(result.report.emptyWorkspaceIds).toEqual([]);
     expect(store.undo()?.report.emptyWorkspaceIds).toEqual([]);
@@ -388,7 +388,7 @@ describe("Gate 2 round 13 engine fixes", () => {
     const prepared = engine.prepareGroupingCommit(
       plan,
       current,
-      contextFor(current, "round13-warning", { activeWorkspaceId: "ws-a", activeSessionId: "" }),
+      contextFor(current, "round13-warning", { activeWorkspaceId: "ws-b", activeSessionId: "" }),
     );
 
     expect(prepared.ok).toBe(true);

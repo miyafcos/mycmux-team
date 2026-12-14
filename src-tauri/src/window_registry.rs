@@ -251,6 +251,7 @@ struct WorkspaceWindowCreation {
 #[derive(Default)]
 struct WindowPublisher {
     publication_id: String,
+    spare_owner: Option<(String, String)>,
     close_intent_document: u64,
     close_intent_sequence: u64,
     account_management_document: u64,
@@ -393,6 +394,31 @@ impl WindowRegistry {
 
     pub fn leader(&self) -> Option<String> {
         self.leader.lock().unwrap().clone()
+    }
+
+    /// A delivery token belongs to one take of this publisher. Re-registering
+    /// the same label creates a fresh publisher with no rollback authority.
+    pub(crate) fn claim_tearout_spare(&self, label: &str, source: &str, token: &str) -> Result<(), String> {
+        let mut publishers = self.fragment_publishers.lock().unwrap();
+        let publisher = publishers.get_mut(label).ok_or("tearout_spare_missing")?;
+        if token.is_empty() || publisher.spare_owner.is_some() {
+            return Err("tearout_spare_claim_invalid".into());
+        }
+        publisher.spare_owner = Some((source.to_owned(), token.to_owned()));
+        self.set_close_intent(label, false);
+        Ok(())
+    }
+
+    /// Called on the UI thread. Keep the publication generation pinned until
+    /// the close intent is recorded, then release it before window.destroy().
+    pub(crate) fn mark_tearout_rollback(&self, label: &str, source: &str, token: &str) -> bool {
+        let publishers = self.fragment_publishers.lock().unwrap();
+        let owner = publishers.get(label).and_then(|publisher| publisher.spare_owner.as_ref());
+        if !owner.is_some_and(|(caller, issued)| caller == source && issued == token) {
+            return false;
+        }
+        self.set_close_intent(label, true);
+        true
     }
 
     pub fn set_close_intent(&self, label: &str, closing: bool) {
@@ -1643,6 +1669,32 @@ mod tests {
         registry.queue_adoption(label, vec![workspace("new")]);
         registry.forget_closed_window(label);
         assert_eq!(registry.held_workspace_ids(), std::collections::HashSet::from(["old".into()]));
+    }
+
+    #[test]
+    fn cor_004_tearout_retirement_is_bound_to_the_spare_publisher_and_source() {
+        let registry = WindowRegistry::new();
+        let label = "mycmux-w1";
+        registry.register_fragment_publisher(label);
+        registry.claim_tearout_spare(label, "main", "first").unwrap();
+        assert!(!registry.mark_tearout_rollback(label, "other", "first"));
+        assert!(!registry.mark_tearout_rollback(label, "main", "different"));
+        assert!(!registry.is_closing(label));
+        assert!(registry.mark_tearout_rollback(label, "main", "first"));
+        assert!(registry.take_close_intent(label));
+        registry.unregister_fragment_publisher(label);
+        registry.forget_closed_window(label);
+        assert!(!registry.mark_tearout_rollback(label, "main", "first"));
+        assert!(!registry.is_closing(label));
+
+        let next = registry.register_fragment_publisher(label);
+        assert!(!registry.mark_tearout_rollback(label, "main", "first"));
+        registry.claim_tearout_spare(label, "main", "second").unwrap();
+        assert!(registry.publish_live_fragment(fragment(label, &["new"]), Some(&next)));
+        assert!(!registry.mark_tearout_rollback(label, "main", "first"));
+        assert!(!registry.is_closing(label));
+        assert!(registry.held_workspace_ids().contains("new"));
+        assert!(registry.mark_tearout_rollback(label, "main", "second"));
     }
 
     #[test]

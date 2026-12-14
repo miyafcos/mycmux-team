@@ -310,7 +310,8 @@ def test_window_registry_commands_are_exposed() -> None:
     for snippet in [
         'invoke<string>("open_workspace_window", {',
         'invoke<void>("publish_window_fragment", { fragment, publicationId })',
-        'invoke<void>("quit_prepared", { fragmentPublished, ...(sealed ? { sealed } : {}) })',
+        'invoke<void>("quit_prepared", { attempt, fragmentPublished, sealed, timedOut })',
+        'invoke<void>("quit_saved", { attempt })',
         'invoke<WorkspaceConfig[]>("take_pending_adoption", { label })',
         'invoke<number>("release_workspaces", { fromLabel, workspaceIds, toLabel })',
         'invoke<WindowFragment[]>("get_window_fragments")',
@@ -399,7 +400,7 @@ def test_close_helper_does_not_pull_foreign_workspaces_or_close_dock_peers() -> 
     # Runtime close/order coverage is in peerWindowClose and detachedPaneReturn.
     # These exhaustive API prohibitions still need structural coverage.
     text = read_repo_text(SOCKET_LISTENER)
-    helper_start = text.index("export async function closeWindowWorkspacesAndDestroy()")
+    helper_start = text.index("export async function closeWindowWorkspacesAndDestroy(approvedDrafts?: ArtifactDiscardConsent): Promise<boolean>")
     helper_end = text.index("export async function discardWindowWorkspacesAndClose", helper_start)
     helper = text[helper_start:helper_end]
     assert "releaseWorkspaces" not in helper and "getWindowFragments" not in helper

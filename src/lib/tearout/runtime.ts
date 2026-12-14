@@ -1,3 +1,4 @@
+import { hasDirtyArtifactDrafts, unsavedMoveNotice } from "../../stores/artifactDraftStore";
 import { invoke } from "@tauri-apps/api/core";
 import { emit, emitTo, listen } from "@tauri-apps/api/event";
 import { flushSync } from "react-dom";
@@ -75,7 +76,7 @@ interface Delivery {
 interface DockReservationRefusal { kind: "reservation"; pre_ownership: true; source: string; deliveryToken: string;
   refusalSource?: TearoutRefusalSource; blockerId?: string | null }
 type DockRefusal = DockReservationRefusal | {
-  kind: "window_quitting"; pre_ownership: true; source: string; deliveryToken: string;
+  kind: "window_quitting" | "unsaved"; pre_ownership: true; source: string; deliveryToken: string;
 };
 interface Receipt extends DockDiagnostics { token: string; ok: boolean; creationId?: string; error?: string; reason?: string; failedSessions?: string[]; refusal?: DockRefusal }
 interface DockRequest { token: string; deliveryToken: string; requester: string; approval: Approval; record?: RecordData }
@@ -755,7 +756,7 @@ async function requestDock(label: string, approval: Approval, record?: TearoutRe
     updateDockTrace(deliveryToken, result);
     const refusal = result.refusal;
     if (result.ok === false && result.token === token
-      && (refusal?.kind === "reservation" || refusal?.kind === "window_quitting")
+      && (refusal?.kind === "reservation" || refusal?.kind === "window_quitting" || refusal?.kind === "unsaved")
       && refusal.pre_ownership === true && refusal.source === label && refusal.deliveryToken === deliveryToken) {
       // A correlated refusal created no transfer to revoke or roll back. Release
       // cleanup still has to succeed; its failure remains a genuine error.
@@ -824,6 +825,13 @@ async function dockOutgoing(request: DockRequest): Promise<void> {
     await refuseOutgoingDock(request);
     return;
   }
+  if (hasDirtyArtifactDrafts()) {
+    finishLayout();
+    useToastStore.getState().pushToast(unsavedMoveNotice, "warning");
+    await emitTo(request.requester, RECEIPT, { token: request.token, ok: false, error: "unsaved",
+      refusal: { kind: "unsaved", pre_ownership: true, source: windowLabel(), deliveryToken: request.deliveryToken } } satisfies Receipt);
+    return;
+  }
   const before = useWorkspaceListStore.getState().workspaces;
   const selection = { workspace: useWorkspaceListStore.getState().activeWorkspaceId,
     session: useUiStore.getState().activePaneId, zoom: useUiStore.getState().zoomedPaneId };
@@ -868,6 +876,10 @@ async function dockOutgoing(request: DockRequest): Promise<void> {
     stage("phase_shown");
     await invoke("tearout_phase", { id, phase: "committed" });
     stage("phase_committed");
+    if (hasDirtyArtifactDrafts()) {
+      useToastStore.getState().pushToast(unsavedMoveNotice, "warning");
+      throw new Error("unsaved");
+    }
     removed = true;
     flushSync(() => {
       useWorkspaceListStore.getState()._replaceWorkspaces([]);
@@ -1279,7 +1291,7 @@ export async function regrabTearoutWindow(record?: TearoutRecord, onEnd?: (sampl
         const refusal = await requestDock(label, approval, record);
         if (refusal) {
           await invoke("tearout_restore_geometry", { label, geometry: payload.original });
-          if (refusal.kind === "window_quitting") {
+          if (refusal.kind !== "reservation") {
             record!.failure(refusal.kind, stage);
             await record!.finish("kept_window");
           } else {
@@ -1360,13 +1372,13 @@ export async function regrabTearoutWindow(record?: TearoutRecord, onEnd?: (sampl
   }
 }
 
-async function takeSpare(): Promise<string> {
-  const ready = await invoke<string | null>("tearout_take_spare");
+async function takeSpare(rollbackToken: string): Promise<string> {
+  const ready = await invoke<string | null>("tearout_take_spare", { rollbackToken });
   if (ready) return ready;
   await invoke("tearout_warm");
   const deadline = Date.now() + 6000;
   while (Date.now() < deadline) {
-    const label = await invoke<string | null>("tearout_take_spare");
+    const label = await invoke<string | null>("tearout_take_spare", { rollbackToken });
     if (label) return label;
     await new Promise<void>((resolve) => window.setTimeout(resolve, 16));
   }
@@ -1420,7 +1432,8 @@ export async function performNativePaneMove(
     zoom: useUiStore.getState().zoomedPaneId, lastActive: useWorkspaceListStore.getState().lastActivePaneByWorkspace[source.id] };
   const selectedSession = movedTabs.find(tab => tab.sessionId === sourceSelection.session)?.sessionId
     ?? movedTabs.find(tab => tab.sessionId === sourceSelection.lastActive)?.sessionId ?? movedTabs[0].sessionId;
-  const transfer = item.kind === "workspace" ? source : item.kind === "pane"
+  const carriesWorkspace = item.kind === "workspace" || (source.panes.length === 1 && movedTabs.length === pane.tabs.length);
+  const transfer = carriesWorkspace ? source : item.kind === "pane"
     ? { ...source, id: crypto.randomUUID(), panes: [pane], splitColumns: [[pane.id]],
       columnWidths: [1], rowHeightsPerCol: [[1]], columnDividerPins: [], rowDividerPinsPerCol: [[]] }
     : { ...source, id: crypto.randomUUID(), panes: [{ ...pane, id: crypto.randomUUID(), tabs: [tab!],
@@ -1457,6 +1470,7 @@ export async function performNativePaneMove(
   let prepared = false;
   let refusedBeforeOwnership = false;
   let spareTaken = false;
+  let rolledBack = false;
   let transferFailed = false;
   let cancelled = false;
   let restore: Promise<void> | null = null;
@@ -1481,6 +1495,21 @@ export async function performNativePaneMove(
     return execution.result("refused", "window_quitting");
   }
   window.addEventListener("keydown", escape, true);
+  const retireSpare = async () => {
+    if (!label) return;
+    await invoke("tearout_retire", { label, rollbackToken: deliveryToken });
+    // A later attachment failure can leave a retry action alive for a minute.
+    // Only retry destruction if the first retirement was never acknowledged.
+    label = undefined;
+  };
+  const rollbackTransfer = async () => {
+    if (!prepared || rolledBack) return;
+    await invoke("tearout_phase", { id, phase: "rolled_back" });
+    rolledBack = true;
+    // A lost retirement reply may have prevented the first rollback and
+    // left its reservation in place after the outer operation finished.
+    if (retrying) await invoke("tearout_forget", { id });
+  };
   const rollback = (notify = true): Promise<void> => {
     if (restore) return restore;
     restoringTearoutOperation(); stage = "restoring";
@@ -1489,12 +1518,12 @@ export async function performNativePaneMove(
       // Destroy this new child's webview before the original channel reattaches.
       if (isMacTearoutPlatform()) {
         await Promise.all([
-          label ? invoke("tearout_retire", { label }) : Promise.resolve(),
-          prepared && !retrying ? invoke("tearout_phase", { id, phase: "rolled_back" }) : Promise.resolve(),
+          retireSpare(),
+          rollbackTransfer(),
         ]);
       } else {
-        if (label) await invoke("tearout_retire", { label });
-        if (prepared && !retrying) await invoke("tearout_phase", { id, phase: "rolled_back" });
+        await retireSpare();
+        await rollbackTransfer();
       }
       if (delivery && !retrying) retiredDeliveries.add(deliveryToken);
       receipts.get(deliveryToken)?.({ token: deliveryToken, ok: false, error: "tearout_cancelled" });
@@ -1596,12 +1625,12 @@ export async function performNativePaneMove(
     }
     liveSessions = await liveTransferSessions([config]);
     identity = liveSessions.length ? true : null;
-    label = await takeSpare(); spareTaken = true;
+    label = await takeSpare(deliveryToken); spareTaken = true;
     checkCancelled();
     const refused = await invoke("tearout_prepare", { id, receiver: label, configs: [config], deliveryToken });
     if (isPreOwnershipTearoutRefusal(refused, windowLabel(), id)) {
       // This spare has not been shown, restored or attached to any session.
-      await invoke("tearout_retire", { label }); label = undefined;
+      await retireSpare();
       refusedBeforeOwnership = true;
       return rejectTearoutStart(record, new LocalTearoutRefusal("moving", "reservation", "backend_transfer", refused.owner_id));
     }
@@ -1679,7 +1708,7 @@ export async function performNativePaneMove(
     ended = true;
     result = cancelled ? "esc_cancelled" : "failed_restored";
     if (!cancelled) { record.error(failure); failureReason = reasonOf(error); record.failure(failureReason, stage, liveSessions); }
-    await rollback().catch(() => {});
+    await rollback(failureReason !== "unsaved").catch(() => {});
     throw error;
   } finally {
     sendTransfer?.finish(false);
@@ -1695,7 +1724,7 @@ export async function performNativePaneMove(
     // Recovery callbacks update identity; control-flow narrowing cannot see those writes.
     const finalIdentity = identity as boolean | null;
     if (!refusedBeforeOwnership) await record.finish(finalIdentity === false ? "restore_failed" : result, null, finalIdentity).catch((error) => console.warn("[tearout] log failed", error));
-    if (prepared) await invoke("tearout_forget", { id });
+    if (prepared && await invoke<boolean>("tearout_forget", { id })) rolledBack = true;
     if ((!refusedBeforeOwnership || spareTaken) && nativePaneTearoutEnabled(useSettingsStore.getState().nativePaneTearoutEnabled)) {
       spareRefill?.request();
     }

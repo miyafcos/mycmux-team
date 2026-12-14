@@ -1134,3 +1134,306 @@ fn ingestion_failure_is_a_non_propagating_noop() {
     try_ingest_at(&blocked_db, &request);
     assert!(!blocked_db.exists());
 }
+
+#[test]
+fn storage_history_replays_skipped_offsets_before_a_later_append_even_after_restart() {
+    use crate::livebrief::{AgentAdapter, ByteRange};
+    use crate::util::disk_space::simulate;
+    let f = Fixture::new();
+    let mut adapter = AgentAdapter::new("claude").unwrap();
+    let mut body = String::new();
+    let mut messages = Vec::new();
+    for word in ["before", "deferred", "waiting", "after"] {
+        let raw = json!({"type":"user","uuid":word,"message":{"content":word}}).to_string();
+        let start = body.len() as u64;
+        body.push_str(&raw);
+        body.push('\n');
+        let range = ByteRange { start, end: body.len() as u64 };
+        let events = adapter.decode_record(&raw, range, messages.len() as u64 + 1).unwrap();
+        assert_eq!(events.len(), 1);
+        messages.push(vec![JournalEvent::from_raw_line(events[0].clone(), &raw)]);
+    }
+    std::fs::write(&f.source_log, &body).unwrap();
+    let ingest = |store: &store::HistoryStore, n: usize| {
+        let mut delta = input(&f.source_log, &messages[n], "sid", "pty", None, Some("main"));
+        delta.agent_kind = "claude";
+        store.ingest(&[delta]).unwrap()
+    };
+    let store = store::HistoryStore::new(f.db_path.clone());
+    simulate(&f.db_path, Some(3 << 30));
+    assert_eq!(ingest(&store, 0).event_inserts, 1);
+    simulate(&f.db_path, Some((3 << 30) - 1));
+    assert_eq!(ingest(&store, 1).event_inserts, 0);
+    drop(store);
+    let store = store::HistoryStore::new(f.db_path.clone());
+    simulate(&f.db_path, Some((4 << 30) - 1));
+    assert_eq!(ingest(&store, 2).event_inserts, 0);
+    assert_eq!(store::event_count_at(&f.db_path).unwrap(), 1);
+    simulate(&f.db_path, Some(4 << 30));
+    ingest(&store, 3);
+    assert_eq!(store::event_count_at(&f.db_path).unwrap(), 4);
+    assert_eq!(store.search("deferred", &SearchFilters::default(), 10).unwrap().len(), 1);
+    assert_eq!(ingest(&store, 3).event_inserts, 0);
+    assert_eq!(std::fs::read_to_string(&f.source_log).unwrap(), body);
+}
+
+#[test]
+fn storage_history_idle_retry_waits_for_the_original_and_keeps_one_line_together() {
+    use crate::livebrief::{AgentAdapter, ByteRange};
+    use crate::util::disk_space::simulate;
+    let f = Fixture::new();
+    let raw = r#"{"type":"assistant","uuid":"pair","message":{"content":[{"type":"text","text":"saved reply"},{"type":"tool_use","id":"read","name":"Read","input":{"file_path":"demo.rs"}}]}}"#;
+    let end = raw.len() as u64 + 1;
+    std::fs::write(&f.source_log, format!("{raw}\n")).unwrap();
+    let decoded = AgentAdapter::new("claude").unwrap().decode_record(raw, ByteRange { start: 0, end }, 1).unwrap();
+    let pair: Vec<_> = decoded.into_iter().map(|event| JournalEvent::from_raw_line(event, raw)).collect();
+    assert!(pair.len() >= 2);
+    let mut delta = input(&f.source_log, &pair, "sid", "pty", None, Some("main"));
+    delta.agent_kind = "claude";
+    let store = store::HistoryStore::new(f.db_path.clone());
+    simulate(&f.db_path, None);
+    store.ingest(&[delta]).unwrap();
+    assert!(!f.db_path.exists());
+    super::pending::NOW.set(Some(10000));
+    let moved = f.source_log.with_extension("parked");
+    std::fs::rename(&f.source_log, &moved).unwrap();
+    simulate(&f.db_path, Some(4 << 30));
+    store.ingest(&[]).unwrap();
+    assert!(!f.db_path.exists());
+    std::fs::rename(&moved, &f.source_log).unwrap();
+    super::pending::NOW.set(Some(10060));
+    assert_eq!(store.ingest(&[]).unwrap().event_inserts, pair.len());
+    super::pending::NOW.set(None);
+    assert_eq!(store.ingest(&[]).unwrap().event_inserts, 0);
+    assert_eq!(store::event_count_at(&f.db_path).unwrap(), pair.len() as i64);
+}
+
+#[test]
+fn storage_history_probe_resolves_an_uncreated_parent_and_uses_the_callers_volume() {
+    use crate::util::disk_space::{measure, simulate};
+    let f = Fixture::new();
+    let db = f.db_path.with_file_name("missing").join("history.db");
+    assert!(measure(&db).is_some());
+    let events = [journal("first:0", 0, 1, user("first request"))];
+    let delta = input(&f.source_log, &events, "sid", "pty", None, None);
+    simulate(&db, Some((3 << 30) - 1));
+    assert_eq!(store::ingest_at(&db, &delta).unwrap().event_inserts, 0);
+    assert!(!db.exists());
+}
+
+const FIRST: &str = r#"{"type":"user","uuid":"one","message":{"content":"first request"}}"#;
+const SECOND: &str = r#"{"type":"user","uuid":"two","message":{"content":"second request"}}"#;
+const THIRD: &str = r#"{"type":"user","uuid":"three","message":{"content":"third request"}}"#;
+
+fn pause_lines(f: &Fixture, kind: &str, before: &[&str], during: &[&str]) {
+    use crate::livebrief::{history_fixture_batch, AgentAdapter};
+    use crate::util::disk_space::simulate;
+    let mut adapter = AgentAdapter::new(kind).unwrap();
+    let store = store::HistoryStore::new(f.db_path.clone());
+    let mut body = String::new();
+    for (lines, free) in [(before, 5 << 30), (during, 1 << 30)] {
+        let offset = body.len() as u64;
+        for raw in lines {
+            body.push_str(raw);
+            body.push('\n');
+        }
+        std::fs::write(&f.source_log, &body).unwrap();
+        let events = history_fixture_batch(&mut adapter, lines, offset);
+        if events.is_empty() { continue; }
+        simulate(&f.db_path, Some(free));
+        let mut batch = input(&f.source_log, &events, "sid", "pty", None, None);
+        batch.agent_kind = kind;
+        store.ingest(&[batch]).unwrap();
+    }
+    simulate(&f.db_path, Some(5 << 30));
+}
+
+#[test]
+fn storage_r2_missing_or_replaced_original_expires_only_after_repeated_checks_and_ten_minutes() {
+    for replacement in [false, true] {
+        let f = Fixture::new();
+        pause_lines(&f, "claude", &[], &[FIRST]);
+        std::fs::rename(&f.source_log, f.source_log.with_extension("parked")).unwrap();
+        if replacement { std::fs::write(&f.source_log, format!("{SECOND}\n")).unwrap(); }
+        let store = store::HistoryStore::new(f.db_path.clone());
+        for seconds in [0, 60, 180, 420, 599] {
+            super::pending::NOW.set(Some(10000 + seconds));
+            store.ingest(&[]).unwrap();
+            assert!(store.pending.status.lock().unwrap().is_some());
+        }
+        super::pending::NOW.set(Some(10900));
+        store.ingest(&[]).unwrap();
+        assert!(store.pending.status.lock().unwrap().is_none());
+        let events = [journal("later:0", 1, 200, user("new input"))];
+        assert_eq!(store.ingest(&[input(&f.source_log, &events, "sid", "pty", None, None)]).unwrap().event_inserts, 1);
+    }
+    super::pending::NOW.set(None);
+}
+
+#[test]
+fn storage_r2_bad_boundary_retries_at_60_120_240_480_then_900_seconds() {
+    let f = Fixture::new();
+    pause_lines(&f, "claude", &[], &[FIRST]);
+    let original = std::fs::read_to_string(&f.source_log).unwrap();
+    std::fs::write(&f.source_log, original.replace("first", "other")).unwrap();
+    let store = store::HistoryStore::new(f.db_path.clone());
+    let mut at = 10000;
+    for delay in [60, 120, 240, 480, 900, 900] {
+        let count = || crate::transcript_io::bytes_read(&f.source_log);
+        let before = count();
+        super::pending::NOW.set(Some(at));
+        store.ingest(&[]).unwrap();
+        let read = count();
+        assert!(read > before);
+        at += delay;
+        super::pending::NOW.set(Some(at - 1));
+        store.ingest(&[]).unwrap();
+        assert_eq!(count(), read);
+    }
+    std::fs::write(&f.source_log, original).unwrap();
+    super::pending::NOW.set(Some(at));
+    assert_eq!(store.ingest(&[]).unwrap().event_inserts, 1);
+    super::pending::NOW.set(None);
+}
+
+#[test]
+fn storage_r2_end_guard_uses_raw_line_even_if_semantic_event_count_changes() {
+    let f = Fixture::new();
+    let mut adapter = crate::livebrief::AgentAdapter::new("claude").unwrap();
+    let lines = [FIRST, SECOND];
+    std::fs::write(&f.source_log, format!("{FIRST}\n{SECOND}\n")).unwrap();
+    let mut events = crate::livebrief::history_fixture_batch(&mut adapter, &lines, 0);
+    let mut extra = events.last().unwrap().envelope.clone();
+    extra.event_id = "two:1".into();
+    events.push(JournalEvent::from_raw_line(extra, SECOND));
+    let mut batch = input(&f.source_log, &events, "sid", "pty", None, None);
+    batch.agent_kind = "claude";
+    let store = store::HistoryStore::new(f.db_path.clone());
+    crate::util::disk_space::simulate(&f.db_path, Some(0));
+    store.ingest(&[batch]).unwrap();
+    crate::util::disk_space::simulate(&f.db_path, Some(5 << 30));
+    assert_eq!(store.ingest(&[]).unwrap().event_inserts, 2);
+}
+
+#[test]
+fn storage_r2_open_edit_before_pause_produces_exactly_one_file_change() {
+    let f = Fixture::new();
+    pause_lines(&f, "claude",
+        &[r#"{"type":"assistant","uuid":"edit","message":{"content":[{"type":"tool_use","id":"edit-1","name":"Edit","input":{"file_path":"src/live.rs"}}]}}"#],
+        &[r#"{"type":"user","uuid":"done","message":{"content":[{"tool_use_id":"edit-1","type":"tool_result","content":"Done"}]}}"#]);
+    let store = store::HistoryStore::new(f.db_path.clone());
+    store.ingest(&[]).unwrap();
+    store.ingest(&[]).unwrap();
+    let count: i64 = store.reader().unwrap().query_row(
+        "SELECT COUNT(*) FROM events WHERE event_type='fileChange'", [], |row| row.get(0)).unwrap();
+    assert_eq!(count, 1);
+}
+
+#[test]
+fn storage_r2_codex_paired_user_in_an_open_turn_is_indexed_once() {
+    let f = Fixture::new();
+    pause_lines(&f, "codex", &[r#"{"type":"turn_context","payload":{"turn_id":"turn-A"}}"#],
+        &[r#"{"type":"event_msg","payload":{"type":"user_message","message":"please edit"}}"#,
+          r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"please edit"}]}}"#,
+          r#"{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"done"}]}}"#]);
+    let store = store::HistoryStore::new(f.db_path.clone());
+    store.ingest(&[]).unwrap();
+    let count: i64 = store.reader().unwrap().query_row(
+        "SELECT COUNT(*) FROM events WHERE event_type='userMessage'", [], |row| row.get(0)).unwrap();
+    assert_eq!(count, 1);
+    assert_eq!(store::event_count_at(&f.db_path).unwrap(), 2);
+}
+
+#[test]
+fn storage_r2_repeat_native_id_in_the_middle_of_a_range_is_not_reinserted() {
+    let f = Fixture::new();
+    pause_lines(&f, "claude", &[FIRST], &[FIRST, SECOND, FIRST, THIRD]);
+    let store = store::HistoryStore::new(f.db_path.clone());
+    assert_eq!(store.ingest(&[]).unwrap().event_inserts, 2);
+    assert_eq!(store::event_count_at(&f.db_path).unwrap(), 3);
+}
+
+#[test]
+fn storage_r2_index_failure_keeps_range_but_malformed_json_is_skipped() {
+    let f = Fixture::new();
+    pause_lines(&f, "claude", &[], &[FIRST, "{", SECOND, THIRD]);
+    let store = store::HistoryStore::new(f.db_path.clone());
+    super::pending::NOW.set(Some(10000));
+    super::pending::FAIL_AT.set(Some(FIRST.len() as u64 + 3));
+    assert_eq!(store.ingest(&[]).unwrap().event_inserts, 0);
+    assert!(store.pending.status.lock().unwrap().is_some());
+    super::pending::FAIL_AT.set(None);
+    super::pending::NOW.set(Some(10060));
+    assert_eq!(store.ingest(&[]).unwrap().event_inserts, 3);
+    super::pending::NOW.set(None);
+}
+
+#[test]
+fn storage_r2_unreadable_offsets_are_retained_and_new_inputs_are_indexed() {
+    let f = Fixture::new();
+    let checkpoint = f.db_path.with_extension("pending.json");
+    std::fs::write(&checkpoint, b"broken offsets").unwrap();
+    let events = [journal("user:0", 0, 100, user("first request"))];
+    let delta = input(&f.source_log, &events, "sid", "pty", None, None);
+    assert_eq!(store::ingest_at(&f.db_path, &delta).unwrap().event_inserts, 1);
+    let copies: Vec<_> = std::fs::read_dir(f.db_path.parent().unwrap()).unwrap()
+        .flatten().filter(|entry| entry.file_name().to_string_lossy().starts_with("history.pending.json.unreadable-")).collect();
+    assert_eq!(copies.len(), 1);
+    assert_eq!(std::fs::read(copies[0].path()).unwrap(), b"broken offsets");
+}
+
+#[test]
+fn storage_r2_unknown_space_recovers_at_three_gib_including_after_restart() {
+    let f = Fixture::new();
+    let events = [journal("test:0", 0, 100, user("x"))];
+    let delta = input(&f.source_log, &events, "sid", "pty", None, None);
+    crate::util::disk_space::simulate(&f.db_path, None);
+    store::ingest_at(&f.db_path, &delta).unwrap();
+    crate::util::disk_space::simulate(&f.db_path, Some(3 << 30));
+    let store = store::HistoryStore::new(f.db_path.clone());
+    store.ingest(&[]).unwrap();
+    let status = serde_json::to_value(*store.pending.status.lock().unwrap()).unwrap();
+    assert_eq!(status["reason"], "unavailable");
+}
+
+#[test]
+fn storage_r2_malformed_complete_line_does_not_strand_a_held_tool_result() {
+    let f = Fixture::new();
+    pause_lines(&f, "claude",
+        &[r#"{"type":"assistant","uuid":"tool","message":{"content":[{"type":"tool_use","id":"a","name":"Edit","input":{"file_path":"demo.rs"}}]}}"#],
+        &[SECOND, "{not json", r#"{"type":"user","uuid":"result","message":{"content":[{"tool_use_id":"a","type":"tool_result","content":"ok"}]}}"#]);
+    let store = store::HistoryStore::new(f.db_path.clone());
+    assert_eq!(store.ingest(&[]).unwrap().event_inserts, 3);
+    assert!(store.pending.status.lock().unwrap().is_none());
+    assert_eq!(store.ingest(&[]).unwrap().event_inserts, 0);
+    assert_eq!(store::event_count_at(&f.db_path).unwrap(), 4);
+}
+
+#[test]
+fn storage_merge_monitor_lookup_error_keeps_the_exact_offset_until_retry() {
+    let f = Fixture::new();
+    // A valid non-object also visits the ID index. Only the broken line
+    // before it should be skipped, even if this lookup fails just once.
+    pause_lines(&f, "claude", &[FIRST], &[SECOND, "{", "[]", THIRD]);
+    let offset = || {
+        let data = std::fs::read(f.db_path.with_extension("pending.json")).unwrap();
+        serde_json::from_slice::<serde_json::Value>(&data).unwrap()[0]["next"].as_u64().unwrap()
+    };
+    let before = offset();
+    assert_eq!(before, FIRST.len() as u64 + 1);
+    let store = store::HistoryStore::new(f.db_path.clone());
+    super::pending::NOW.set(Some(10000));
+    super::pending::FAIL_AT.set(Some(before + SECOND.len() as u64 + 3));
+    let failed = store.ingest(&[]).unwrap();
+    super::pending::FAIL_AT.set(None);
+    assert_eq!(failed.event_inserts, 0);
+    assert_eq!(offset(), before);
+    assert_eq!(store::event_count_at(&f.db_path).unwrap(), 1);
+    super::pending::NOW.set(Some(10060));
+    let retry = store.ingest(&[]).unwrap();
+    super::pending::NOW.set(None);
+    assert_eq!(retry.event_inserts, 2);
+    assert!(store.pending.status.lock().unwrap().is_none());
+    assert_eq!(store.ingest(&[]).unwrap().event_inserts, 0);
+    assert_eq!(store::event_count_at(&f.db_path).unwrap(), 3);
+}

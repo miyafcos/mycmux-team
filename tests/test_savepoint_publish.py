@@ -161,6 +161,125 @@ def run_publish(tmp_path: Path, **overrides: str) -> dict:
     return sp.publish(args)
 
 
+def test_records_r2_recovers_the_newest_readable_backup(tmp_path: Path) -> None:
+    head = tmp_path / "alice_aaaabbbb"
+
+    def backup(name: str) -> Path:
+        path = head.with_suffix(f".old-{name}")
+        path.mkdir()
+        return path
+
+    missing = backup("a")
+    assert sp.read_head_manifest_with_recovery(head) is None
+    for name in ["b", "c"]:
+        manifest = {"claude_session_id": SESSION_ID, "summary_line": name}
+        (backup(name) / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    (backup("d") / "manifest.json").write_text("{", encoding="utf-8")
+    newest = backup("e")
+    assert sp.read_head_manifest_with_recovery(head)["summary_line"] == "c"
+    assert missing.is_dir() and newest.is_dir()
+    head.mkdir()
+    with pytest.raises(RuntimeError, match="manifest.json"):
+        sp.read_head_manifest_with_recovery(head)
+
+
+def test_records_r2_hybrid_uuid_accepts_only_canonical_grouping(tmp_path: Path) -> None:
+    cases = json.loads((REPO_ROOT / "tests/fixtures/savepoint-heads.json").read_text(encoding="utf-8"))
+
+    def identity(session: str):
+        return sp.manifest_identity({"agent_kind": "claude-codex", "agent_session_id": session})
+
+    for valid in [cases["first"], cases["first"].upper()]:
+        assert identity(valid) == ("claude-codex", valid)
+    for invalid in cases["invalid_hybrid_uuids"]:
+        with pytest.raises(ValueError):
+            identity(invalid)
+        with pytest.raises(ValueError, match="exact UUID"):
+            run_publish(tmp_path, agent_kind="claude-codex", session=invalid)
+
+
+@pytest.mark.parametrize("kind", ["claude", "claude-codex", "codex"])
+def test_uuidv7_savepoint_heads_share_rust_names_and_recover(tmp_path, kind, monkeypatch):
+    cases = json.loads((REPO_ROOT / "tests/fixtures/savepoint-heads.json").read_text(encoding="utf-8"))
+    first, second = cases["first"], cases["second"]
+    monkeypatch.setenv("MYCMUX_RUNTIME_DIR", str(tmp_path / "runtime"))
+    for session in [first, second]:
+        write_fixture_transcript(tmp_path / "projects", CWD_WIN, session)
+
+    def publish(session, record="current"):
+        # Exercise the same naming inputs as Rust with local sample transcripts.
+        # The CLI itself only offers Claude and Claude-Codex.
+        args = sp.build_parser().parse_args([
+            "--session", session, "--record-kind", record, "--author", "yamada",
+            "--online-dir", str(tmp_path / "online"), "--cwd", CWD_WIN,
+            "--claude-projects-dir", str(tmp_path / "projects"), "--dropbox-root", DROPBOX_ROOT,
+            "--config", str(tmp_path / "no-config.json"),
+        ])
+        args.agent_kind = kind
+        return sp.publish(args)
+
+    short, long = (tmp_path / "online" / name for name in cases[kind])
+    a = publish(first)
+    assert Path(a["bundle_dir"]) == short
+    path = short / "manifest.json"
+    pinned = {**json.loads(path.read_text(encoding="utf-8")), "pinned": True}
+    path.write_text(json.dumps(pinned), encoding="utf-8")
+    b = publish(second)
+    assert Path(b["bundle_dir"]) == long
+    assert b["checkpoint_id"] != a["checkpoint_id"]
+    assert json.loads((long / "manifest.json").read_text(encoding="utf-8"))["pinned"] is False
+    long.rename(long.with_suffix(".old-crash"))
+    assert publish(second, "final")["checkpoint_id"] == b["checkpoint_id"]
+    assert json.loads(path.read_text(encoding="utf-8")) == pinned
+    short.rename(short.with_suffix(".old-crash"))
+    child = publish(second)
+    assert Path(child["bundle_dir"]) == long
+    assert child["parent_checkpoint_id"] == b["checkpoint_id"]
+    assert publish(first)["checkpoint_id"] == a["checkpoint_id"]
+    assert json.loads(path.read_text(encoding="utf-8"))["pinned"] is True
+
+
+@pytest.mark.parametrize("record", ["current", "final"])
+@pytest.mark.parametrize("bad", ["{", "{}", "null"])
+def test_unreadable_savepoint_head_is_preserved(tmp_path, record, bad):
+    head = Path(run_publish(tmp_path)["bundle_dir"])
+    head.rename(head.with_suffix(".old-crash"))
+    head.mkdir()
+    path = head / "manifest.json"
+    path.write_text(bad, encoding="utf-8")
+    with pytest.raises(RuntimeError, match="manifest.json"):
+        run_publish(tmp_path, record_kind=record)
+    assert path.read_text(encoding="utf-8") == bad
+
+
+def test_savepoint_head_checks_kind_and_never_reclaims_a_vacant_short_name(tmp_path):
+    first = run_publish(tmp_path)
+    short = Path(first["bundle_dir"])
+    path = short / "manifest.json"
+    foreign = {"agent_kind": "codex", "agent_session_id": SESSION_ID}
+    path.write_text(json.dumps(foreign), encoding="utf-8")
+    second = run_publish(tmp_path)
+    full = short.parent / f"alice_{SESSION_ID}"
+    assert Path(second["bundle_dir"]) == full
+    assert json.loads(path.read_text(encoding="utf-8")) == foreign
+    short.rename(short.with_suffix(".unavailable"))
+    assert run_publish(tmp_path)["checkpoint_id"] == second["checkpoint_id"]
+    assert not short.exists()
+    (full / "manifest.json").write_text(json.dumps(foreign), encoding="utf-8")
+    with pytest.raises(RuntimeError, match="identity"):
+        run_publish(tmp_path, record_kind="final")
+    assert json.loads((full / "manifest.json").read_text(encoding="utf-8")) == foreign
+
+
+def test_savepoint_legacy_claude_identity_keeps_head(tmp_path):
+    first = run_publish(tmp_path)
+    path = Path(first["bundle_dir"]) / "manifest.json"
+    legacy = json.loads(path.read_text(encoding="utf-8"))
+    del legacy["agent_kind"], legacy["agent_session_id"]
+    path.write_text(json.dumps(legacy), encoding="utf-8")
+    assert run_publish(tmp_path)["checkpoint_id"] == first["checkpoint_id"]
+
+
 def test_sanitize_matches_observed_claude_behavior() -> None:
     assert sp.sanitize_project_dir("C:\\Users\\example") == "C--Users-example"
     assert sp.sanitize_project_dir("C:\\Users\\example\\tmp_phase0_savepoint\\a") == (

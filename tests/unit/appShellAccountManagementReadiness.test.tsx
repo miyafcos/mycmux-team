@@ -166,7 +166,7 @@ it("refuses a request indexed before main entered quit preparation", async () =>
   try {
     await windows.click();
     expect(ipc.beforeDelivery).toHaveBeenCalledOnce();
-    await act(async () => ipc.events.get(QUIT_PREPARE_EVENT)!({ payload: null }));
+    await act(async () => ipc.events.get(QUIT_PREPARE_EVENT)!({ payload: { attempt: 1, phase: "prepare" } }));
     expect(isPreparingLayoutQuit()).toBe(true);
     await act(async () => deliver.resolve(undefined));
     expect(windows.dialog()).toHaveLength(0);
@@ -411,7 +411,7 @@ async function prepareQuitDuringManagementRequest(renderFirst: boolean) {
     expect(windows.dialog()).toHaveLength(0);
     if (renderFirst) await showSettings();
     ipc.quitting = true;
-    await act(async () => prepareMain({ payload: null }));
+    await act(async () => prepareMain({ payload: { attempt: 1, phase: "prepare" } }));
     expect(isPreparingLayoutQuit()).toBe(true);
     expect(sourcePreparing()).toBe(false);
     await act(async () => vi.advanceTimersByTimeAsync(200));

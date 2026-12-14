@@ -82,6 +82,22 @@ beforeEach(() => {
 });
 
 describe("workspaceLayoutStore structural moves", () => {
+  it("keeps an unlisted pane in its original column when a local bundle empties the listed pane", () => {
+    // Older layouts can omit a pane id. The minimap shows it in the last column.
+    setWorkspaces([
+      workspace("source", [pane("left", ["a"]), pane("right", ["b"]), pane("unlisted", ["c"])], [["left"], ["right"]]),
+      workspace("other", [pane("other-pane", ["d", "stay"])], [["other-pane"]]),
+    ]);
+    uuidMocks.v4.mockReturnValueOnce("moved-right").mockReturnValueOnce("moved-other");
+    const moved = useWorkspaceLayoutStore.getState().moveTabsToNewWorkspace(
+      "source", "right", ["d", "b"], "b", "workspace-new", "New", { activate: false, includeOtherPanes: true },
+    );
+    expect(moved).toBe(true);
+    expect(getWorkspace("source").splitColumns).toEqual([["left"], ["unlisted"]]);
+    expect(getWorkspace("workspace-new").splitColumns).toEqual([["moved-right"], ["moved-other"]]);
+    expect(getWorkspace("workspace-new").panes.map(cell => cell.tabs.map(item => item.id))).toEqual([["b"], ["d"]]);
+  });
+
   it("moves a tab between panes in one workspace", () => {
     setWorkspaces([
       workspace("source", [pane("pane-a", ["a1", "a2"]), pane("pane-b", ["b1"])], [["pane-a", "pane-b"]]),

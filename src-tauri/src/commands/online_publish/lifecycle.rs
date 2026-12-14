@@ -11,7 +11,13 @@ fn atomic_swap_dir(tmp_dir: &Path, target_dir: &Path) -> Result<(), String> {
         std::process::id(),
         &uuid::Uuid::new_v4().simple().to_string()[..8]
     ));
-    if target_dir.exists() {
+    // The script can publish concurrently with the GUI. Recheck immediately
+    // before staging, and never stage a head that appeared after a vacant read.
+    if let Some(current) = read_head(target_dir)? {
+        let incoming: Value = read_json(&tmp_dir.join("manifest.json"))?;
+        if manifest_identity(&current) != manifest_identity(&incoming) {
+            return Err(format!("Savepoint identity changed: {}", target_dir.display()));
+        }
         fs::rename(target_dir, &old_dir)
             .map_err(|error| format!("Failed to stage old bundle: {error}"))?;
     }
@@ -97,36 +103,122 @@ fn lifecycle_from_manifest(manifest: Option<&Value>) -> SavepointLifecycle {
         .normalized()
 }
 
-fn read_head_manifest_with_recovery(head_dir: &Path) -> Option<Value> {
-    if let Ok(manifest) = read_json::<Value>(&head_dir.join("manifest.json")) {
-        return Some(manifest);
+pub(super) fn is_hybrid_uuid(id: &str) -> bool {
+    id.len() == 36 && uuid::Uuid::parse_str(id).is_ok()
+}
+
+// Keep the legacy Claude shape and the generic identities in sync with
+// manifest_identity in scripts/savepoint_publish.py.
+fn manifest_identity(manifest: &Value) -> Option<(SavepointAgentKind, &str)> {
+    for key in ["agent_kind", "agent_session_id", "claude_session_id"] {
+        if !manifest[key].is_null() && !manifest[key].is_string() {
+            return None;
+        }
     }
-    let parent = head_dir.parent()?;
-    let prefix = format!("{}.old-", head_dir.file_name()?.to_string_lossy());
-    let mut candidates = fs::read_dir(parent)
-        .ok()?
-        .flatten()
-        .filter_map(|entry| {
-            let path = entry.path();
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if !name.starts_with(&prefix) || !path.is_dir() || is_link_or_reparse_point(&path) {
-                return None;
+    let identity = match (
+        manifest["agent_kind"].as_str(),
+        manifest["agent_session_id"].as_str(),
+        manifest["claude_session_id"].as_str(),
+    ) {
+        (None, None, Some(id)) => (SavepointAgentKind::Claude, id),
+        (Some("claude"), Some(id), Some(legacy)) if id == legacy => {
+            (SavepointAgentKind::Claude, id)
+        }
+        (Some("codex"), Some(id), None) => (SavepointAgentKind::Codex, id),
+        (Some("claude-codex"), Some(id), None) if is_hybrid_uuid(id) => {
+            (SavepointAgentKind::ClaudeCodex, id)
+        }
+        _ => return None,
+    };
+    (!identity.1.is_empty() && identity.1.trim() == identity.1).then_some(identity)
+}
+
+fn read_head(head: &Path) -> Result<Option<Value>, String> {
+    match fs::symlink_metadata(head) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("Failed to inspect {}: {e}", head.display())),
+        Ok(meta) if !meta.is_dir() || is_link_or_reparse_point(head) => {
+            return Err(format!("Unsafe savepoint directory: {}", head.display()));
+        }
+        Ok(_) => {}
+    }
+    let path = head.join("manifest.json");
+    if is_link_or_reparse_point(&path) {
+        return Err(format!("Unsafe savepoint manifest: {}", path.display()));
+    }
+    let manifest: Value = read_json(&path)?;
+    if manifest_identity(&manifest).is_none()
+        || lifecycle_from_manifest(Some(&manifest)).final_checkpoint
+    {
+        return Err(format!("Invalid savepoint identity: {}", path.display()));
+    }
+    Ok(Some(manifest))
+}
+
+fn read_head_manifest_with_recovery(head: &Path) -> Result<Option<Value>, String> {
+    // A broken live head must never be mistaken for an interrupted swap.
+    if let Some(manifest) = read_head(head)? {
+        return Ok(Some(manifest));
+    }
+    let parent = head.parent().ok_or("Bundle parent directory not found")?;
+    let name = head.file_name().ok_or("Missing savepoint name")?;
+    let prefix = format!("{}.old-", name.to_string_lossy());
+    let entries = fs::read_dir(parent)
+        .map_err(|e| format!("Failed to scan {}: {e}", parent.display()))?;
+    let mut backups = Vec::new();
+    for entry in entries.flatten() {
+        if entry.file_name().to_string_lossy().starts_with(&prefix) {
+            if let Ok(modified) = entry.metadata().and_then(|m| m.modified()) {
+                backups.push((modified, entry.path()));
             }
-            let modified = entry
-                .metadata()
-                .and_then(|metadata| metadata.modified())
-                .ok()?;
-            Some((modified, path))
-        })
-        .collect::<Vec<_>>();
-    candidates.sort_by_key(|entry| std::cmp::Reverse(entry.0));
-    candidates.into_iter().find_map(|(_, path)| {
-        let manifest = read_json::<Value>(&path.join("manifest.json")).ok()?;
-        lifecycle_from_manifest(Some(&manifest))
-            .checkpoint_id
-            .is_some()
-            .then_some(manifest)
-    })
+        }
+    }
+    // Interrupted cleanup may leave a partial backup. Only the live head
+    // requires a strict read; prefer the newest verifiable backup.
+    backups.sort_unstable();
+    Ok(backups
+        .into_iter()
+        .rev()
+        .find_map(|(_, path)| read_head(&path).ok().flatten()))
+}
+
+fn resolve_head(
+    online_dir: &Path,
+    author_slug: &str,
+    kind: SavepointAgentKind,
+    id: &str,
+) -> Result<(PathBuf, Option<Value>), String> {
+    if id.is_empty() || id.contains(['/', '\\', ':']) || id.ends_with(['.', ' ']) {
+        return Err("Invalid savepoint session ID".to_string());
+    }
+    let prefix = match kind {
+        SavepointAgentKind::Claude => "",
+        SavepointAgentKind::Codex => "codex_",
+        SavepointAgentKind::ClaudeCodex => "claude-codex_",
+    };
+    let short: String = id.chars().take(8).collect();
+    let legacy = online_dir.join(format!("{author_slug}_{prefix}{short}"));
+    let previous = read_head_manifest_with_recovery(&legacy)?;
+    if previous.as_ref().and_then(manifest_identity) == Some((kind, id)) {
+        return Ok((legacy, previous));
+    }
+
+    // Keep using a collision's long name even if the short head has gone.
+    let suffix = if id == short {
+        format!("{short}_{id}")
+    } else {
+        id.to_string()
+    };
+    let full = online_dir.join(format!("{author_slug}_{prefix}{suffix}"));
+    let other = read_head_manifest_with_recovery(&full)?;
+    if other.is_some() && other.as_ref().and_then(manifest_identity) != Some((kind, id)) {
+        return Err(format!("Savepoint identity mismatch: {}", full.display()));
+    }
+    if previous.is_none() && other.is_none() {
+        Ok((legacy, None))
+    } else {
+        Ok((full, other))
+    }
 }
 
 fn validate_final_record(
@@ -137,24 +229,7 @@ fn validate_final_record(
     checkpoint_id: &str,
 ) -> Result<SavepointLifecycle, String> {
     let lifecycle = lifecycle_from_manifest(Some(manifest));
-    let generic_kind = manifest.get("agent_kind").and_then(Value::as_str);
-    let generic_id = manifest.get("agent_session_id").and_then(Value::as_str);
-    let legacy_id = manifest.get("claude_session_id").and_then(Value::as_str);
-    let identity_matches = match agent_kind {
-        SavepointAgentKind::Claude => {
-            (generic_kind.is_none() && generic_id.is_none() && legacy_id == Some(session_id))
-                || (generic_kind == Some("claude")
-                    && generic_id == Some(session_id)
-                    && legacy_id == Some(session_id))
-        }
-        SavepointAgentKind::Codex => {
-            generic_kind == Some("codex") && generic_id == Some(session_id) && legacy_id.is_none()
-        }
-        SavepointAgentKind::ClaudeCodex => {
-            generic_kind == Some("claude-codex") && generic_id == Some(session_id) && legacy_id.is_none()
-        }
-    };
-    if !identity_matches
+    if manifest_identity(manifest) != Some((agent_kind, session_id))
         || lifecycle.status != SavepointLifecycleStatus::Closed
         || !lifecycle.final_checkpoint
         || lifecycle.checkpoint_id.as_deref() != Some(checkpoint_id)
@@ -185,7 +260,7 @@ fn find_bundle_transcript(bundle_dir: &Path) -> Result<PathBuf, String> {
 fn write_head_from_final_record(final_dir: &Path, head_dir: &Path) -> Result<Value, String> {
     let final_manifest: Value = read_json(&final_dir.join("manifest.json"))?;
     let mut head_lifecycle = lifecycle_from_manifest(Some(&final_manifest));
-    let current_head = read_json::<Value>(&head_dir.join("manifest.json")).ok();
+    let current_head = read_head(head_dir)?;
     let current_head_id = lifecycle_from_manifest(current_head.as_ref()).checkpoint_id;
     let replaces_trashed_parent = current_head.as_ref().is_some_and(|manifest| {
         manifest

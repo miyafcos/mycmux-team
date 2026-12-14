@@ -10,6 +10,9 @@ use crate::livebrief::SemanticEventEnvelope;
 pub(crate) struct JournalEvent {
     pub envelope: SemanticEventEnvelope,
     pub source_hash: String,
+    pub raw_hash: [u8; 32],
+    pub seed: Option<Box<(u64, u64, crate::livebrief::HistoryState)>>,
+    pub replay: bool,
 }
 
 impl JournalEvent {
@@ -23,6 +26,9 @@ impl JournalEvent {
         Self {
             envelope,
             source_hash: format!("{:x}", hasher.finalize()),
+            raw_hash: Sha256::digest(raw_line.as_bytes()).into(),
+            seed: None,
+            replay: false,
         }
     }
 }

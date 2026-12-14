@@ -13,6 +13,8 @@ export type LayoutMutation =
     operationId: string;
     tabIds: string[];
     anchorTabId: string;
+    /** A minimap bundle keeps each source pane as a separate destination pane. */
+    preserveSourcePanes?: boolean;
     to:
       | { workspaceId: string; paneId: string }
       | { workspaceId: string; newPane: { column: number; row: number } }
@@ -79,19 +81,38 @@ function cloneWorkspace(workspace: Workspace): Workspace {
   };
 }
 
-function visualTabs(workspaces: Workspace[]): PaneTab[] {
-  const result: PaneTab[] = [];
-  for (const workspace of workspaces) {
-    const columns = reconcileSplitColumnsForPanes(
-      workspace.splitColumns,
-      workspace.panes.map((pane) => pane.id),
-    );
-    const panesById = new Map(workspace.panes.map((pane) => [pane.id, pane]));
-    for (const column of columns) {
-      for (const paneId of column) result.push(...(panesById.get(paneId)?.tabs ?? []));
-    }
-  }
-  return result;
+export function paneColumnsInVisualOrder(workspaces: readonly Workspace[]): Pane[][] {
+  return workspaces.flatMap(workspace => {
+    const panesById = new Map(workspace.panes.map(pane => [pane.id, pane]));
+    const columns = reconcileSplitColumnsForPanes(workspace.splitColumns, [...panesById.keys()]);
+    return columns.map(column => column.map(id => panesById.get(id)!));
+  });
+}
+
+export function tabsInVisualOrder(workspaces: readonly Workspace[]): PaneTab[] {
+  return paneColumnsInVisualOrder(workspaces).flatMap(column => column.flatMap(pane => pane.tabs));
+}
+
+interface TabGroup {
+  tabs: PaneTab[];
+  activeTab: PaneTab;
+}
+
+/** Keep visual column/row order even when the pane storage or click order differs. */
+export function selectedTabColumns(
+  columns: Pane[][], include: (tab: PaneTab) => boolean, anchorTabId: string,
+): TabGroup[][] {
+  const selected = columns.map(column => column.flatMap(pane => {
+    const tabs = pane.tabs.filter(include);
+    return tabs.length ? [{ tabs, activeTabId: pane.activeTabId }] : [];
+  })).filter(column => column.length > 0);
+
+  const singlePane = selected.length === 1 && selected[0].length === 1;
+  return selected.map(column => column.map(({ tabs, activeTabId }) => ({
+    tabs,
+    activeTab: (singlePane ? undefined : tabs.find(tab => tab.id === activeTabId))
+      ?? tabs.find(tab => tab.id === anchorTabId) ?? tabs[0],
+  })));
 }
 
 function appendUnique(values: string[], value: string): void {
@@ -121,24 +142,15 @@ function cleanWorkspace(
   summary: MutationSummary,
   insertHint?: SplitInsertHint,
   mergeTargetPaneId?: string,
-): Workspace {
-  const nonEmpty = current.panes.filter((pane) => pane.tabs.length > 0);
-  let panes: Pane[];
-  if (nonEmpty.length > 0) {
-    const survivingIds = new Set(nonEmpty.map((pane) => pane.id));
-    for (const pane of current.panes) {
-      if (!survivingIds.has(pane.id)) appendUnique(summary.removedPanes, pane.id);
+): Workspace[] {
+  const panes = current.panes.flatMap((pane) => {
+    if (pane.tabs.length === 0) {
+      appendUnique(summary.removedPanes, pane.id);
+      return [];
     }
-    // A merge selects the incoming anchor; cleanup must not reselect the pin.
-    panes = nonEmpty.map((pane) => cleanNonEmptyPane(pane, pane.id === mergeTargetPaneId));
-  } else if (current.panes.length > 0) {
-    const retained = current.panes[current.panes.length - 1];
-    for (const pane of current.panes.slice(0, -1)) appendUnique(summary.removedPanes, pane.id);
-    appendUnique(summary.retainedEmptyPanes, retained.id);
-    panes = [{ ...retained, tabs: [], activeTabId: "", pinnedTabId: undefined }];
-  } else {
-    panes = [];
-  }
+    // A merge keeps the incoming group active, including when a different tab is pinned.
+    return [cleanNonEmptyPane(pane, pane.id === mergeTargetPaneId)];
+  });
 
   const splitColumns = reconcileSplitColumnsForPanes(
     current.splitColumns,
@@ -150,16 +162,16 @@ function cleanWorkspace(
   );
   const beforeColumnCount = previous.splitColumns?.filter((column) => column.length > 0).length ?? 0;
   summary.removedColumns += Math.max(0, beforeColumnCount - splitColumns.length);
-  return {
+  if (panes.length === 0) return [];
+  return [{
     ...current,
     panes,
     splitColumns,
     ...reconcileSplitLayoutMetrics(previousColumns, previous, splitColumns, insertHint),
-  };
+  }];
 }
 
-function makePaneFromTabs(id: string, tabs: PaneTab[], activeTabId: string): Pane {
-  const activeTab = tabs.find((tab) => tab.id === activeTabId) ?? tabs[0];
+function paneFromTabGroup(id: string, { tabs, activeTab }: TabGroup): Pane {
   return applyActiveTabFields({
     id,
     agentId: activeTab.agentId,
@@ -185,11 +197,15 @@ export function applyLayoutMutation(
 
   const requestedSet = new Set(requested);
   const seenSelected = new Set<string>();
-  const selectedTabs = visualTabs(workspaces).filter((tab) => {
+  const takeTab = (tab: PaneTab) => {
     if (!requestedSet.has(tab.id) || seenSelected.has(tab.id)) return false;
     seenSelected.add(tab.id);
     return true;
-  });
+  };
+  const sourceGroups = mutation.kind === "move-tabs" && mutation.preserveSourcePanes
+    ? selectedTabColumns(paneColumnsInVisualOrder(workspaces), takeTab, mutation.anchorTabId).flat()
+    : undefined;
+  const selectedTabs = sourceGroups?.flatMap(group => group.tabs) ?? tabsInVisualOrder(workspaces).filter(takeTab);
   const selectedIds = selectedTabs.map((tab) => tab.id);
   const selectedSet = new Set(selectedIds);
   summary.skipped.push(...requested.filter((id) => !selectedSet.has(id)));
@@ -210,7 +226,7 @@ export function applyLayoutMutation(
     }
     summary.closed.push(...selectedIds);
     return {
-      workspaces: result.map((workspace) => {
+      workspaces: result.flatMap((workspace) => {
         if (!summary.affectedWorkspaces.includes(workspace.id)) return workspace;
         const previous = originalsById.get(workspace.id);
         return previous ? cleanWorkspace(workspace, previous, summary) : workspace;
@@ -220,133 +236,88 @@ export function applyLayoutMutation(
   }
 
   if (!selectedSet.has(mutation.anchorTabId)) summary.ignoredAnchorTabId = mutation.anchorTabId;
-  const destination = result.find((workspace) => workspace.id === mutation.to.workspaceId);
-  if (!destination) {
-    summary.skipped.push(...selectedIds);
-    return { workspaces: workspaces.map(cloneWorkspace), summary };
-  }
-  // Only a drop against a pane knows which side of it the new pane was cut
-  // from; a drop onto a column/row slot has no source pane, so the reconciler
-  // falls back to its guess there.
-  let insertHint: SplitInsertHint | undefined;
-  const targetPaneId = "paneId" in mutation.to ? mutation.to.paneId : undefined;
-  const destinationPaneId = targetPaneId ?? ("split" in mutation.to ? mutation.to.split.paneId : undefined);
-  const newPanePosition = "newPane" in mutation.to ? mutation.to.newPane : undefined;
-  if (destinationPaneId !== undefined && !destination.panes.some((pane) => pane.id === destinationPaneId)) {
+  const destination = result.find(workspace => workspace.id === mutation.to.workspaceId);
+  const to = mutation.to;
+  const targetId = "paneId" in to ? to.paneId : "split" in to ? to.split.paneId : undefined;
+  const target = destination?.panes.find(pane => pane.id === targetId);
+  if (!destination || (!("newPane" in to) && !target)) {
     summary.skipped.push(...selectedIds);
     return { workspaces: workspaces.map(cloneWorkspace), summary };
   }
 
+  // The destination pane may itself supply selected tabs. Keep its position until all groups are placed.
   for (const workspace of result) {
-    const changed = workspace.panes.some((pane) => pane.tabs.some((tab) => selectedSet.has(tab.id)));
-    if (!changed) continue;
-    workspace.panes = workspace.panes.map((pane) => ({
-      ...pane,
-      tabs: pane.tabs.filter((tab) => !selectedSet.has(tab.id)),
-    }));
-    appendAffected(summary, workspace.id);
+    for (const pane of workspace.panes) {
+      const remaining = pane.tabs.filter(tab => !selectedSet.has(tab.id));
+      if (remaining.length === pane.tabs.length) continue;
+      pane.tabs = remaining;
+      appendAffected(summary, workspace.id);
+    }
   }
+  appendAffected(summary, destination.id);
+  const columns = reconcileSplitColumnsForPanes(destination.splitColumns, destination.panes
+    .filter(pane => !("newPane" in to) || pane.tabs.length > 0).map(pane => pane.id));
+  const groups = sourceGroups ?? [{
+    tabs: selectedTabs,
+    activeTab: selectedTabs.find(tab => tab.id === mutation.anchorTabId) ?? selectedTabs[0],
+  }];
+  const mergeGroup = "paneId" in to
+    ? groups.find(group => group.tabs.some(tab => tab.id === mutation.anchorTabId)) ?? groups[0]
+    : undefined;
+  const baseId = `pane-${mutation.operationId}`;
+  const usedIds = new Set(destination.panes.map(pane => pane.id));
+  let paneId = baseId;
+  let suffix = 2;
+  const paneIds = groups.map(group => {
+    if (group === mergeGroup && target) {
+      target.tabs = [...target.tabs, ...group.tabs];
+      if (selectedSet.has(mutation.anchorTabId)) target.activeTabId = group.activeTab.id;
+      return target.id;
+    }
+    while (usedIds.has(paneId)) paneId = `${baseId}-${suffix++}`;
+    usedIds.add(paneId);
+    destination.panes.push(paneFromTabGroup(paneId, group));
+    return paneId;
+  });
 
-  const targetWorkspace = result.find((workspace) => workspace.id === mutation.to.workspaceId);
-  if (!targetWorkspace) {
-    summary.skipped.push(...selectedIds);
-    return { workspaces: workspaces.map(cloneWorkspace), summary };
-  }
-  appendAffected(summary, targetWorkspace.id);
-
-  if (targetPaneId !== undefined) {
-    const targetPaneIndex = targetWorkspace.panes.findIndex((pane) => pane.id === targetPaneId);
-    if (targetPaneIndex < 0) {
-      summary.skipped.push(...selectedIds);
-      return { workspaces: workspaces.map(cloneWorkspace), summary };
-    }
-    const targetPane = targetWorkspace.panes[targetPaneIndex];
-    const tabs = [...targetPane.tabs, ...selectedTabs];
-    const activeTabId = selectedSet.has(mutation.anchorTabId)
-      ? mutation.anchorTabId
-      : targetPane.activeTabId;
-    targetWorkspace.panes[targetPaneIndex] = { ...targetPane, tabs, activeTabId };
-  } else if ("split" in mutation.to) {
-    const split = mutation.to.split;
-    const targetPane = targetWorkspace.panes.find((pane) => pane.id === split.paneId);
-    if (!targetPane) {
-      summary.skipped.push(...selectedIds);
-      return { workspaces: workspaces.map(cloneWorkspace), summary };
-    }
-    const baseId = `pane-${mutation.operationId}`;
-    let paneId = baseId;
-    let suffix = 2;
-    while (targetWorkspace.panes.some((pane) => pane.id === paneId)) {
-      paneId = `${baseId}-${suffix}`;
-      suffix += 1;
-    }
-    const activeTabId = selectedSet.has(mutation.anchorTabId)
-      ? mutation.anchorTabId
-      : selectedTabs[0].id;
-    const pane = makePaneFromTabs(paneId, selectedTabs, activeTabId);
-    const columns = reconcileSplitColumnsForPanes(
-      targetWorkspace.splitColumns,
-      targetWorkspace.panes.map((candidate) => candidate.id),
-    );
-    const columnIndex = columns.findIndex((column) => column.includes(targetPane.id));
-    const rowIndex = columnIndex < 0 ? -1 : columns[columnIndex].indexOf(targetPane.id);
-    if (columnIndex < 0 || rowIndex < 0) {
-      summary.skipped.push(...selectedIds);
-      return { workspaces: workspaces.map(cloneWorkspace), summary };
-    }
-    if (split.zone === "left" || split.zone === "right") {
-      columns.splice(columnIndex + (split.zone === "right" ? 1 : 0), 0, [paneId]);
-    } else {
-      columns[columnIndex].splice(rowIndex + (split.zone === "down" ? 1 : 0), 0, paneId);
-    }
-    targetWorkspace.panes.push(pane);
-    targetWorkspace.splitColumns = columns;
-    insertHint = {
-      insertedPaneId: paneId,
-      sourcePaneId: targetPane.id,
-      side: split.zone === "right" || split.zone === "down" ? "after" : "before",
-    };
-  } else if (newPanePosition !== undefined) {
-    const position = newPanePosition;
-    const baseId = `pane-${mutation.operationId}`;
-    let paneId = baseId;
-    let suffix = 2;
-    while (targetWorkspace.panes.some((pane) => pane.id === paneId)) {
-      paneId = `${baseId}-${suffix}`;
-      suffix += 1;
-    }
-    const activeTabId = selectedSet.has(mutation.anchorTabId)
-      ? mutation.anchorTabId
-      : selectedTabs[0].id;
-    const pane = makePaneFromTabs(paneId, selectedTabs, activeTabId);
-    const postCleanupPaneIds = targetWorkspace.panes
-      .filter((candidate) => candidate.tabs.length > 0)
-      .map((candidate) => candidate.id);
-    const columns = reconcileSplitColumnsForPanes(targetWorkspace.splitColumns, postCleanupPaneIds);
-    const column = Math.max(0, Math.min(position.column, columns.length));
+  let insertHint: SplitInsertHint | undefined;
+  if ("newPane" in to) {
+    const column = Math.max(0, Math.min(to.newPane.column, columns.length));
     if (column === columns.length) {
-      columns.push([paneId]);
+      columns.push(paneIds);
     } else {
-      const row = Math.max(0, Math.min(position.row, columns[column].length));
-      columns[column].splice(row, 0, paneId);
+      const row = Math.max(0, Math.min(to.newPane.row, columns[column].length));
+      columns[column].splice(row, 0, ...paneIds);
     }
-    targetWorkspace.panes.push(pane);
-    targetWorkspace.splitColumns = columns;
-  } else {
-    summary.skipped.push(...selectedIds);
-    return { workspaces: workspaces.map(cloneWorkspace), summary };
+  } else if (target) {
+    const column = columns.findIndex(ids => ids.includes(target.id));
+    const row = columns[column].indexOf(target.id);
+    const zone = "split" in to ? to.split.zone : "center";
+    if (zone === "center") {
+      // Place peers immediately above or below the merged group in their original order.
+      columns[column].splice(row, 1, ...paneIds);
+    } else if (zone === "left" || zone === "right") {
+      columns.splice(column + (zone === "right" ? 1 : 0), 0, ...paneIds.map(id => [id]));
+    } else {
+      columns[column].splice(row + (zone === "down" ? 1 : 0), 0, ...paneIds);
+    }
+    const firstNewId = paneIds.find(id => id !== target.id);
+    if (firstNewId) {
+      const before = zone === "left" || zone === "up" || (zone === "center" && paneIds[0] !== target.id);
+      insertHint = { insertedPaneId: firstNewId, sourcePaneId: target.id, side: before ? "before" : "after" };
+    }
   }
+  destination.splitColumns = columns;
   summary.moved.push(...selectedIds);
 
   return {
-    workspaces: result.map((workspace) => {
+    workspaces: result.flatMap((workspace) => {
       if (!summary.affectedWorkspaces.includes(workspace.id)) return workspace;
       const previous = originalsById.get(workspace.id);
       if (!previous) return workspace;
       const hint = workspace.id === mutation.to.workspaceId ? insertHint : undefined;
       const mergeTargetPaneId = workspace.id === mutation.to.workspaceId && selectedSet.has(mutation.anchorTabId)
-        ? targetPaneId
-        : undefined;
+        && "paneId" in mutation.to ? mutation.to.paneId : undefined;
       return cleanWorkspace(workspace, previous, summary, hint, mergeTargetPaneId);
     }),
     summary,

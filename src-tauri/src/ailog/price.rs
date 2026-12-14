@@ -158,10 +158,18 @@ pub const DEFAULT_PRICES: &[(&str, Price)] = &[
     ("sonnet-5", Price::anthropic(2.0, 10.0)),
     ("sonnet-4.6", Price::anthropic(3.0, 15.0)),
     ("haiku-4.5", Price::anthropic(1.0, 5.0)),
-    // OpenAI Standard rates verified 2026-11-18:
+    // OpenAI Standard rates verified 2026-12-12 (6.3 Astra) and 2026-11-18:
+    // https://developers.openai.com/api/docs/models/gpt-6.3-astra
     // https://developers.openai.com/api/docs/models/gpt-6.2-astra
     // https://developers.openai.com/api/docs/models/gpt-6.2-sol
     // The existing short and long write columns represent 30 minutes and 12 hours here.
+    (
+        "gpt-6.3-astra",
+        Price {
+            cache_write_1h: 20.0,
+            ..Price::openai_cached(8.0, 40.0, 0.40)
+        },
+    ),
     (
         "gpt-6.2-astra",
         Price {
@@ -225,6 +233,7 @@ const FAMILY_STEMS: &[(&str, &str)] = &[
     ("claude-sonnet-4-0", "sonnet-4.0"),
     ("claude-haiku-5-5", "haiku-5.5"),
     ("claude-haiku-4-5", "haiku-4.5"),
+    ("gpt-6.3", "gpt-6.3"),
     ("gpt-6.2", "gpt-6.2"),
     ("gpt-6.1", "gpt-6.1"),
     ("gpt-6", "gpt-6"),
@@ -483,7 +492,8 @@ impl PriceTable {
         if context_tokens > 272_000
             && matches!(
                 row.model.as_str(),
-                "gpt-6.2-astra"
+                "gpt-6.3-astra"
+                    | "gpt-6.2-astra"
                     | "gpt-6.2-sol"
                     | "gpt-6-astra"
                     | "gpt-6.1-sol"

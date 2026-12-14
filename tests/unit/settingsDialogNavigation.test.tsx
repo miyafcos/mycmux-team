@@ -350,7 +350,7 @@ describe("SPEC-S1 / S1F: 設定ダイアログのナビゲーション・フォ�
     }
   });
 
-  it("S1R-006・013: 外観の「背景だけ戻す」はアクセント色を保って背景だけ戻し、描画方式と画面名の辞書が1か所に結線されている", async () => {
+  it("S1R-006・013: 外観の「背景を初期化」はアクセント色を保って背景だけ戻し、描画方式と画面名の辞書が1か所に結線されている", async () => {
     const appearanceSource = readFileSync(
       resolve(process.cwd(), "src/components/settings/tabs/AppearanceTab.tsx"),
       "utf8",
@@ -388,18 +388,22 @@ describe("SPEC-S1 / S1F: 設定ダイアログのナビゲーション・フォ�
     expect([...backgroundSection!.querySelectorAll("button")].map((b) => b.textContent)).not.toContain("リセット");
 
     const resetBgBtn = [...body.querySelectorAll<HTMLButtonElement>("button")].find(
-      (btn) => btn.textContent?.trim() === "背景だけ戻す",
+      (btn) => btn.textContent?.trim() === "背景を初期化",
     );
     const resetAllBtn = [...body.querySelectorAll<HTMLButtonElement>("button")].find(
       (btn) => btn.textContent?.trim() === "色と背景をすべて戻す",
     );
     expect(resetBgBtn).toBeDefined();
     expect(resetAllBtn).toBeDefined();
-    expect(resetBgBtn!.parentElement).toBe(resetAllBtn!.parentElement);
+    expect(resetBgBtn!.closest("section")).toBe(backgroundSection);
+    expect(resetBgBtn!.closest(".bg-heading")).not.toBeNull();
+    expect(resetAllBtn!.closest("section")).not.toBe(backgroundSection);
+    expect(resetAllBtn!.closest("section")!.textContent).toContain("選んだテーマの微調整");
+    expect(body.querySelectorAll(".bg-heading button")).toHaveLength(1);
     expect(resetBgBtn!.disabled).toBe(false);
     expect(resetAllBtn!.disabled).toBe(false);
 
-    // 「背景だけ戻す」で背景は初期値に戻り、アクセント色はそのまま残る
+    // 「背景を初期化」で背景は初期値に戻り、アクセント色はそのまま残る
     await act(async () => {
       resetBgBtn!.click();
     });
@@ -410,6 +414,7 @@ describe("SPEC-S1 / S1F: 設定ダイアログのナビゲーション・フォ�
       terminalOpacity: DEFAULT_THEME_BACKGROUND.terminalOpacity,
     });
     expect(isDefaultThemeBackground(useThemeStore.getState().themeTweaks.background)).toBe(true);
+    expect(useThemeStore.getState().themeTweaks.background).not.toHaveProperty("backgroundCustomized");
     expect(resetBgBtn!.disabled).toBe(true);
     expect(resetAllBtn!.disabled).toBe(false);
 

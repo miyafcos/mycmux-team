@@ -1,156 +1,154 @@
-import { useEffect, useRef } from "react";
-import type { CSSProperties, KeyboardEvent } from "react";
+import { useId, useLayoutEffect, useRef } from "react";
+import { Check, Layers, RotateCcw } from "lucide-react";
 import type { ThemeBackgroundSettings } from "../../types";
-import { SurfaceThumbnail } from "./SurfaceThumbnail";
 import { appearanceStrings } from "../../lib/appearanceStrings";
 import {
   applyBackgroundPreset,
   NAMED_BACKGROUND_PRESETS,
   resolveBackgroundPreset,
   type BackgroundPresetId,
-  type NamedBackgroundPreset,
 } from "../../lib/theme/backgroundPresets";
+import { readingPlan, storedOpacity } from "../../lib/theme/readingSurfaces";
+import { useThemeStore } from "../../stores/themeStore";
+import { BackgroundRange } from "./BackgroundRange";
+import { moveBackgroundChoice } from "./backgroundChoices";
+import { SurfaceThumbnail } from "./SurfaceThumbnail";
 
 interface BackgroundPresetSegmentProps {
   background: ThemeBackgroundSettings;
-  onChange: (background: Partial<ThemeBackgroundSettings>) => void;
+  image?: string;
+  onChange: (values: Partial<ThemeBackgroundSettings>) => void;
 }
 
 const PRESET_LABELS: Record<BackgroundPresetId, string> = {
   solid: appearanceStrings.backgroundPresetSolid,
-  frosted: appearanceStrings.backgroundPresetFrosted,
-  clear: appearanceStrings.backgroundPresetClear,
-  custom: appearanceStrings.backgroundPresetCustom,
+  frosted: "標準",
+  clear: "透かす",
+  custom: "手動調整",
 };
 
-const GROUP_STYLE: CSSProperties = {
-  display: "grid",
-  gap: 4,
-  padding: 3,
-  border: "1px solid var(--cmux-border)",
-  borderRadius: 7,
-  background: "color-mix(in srgb, var(--cmux-text) 4%, transparent)",
-};
+const percent = (value: number) => `${Math.round(value * 100)}%`;
 
-const HINT_STYLE: CSSProperties = {
-  marginTop: 6,
-  fontSize: 11,
-  lineHeight: 1.4,
-  color: "var(--cmux-text-tertiary)",
-  overflowWrap: "anywhere",
-};
-
-let lastNamedPreset: NamedBackgroundPreset = "frosted";
-
-function rememberNamedPreset(id: NamedBackgroundPreset): void {
-  lastNamedPreset = id;
-}
-
-export function BackgroundPresetSegment({ background, onChange }: BackgroundPresetSegmentProps) {
+export function BackgroundPresetSegment({ background, image, onChange }: BackgroundPresetSegmentProps) {
+  const theme = useThemeStore(state => state.theme);
+  const name = useId();
+  const controls = useRef<HTMLDivElement>(null);
+  const returnFocus = useRef(false);
   const current = resolveBackgroundPreset(background);
-  useEffect(() => {
-    if (current !== "custom") {
-      rememberNamedPreset(current);
-    }
+  const readable = background.surfacePolicy === "readable-v1";
+  const available = background.mode === "scene" || Boolean(image);
+  const plan = readingPlan(theme, background, available);
+  const { paint, panelMin, terminalMin } = plan;
+  const preference = (value: number, min: number) => readable ? storedOpacity(value, min) : value / 100;
+
+  // These two actions either disappear or become disabled after selection.
+  // Keep keyboard focus with the restored choice, or its manual controls.
+  function restore(values: Partial<ThemeBackgroundSettings>) {
+    returnFocus.current = true;
+    onChange(values);
+  }
+  useLayoutEffect(() => {
+    if (!returnFocus.current) return;
+    returnFocus.current = false;
+    const root = controls.current;
+    const target = root?.querySelector<HTMLInputElement>(".bg-modes input:checked")
+      ?? root?.querySelector<HTMLInputElement>(".bg-sliders input:enabled")
+      ?? root?.querySelector<HTMLInputElement>('.bg-modes input[tabindex="0"]');
+    target?.focus();
   }, [current]);
 
-  const options: BackgroundPresetId[] =
-    current === "custom" ? [...NAMED_BACKGROUND_PRESETS, "custom"] : [...NAMED_BACKGROUND_PRESETS];
-  const buttonRefs = useRef(new Map<BackgroundPresetId, HTMLButtonElement>());
-
-  const applyNamed = (id: NamedBackgroundPreset) => {
-    rememberNamedPreset(id);
-    onChange(applyBackgroundPreset(id));
-  };
-
-  const select = (id: BackgroundPresetId) => {
-    if (id === "custom") {
-      // The custom radio disappears once a named preset applies; move focus
-      // with it so keyboard users are not dropped out of the radiogroup.
-      const target = lastNamedPreset;
-      applyNamed(target);
-      queueMicrotask(() => buttonRefs.current.get(target)?.focus());
-      return;
-    }
-    if (id === current) {
-      return;
-    }
-    applyNamed(id);
-  };
-
-  const registerRef = (id: BackgroundPresetId, el: HTMLButtonElement | null) => {
-    if (el) {
-      buttonRefs.current.set(id, el);
-    } else {
-      buttonRefs.current.delete(id);
-    }
-  };
-
-  const handleKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
-    let delta = 0;
-    if ((event.key === "ArrowRight" || event.key === "ArrowDown")) {
-      delta = 1;
-    } else if ((event.key === "ArrowLeft" || event.key === "ArrowUp")) {
-      delta = -1;
-    } else {
-      return;
-    }
-    const active = document.activeElement;
-    const index = options.findIndex((id) => buttonRefs.current.get(id) === active);
-    if (index < 0) {
-      return;
-    }
-    event.preventDefault();
-    const next = options[(index + delta + options.length) % options.length];
-    select(next);
-    queueMicrotask(() => {
-      const focusId = next === "custom" ? lastNamedPreset : next;
-      buttonRefs.current.get(focusId)?.focus();
-    });
-  };
-
   return (
-    <div>
-      <div
-        role="radiogroup"
-        aria-label={appearanceStrings.backgroundPresetAriaLabel}
-        onKeyDown={handleKeyDown}
-        style={{
-          ...GROUP_STYLE,
-          gridTemplateColumns: "repeat(auto-fit, minmax(min(100px, 100%), 1fr))",
-        }}
-      >
-        {options.map((id) => {
-          const active = current === id;
-          return (
-            <button
-              key={id}
-              type="button"
-              role="radio"
-              aria-checked={active}
-              tabIndex={active ? 0 : -1}
-              ref={(el) => registerRef(id, el)}
-              onClick={() => select(id)}
-              style={{
-                minWidth: 0,
-                padding: 3,
-                border: `2px solid ${active ? "var(--cmux-accent)" : "transparent"}`,
-                borderRadius: 5,
-                background: active ? "var(--cmux-selected)" : "transparent",
-                color: active ? "var(--cmux-accent-text)" : "var(--cmux-text-secondary)",
-                cursor: "pointer",
-                fontSize: 12,
-                fontWeight: active ? 700 : 500,
-                whiteSpace: "nowrap",
-              }}
-            >
-              <SurfaceThumbnail id={id} background={background} />
-              <span style={{ display: "block", padding: "6px 2px 4px" }}>{PRESET_LABELS[id]}</span>
-            </button>
-          );
-        })}
+    <div className="bg-surfaces" ref={controls}>
+      <div className="bg-surface-heading">
+        <h3><Layers size={15} aria-hidden="true" />文字の面</h3>
+        {available && (
+          <>
+            <span role="status">現在の設定 <strong className="bg-status">{PRESET_LABELS[current]}</strong></span>
+            <p id={`${name}-guide`}>数値は不透明度です。100%で背景が隠れます。</p>
+          </>
+        )}
       </div>
-      {current === "custom" && <div style={HINT_STYLE}>{appearanceStrings.backgroundPresetCustomHint}</div>}
+      {!available ? (
+        <>
+          <p>{background.mode === "solid"
+            ? "単色のときは不透明度が100%になります。壁紙や場面を選ぶと調整できます。"
+            : "壁紙を取得するまで単色で表示します。透け方の設定は残ります。"}</p>
+          <SurfaceThumbnail theme={theme} plan={plan} />
+        </>
+      ) : (
+        <>
+          <div className="bg-modes" role="radiogroup" aria-label={appearanceStrings.backgroundPresetAriaLabel}
+            aria-describedby={`${name}-guide`} onKeyDown={moveBackgroundChoice}>
+            {NAMED_BACKGROUND_PRESETS.map(id => {
+              const active = current === id;
+              const patch = applyBackgroundPreset(id);
+              // Imported values within the preset tolerance can round to a
+              // different 1% step. The checked card shows what is on screen.
+              const example = active ? plan : readingPlan(theme, { ...background, ...patch });
+              const description = `${name}-${id}`;
+              return (
+                <label className="bg-choice" key={id} data-active={active}>
+                  <input type="radio" name={name} value={id} checked={active}
+                    aria-label={PRESET_LABELS[id]} aria-describedby={description}
+                    tabIndex={active || (current === "custom" && id === "solid") ? 0 : -1}
+                    onChange={() => onChange(patch)} />
+                  <span className="bg-choice-name">
+                    {active && <Check className="bg-check" size={16} strokeWidth={3} aria-hidden="true" />}
+                    {PRESET_LABELS[id]}
+                  </span>
+                  <SurfaceThumbnail id={id} theme={theme} plan={example} image={image} />
+                  <span id={description} className="bg-pair">
+                    <span>端末 <b>{percent(example.paint.terminalOpacity)}</b></span>
+                    <span>会話 <b>{percent(example.paint.panelOpacity)}</b></span>
+                  </span>
+                </label>
+              );
+            })}
+          </div>
+          {background.solidSurfaces ? (
+            <div className="bg-row">
+              <p>塗りつぶしを解除すると、直前の不透明度に戻ります。</p>
+              <button type="button" className="bg-link" onClick={() => restore({ solidSurfaces: false })}>
+                背景を再び見せる
+              </button>
+            </div>
+          ) : (
+            <>
+              <div className="bg-row bg-adjust">
+                <b id={`${name}-opacity`}>不透明度</b>
+                {readable && !plan.limited && <p>左へ動かすほど背景が見えます。下限は配色で変わります。</p>}
+                <button type="button" className="bg-link" title="端末と会話の不透明度を標準に戻す"
+                  onClick={() => restore(applyBackgroundPreset("frosted"))}
+                  disabled={current === "frosted"}>
+                  <RotateCcw size={13} aria-hidden="true" />標準に戻す
+                </button>
+              </div>
+              <div className="bg-sliders" role="group" aria-labelledby={`${name}-opacity`}>
+                <BackgroundRange label="端末" showBounds min={terminalMin} max={100} value={Math.round(paint.terminalOpacity * 100)}
+                  change={v => onChange({ terminalOpacity: preference(v, terminalMin) })} />
+                <BackgroundRange label="会話とパネル" showBounds min={panelMin} max={100} value={Math.round(paint.panelOpacity * 100)}
+                  change={v => onChange({ panelOpacity: preference(v, panelMin) })} />
+              </div>
+              {plan.limited ? (
+                <p role="status">この配色では読みやすさを判定できないため、文字の面を不透明にしています。</p>
+              ) : readable ? (
+                <p className="bg-meta">
+                  <span>サイドバーは会話に合わせて自動調整（<b>{percent(plan.sidebar)}</b>）。</span>
+                  <span>入力欄は <b>100%</b> で固定です。</span>
+                </p>
+              ) : (
+                <p>左へ動かすほど背景が見えます。今の見え方では、面の重なりで実際の濃さが変わります。</p>
+              )}
+              {current === "custom" && (
+                <div className="bg-current">
+                  <b>手動調整の見本</b>
+                  <SurfaceThumbnail id="custom" theme={theme} plan={plan} image={image} />
+                </div>
+              )}
+            </>
+          )}
+        </>
+      )}
     </div>
   );
 }

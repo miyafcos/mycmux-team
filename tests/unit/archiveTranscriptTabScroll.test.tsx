@@ -61,6 +61,18 @@ async function open(tabPresentation = true, visible = true, optimistic = false) 
     await vi.waitFor(() => expect(mocks.invoke).toHaveBeenCalledWith("read_transcript_history_page", { request: { readerId: "tab-scroll-reader", cursor: "scan-2", limit: 100 } }), { timeout: 5000 });
   });
 }
+async function openDashboardHistory(tallIndex: number) {
+  const items = Array.from({ length: 80 }, (_, n) => item(n));
+  // A short code block in characters can still occupy many lines on screen.
+  items[tallIndex].text = ["```", ...Array<string>(30).fill("x"), "```"].join("\n");
+  rowHeights.set(items[tallIndex].occurrenceId, 675);
+  mocks.invoke.mockResolvedValueOnce({ ...page(false), items, snapshotEnd: "800", newerCursor: "tail-800" });
+  await act(async () => {
+    reader = new TranscriptHistoryReader(descriptor);
+    root.render(<ArchiveTranscript descriptor={descriptor} prepared={reader} compact />);
+    await vi.waitFor(() => expect(reader.snapshot.loading).toBeNull(), { timeout: 5000 });
+  });
+}
 async function finishLoading(result = page(false)) {
   await act(async () => {
     resolvePage(result);
@@ -194,6 +206,41 @@ describe("tab archive startup bottom position", () => {
     expect(reader.snapshot.following).toBe(false);
     await act(async () => reader.markTail());
     expect(host.querySelector(".agent-tab-new-records")).not.toBeNull();
+  });
+
+  it("opens the dashboard at the latest message when a tall row enters its virtual window", async () => {
+    await openDashboardHistory(75);
+    expect(reader.snapshot).toMatchObject({ following: true, reachedFence: true });
+    expect(logNode().querySelector(`[data-archive-row="${item(79).occurrenceId}"]`)).not.toBeNull();
+    expect(bottomGap()).toBe(0);
+
+    await resize(logNode().querySelector<HTMLElement>(`[data-archive-row="${item(75).occurrenceId}"]`)!);
+    tailPage = { ...page(false), items: [item(80)], snapshotEnd: "810", newerCursor: "tail-810" };
+    await act(async () => {
+      await vi.waitFor(() => expect(reader.snapshot.items).toHaveLength(81), { timeout: 5000 });
+    });
+    expect(logNode().querySelector(`[data-archive-row="${item(80).occurrenceId}"]`)).not.toBeNull();
+    expect(reader.snapshot.following).toBe(true);
+    expect(bottomGap()).toBe(0);
+  });
+
+  it("keeps the dashboard reading position when a tall row would move its anchor outside the estimated window", async () => {
+    await openDashboardHistory(35);
+    await scrollTo(3020); // Row 40, 20px into its estimated position in the spacer.
+    const anchor = logNode().querySelector<HTMLElement>(`[data-archive-row="${item(40).occurrenceId}"]`)!;
+    const tall = logNode().querySelector<HTMLElement>(`[data-archive-row="${item(35).occurrenceId}"]`)!;
+    expect(reader.snapshot).toMatchObject({ following: false, reachedFence: true });
+    expect(anchor.getBoundingClientRect().top).toBe(-20);
+
+    // The scroll can also stop farther into the tall row than its estimated height.
+    await scrollTo(logNode().scrollTop + tall.getBoundingClientRect().top + 550);
+    expect(tall.isConnected).toBe(true);
+    expect(tall.getBoundingClientRect().top).toBe(-550);
+    await resize(tall);
+    await act(async () => reader.markTail());
+    expect(reader.snapshot).toMatchObject({ following: false, newTail: true });
+    expect(tall.isConnected).toBe(true);
+    expect(tall.getBoundingClientRect().top).toBe(-550);
   });
 
   it("0919 keeps the visible row offset when upward scrolling mounts a taller row above it", async () => {

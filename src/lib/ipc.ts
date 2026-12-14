@@ -66,7 +66,13 @@ interface SetAppFrontendVisibleArgs { visible: boolean }
 interface WriteToSessionArgs extends SessionIdArgs { data: string }
 interface ResizeSessionArgs extends SessionIdArgs { cols: number; rows: number }
 interface ArtifactUriArgs extends SessionIdArgs { uri: string }
-interface SaveEditableArtifactArgs extends SourcePathArgs { sourceKind: ArtifactSourceKind; content: string }
+interface SaveEditableArtifactArgs extends SourcePathArgs {
+  sourceKind: ArtifactSourceKind;
+  content: string;
+  markdownInput?: "source" | "htmlFragment";
+  expectedMtimeMs?: number;
+  previewPath?: string;
+}
 interface ExportSavepointTransferArgs extends BundleDirArgs { destinationPath: string }
 interface PublishSavepointArgs {
   cwd: string;
@@ -652,12 +658,15 @@ export interface EditableArtifactSource {
   sourceKind: ArtifactSourceKind;
   content: string;
   rawContent?: string;
+  sourceMtimeMs?: number | null;
 }
 
 export interface SaveEditableArtifactResult {
+  previewWarning?: boolean;
   sourcePath: string;
   backupPath: string;
   previewPath: string;
+  sourceMtimeMs?: number | null;
 }
 
 export async function previewArtifactUriForSessionV2(
@@ -671,16 +680,30 @@ export async function takePendingOpenPaths(): Promise<string[]> {
   return invoke<string[]>("take_pending_open_paths");
 }
 
+// The tab stores "/" separators. A verbatim Windows drive path requires
+// backslashes to remain a local drive under the shared OS path check.
+function editableArtifactPath(path: string): string {
+  return /^\/\/\?\/[A-Za-z]:\//.test(path) ? path.replace(/\//g, "\\") : path;
+}
+
 export async function readEditableArtifact(sourcePath: string): Promise<EditableArtifactSource> {
-  return invoke<EditableArtifactSource>("read_editable_artifact", { sourcePath } satisfies SourcePathArgs);
+  return invoke<EditableArtifactSource>("read_editable_artifact", {
+    sourcePath: editableArtifactPath(sourcePath),
+  } satisfies SourcePathArgs);
 }
 
 export async function saveEditableArtifact(
   sourcePath: string,
   sourceKind: ArtifactSourceKind,
   content: string,
+  previewPath?: string,
+  expectedMtimeMs?: number,
 ): Promise<SaveEditableArtifactResult> {
-  return invoke<SaveEditableArtifactResult>("save_editable_artifact", { sourcePath, sourceKind, content } satisfies SaveEditableArtifactArgs);
+  return invoke<SaveEditableArtifactResult>("save_editable_artifact", {
+    sourcePath: editableArtifactPath(sourcePath), sourceKind, content, previewPath,
+    markdownInput: sourceKind === "markdown" ? "source" : undefined,
+    ...(expectedMtimeMs === undefined ? {} : { expectedMtimeMs }),
+  } satisfies SaveEditableArtifactArgs);
 }
 
 export async function onPtyExit(
@@ -1424,17 +1447,18 @@ export interface WindowOpenFailure {
 
 /** Sent to every window when the app is quitting: publish, then answer. */
 export const QUIT_PREPARE_EVENT = "mycmux://prepare-quit";
+export type QuitEvent = { attempt: number; phase: "prepare" | "seal" | "cancel" };
 /** Sent to the window that owns data.json once its peers have published. */
 export const QUIT_SAVE_EVENT = "mycmux://save-and-quit";
 
 /** This window has published everything it holds; the quit may proceed. */
-export async function quitPrepared(fragmentPublished: boolean, sealed?: true): Promise<void> {
-  return invoke<void>("quit_prepared", { fragmentPublished, ...(sealed ? { sealed } : {}) });
+export async function quitPrepared(attempt: number, fragmentPublished: boolean, sealed: boolean, timedOut: boolean): Promise<void> {
+  return invoke<void>("quit_prepared", { attempt, fragmentPublished, sealed, timedOut });
 }
 
 /** data.json is written; the app may exit. */
-export async function quitSaved(): Promise<void> {
-  return invoke<void>("quit_saved");
+export async function quitSaved(attempt: number): Promise<void> {
+  return invoke<void>("quit_saved", { attempt });
 }
 
 export function layoutPublicationId(): string | undefined {

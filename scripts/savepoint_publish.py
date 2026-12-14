@@ -98,15 +98,20 @@ def norm_slashes(path: str) -> str:
     return path.replace("\\", "/")
 
 
+def is_hybrid_uuid(value: object) -> bool:
+    return isinstance(value, str) and re.fullmatch(
+        r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", value
+    ) is not None
+
+
 def manifest_identity(manifest: dict[str, Any]) -> tuple[str, str]:
     """Return a strict, backward-compatible savepoint agent identity."""
     generic_kind = manifest.get("agent_kind")
-    generic_id_raw = manifest.get("agent_session_id")
-    legacy_id_raw = manifest.get("claude_session_id")
-    generic_id = generic_id_raw.strip() if isinstance(generic_id_raw, str) else None
-    legacy_id = legacy_id_raw.strip() if isinstance(legacy_id_raw, str) else None
-    generic_id = generic_id or None
-    legacy_id = legacy_id or None
+    generic_id = manifest.get("agent_session_id")
+    legacy_id = manifest.get("claude_session_id")
+    for value in (generic_id, legacy_id):
+        if value is not None and (not isinstance(value, str) or not value or value.strip() != value):
+            raise ValueError("Savepoint agent identity is invalid")
 
     if generic_kind is None and generic_id is None and legacy_id is not None:
         return ("claude", legacy_id)
@@ -117,8 +122,8 @@ def manifest_identity(manifest: dict[str, Any]) -> tuple[str, str]:
     ):
         return ("claude", generic_id)
     if generic_kind in ("codex", "claude-codex") and generic_id is not None and legacy_id is None:
-        if generic_kind == "claude-codex":
-            uuid.UUID(generic_id)
+        if generic_kind == "claude-codex" and not is_hybrid_uuid(generic_id):
+            raise ValueError("Savepoint agent identity is invalid")
         return (generic_kind, generic_id)
     raise ValueError("Savepoint agent identity is invalid")
 
@@ -375,7 +380,11 @@ def _rmtree_with_readonly_retry(path: Path) -> None:
 def atomic_swap_dir(tmp_dir: Path, target_dir: Path) -> None:
     """tmp_dir を target_dir へ入れ替える (受け手が読取り中でも壊れないように)。"""
     old_dir = target_dir.parent / (target_dir.name + f".old-{os.getpid()}-{uuid.uuid4().hex[:8]}")
-    if target_dir.exists():
+    current = read_head(target_dir)
+    if current is not None:
+        incoming = json.loads((tmp_dir / "manifest.json").read_text(encoding="utf-8"))
+        if manifest_identity(current) != manifest_identity(incoming):
+            raise RuntimeError(f"Savepoint identity changed: {target_dir}")
         _rename_with_retry(target_dir, old_dir)
     try:
         _rename_with_retry(tmp_dir, target_dir)
@@ -454,24 +463,72 @@ def read_manifest_if_valid(path: Path) -> dict[str, Any] | None:
     return value if isinstance(value, dict) else None
 
 
+def read_head(head: Path) -> dict[str, Any] | None:
+    path = head / "manifest.json"
+    try:
+        try:
+            head.lstat()
+        except FileNotFoundError:
+            return None
+        if not head.is_dir() or is_link_or_junction(head) or is_link_or_junction(path):
+            raise ValueError("missing manifest or unsafe path")
+        value = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(value, dict):
+            raise ValueError("invalid manifest")
+        manifest_identity(value)
+        if lifecycle_from_manifest(value)["final_checkpoint"]:
+            raise ValueError("unexpected immutable record")
+        return value
+    except (OSError, ValueError, TypeError) as error:
+        raise RuntimeError(f"Cannot verify savepoint {path}: {error}") from error
+
+
 def read_head_manifest_with_recovery(head_dir: Path) -> dict[str, Any] | None:
-    direct = read_manifest_if_valid(head_dir / "manifest.json")
+    direct = read_head(head_dir)
     if direct is not None:
         return direct
-    def modified_time(path: Path) -> float:
-        try:
-            return path.stat().st_mtime
-        except OSError:
-            return 0
-
-    candidates = sorted(head_dir.parent.glob(f"{head_dir.name}.old-*"), key=modified_time, reverse=True)
-    for candidate in candidates:
-        if not candidate.is_dir() or is_link_or_junction(candidate):
+    # Only a missing head can be recovered from an interrupted swap.
+    prefix = f"{head_dir.name}.old-"
+    candidates = []
+    for path in head_dir.parent.iterdir():
+        if not path.name.startswith(prefix):
             continue
-        recovered = read_manifest_if_valid(candidate / "manifest.json")
-        if lifecycle_from_manifest(recovered)["checkpoint_id"] is not None:
-            return recovered
+        try:
+            candidates.append((path.lstat().st_mtime_ns, path.name, path))
+        except OSError:
+            continue
+    for _, _, path in sorted(candidates, reverse=True):
+        try:
+            manifest = read_head(path)
+        except RuntimeError:
+            continue
+        if manifest is not None:
+            return manifest
     return None
+
+
+def resolve_head(
+    online_dir: Path, author_slug: str, agent_kind: str, session_id: str,
+) -> tuple[Path, dict[str, Any] | None]:
+    if not session_id or re.search(r"[/\\:]", session_id) or session_id.endswith((".", " ")):
+        raise ValueError("Invalid savepoint session ID")
+    prefix = "" if agent_kind == "claude" else f"{agent_kind}_"
+    short = session_id[:8]
+    legacy = online_dir / f"{author_slug}_{prefix}{short}"
+    previous = read_head_manifest_with_recovery(legacy)
+    identity = (agent_kind, session_id)
+    if previous is not None and manifest_identity(previous) == identity:
+        return legacy, previous
+
+    # Preserve the long name even if the legacy head has since disappeared.
+    suffix = session_id if short != session_id else f"{short}_{session_id}"
+    full = online_dir / f"{author_slug}_{prefix}{suffix}"
+    other = read_head_manifest_with_recovery(full)
+    if other is not None and manifest_identity(other) != identity:
+        raise RuntimeError(f"Savepoint identity mismatch: {full}")
+    if previous is None and other is None:
+        return legacy, None
+    return full, other
 
 
 def _is_name_surrogate_reparse_tag(tag: Any) -> bool:
@@ -552,7 +609,7 @@ def write_head_from_final_record(
     if final_manifest is None:
         raise RuntimeError(f"Immutable record manifest is unreadable: {final_dir}")
     final_lifecycle = lifecycle_from_manifest(final_manifest)
-    current_head = read_manifest_if_valid(head_dir / "manifest.json")
+    current_head = read_head(head_dir)
     current_head_lifecycle = lifecycle_from_manifest(current_head)
     current_head_id = current_head_lifecycle["checkpoint_id"]
     replaces_trashed_parent = bool(
@@ -593,11 +650,8 @@ def publish(args: argparse.Namespace) -> dict[str, Any]:
     default_root = Path.home() / ".claude-codex" / "config" / "projects" if agent_kind == "claude-codex" else Path.home() / ".claude" / "projects"
     projects_dir = Path(args.claude_projects_dir).expanduser() if args.claude_projects_dir else default_root
     cwd = args.cwd or os.getcwd()
-    if agent_kind == "claude-codex":
-        try:
-            uuid.UUID(args.session)
-        except (ValueError, TypeError, AttributeError) as error:
-            raise ValueError("Hybrid savepoint requires an exact UUID session id") from error
+    if agent_kind == "claude-codex" and not is_hybrid_uuid(args.session):
+        raise ValueError("Hybrid savepoint requires an exact UUID session id")
 
     jsonl_path, session_id = locate_transcript(projects_dir, cwd, args.session)
     profile = session_profile(runtime_dir(), session_id) if agent_kind == "claude" else None
@@ -611,12 +665,10 @@ def publish(args: argparse.Namespace) -> dict[str, Any]:
     online_dir = online_dir.resolve(strict=True)
     final_records_dir = safe_final_records_dir(online_dir, args.record_kind == "final")
     author_slug = re.sub(r"[^A-Za-z0-9]", "-", author) or "user"
-    kind_prefix = "claude-codex_" if agent_kind == "claude-codex" else ""
-    head_dir = online_dir / f"{author_slug}_{kind_prefix}{session_id[:8]}"
+    head_dir, previous = resolve_head(online_dir, author_slug, agent_kind, session_id)
 
     updated_at = now_jst()
     updated_at_text = updated_at.isoformat(timespec="seconds")
-    previous = read_head_manifest_with_recovery(head_dir)
     previous_lifecycle = lifecycle_from_manifest(previous)
     previous_checkpoint_id = previous_lifecycle["checkpoint_id"]
     previous_final_exists = bool(

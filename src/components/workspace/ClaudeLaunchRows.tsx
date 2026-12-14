@@ -11,6 +11,7 @@ interface Props {
   profile: ClaudeLaunchProfile;
   localCodexModels: readonly ModelChoice[];
   activeRow: SpecRow | null;
+  showCursor: boolean;
   cursors: Record<string, string>;
   missing: (id: string) => boolean;
   onSelect: (row: SpecRow, value: string) => void;
@@ -24,7 +25,7 @@ const chips: CSSProperties = { display: "flex", flexWrap: "wrap", gap: 4 };
 const defaultChoice = { value: "", label: S.specDefault };
 
 export function ClaudeLaunchRows({
-  profile, localCodexModels, activeRow, cursors, missing, onSelect, keepFocus, labelStyle, chipStyle, pressedStyle,
+  profile, localCodexModels, activeRow, showCursor, cursors, missing, onSelect, keepFocus, labelStyle, chipStyle, pressedStyle,
 }: Props) {
   const label = (row: SpecRow, title: string, tip?: string) => (
     <div title={tip} style={{ ...labelStyle, color: activeRow === row ? "var(--cmux-accent-text)" : labelStyle.color }}>
@@ -41,7 +42,7 @@ export function ClaudeLaunchRows({
             aria-pressed={pressed} data-profile-current={current}
             onMouseDown={keepFocus} onClick={() => onSelect(row, choice.value)}
             style={{ ...chipStyle, ...(pressed ? pressedStyle : null),
-              outline: activeRow === row && current ? "1px solid var(--cmux-accent)" : undefined }}>
+              outline: showCursor && activeRow === row && current ? "1px solid var(--cmux-accent)" : undefined }}>
             {choice.label}
           </button>
         );
@@ -63,7 +64,7 @@ export function ClaudeLaunchRows({
               title={disabled ? S.collabMissing(label) : undefined} data-profile-current={(cursors.collab ?? "") === id}
               onMouseDown={keepFocus} onClick={() => onSelect("collab", id)}
               style={{ ...chipStyle, ...(on ? pressedStyle : null), opacity: disabled ? 0.55 : 1,
-                outline: activeRow === "collab" && (cursors.collab ?? "") === id ? "1px solid var(--cmux-accent)" : undefined }}>
+                outline: showCursor && activeRow === "collab" && (cursors.collab ?? "") === id ? "1px solid var(--cmux-accent)" : undefined }}>
               {label}
             </button>
           );

@@ -45,7 +45,7 @@ const measured = [
   ["opus-5.5", "#b15233", "#976353"],
   ["sonnet-5.5", "#bb674d", "#a27567"],
   ["haiku-5.5", "#c37c66", "#af8679"],
-  ["gpt-6.2-astra", "#2460b8", "#456492"],
+  ["gpt-6.3-astra", "#2460b8", "#456492"],
   ["gpt-6.2-sol", "#497ac1", "#617ba2"],
   ["gpt-6-luna", "#6d92ca", "#7c92b3"],
   ["grok-4.7", "#a55b98", "#946a8b"],
@@ -59,7 +59,7 @@ const HUELESS_PROVIDERS = new Set(["local", "other"]);
 
 const legacyForRung: Record<string, string> = {
   "fable-5.2": "fable-5.1", "opus-5.5": "opus-5", "sonnet-5.5": "sonnet-5", "haiku-5.5": "haiku-4.5",
-  "gpt-6.2-astra": "gpt-6-astra", "gpt-6.2-sol": "gpt-6.1-sol",
+  "gpt-6.3-astra": "gpt-6.2-astra", "gpt-6.2-sol": "gpt-6.1-sol",
   "gpt-6-luna": "gpt-5.6-luna", "grok-4.7": "grok-4.6",
   "gemini-4-hydrogen": "gemini-3.8-flash", "gemini-3.5-flash-lite": "gemini-3.1-flash-lite",
 };
@@ -134,7 +134,7 @@ describe("ailog OKLCH palette", () => {
 
   it("paints the historical series label and the current family supplied by the backend", () => {
     expect(seriesPaint("gpt-6.2-sol", "model")).toEqual(modelPaint("gpt-6.2-sol"));
-    expect(seriesPaint("gpt-6.2", "model")).toEqual(modelPaint("gpt-6.2-astra"));
+    expect(seriesPaint("gpt-6.2", "model")).toEqual(modelPaint("gpt-6.2-sol"));
     expect(seriesPaint("gpt-6.2-sol", "model_raw")).toEqual(modelPaint("gpt-6.2-sol"));
   });
 
@@ -222,12 +222,16 @@ describe("ailog OKLCH palette", () => {
     expect(seriesPaint("gpt-5.6", "model")).toEqual(modelPaint("gpt-5.6-terra"));
     expect(seriesPaint("gpt-6.1", "model")).toEqual(modelPaint("gpt-6.1-sol"));
     expect(seriesPaint("opus-5.5", "model")).toEqual({ color: modelPaint("claude-opus-5-5").color, tone: "solid" });
-    expect(seriesPaint("gpt-6.2", "model")).toEqual(modelPaint("gpt-6.2-astra"));
+    expect(seriesPaint("gpt-6.2", "model")).toEqual(modelPaint("gpt-6.2-sol"));
+    expect(seriesPaint("gpt-6.3", "model")).toEqual(modelPaint("gpt-6.3-astra"));
+    expect(modelPaint("gpt-6.3-astra").tone).toBe("solid");
     expect(modelPaint("gpt-6.2-sol").tone).toBe("solid");
+    expect(modelPaint("gpt-6.2-astra").tone).toBe("muted");
+    expect(modelPaint("gpt-6.2-astra").color).toBe(modelPaint("gpt-6-astra").color);
     expect(modelPaint("gpt-6-astra").tone).toBe("muted");
     expect(modelPaint("gpt-6.1-sol").tone).toBe("muted");
     expect(FAMILY_REPRESENTATIVE).toEqual({
-      "gpt-6.2": "gpt-6.2-astra", "gpt-6": "gpt-6-astra", "gpt-6.1": "gpt-6.1-sol", "gpt-5.6": "gpt-5.6-terra",
+      "gpt-6.3": "gpt-6.3-astra", "gpt-6.2": "gpt-6.2-sol", "gpt-6": "gpt-6-astra", "gpt-6.1": "gpt-6.1-sol", "gpt-5.6": "gpt-5.6-terra",
     });
     const rungs = Object.values(TIER_LADDER).flat();
     expect(rungs).toHaveLength(11);
@@ -237,7 +241,7 @@ describe("ailog OKLCH palette", () => {
   it("resolves current snapshots and does not assign future Claude versions to older families", () => {
     for (const [raw, family] of [
       ["claude-fable-5-2", "fable-5.2"], ["claude-haiku-5-5", "haiku-5.5"],
-      ["gpt-6.2-sol", "gpt-6.2"], ["gpt-6.2-astra", "gpt-6.2"],
+      ["gpt-6.3-astra", "gpt-6.3"], ["gpt-6.2-sol", "gpt-6.2"], ["gpt-6.2-astra", "gpt-6.2"],
       ["gemini-4-carbon-medium", "gemini-4-carbon"], ["gemini-4-hydrogen-xhigh", "gemini-4-hydrogen"],
       ["claude-fable-5-1", "fable-5.1"], ["claude-opus-5-5[1m]", "opus-5.5"],
       ["claude-sonnet-5-5-20260928", "sonnet-5.5"], ["gpt-6.1-sol", "gpt-6.1"],
@@ -250,6 +254,7 @@ describe("ailog OKLCH palette", () => {
 
   it("keeps snapshot colors stable and future named variants visibly untiered", () => {
     for (const [snapshot, base] of [
+      ["gpt-6.3[astra]", "gpt-6.3-astra"],
       ["gpt-6.2-astra-20261117", "gpt-6.2-astra"],
       ["gpt-6.2[sol]", "gpt-6.2-sol"],
       ["gpt-6.1-sol-2026-09-22", "gpt-6.1-sol"],
@@ -257,7 +262,7 @@ describe("ailog OKLCH palette", () => {
       ["gpt-5.6-sol-20260901", "gpt-5.6-sol"],
       ["claude-opus-5-5-20260922[1m]", "claude-opus-5-5"],
     ]) expect(modelPaint(snapshot)).toEqual(modelPaint(base));
-    for (const model of ["gpt-6.2-nova", "gpt-6.1-nova", "claude-opus-5-5-future", "gemini-3.8-flash-image", "gemini-4-carbon-xhigh"]) {
+    for (const model of ["gpt-6.3-nova", "gpt-6.2-nova", "gpt-6.1-nova", "claude-opus-5-5-future", "gemini-3.8-flash-image", "gemini-4-carbon-xhigh"]) {
       expect(modelPaint(model).tone, model).toBe("muted");
     }
   });

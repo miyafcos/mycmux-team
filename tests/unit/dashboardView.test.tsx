@@ -743,6 +743,19 @@ describe("DashboardView split3 selection", () => {
     expect(chip?.classList.contains("is-selected")).toBe(true);
   });
 
+  it("keeps the minimap group when Ctrl-click closes the primary chat column", async () => {
+    const tabs = ["a", "b", "c"].map(id => tab(id, `session-${id}`, id));
+    seedDashboard({ workspace: workspace(tabs), selectedTabId: "a" });
+    await renderDashboard();
+    for (const id of ["b", "c", "c"]) {
+      const chip = container.querySelector<HTMLElement>(`[data-minimap-tab='${id}']`)!;
+      await act(async () => chip.dispatchEvent(new MouseEvent("click", { bubbles: true, ctrlKey: true })));
+    }
+    expect(useDashboardViewStore.getState().selectedTabId).toBe("b");
+    expect([...container.querySelectorAll<HTMLElement>("[data-minimap-tab][aria-pressed='true']")]
+      .map(chip => chip.dataset.minimapTab)).toEqual(["a", "b"]);
+  });
+
   it("expands the selected tab's workspace after a left-list selection", async () => {
     const first = tab("tab-first", "s-first", "First");
     const second = tab("tab-second", "s-second", "Second");

@@ -137,20 +137,21 @@ def test_close_requested_blocks_quit_when_forced_workspace_save_fails() -> None:
     for snippet in [
         "const sync = async (force = false): Promise<boolean> => {",
         "return false;",
-        "const promptAfterFinalSaveFailure = async (): Promise<\"retry\" | \"quit-anyway\"> => {",
-        "okLabel: \"Retry\",",
-        "cancelLabel: \"Quit anyway\",",
+        "const promptAfterFinalSaveFailure = (): Promise<boolean> => confirm(",
+        "okLabel: \"保存せずに閉じる\",",
+        "cancelLabel: \"戻る\",",
         "let shouldQuitAfterSave = false;",
         "const saved = await sync(true);",
         "if (saved) {",
-        "choice = await promptAfterFinalSaveFailure();",
-        "if (choice === \"quit-anyway\") {",
+        "shouldQuitAfterSave = await promptAfterFinalSaveFailure();",
         "if (shouldQuitAfterSave) {",
         "await closeWindowWorkspacesAndDestroy();",
     ]:
         assert_contains(socket_listener, snippet, "src/components/layout/SocketListener.tsx")
 
     assert close_handler.index("const saved = await sync(true);") < close_handler.index("await closeWindowWorkspacesAndDestroy();")
+    assert "shouldQuitAfterSave = !agentWireTrialBoot()" not in close_handler
+    assert close_handler.index("const saved = await sync(true);") < close_handler.index("await promptAfterFinalSaveFailure();")
     assert "finally {\n        await quitApp();\n      }" not in close_handler
 
 

@@ -282,8 +282,3 @@ pub(super) fn html_fragment_to_markdown(fragment: &str) -> String {
         format!("{trimmed}\n")
     }
 }
-
-pub(super) fn looks_like_html_fragment(value: &str) -> bool {
-    let trimmed = value.trim_start();
-    trimmed.starts_with('<') && trimmed.contains('>')
-}

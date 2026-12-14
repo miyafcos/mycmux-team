@@ -49,12 +49,16 @@ const chip: CSSProperties = {
   fontFamily: "inherit", fontSize: "var(--cmux-font-size-xs)", color: "var(--cmux-text-secondary)", cursor: "pointer",
 };
 
-export function LaunchAccountRow({ accounts, value, onChange, error, highlighted = false, cursorId, cursorChipRef, labelRef, onMouseDown, onOpenManagement }: {
+export function LaunchAccountRow({
+  accounts, value, onChange, error, highlighted = false, showCursor = true,
+  cursorId, cursorChipRef, labelRef, onMouseDown, onOpenManagement,
+}: {
   accounts: ReturnType<typeof useLaunchAccounts>;
   value: string;
   onChange: (id: string) => void;
   error?: string | null;
   highlighted?: boolean;
+  showCursor?: boolean;
   cursorId?: string;
   cursorChipRef?: Ref<HTMLButtonElement>;
   labelRef?: Ref<HTMLDivElement>;
@@ -66,7 +70,7 @@ export function LaunchAccountRow({ accounts, value, onChange, error, highlighted
   const { target } = accounts;
   if (!isLaunchAccountTarget(target)) return null;
   const buttonStyle = (selected: boolean, focused: boolean): CSSProperties => ({
-    ...chip, outline: focused ? "1px solid var(--cmux-accent)" : undefined,
+    ...chip, outline: focused && showCursor ? "1px solid var(--cmux-accent)" : undefined,
     ...(selected ? { borderColor: "var(--cmux-accent)", background: "var(--cmux-selected)", color: "var(--cmux-text)" } : {}),
   });
   return (

@@ -18,7 +18,7 @@ import { invalidateAilogCaches, type JobState } from "./ailogStore";
 
 export { jobBackgroundError, jobDisplayError } from "./ailogStore";
 
-type IndexJobState = JobState<IndexStatus, IndexProgress> & { autoStarted: boolean };
+type IndexJobState = JobState<IndexStatus, IndexProgress> & { autoStarted: boolean; full?: boolean };
 
 type AilogJobState = {
   index: IndexJobState;
@@ -88,7 +88,7 @@ export const useAilogJobStore = create<AilogJobState>((set, get) => ({
     const silent = opts?.silent === true;
     set((state) => ({
       lastAutoStartedAt: silent ? Date.now() : state.lastAutoStartedAt,
-      index: { ...state.index, actionError: null, dismissedError: null, progress: null, autoStarted: silent },
+      index: { ...state.index, actionError: null, dismissedError: null, progress: null, autoStarted: silent, full },
     }));
     try {
       const result = await ailogIndexStart(full);

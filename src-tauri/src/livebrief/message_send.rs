@@ -86,7 +86,7 @@ fn observe(service: &LiveBriefService, id: &str) -> Result<Option<SessionSnapsho
     let parsed = complete_line_records(&bytes, snapshot.cursor.committed_offset);
     let mut ignored_history = Vec::new();
     let (revision, skipped) = apply_decoded_records(&mut snapshot.adapter, &mut snapshot.reducer,
-        &mut snapshot.events, &mut ignored_history, parsed.records, snapshot.brief.binding.source_revision);
+        &mut snapshot.events, &mut ignored_history, parsed.records, snapshot.brief.binding.source_revision)?;
     if skipped > 0 || parsed.skipped > 0 { return Err("message observation unavailable".into()); }
     let mut binding = snapshot.brief.binding.clone();
     binding.source_revision = revision;
@@ -268,6 +268,98 @@ pub async fn verify_pane_message(
 mod tests {
     use super::*;
     use super::super::adapter::UserMessageKind;
+
+    fn indexed_send_fixture(root: &Path) -> (LiveBriefService, PathBuf, SessionSnapshot) {
+        let manager = Arc::new(SessionManager::new());
+        let store = crate::pty::monitor::new_metadata_store();
+        let service = LiveBriefService::new(manager.clone(), store.clone());
+        manager.install_fixture_owner("target", 11, Duration::from_secs(60), store);
+        let id = Uuid::new_v4().to_string();
+        let mappings = mapping_dir().unwrap();
+        std::fs::create_dir_all(&mappings).unwrap();
+        std::fs::write(mappings.join("target.txt"), format!("codex:{id}")).unwrap();
+        let path = root.join(format!("rollout-{id}.jsonl"));
+        let body: String = (0..1024).map(|n| format!("{{\"id\":\"{n}\"}}\n")).collect();
+        std::fs::write(&path, body).unwrap();
+        missing_transcripts().lock().unwrap().paths.insert(
+            ("codex".into(), id), (path.clone(), Instant::now()),
+        );
+        service.refresh_all();
+        let prior = service.state.lock().unwrap().sessions["target"].clone();
+        assert_eq!(prior.brief.telemetry_health, "live");
+        assert_eq!(prior.adapter.native_ids_for_test().index_stamp().1, 1);
+        let tail: String = (1024..2049).map(|n| format!("{{\"id\":\"{n}\"}}\n")).collect();
+        use std::io::Write;
+        std::fs::OpenOptions::new().append(true).open(&path).unwrap().write_all(tail.as_bytes()).unwrap();
+        (service, path, prior)
+    }
+
+    fn refresh_indexed(service: &LiveBriefService) -> SessionSnapshot {
+        service.state.lock().unwrap().last_refresh_finished_at = None;
+        service.refresh_all();
+        service.state.lock().unwrap().sessions["target"].clone()
+    }
+
+    #[test]
+    fn read_only_spill_keeps_livebrief_live_and_ids_exact() {
+        let dir = tempfile::tempdir().unwrap();
+        let _home = crate::unit_test_dirs::fixture_home(&dir);
+        let (service, path, prior) = indexed_send_fixture(dir.path());
+        prior.adapter.native_ids_for_test().set_query_only(true);
+        let accepted = refresh_indexed(&service);
+        eprintln!("after failed write: health={}, revision={}, pending={}",
+            accepted.brief.telemetry_health, accepted.brief.binding.source_revision,
+            accepted.adapter.buffered_native_ids().0);
+        assert_eq!(accepted.brief.telemetry_health, "live");
+        assert_eq!(accepted.brief.binding.source_revision, 2049);
+        assert_eq!(accepted.adapter.buffered_native_ids().0, 1025);
+        assert_eq!(accepted.adapter.native_ids_for_test().index_stamp().1, 1);
+
+        // One ID in SQLite, two in memory (including the boundary), one new.
+        use std::io::Write;
+        let mut file = std::fs::OpenOptions::new().append(true).open(path).unwrap();
+        for id in [0, 1024, 2047, 2049, 2049] {
+            writeln!(file, r#"{{"id":"{id}","timestamp":"2026-12-01T12:00:00Z","type":"event_msg","payload":{{"type":"user_message","message":"input-{id}"}}}}"#).unwrap();
+        }
+        let observed = observe(&service, "target").unwrap().unwrap();
+        assert_eq!(observed.events.len(), 1);
+        assert!(matches!(&observed.events[0].kind,
+            SemanticEventKind::UserMessage { text, .. } if text == "input-2049"));
+        let next = refresh_indexed(&service);
+        assert_eq!(next.brief.telemetry_health, "live");
+        assert_eq!(next.events, observed.events);
+        assert_eq!(next.adapter.buffered_native_ids().0, 1026);
+    }
+
+    #[test]
+    fn discarded_observation_and_refresh_do_not_advance_or_fork_the_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let _home = crate::unit_test_dirs::fixture_home(&dir);
+        let (service, path, prior) = indexed_send_fixture(dir.path());
+        let ids = prior.adapter.native_ids_for_test();
+        let (database, initial) = ids.index_stamp();
+        let observation = observe(&service, "target").unwrap().unwrap();
+        let after_observe = ids.index_stamp().1;
+        let binding = &prior.brief.binding;
+        let update = refresh_bound_transcript(
+            Some(&prior), binding, "codex", &binding.agent_session_id, &service.service_epoch,
+            &mut TranscriptHistory::default(), |_, _| Some(path.clone()),
+        ).unwrap();
+        let after_refresh = ids.index_stamp().1;
+        let accepted = refresh_indexed(&service);
+        let (current, latest) = accepted.adapter.native_ids_for_test().index_stamp();
+        eprintln!("latest: {initial} -> {after_observe} -> {after_refresh} -> {latest}, same DB: {}",
+            current == database);
+        assert_eq!((after_observe, after_refresh), (initial, initial));
+        for discarded in [observation, update] {
+            assert_eq!(discarded.brief.binding.source_revision, 2049);
+            assert_eq!(discarded.adapter.buffered_native_ids().0, 1025);
+        }
+        assert_eq!(current, database);
+        assert_eq!(latest, initial + 1);
+        assert_eq!(accepted.brief.binding.source_revision, 2049);
+        assert!(accepted.adapter.buffered_native_ids().0 < 1024);
+    }
 
     fn picture() -> (SessionSnapshot, MessageSourceFence) {
         let binding = LiveBinding { pty_session_id: "target".into(), agent_session_id: "conversation".into(),

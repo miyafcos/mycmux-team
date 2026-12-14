@@ -531,6 +531,11 @@ impl ChildWindowLabelReservations {
         self.quit_started.store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
+    pub(crate) fn resume_after_quit_cancel(&self) {
+        let _reservation = self.reserved.lock().unwrap_or_else(|error| error.into_inner());
+        self.quit_started.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
+
     pub(crate) fn quit_targets(&self, live: impl FnOnce() -> Vec<String>) -> (HashSet<String>, bool) {
         let reserved = self.reserved.lock().unwrap_or_else(|error| error.into_inner());
         let windows = live().into_iter()

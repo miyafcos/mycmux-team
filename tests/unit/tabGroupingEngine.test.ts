@@ -294,7 +294,7 @@ describe("persistent numeric validation", () => {
 describe("Gate 1 CommitTicket OCC", () => {
   it("follows the moved active-workspace tab when dashboard focus clears the active session", () => {
     const engine = createGroupingEngine(); const current = initialLayout();
-    const plan = planFor(["t1", "t2", "t3"], ["t1", "t2"]);
+    const plan = planFor(["t1", "t2", "t3"], ["t1"]);
     const context = { ...contextFor(current, "dashboard-null-focus"), activeSessionId: null };
     const prepared = engine.prepareGroupingCommit(plan, current, context);
     expect(prepared.ok).toBe(true);
@@ -1145,6 +1145,7 @@ describe("Gate 1 undo boundary", () => {
     const ticket = prepared.ticket;
     const store = harness(current);
     expect(engine.commitPreparedGrouping(plan, ticket, store.deps).ok).toBe(true);
+    expect(store.workspaces().map(workspace => workspace.id)).not.toContain("ws-a");
     const movedWorkspaceId = store.workspaces().find((workspace) => (
       workspace.panes.some((itemPane) => itemPane.tabs.some((itemTab) => itemTab.id === "t2"))
     ))!.id;
@@ -1162,7 +1163,8 @@ describe("Gate 1 undo boundary", () => {
       targetPane.agentSessionId = active.agentSessionId;
       targetPane.launchEnv = active.launchEnv;
 
-      const backgroundPane = draft[1].panes[0];
+      const backgroundWorkspace = draft.find(workspace => workspace.id === "ws-b")!;
+      const backgroundPane = backgroundWorkspace.panes.find(pane => pane.id === "pane-b")!;
       const background = backgroundPane.tabs.find((item) => item.id === "t4")!;
       backgroundPane.activeTabId = background.id;
       backgroundPane.sessionId = background.sessionId;
@@ -1190,6 +1192,7 @@ describe("Gate 1 undo boundary", () => {
         "ws-b": "session-t4",
       },
     });
+    expect(store.workspaces().map(workspace => workspace.id)).toEqual(["ws-a", "ws-b"]);
     expect(store.workspaces()[0].panes[0].activeTabId).toBe("t2");
     expect(store.workspaces()[0].panes[0].sessionId).toBe("session-t2");
     expect(store.workspaces()[1].panes[0].activeTabId).toBe("t4");

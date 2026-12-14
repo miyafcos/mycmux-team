@@ -6,7 +6,11 @@
   "permissions": [
     "app-local",
     "core:default",
+    "core:app:deny-supports-multiple-windows",
+    "core:tray:deny-set-icon-with-as-template",
     "core:window:default",
+    "core:window:deny-activity-name",
+    "core:window:deny-scene-identifier",
     "core:window:allow-show",
     "core:window:allow-hide",
     "core:window:allow-set-focus",

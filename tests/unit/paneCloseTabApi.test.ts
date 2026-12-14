@@ -98,3 +98,39 @@ describe("pane.close_tab kind capabilities and effects", () => {
     expect(mocks.write).not.toHaveBeenCalled(); expect(retained()).toBe(true);
   });
 });
+
+describe("editor R2 control API", () => {
+  it.each([
+    ["pane.close_tab", { sessionId: "pty-target", force: true }],
+    ["pane.close_tab", { sessionId: "pty-target", force: false }],
+    ["pane.close_tabs", { tabIds: ["target"], force: true }],
+    ["pane.close_tabs", { tabIds: ["target", "keeper"], force: true }],
+    ["workspace.close", { workspaceId: "w" }],
+  ] as const)("refuses a draft without tab.isDirty or a dialog for %s %j", async (cmd, args) => {
+    const drafts = await import("../../src/stores/artifactDraftStore");
+    const dialogs = await import("../../src/lib/appConfirmation");
+    const answer = vi.spyOn(dialogs, "confirm").mockResolvedValue(false);
+    replace("browser");
+    useWorkspaceListStore.setState({ activeWorkspaceId: null });
+    const draft = { owner: "target", sourcePath: "/docs/a.md", sourceMtimeMs: 1, revision: 1, content: "keep", dirty: true };
+    drafts.putArtifactDraft("draft", draft);
+    try {
+      await expect(handleSocketCommand(cmd, args)).rejects.toThrow(/unsaved_artifact_draft.*保存していない資料の変更があるため、閉じませんでした/);
+      expect(answer).not.toHaveBeenCalled();
+      expect(retained()).toBe(true);
+      expect(drafts.getArtifactDraft("draft")).toBe(draft);
+      expect(mocks.kill).not.toHaveBeenCalled();
+    } finally { drafts.discardArtifactDrafts(["target"]); answer.mockRestore(); }
+  });
+
+  it("honors force for the whole pane when there is no actual draft", async () => {
+    const { closePaneOperation } = await import("../../src/lib/paneCloseOperation");
+    const ws = workspace("browser", true);
+    const keep = ws.panes[0].tabs.pop()!;
+    ws.panes.push({ ...ws.panes[0], id: "next", tabs: [keep], activeTabId: keep.id, sessionId: keep.sessionId });
+    useWorkspaceListStore.setState({ workspaces: [ws] });
+    const result = await closePaneOperation({ kind: "pane", workspaceId: "w", paneId: "p" }, "cli", { force: true });
+    expect(result.status).toBe("closed");
+    expect(retained()).toBe(false);
+  });
+});

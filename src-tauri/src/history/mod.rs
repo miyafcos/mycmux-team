@@ -3,6 +3,8 @@
 
 mod capsule;
 mod model;
+mod pending;
+pub(crate) use pending::HistoryHold;
 mod schema;
 mod search;
 mod store;
@@ -59,6 +61,26 @@ fn with_store<T>(
             Some(store) => action(store),
             None => action(&store::HistoryStore::new(store::db_path()?)),
         })
+    }
+}
+
+pub(crate) fn storage_hold() -> Option<HistoryHold> {
+    with_store(|store| Ok(*store.pending.status.lock().unwrap_or_else(|e| e.into_inner())))
+        .ok().flatten()
+}
+
+/// The live cursor can become idle (or the tab can close) while space is
+/// scarce. Check the saved ranges even if no subsequent event arrives.
+pub(crate) fn retry_pending() -> bool {
+    match with_store(|store| store.ingest(&[])) {
+        Ok(stats) => {
+            crate::diag::cpu::record_history(stats.source_errors);
+            stats.event_inserts > 0 && storage_hold().is_some()
+        }
+        Err(_) => {
+            crate::diag::cpu::record_history(1);
+            false
+        }
     }
 }
 

@@ -851,22 +851,18 @@ pub async fn tearout_child_ready(
 
 #[tauri::command]
 pub async fn tearout_take_spare(
+    window: tauri::Window,
     app: AppHandle,
     state: State<'_, TearoutState>,
+    rollback_token: String,
 ) -> Result<Option<String>, String> {
     let mut spare = state.spare.lock().map_err(|e| e.to_string())?;
-    if spare.as_ref().is_some_and(|(_, ready)| *ready) {
-        state.activity();
-        let label = spare.take().map(|(label, _)| label);
-        if let Some(label) = &label {
-            app.state::<crate::AppState>()
-                .window_registry
-                .set_close_intent(label, false);
-        }
-        Ok(label)
-    } else {
-        Ok(None)
-    }
+    let Some((label, true)) = spare.as_ref() else { return Ok(None); };
+    app.state::<crate::AppState>()
+        .window_registry
+        .claim_tearout_spare(label, window.label(), &rollback_token)?;
+    state.activity();
+    Ok(spare.take().map(|(label, _)| label))
 }
 
 #[tauri::command]
@@ -1386,10 +1382,14 @@ pub async fn tearout_retire(
     finalize_token: Option<String>,
     record: Option<serde_json::Value>,
     creation_id: Option<String>,
+    rollback_token: Option<String>,
 ) -> Result<(), String> {
     let caller = window.label().to_owned();
+    if transfer_id.is_none() && creation_id.is_none() && rollback_token.is_none() {
+        return Err("tearout_retire_identity_missing".into());
+    }
     #[cfg(target_os = "windows")]
-    if creation_id.is_none() {
+    if creation_id.is_none() && rollback_token.is_none() {
         app.state::<TearoutState>().stop_follower(&label);
     }
     if let Some(id) = transfer_id.as_deref() {
@@ -1428,14 +1428,22 @@ pub async fn tearout_retire(
                 return Err("tearout_transfer_not_complete".into());
             }
         }
-        app.state::<crate::AppState>()
-            .window_registry
-            .set_close_intent(&label, true);
-        if let Some(window) = app.get_window(&label) {
+        let app_state = app.state::<crate::AppState>();
+        let registry = &app_state.window_registry;
+        let target = app.get_window(&label);
+        if let Some(token) = rollback_token.as_deref() {
+            if target.is_none() || !registry.mark_tearout_rollback(&label, &caller, token) {
+                // The original child is gone. Only the source should reconnect.
+                return Ok(());
+            }
+            #[cfg(target_os = "windows")]
+            state.stop_follower(&label);
+        } else {
+            registry.set_close_intent(&label, true);
+        }
+        if let Some(window) = target {
             if let Err(error) = window.destroy() {
-                app.state::<crate::AppState>()
-                    .window_registry
-                    .set_close_intent(&label, false);
+                registry.set_close_intent(&label, false);
                 return Err(error.to_string());
             }
         }

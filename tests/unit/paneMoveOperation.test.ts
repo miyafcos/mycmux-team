@@ -7,6 +7,10 @@ import * as moves from "../../src/lib/paneMoveOperation";
 import * as native from "../../src/lib/tearout/runtime";
 import * as ordinary from "../../src/lib/workspaceTearOut";
 import { commitPaneDragDrop } from "../../src/hooks/usePaneDragSource";
+import { detachedWorkspaceConfig } from "../../src/lib/detachedPane";
+import { restoreWorkspaceConfigs } from "../../src/lib/workspaceRestore";
+import { toTransferConfig } from "../../src/components/layout/SocketListener";
+import type { WorkspaceConfig } from "../../src/lib/ipc";
 
 vi.mock("@tauri-apps/api/core", async original => ({ ...await original<object>(), invoke: vi.fn(async () => undefined) }));
 vi.mock("@tauri-apps/api/window", () => ({ getCurrentWindow: () => ({ label: "main" }) }));
@@ -42,6 +46,37 @@ beforeEach(() => {
 });
 
 describe("common pane move contract", () => {
+  it.each([
+    { kind: "pane", type: "terminal" }, { kind: "tab", type: "browser" }, { kind: "tab", type: "web" },
+  ] as const)("keeps the origin dockable when its last $type moves to a child as a $kind", async ({ kind, type }) => {
+    const parent = workspace();
+    const tab = { ...parent.panes[0].tabs[0], type,
+      ...(type === "browser" ? { htmlPath: "C:/preview.pdf", sourcePath: "C:/source.pdf", sourceKind: "pdf" as const } : {}),
+      ...(type === "web" ? { presetId: "browser" } : {}),
+    };
+    parent.panes = [{ ...parent.panes[0], sessionId: tab.sessionId, activeTabId: tab.id, tabs: [tab] }];
+    parent.splitColumns = [["p"]];
+    useWorkspaceListStore.setState({ workspaces: [parent], activeWorkspaceId: parent.id });
+    const list = useWorkspaceListStore.getState();
+    let returning: WorkspaceConfig | null = null;
+    vi.mocked(ordinary.performWorkspaceWindowMove).mockImplementation(async (request, execution) => {
+      execution.assertSource();
+      const child = list.getWorkspace(request.source.workspaceId)!;
+      returning = detachedWorkspaceConfig(toTransferConfig(child), request.destination.detachedFrom!);
+      list.removeWorkspace(child.id);
+      return execution.result("moved");
+    });
+
+    const item = kind === "tab" ? source : { kind, workspaceId: parent.id, paneId: "p", label: "Pane" };
+    expect(await moves.executePaneMove(moves.createPaneMoveRequest(item, ordinaryWindow))).toMatchObject({ status: "moved" });
+    expect(list.getWorkspace(parent.id)).toMatchObject({ name: parent.name, panes: [] });
+    expect(useWorkspaceListStore.getState().activeWorkspaceId).toBe(parent.id);
+    expect(returning).not.toBeNull();
+    expect(restoreWorkspaceConfigs([returning!], { dockDetached: true }).restoredWorkspaceIds).toEqual([parent.id]);
+    expect(list.getWorkspace(parent.id)?.panes).toMatchObject([{ id: "p", tabs: [{ id: tab.id, sessionId: tab.sessionId, type }] }]);
+    expect(useWorkspaceListStore.getState().workspaces).toHaveLength(1);
+  });
+
   it("commits a split synchronously through the existing store", () => {
     const result = moves.executePaneMove(moves.createPaneMoveRequest(source, split));
     expect(result).toMatchObject({ status: "moved", phase: "committed", receipt: "not_expected" });
@@ -137,6 +172,21 @@ describe("common pane move contract", () => {
     expect(state.workspaces[0].panes.find(pane => pane.id === "p")).toBeUndefined();
     expect(state.workspaces[0].panes.find(pane => pane.id === "q")?.tabs.map(tab => tab.id)).toEqual(["q-tab", "t", "sibling"]);
     expect(state.activeWorkspaceId).toBe("w");
+  });
+
+  it("refuses a local bundle if a non-anchor owner changes workspace with its pane id intact", () => {
+    const initial = workspace();
+    const first = { ...initial, panes: [initial.panes[0]], splitColumns: [["p"]] };
+    const second = { ...initial, id: "second", panes: [initial.panes[1]], splitColumns: [["q"]] };
+    useWorkspaceListStore.setState({ workspaces: [first, second] });
+    const request = moves.createPaneMoveRequest({
+      kind: "tab-bundle", surface: "minimap", workspaceId: "w", paneId: "p",
+      anchorTabId: "t", tabIds: ["t", "q-tab"], label: "Terminal",
+    }, { ...split, paneId: "p", atomic: true });
+    const changed = [first, { ...second, id: "third" }];
+    useWorkspaceListStore.setState({ workspaces: changed });
+    expect(moves.executePaneMove(request)).toMatchObject({ status: "refused", reason: "owner_changed" });
+    expect(useWorkspaceListStore.getState().workspaces).toBe(changed);
   });
 
   it("refuses a stale minimap revision without a partial layout commit", () => {

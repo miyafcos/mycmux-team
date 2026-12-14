@@ -37,6 +37,7 @@ import type { SaveEditableArtifactResult } from "../../lib/ipc";
 import { requiresLauncherDispatch } from "../../lib/launcherDispatch";
 import { focusController, registerFocusReturnOwner } from "../../lib/focusController";
 import { useWorkspaceListStore } from "../../stores/workspaceListStore";
+import type { ArtifactDiscardConsent } from "../../stores/artifactDraftStore";
 import { confirmPaneClose } from "../../lib/paneCloseConfirmation";
 import { isRestorableTab } from "../../lib/tabLifecycle";
 import { tearoutStrings } from "./tearoutStrings";
@@ -98,6 +99,7 @@ export default function DetachedPaneShell({ workspace }: { workspace: DetachedWo
     refreshBrowserTabPreview(workspace.id, pane.id, tab.id, {
       previewPath: result.previewPath,
       sourcePath: result.sourcePath,
+      sourceMtimeMs: result.sourceMtimeMs,
       sourceKind: tab.sourceKind ?? "html",
     });
   }, [workspace.id, pane.id, tab.id, tab.sourceKind, refreshBrowserTabPreview]);
@@ -323,6 +325,7 @@ export default function DetachedPaneShell({ workspace }: { workspace: DetachedWo
     if (closing) return;
     setClosing(true);
     try {
+      const approvedDrafts: ArtifactDiscardConsent = new Set();
       if (agentWireTrialBoot()) {
         const plan = await prepareTrialWindowClose();
         if (!plan) return;
@@ -330,15 +333,15 @@ export default function DetachedPaneShell({ workspace }: { workspace: DetachedWo
           const { panes, targetLabels } = trialClosePresentation(
             plan, useWorkspaceListStore.getState().workspaces, { kind: "window" },
           );
-          if (targetLabels.length && !await confirmPaneClose(panes, "pane", { targetLabels })) return;
-          await closePreparedTrialWindow(plan);
+          if (!await confirmPaneClose(panes, "pane", { targetLabels, closingWindow: true, approvedDrafts })) return;
+          await closePreparedTrialWindow(plan, approvedDrafts);
         } finally {
           await cancelTrialClose(plan.operation).catch(() => {});
         }
         return;
       }
-      if (!await confirmPaneClose([pane], "pane")) return;
-      await closeWindowWorkspacesAndDestroy();
+      if (!await confirmPaneClose([pane], "pane", { closingWindow: true, approvedDrafts })) return;
+      await closeWindowWorkspacesAndDestroy(approvedDrafts);
     } catch (reason) {
       setError(tearoutStrings.failed);
       console.warn("[tearout] close failed", reason);

@@ -16,7 +16,7 @@ use std::io::{Read, Seek};
 use std::path::{Path, PathBuf};
 use zip::ZipArchive;
 
-use super::path_resolve::decode_file_uri;
+use super::local_path::decode_local_file_target;
 use super::{element_name, ensure_artifact_file_within_read_limit, escape_html, text_content};
 fn office_kind_label(path: &Path) -> &'static str {
     match path
@@ -422,6 +422,8 @@ fn base64_encode(bytes: &[u8]) -> String {
 /// inside Word files and none of them render, so they are reported in place
 /// instead of being emitted as an `<img>` that shows a broken icon.
 fn image_mime_from_name(name: &str) -> Option<&'static str> {
+    // The question mark in a Windows verbatim path belongs to the prefix.
+    let name = name.strip_prefix(r"\\?\").unwrap_or(name);
     let without_query = name.split(['?', '#']).next().unwrap_or(name);
     if !without_query.contains('.') {
         return None;
@@ -743,6 +745,9 @@ fn resolve_embedded_media<R: Read + Seek>(
 /// Only what `image_mime_from_name` accepts is read, and only inside the same
 /// size caps, so a crafted link cannot pull an arbitrary file into the page.
 ///
+/// Even querying a network share for the image size can authenticate the
+/// reader to another machine. Reject such paths before the first file lookup.
+///
 /// A picture linked from the web is **not** fetched. Loading it would turn
 /// opening a document into a request to whoever wrote it, which tells them the
 /// file was opened, when, and from which address. Word and Outlook block it for
@@ -812,28 +817,10 @@ fn external_media_host(target: &str) -> String {
     host.chars().take(64).collect()
 }
 
-/// `file:///C:/x/y.png`, `file://server/share/y.png` and a bare `C:\x\y.png`
-/// all appear in real documents. Only absolute paths are accepted: a relative
-/// link would resolve against this process's working directory, which has
-/// nothing to do with where the document lives.
+/// An external picture must name an absolute local file. A relative link
+/// would resolve against the process's working directory, not the document.
 fn local_media_path(target: &str) -> Option<PathBuf> {
-    let candidate = if let Some(rest) = target.strip_prefix("file:///") {
-        let decoded = decode_file_uri(rest);
-        let bytes = decoded.as_bytes();
-        let drive_letter = bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
-        if drive_letter {
-            decoded
-        } else {
-            format!("/{decoded}")
-        }
-    } else if let Some(rest) = target.strip_prefix("file://") {
-        format!("//{}", decode_file_uri(rest))
-    } else if target.contains("://") {
-        return None;
-    } else {
-        target.to_string()
-    };
-    let path = PathBuf::from(candidate);
+    let path = PathBuf::from(decode_local_file_target(target)?);
     path.is_absolute().then_some(path)
 }
 
@@ -2723,6 +2710,65 @@ mod tests {
         // The query string can carry the identifier that the request was for.
         assert!(!html.contains("doc=42"), "{html}");
         assert!(!html.contains("secret"), "{html}");
+    }
+
+    #[test]
+    fn verbatim_drive_prefix_is_not_a_picture_query() {
+        assert_eq!(
+            image_mime_from_name(r"\\?\D:\pictures\a.png"),
+            Some("image/png")
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn local_windows_media_paths_keep_device_and_stream_checks() {
+        for path in [
+            r"\\wsl$\Ubuntu\home\a.png",
+            "//WsL.LocalHost/Ubuntu/a.png",
+            r"\\?\X:\pictures\a.png",
+        ] {
+            assert_eq!(local_media_path(path).as_deref(), Some(Path::new(path)));
+        }
+        assert_eq!(
+            local_media_path("file://Wsl.Localhost/Ubuntu/pictures/a%20b.png").as_deref(),
+            Some(Path::new("//Wsl.Localhost/Ubuntu/pictures/a b.png"))
+        );
+        for path in [r"\\?\C:\NUL.png", r"\\wsl$\Ubuntu\a:stream.png"] {
+            assert!(local_media_path(path).is_none(), "{path}");
+        }
+    }
+
+    #[test]
+    fn remote_media_is_rejected_before_metadata() {
+        // Only inspect the path that would be passed to metadata. Even if
+        // this regresses, the test must never probe a real share.
+        let targets = [
+            "file://host/share/a.png",
+            r"\\host\share\a.png",
+            "//host/share/a.png",
+            r"\\?\UNC\host\share\a.png",
+            r"\\.\pipe\a.png",
+            r"/\host/share/a.png",
+            r"\/host/share/a.png",
+            "file:////host/share/a.png",
+            "file://%68ost/share/a.png",
+            "file:///%2Fhost/share/a.png",
+            "file:///%5C%5Chost%5Cshare%5Ca.png",
+            "%5C%5Chost%5Cshare%5Ca.png",
+            "%2F%2Fhost/share/a.png",
+            "%5C%5C%3F%5CUNC%5Chost%5Cshare%5Ca.png",
+        ];
+        let paths: Vec<_> = targets.iter().filter_map(|t| local_media_path(t)).collect();
+        assert!(paths.is_empty(), "would call metadata on {paths:?}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn device_names_and_streams_are_rejected_before_metadata() {
+        for target in [r"C:\pictures\NUL.png", "file:///C:/AUX.png", r"C:\a:stream.png"] {
+            assert!(local_media_path(target).is_none(), "{target}");
+        }
     }
 
     #[test]

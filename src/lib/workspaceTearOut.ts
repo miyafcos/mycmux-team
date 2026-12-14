@@ -185,7 +185,10 @@ export async function performWorkspaceWindowMove(
         retrying = true;
         void recover().then(() => recoveryFinished(name, location), failed).finally(endTearoutOperation);
       }, visit);
-    try { await recover(); recoveryFinished(name, location, reason, undefined, visit); }
+    try {
+      await recover();
+      if (reason !== "unsaved") recoveryFinished(name, location, reason, undefined, visit);
+    }
     catch (restoreError) { failed(restoreError); }
     finally { useToastStore.getState().dismissToast(progress); }
     throw Object.assign(error instanceof Error ? error : new Error(reason), { notified: true });

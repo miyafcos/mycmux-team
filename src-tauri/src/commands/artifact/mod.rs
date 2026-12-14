@@ -9,18 +9,16 @@ use crate::util::atomic_write::AtomicWrite;
 use crate::util::task::run_blocking;
 use chrono::Local;
 use kuchikiki::{NodeData, NodeRef};
-use std::collections::hash_map::DefaultHasher;
 use std::fs::File;
-use std::hash::{Hash, Hasher};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use zip::{ZipArchive, ZipWriter};
 
 pub(crate) use path_resolve::artifact_path_from_uri;
-use markdown::{html_fragment_to_markdown, looks_like_html_fragment};
+use markdown::html_fragment_to_markdown;
 use markdown_preview::markdown_to_static_html;
 use office::{
-    docx_to_html, html_fragment_to_docx_document_xml, office_to_static_html, read_zip_text_entry,
+    docx_to_html, html_fragment_to_docx_document_xml, read_zip_text_entry,
     unsupported_docx_editing_feature,
 };
 use path_resolve::preview_path_for_artifact;
@@ -46,14 +44,17 @@ pub struct EditableArtifactSource {
     pub source_kind: String,
     pub content: String,
     pub raw_content: Option<String>,
+    pub source_mtime_ms: Option<u64>,
 }
 
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SaveEditableArtifactResult {
+    pub preview_warning: bool,
     pub source_path: String,
     pub backup_path: String,
     pub preview_path: String,
+    pub source_mtime_ms: Option<u64>,
 }
 
 const MAX_ARTIFACT_FILE_BYTES: u64 = 20 * 1024 * 1024;
@@ -164,8 +165,43 @@ pub(crate) fn artifact_source_kind(path: &Path) -> Option<&'static str> {
     }
 }
 
+// Paths supplied by the editor or inbox are already OS paths. Never decode
+// them a second time, or a literal percent escape could change the target.
+fn require_local_artifact_path(path: &Path) -> Result<(), String> {
+    if !local_path::is_local_file_target(&path.to_string_lossy()) {
+        return Err("Artifact path must be local".to_string());
+    }
+    Ok(())
+}
+
+// Windows can expand an accepted WSL share to a verbatim UNC name.
+// That spelling is only an identity for hashing, never a file access path.
+fn checked_artifact_source<'a>(path: &'a Path, canonical: &'a Path) -> Result<&'a Path, String> {
+    require_local_artifact_path(path)?;
+    #[cfg(windows)]
+    {
+        let original = path.to_string_lossy();
+        let resolved = canonical.to_string_lossy();
+        if local_path::starts_with_two_separators(&original)
+            && !original.starts_with(r"\\?\")
+            && resolved.get(..8).is_some_and(|prefix| prefix.eq_ignore_ascii_case(r"\\?\UNC\"))
+        {
+            let host = resolved[8..].split(['/', '\\']).next().unwrap_or_default();
+            if !host.eq_ignore_ascii_case("wsl$") && !host.eq_ignore_ascii_case("wsl.localhost") {
+                return Err("Artifact path must be local".to_string());
+            }
+            let share = format!(r"\\{}", &resolved[8..]);
+            require_local_artifact_path(Path::new(&share))?;
+            return Ok(path);
+        }
+    }
+    require_local_artifact_path(canonical)?;
+    Ok(canonical)
+}
+
 fn validate_editable_artifact_path(source_path: &str) -> Result<(PathBuf, String), String> {
     let path = PathBuf::from(source_path);
+    require_local_artifact_path(&path)?;
     if !path.is_absolute() {
         return Err("Editable artifact path must be absolute".to_string());
     }
@@ -189,7 +225,7 @@ fn validate_editable_artifact_path(source_path: &str) -> Result<(PathBuf, String
     // need it (too long, reserved name), so nothing that used to open stops.
     let canonical = dunce::canonicalize(&path)
         .map_err(|error| format!("Failed to canonicalize editable artifact: {error}"))?;
-    Ok((canonical, kind.to_string()))
+    Ok((checked_artifact_source(&path, &canonical)?.to_path_buf(), kind.to_string()))
 }
 
 fn is_editable_word_artifact(path: &Path) -> bool {
@@ -222,10 +258,8 @@ pub(crate) fn preview_info_for_artifact(
     let source_kind = artifact_source_kind(path)
         .ok_or_else(|| "Unsupported artifact source kind".to_string())?
         .to_string();
-    let source_path = dunce::canonicalize(path)
-        .unwrap_or_else(|_| path.to_path_buf())
-        .to_string_lossy()
-        .to_string();
+    let canonical = dunce::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let source_path = checked_artifact_source(path, &canonical)?.to_string_lossy().into_owned();
     Ok(PreviewArtifactInfo {
         preview_path,
         source_path,
@@ -319,6 +353,7 @@ fn read_editable_artifact_inner(source_path: String) -> Result<EditableArtifactS
         source_kind,
         content,
         raw_content,
+        source_mtime_ms: file_mtime_ms(&path),
     })
 }
 
@@ -403,79 +438,47 @@ fn write_docx_document_xml_atomic(path: &Path, document_xml: &str) -> Result<(),
         })
 }
 
-fn preview_fallback_path(path: &Path, suffix: &str) -> PathBuf {
-    let mut hasher = DefaultHasher::new();
-    path.to_string_lossy().hash(&mut hasher);
-    let stem = path
-        .file_stem()
-        .and_then(|value| value.to_str())
-        .unwrap_or("artifact")
-        .chars()
-        .map(|ch| {
-            if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
-                ch
-            } else {
-                '-'
-            }
-        })
-        .collect::<String>();
-    std::env::temp_dir().join(format!("mycmux-{stem}-{:016x}.{suffix}", hasher.finish()))
+#[derive(Clone, Copy, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum MarkdownInput {
+    Source,
+    HtmlFragment,
 }
 
-fn write_preview_html_with_fallback(
-    preferred_path: &Path,
-    fallback_path: &Path,
-    html: String,
-    label: &str,
-) -> Result<PathBuf, String> {
-    match std::fs::write(preferred_path, html.as_bytes()) {
-        Ok(()) => Ok(preferred_path.to_path_buf()),
-        Err(primary_error) => {
-            std::fs::write(fallback_path, html.as_bytes()).map_err(|fallback_error| {
-                format!(
-                    "Failed to refresh {label} preview: {primary_error}; fallback also failed: {fallback_error}"
+#[derive(Default)]
+struct SaveOptions {
+    expected_mtime_ms: Option<u64>,
+    markdown_input: Option<MarkdownInput>,
+    preview_path: Option<String>,
+}
+
+// Only recover the session from a managed preview. An old sidecar path or
+// caller-supplied file name is never opened or used as a write destination.
+fn preview_session_for_save(previous: Option<&str>) -> Result<String, String> {
+    let sessions = crate::test_profile::runtime_dir()?.join("sessions");
+    let owner = previous
+        .map(Path::new)
+        .and_then(Path::parent)
+        .and_then(|dir| dir.strip_prefix(sessions).ok())
+        .and_then(|dir| {
+            let mut parts = dir.iter();
+            let id = parts.next()?.to_str()?;
+            (is_safe_session_id(id)
+                && matches!(
+                    Path::new(id).components().next(),
+                    Some(std::path::Component::Normal(_))
                 )
-            })?;
-            Ok(fallback_path.to_path_buf())
-        }
-    }
-}
-
-fn preview_path_after_save(
-    path: &Path,
-    source_kind: &str,
-    markdown: Option<&str>,
-) -> Result<String, String> {
-    if source_kind == "html" {
-        return Ok(path.to_string_lossy().to_string());
-    }
-    if source_kind == "office" {
-        let preview_path = path.with_extension("office.preview.html");
-        let fallback_path = preview_fallback_path(path, "office.preview.html");
-        let written_path = write_preview_html_with_fallback(
-            &preview_path,
-            &fallback_path,
-            office_to_static_html(path),
-            "Word",
-        )?;
-        return Ok(written_path.to_string_lossy().to_string());
-    }
-    let markdown = markdown.ok_or_else(|| "Markdown preview content missing".to_string())?;
-    let preview_path = path.with_extension("preview.html");
-    let fallback_path = preview_fallback_path(path, "preview.html");
-    let written_path = write_preview_html_with_fallback(
-        &preview_path,
-        &fallback_path,
-        markdown_to_static_html(markdown, Some(path)),
-        "markdown",
-    )?;
-    Ok(written_path.to_string_lossy().to_string())
+                && parts.as_path() == Path::new("artifacts/previews"))
+            .then_some(id)
+        });
+    Ok(owner.unwrap_or("editor").to_owned())
 }
 
 fn save_editable_artifact_inner(
     source_path: String,
     source_kind: String,
     content: String,
+    options: SaveOptions,
 ) -> Result<SaveEditableArtifactResult, String> {
     let (path, actual_kind) = validate_editable_artifact_path(&source_path)?;
     if actual_kind == "text" {
@@ -486,13 +489,15 @@ fn save_editable_artifact_inner(
     }
 
     ensure_artifact_file_within_read_limit(&path, "save")?;
+    if options.expected_mtime_ms.is_some() && options.expected_mtime_ms != file_mtime_ms(&path) {
+        return Err("原本が変わった".into());
+    }
     let original = std::fs::read(&path)
         .map_err(|error| format!("Failed to read original artifact before save: {error}"))?;
     let backup_path = backup_path_for(&path)?;
     std::fs::write(&backup_path, original)
         .map_err(|error| format!("Failed to create artifact backup: {error}"))?;
 
-    let mut markdown_preview: Option<String> = None;
     if actual_kind == "office" {
         let original_xml = read_zip_text_entry(&path, "word/document.xml")?;
         if let Some(feature) = unsupported_docx_editing_feature(&original_xml) {
@@ -503,25 +508,29 @@ fn save_editable_artifact_inner(
         let next_xml = html_fragment_to_docx_document_xml(&content, &original_xml);
         write_docx_document_xml_atomic(&path, &next_xml)?;
     } else {
-        let next_content = if actual_kind == "markdown" {
-            let markdown = if looks_like_html_fragment(&content) {
-                html_fragment_to_markdown(&content)
-            } else {
-                content
-            };
-            markdown_preview = Some(markdown.clone());
-            markdown
-        } else {
-            content
+        let next_content = match (actual_kind.as_str(), options.markdown_input) {
+            ("markdown", Some(MarkdownInput::HtmlFragment)) => html_fragment_to_markdown(&content),
+            _ => content,
         };
         write_atomic(&path, next_content.as_bytes())?;
     }
-    let preview_path = preview_path_after_save(&path, &actual_kind, markdown_preview.as_deref())?;
+    // The source and backup have already been committed. A preview failure
+    // must not invite another save of the same revision and another backup.
+    let preview = if actual_kind == "html" {
+        Ok(path.to_string_lossy().into_owned())
+    } else {
+        preview_session_for_save(options.preview_path.as_deref())
+            .and_then(|session| preview_path_for_artifact(&session, &path, true))
+    };
+    let preview_warning = preview.is_err();
+    let preview_path = preview.unwrap_or_default();
 
     Ok(SaveEditableArtifactResult {
+        preview_warning,
         source_path: path.to_string_lossy().to_string(),
         backup_path: backup_path.to_string_lossy().to_string(),
         preview_path,
+        source_mtime_ms: file_mtime_ms(&path),
     })
 }
 
@@ -531,9 +540,21 @@ pub async fn save_editable_artifact(
     source_path: String,
     source_kind: String,
     content: String,
+    markdown_input: Option<MarkdownInput>,
+    preview_path: Option<String>,
+    expected_mtime_ms: Option<u64>,
 ) -> Result<SaveEditableArtifactResult, String> {
     run_blocking("save_editable_artifact", move || {
-        save_editable_artifact_inner(source_path, source_kind, content)
+        save_editable_artifact_inner(
+            source_path,
+            source_kind,
+            content,
+            SaveOptions {
+                markdown_input,
+                preview_path,
+                expected_mtime_ms,
+            },
+        )
     })
     .await
 }
@@ -542,8 +563,8 @@ pub async fn save_editable_artifact(
 mod tests {
     use super::markdown_preview::markdown_to_static_html;
     use super::office::{
-        docx_xml_to_html, pptx_slide_xml_to_paragraphs, xlsx_shared_strings_xml_to_vec,
-        xlsx_sheet_xml_to_html,
+        docx_xml_to_html, office_to_static_html, pptx_slide_xml_to_paragraphs,
+        xlsx_shared_strings_xml_to_vec, xlsx_sheet_xml_to_html,
     };
     use super::path_resolve::{
         decode_file_uri, external_markdown_preview_path, external_office_preview_path,
@@ -663,7 +684,7 @@ mod tests {
         let outside_markdown = dir.path().join("outside report.md");
         std::fs::write(&outside_markdown, "# ok").unwrap();
 
-        let preview_path = external_markdown_preview_path(&session_dir, &outside_markdown).unwrap();
+        let preview_path = external_markdown_preview_path(&session_dir, &outside_markdown, &outside_markdown).unwrap();
         assert!(preview_path.starts_with(session_dir.join("artifacts").join("previews")));
         assert_eq!(
             preview_path
@@ -680,7 +701,7 @@ mod tests {
         let outside_doc = dir.path().join("outside report.docx");
         std::fs::write(&outside_doc, "office").unwrap();
 
-        let preview_path = external_office_preview_path(&session_dir, &outside_doc).unwrap();
+        let preview_path = external_office_preview_path(&session_dir, &outside_doc, &outside_doc).unwrap();
         assert!(preview_path.starts_with(session_dir.join("artifacts").join("previews")));
         assert_eq!(
             preview_path
@@ -861,6 +882,7 @@ mod tests {
             html_path.to_string_lossy().to_string(),
             "html".to_string(),
             "<!doctype html><html><body><h1>new</h1></body></html>".to_string(),
+            SaveOptions::default(),
         )
         .unwrap();
 
@@ -895,6 +917,7 @@ mod tests {
             text_path.to_string_lossy().to_string(),
             "text".to_string(),
             "rewritten".to_string(),
+            SaveOptions::default(),
         )
         .map(|_| ())
         .expect_err("a text file does not save");
@@ -915,7 +938,8 @@ mod tests {
         assert!(save_editable_artifact_inner(
             "relative.html".to_string(),
             "html".to_string(),
-            "x".to_string()
+            "x".to_string(),
+            SaveOptions::default(),
         )
         .is_err());
         assert!(save_editable_artifact_inner(
@@ -924,31 +948,36 @@ mod tests {
                 .to_string_lossy()
                 .to_string(),
             "html".to_string(),
-            "x".to_string()
+            "x".to_string(),
+            SaveOptions::default(),
         )
         .is_err());
         assert!(save_editable_artifact_inner(
             text_path.to_string_lossy().to_string(),
             "html".to_string(),
-            "x".to_string()
+            "x".to_string(),
+            SaveOptions::default(),
         )
         .is_err());
         assert!(save_editable_artifact_inner(
             dir.path().to_string_lossy().to_string(),
             "html".to_string(),
-            "x".to_string()
+            "x".to_string(),
+            SaveOptions::default(),
         )
         .is_err());
         assert!(save_editable_artifact_inner(
             markdown_path.to_string_lossy().to_string(),
             "html".to_string(),
-            "x".to_string()
+            "x".to_string(),
+            SaveOptions::default(),
         )
         .is_err());
         assert!(save_editable_artifact_inner(
             office_path.to_string_lossy().to_string(),
             "office".to_string(),
-            "x".to_string()
+            "x".to_string(),
+            SaveOptions::default(),
         )
         .is_err());
     }
@@ -966,6 +995,7 @@ mod tests {
             docx_path.to_string_lossy().to_string(),
             "office".to_string(),
             r#"<h1>Title</h1><p>Hello <strong>bold</strong> <em>italic</em></p><table><tbody><tr><td>A</td><td>B</td></tr></tbody></table>"#.to_string(),
+            SaveOptions::default(),
         )
         .unwrap();
 
@@ -996,6 +1026,7 @@ mod tests {
             docx_path.to_string_lossy().to_string(),
             "office".to_string(),
             r#"<p style="text-align:right;margin-left:0.5in">Hello <span style="font-family: Aptos; font-size: 14pt"><strong>bold</strong></span> <span class="mycmux-equation" data-mycmux-equation="x^2">x^2</span></p>"#.to_string(),
+            SaveOptions::default(),
         )
         .unwrap();
 
@@ -1027,6 +1058,7 @@ mod tests {
             docx_path.to_string_lossy().to_string(),
             "office".to_string(),
             r##"<p><span style="text-decoration: underline line-through; color: #00AAFF; background-color: #fff2cc; vertical-align: super">Marked</span></p>"##.to_string(),
+            SaveOptions::default(),
         )
         .unwrap();
 
@@ -1051,6 +1083,7 @@ mod tests {
             docx_path.to_string_lossy().to_string(),
             "office".to_string(),
             "<p>Edited</p>".to_string(),
+            SaveOptions::default(),
         ) {
             Ok(_) => panic!("complex Word document should be rejected"),
             Err(error) => error,
@@ -1093,6 +1126,10 @@ mod tests {
             markdown_path.to_string_lossy().to_string(),
             "markdown".to_string(),
             "<h1>New</h1><p>See <a href=\"https://example.com\">link</a></p><table><tbody><tr><td>A</td></tr></tbody></table>".to_string(),
+            SaveOptions {
+                markdown_input: Some(MarkdownInput::HtmlFragment),
+                ..Default::default()
+            },
         )
         .unwrap();
         let saved = std::fs::read_to_string(&markdown_path).unwrap();
@@ -1120,9 +1157,299 @@ mod tests {
             markdown_path.to_string_lossy().to_string(),
             "markdown".to_string(),
             next.to_string(),
+            SaveOptions {
+                markdown_input: Some(MarkdownInput::Source),
+                ..Default::default()
+            },
         )
         .unwrap();
         assert_eq!(std::fs::read_to_string(&markdown_path).unwrap(), next);
+    }
+
+    #[test]
+    fn editor_merge_rejects_remote_preview_and_editor_paths_before_lookup() {
+        for remote in [
+            r"\\host\share\a.md",
+            "//host/share/a.html",
+            "file://host/share/a.docx",
+            r"\\?\UNC\host\share\a.pdf",
+            r"\\.\C:\docs\a.md",
+        ] {
+            // Even session validation must come after the disk-free target check.
+            assert_eq!(
+                preview_path_for_artifact("../invalid", Path::new(remote), true).unwrap_err(),
+                "Artifact path must be local",
+            );
+            assert_eq!(
+                validate_editable_artifact_path(remote).unwrap_err(),
+                "Artifact path must be local",
+            );
+        }
+        for encoded in ["%2F%2Fhost/share/a.md", "file://%68ost/share/a.pdf"] {
+            assert_eq!(artifact_path_from_uri(encoded).unwrap_err(), "Artifact path must be local");
+        }
+    }
+
+    #[test]
+    fn artifact_save_uses_only_managed_session_hints() {
+        let dir = tempfile::tempdir().unwrap();
+        let _home = crate::unit_test_dirs::fixture_home(&dir);
+        let owned = sidetab_session_dir("owner")
+            .unwrap()
+            .join("artifacts/previews/sample.html");
+        let formatted = owned.to_string_lossy().replace('\\', "/");
+        assert_eq!(preview_session_for_save(Some(&formatted)).unwrap(), "owner");
+        let foreign = dir
+            .path()
+            .join("sessions/other/artifacts/previews/sample.html");
+        assert_eq!(
+            preview_session_for_save(foreign.to_str()).unwrap(),
+            "editor"
+        );
+        let old = dir.path().join("report.preview.html");
+        assert_eq!(preview_session_for_save(old.to_str()).unwrap(), "editor");
+        assert!(!old.exists());
+    }
+
+    #[test]
+    fn text_preview_keeps_the_session_neighbor_intact() {
+        let dir = tempfile::tempdir().unwrap();
+        let _home = crate::unit_test_dirs::fixture_home(&dir);
+        let folder = sidetab_session_dir("owner").unwrap().join("artifacts");
+        std::fs::create_dir_all(&folder).unwrap();
+        let path = folder.join("notes.txt");
+        let neighbor = folder.join("notes.text.preview.html");
+        std::fs::write(&path, "before").unwrap();
+        std::fs::write(&neighbor, "independent file").unwrap();
+        let preview = preview_path_for_artifact("owner", &path, false).unwrap();
+        assert!(Path::new(&preview).starts_with(folder.join("previews")));
+        assert_eq!(
+            std::fs::read_to_string(neighbor).unwrap(),
+            "independent file"
+        );
+    }
+
+    #[test]
+    fn markdown_source_preserves_html_openers_and_line_breaks() {
+        let dir = tempfile::tempdir().unwrap();
+        let _home = crate::unit_test_dirs::fixture_home(&dir);
+        let path = dir.path().join("draft.md");
+        for opener in ["<!-- keep this note -->", "<div class=\"lead\">Title</div>"] {
+            let original = format!("{opener}\n\n# Plan\n\n- one\n- two\n");
+            std::fs::write(&path, &original).unwrap();
+            let source = read_editable_artifact_inner(path.to_string_lossy().into_owned()).unwrap();
+            let edited = format!(
+                "{}- three\n\n<script>unsafe()</script>\n",
+                source.raw_content.unwrap()
+            );
+            let result = save_editable_artifact_inner(
+                source.source_path,
+                source.source_kind,
+                edited.clone(),
+                SaveOptions {
+                    markdown_input: Some(MarkdownInput::Source),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+            assert_eq!(std::fs::read(&path).unwrap(), edited.as_bytes());
+            assert_eq!(
+                std::fs::read(result.backup_path).unwrap(),
+                original.as_bytes()
+            );
+            let preview = std::fs::read_to_string(result.preview_path).unwrap();
+            assert!(!preview.contains("<script>unsafe()"));
+        }
+    }
+
+    fn check_managed_preview(kind: &str, in_session: bool) {
+        let dir = tempfile::tempdir().unwrap();
+        let _home = crate::unit_test_dirs::fixture_home(&dir);
+        let session = sidetab_session_dir("owner").unwrap();
+        let folder = if in_session {
+            session.join("artifacts")
+        } else {
+            dir.path().join("shared")
+        };
+        std::fs::create_dir_all(&folder).unwrap();
+        let (path, sibling, content) = if kind == "office" {
+            let path = folder.join("report.docx");
+            write_test_docx(
+                &path,
+                r#"<w:document xmlns:w="w"><w:body><w:p><w:r><w:t>Before</w:t></w:r></w:p></w:body></w:document>"#,
+            );
+            (
+                path,
+                folder.join("report.office.preview.html"),
+                "<p>After</p>",
+            )
+        } else {
+            let path = folder.join("report.md");
+            std::fs::write(&path, "# Before").unwrap();
+            (path, folder.join("report.preview.html"), "# After")
+        };
+        let user_bytes = b"unrelated html\x00\xff";
+        std::fs::write(&sibling, user_bytes).unwrap();
+        let info = preview_info_for_artifact("owner", &path, !in_session).unwrap();
+        assert!(
+            std::fs::read(&sibling).unwrap() == user_bytes,
+            "neighbor was overwritten"
+        );
+        assert!(
+            Path::new(&info.preview_path).starts_with(session.join("artifacts").join("previews"))
+        );
+        let before = std::fs::read(&info.preview_path).unwrap();
+        // A direct write through the existing file would also alter this hard link.
+        let old = dir.path().join("old-preview");
+        std::fs::hard_link(&info.preview_path, &old).unwrap();
+        let saved = save_editable_artifact_inner(
+            info.source_path,
+            info.source_kind,
+            content.to_owned(),
+            SaveOptions {
+                markdown_input: Some(MarkdownInput::Source),
+                preview_path: Some(info.preview_path.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            std::fs::read(&sibling).unwrap() == user_bytes,
+            "neighbor was overwritten"
+        );
+        assert_eq!(saved.preview_path, info.preview_path);
+        assert!(std::fs::read_to_string(&saved.preview_path)
+            .unwrap()
+            .contains("After"));
+        assert_eq!(std::fs::read(&old).unwrap(), before);
+
+        let later = dir.path().join("saved-preview");
+        std::fs::hard_link(&saved.preview_path, &later).unwrap();
+        let previous = std::fs::read(&later).unwrap();
+        if kind == "office" {
+            write_test_docx(
+                &path,
+                r#"<w:document xmlns:w="w"><w:body><w:p><w:r><w:t>Later</w:t></w:r></w:p></w:body></w:document>"#,
+            );
+        } else {
+            std::fs::write(&path, "# Later").unwrap();
+        }
+        let refreshed = preview_info_for_artifact("owner", &path, !in_session).unwrap();
+        assert_eq!(refreshed.preview_path, saved.preview_path);
+        assert!(std::fs::read_to_string(&refreshed.preview_path)
+            .unwrap()
+            .contains("Later"));
+        assert_eq!(std::fs::read(&later).unwrap(), previous);
+        assert!(
+            std::fs::read(&sibling).unwrap() == user_bytes,
+            "neighbor was overwritten"
+        );
+    }
+
+    #[test]
+    fn markdown_preview_never_overwrites_external_neighbor() {
+        check_managed_preview("markdown", false);
+    }
+
+    #[test]
+    fn word_preview_never_overwrites_external_neighbor() {
+        check_managed_preview("office", false);
+    }
+
+    #[test]
+    fn markdown_preview_never_overwrites_session_neighbor() {
+        check_managed_preview("markdown", true);
+    }
+
+    #[test]
+    fn word_preview_never_overwrites_session_neighbor() {
+        check_managed_preview("office", true);
+    }
+
+    #[test]
+    fn editor_r2_time_mismatch_does_not_write_or_back_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let _home = crate::unit_test_dirs::fixture_home(&dir);
+        let path = dir.path().join("shared.md");
+        std::fs::write(&path, "other writer").unwrap();
+        let observed = file_mtime_ms(&path).unwrap() - 1;
+        let result = save_editable_artifact_inner(
+            path.to_string_lossy().into_owned(),
+            "markdown".into(),
+            "local".into(),
+            SaveOptions { expected_mtime_ms: Some(observed), ..Default::default() },
+        );
+        assert_eq!(result.err().as_deref(), Some("原本が変わった"));
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "other writer");
+        assert!(!dir.path().read_dir().unwrap().any(|entry|
+            entry.unwrap().file_name().to_string_lossy().contains(".bak-")));
+    }
+
+    #[test]
+    fn editor_r2_preview_failure_keeps_the_successful_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let _home = crate::unit_test_dirs::fixture_home(&dir);
+        let path = dir.path().join("saved.md");
+        std::fs::write(&path, "before").unwrap();
+        let sessions = crate::test_profile::runtime_dir().unwrap().join("sessions");
+        assert!(sessions.starts_with(dir.path()));
+        std::fs::create_dir_all(&sessions).unwrap();
+        std::fs::write(sessions.join("editor"), "not a directory").unwrap();
+        let saved = save_editable_artifact_inner(
+            path.to_string_lossy().into_owned(),
+            "markdown".into(),
+            "after".into(),
+            SaveOptions { expected_mtime_ms: file_mtime_ms(&path), ..Default::default() },
+        ).unwrap();
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "after");
+        assert_eq!(std::fs::read_to_string(&saved.backup_path).unwrap(), "before");
+        assert_eq!(serde_json::to_value(saved).unwrap()["previewWarning"], true);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn editor_r2_wsl_preview_uses_the_accepted_path_for_access() {
+        let path = Path::new(r"\\wsl$\Ubuntu\home\a.md");
+        let canonical = Path::new(r"\\?\UNC\wsl$\Ubuntu\home\a.md");
+        assert_eq!(checked_artifact_source(path, canonical).unwrap(), path);
+        assert!(checked_artifact_source(path, Path::new(r"\\?\UNC\host\share\a.md")).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn editor_r2_preview_resolves_links_from_the_original_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let _home = crate::unit_test_dirs::fixture_home(&dir);
+        let real = dir.path().join("report.md");
+        std::fs::write(&real, "[link](next.md)").unwrap();
+        let alias = dir.path().join("via-alias");
+        std::fs::create_dir(&alias).unwrap();
+        let path = alias.join("report.md");
+        std::os::unix::fs::symlink(&real, &path).unwrap();
+        std::fs::write(alias.join("next.md"), "next").unwrap();
+        let preview = preview_path_for_artifact("editor", &path, true).unwrap();
+        assert!(std::fs::read_to_string(preview).unwrap().contains("via-alias/next.md"));
+    }
+
+    #[test]
+    fn saving_markdown_creates_no_sibling_preview() {
+        let dir = tempfile::tempdir().unwrap();
+        let _home = crate::unit_test_dirs::fixture_home(&dir);
+        let path = dir.path().join("share.md");
+        std::fs::write(&path, "# Old").unwrap();
+        let saved = save_editable_artifact_inner(
+            path.to_string_lossy().into_owned(),
+            "markdown".into(),
+            "# New".into(),
+            SaveOptions {
+                markdown_input: Some(MarkdownInput::Source),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(!dir.path().join("share.preview.html").exists());
+        assert!(Path::new(&saved.preview_path).starts_with(dir.path()));
     }
 
     #[test]

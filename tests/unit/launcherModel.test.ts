@@ -106,6 +106,14 @@ describe("launcher spec keyboard navigation", () => {
       .map((model) => model.value)).toEqual(["gpt-6-luna", "gpt-5.6-luna"]);
   });
 
+  it("offers persistent only for GPT-6.3 Astra, after ultra", () => {
+    const codex = getCatalogEntry("codex")!;
+    expect(codex.models.filter((model) => getLaunchEfforts(codex, model.value).includes("persistent"))
+      .map((model) => model.value)).toEqual(["gpt-6.3-astra"]);
+    expect(getLaunchEfforts(codex, "gpt-6.3-astra")).toEqual(["low", "medium", "high", "xhigh", "max", "ultra", "persistent"]);
+    expect(getLaunchEfforts(codex)).not.toContain("persistent");
+  });
+
   it("offers all five agy effort steps", () => {
     expect(getLaunchEfforts(getCatalogEntry("agy"), "gemini-4-neon-high")).toEqual(["low", "medium", "high", "xhigh", "max"]);
   });

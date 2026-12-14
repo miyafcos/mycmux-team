@@ -1,6 +1,6 @@
 use super::*;
 use std::sync::atomic::AtomicBool;
-use crate::ailog::{index::{run_index, IndexOptions}, mirror::{self, FreeSpace, MirrorConfig}, transcript::source::{self, SourceConfig}};
+use crate::ailog::{index::{run_index, IndexOptions}, mirror::{self, MirrorConfig}, transcript::source::{self, SourceConfig}};
 
 const IDS: [&str; 3] = ["11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222", "33333333-3333-4333-8333-333333333333"];
 fn put(path: &Path, text: &str) { fs::create_dir_all(path.parent().unwrap()).unwrap(); fs::write(path, text).unwrap(); }
@@ -110,8 +110,6 @@ async fn ailog_indexes_grok_homes_and_ignores_sibling_telemetry() {
     assert!(report.errors.is_empty(),"{:?}",report.errors); assert_eq!(report.files_done,3);
     assert_eq!(crate::ailog::open_db(&db).unwrap().query_row("SELECT COUNT(*) FROM session WHERE kind='grok'",[],|r|r.get::<_,i64>(0)).unwrap(),3);
 }
-struct Plenty;
-impl FreeSpace for Plenty { fn available_bytes(&self,_:&Path)->Option<u64>{Some(u64::MAX)} }
 #[test]
 fn ailog_mirror_separates_same_relative_paths_and_recovery_keeps_provenance() {
     let dir=tempfile::tempdir().unwrap(); let roots=fixture(dir.path(),CliProvider::Codex);
@@ -119,7 +117,7 @@ fn ailog_mirror_separates_same_relative_paths_and_recovery_keeps_provenance() {
     let paths:Vec<_>=active.iter().enumerate().map(|(index,root)|rollout(root,IDS[0],&format!("home-{index}"))).collect();
     let tier=dir.path().join("mirror");
     let config=MirrorConfig {sources:active.iter().map(|root|("codex",root.path.clone())).collect(),tier1_root:dir.path().join("metadata"),tier2_root:Some(tier.clone()),state_path:dir.path().join("state.json")};
-    let report=mirror::run_once_with(&config,&Plenty); assert!(report.errors.is_empty(),"{:?}",report.errors);assert_eq!(report.tier2_written,3);
+    let report=mirror::run_once_with(&config); assert!(report.errors.is_empty(),"{:?}",report.errors);assert_eq!(report.tier2_written,3);
     let destinations:Vec<_>=active.iter().zip(&paths).map(|(root,path)|mirror::mirror_destination(&root.path,path,&tier,"codex").unwrap()).collect();
     assert_eq!(destinations[0],tier.join("codex/2026/11/12").join(format!("rollout-2026-11-12T00-00-00-{}.jsonl.gz",IDS[0])));
     for (index,path) in destinations.iter().enumerate(){assert!(path.is_file());let mut text=String::new();crate::ailog::jsonl::for_each_line(path,crate::ailog::jsonl::Budget {max_bytes:1024*1024,max_lines:100},|line|{text.push_str(line);std::ops::ControlFlow::Continue(())}).unwrap();assert!(text.contains(&format!("home-{index}")));}

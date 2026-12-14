@@ -32,6 +32,14 @@ export function useAilogAutoIndex(open: boolean, onJobsSettled: () => void): voi
     if (!open) return;
     void refreshIndexStatus();
     void refreshSummarizeStatus(summaryPreset);
+    // A history or mirror hold can begin/end while no index job is running.
+    let stopped = false;
+    const checkStorage = async () => {
+      if (!useAilogJobStore.getState().index.status?.running) await refreshIndexStatus();
+      if (!stopped) timer = window.setTimeout(checkStorage, 60_000);
+    };
+    let timer = window.setTimeout(checkStorage, 60_000);
+    return () => { stopped = true; window.clearTimeout(timer); };
   }, [open, refreshIndexStatus, refreshSummarizeStatus, summaryPreset]);
 
   useEffect(() => {

@@ -943,6 +943,131 @@
     }
 
     #[test]
+    fn records_r2_recovers_the_newest_readable_backup_only_when_head_is_missing() {
+        let f = setup_fixture();
+        let head = f.online_dir.join("yamada_11112222");
+        let backup = |name: &str| {
+            let path = head.with_extension(format!("old-{name}"));
+            fs::create_dir(&path).unwrap();
+            path
+        };
+        let missing = backup("a");
+        assert!(read_head_manifest_with_recovery(&head).unwrap().is_none());
+        for name in ["b", "c"] {
+            let manifest = serde_json::json!({
+                "claude_session_id": f.session_id,
+                "summary_line": name,
+            });
+            fs::write(backup(name).join("manifest.json"), manifest.to_string()).unwrap();
+        }
+        fs::write(backup("d").join("manifest.json"), "{").unwrap();
+        let newest = backup("e");
+        let recovered = read_head_manifest_with_recovery(&head).unwrap().unwrap();
+        assert_eq!(recovered["summary_line"], "c");
+        assert!(missing.is_dir() && newest.is_dir());
+        fs::create_dir(&head).unwrap();
+        assert!(read_head_manifest_with_recovery(&head).is_err());
+    }
+
+    #[test]
+    fn records_r2_hybrid_uuid_accepts_only_canonical_grouping() {
+        let cases: Value = serde_json::from_str(include_str!(
+            "../../../../tests/fixtures/savepoint-heads.json"
+        )).unwrap();
+        let accepted = |id: &str| {
+            manifest_identity(&serde_json::json!({
+                "agent_kind": "claude-codex",
+                "agent_session_id": id,
+            })).is_some()
+        };
+        let valid = cases["first"].as_str().unwrap();
+        assert!(accepted(valid) && accepted(&valid.to_ascii_uppercase()));
+        for value in cases["invalid_hybrid_uuids"].as_array().unwrap() {
+            assert!(!accepted(value.as_str().unwrap()), "{value}");
+        }
+    }
+
+    #[test]
+    fn uuidv7_savepoint_heads_survive_collisions_finalization_and_recovery() {
+        let cases: Value = serde_json::from_str(include_str!(
+            "../../../../tests/fixtures/savepoint-heads.json"
+        )).unwrap();
+        let first = cases["first"].as_str().unwrap();
+        let second = cases["second"].as_str().unwrap();
+        for (kind, key) in [
+            (SavepointAgentKind::Codex, "codex"),
+            (SavepointAgentKind::Claude, "claude"),
+            (SavepointAgentKind::ClaudeCodex, "claude-codex"),
+        ] {
+            let f = setup_fixture();
+            let root = kind.transcript_root(&f.home);
+            for id in [first, second] {
+                if kind == SavepointAgentKind::Codex {
+                    let path = root.join(format!("2026/07/14/rollout-2026-07-14T10-00-00-{id}.jsonl"));
+                    write_codex_transcript(&path, id, id, &f.cwd);
+                } else {
+                    let dir = root.join(sanitize_project_dir(&f.cwd));
+                    fs::create_dir_all(&dir).unwrap();
+                    write_transcript(&dir.join(format!("{id}.jsonl")), &f.cwd);
+                }
+            }
+            let publish = |id: &str, mode| {
+                publish_savepoint_impl(
+                    &f.config_path, &f.home, &root, kind, &f.cwd, Some(id), Some(id), None,
+                    mode, Utc::now(), &mut |_| {},
+                ).unwrap()
+            };
+            let a = publish(first, PublishMode::Current);
+            let short = f.online_dir.join(cases[key][0].as_str().unwrap());
+            let long = f.online_dir.join(cases[key][1].as_str().unwrap());
+            assert_eq!(Path::new(&a.bundle_dir), short);
+            let path = short.join("manifest.json");
+            let mut original: Value = read_json(&path).unwrap();
+            original["pinned"] = Value::Bool(true);
+            fs::write(&path, original.to_string()).unwrap();
+
+            let b = publish(second, PublishMode::Current);
+            assert_eq!(Path::new(&b.bundle_dir), long);
+            assert_ne!(a.checkpoint_id, b.checkpoint_id);
+            assert!(!b.updated && b.parent_checkpoint_id.is_none());
+            let other: Value = read_json(&long.join("manifest.json")).unwrap();
+            assert_eq!(other["pinned"], false);
+            assert_eq!(other["agent_session_id"], second);
+            assert_eq!(read_json::<Value>(&path).unwrap(), original);
+
+            fs::rename(&long, long.with_extension("old-crash")).unwrap();
+            let final_b = publish(second, PublishMode::Final(SavepointCloseReason::Manual));
+            assert_eq!(final_b.checkpoint_id, b.checkpoint_id);
+            assert_eq!(read_json::<Value>(&path).unwrap(), original);
+            fs::rename(&short, short.with_extension("old-crash")).unwrap();
+            let child = publish(second, PublishMode::Current);
+            assert_eq!(Path::new(&child.bundle_dir), long);
+            assert_eq!(child.parent_checkpoint_id, Some(b.checkpoint_id));
+            assert_eq!(publish(first, PublishMode::Current).checkpoint_id, a.checkpoint_id);
+            assert_eq!(read_json::<Value>(&path).unwrap()["pinned"], true);
+        }
+    }
+
+    #[test]
+    fn unreadable_savepoint_head_blocks_both_publish_modes_even_with_a_backup() {
+        let f = setup_fixture();
+        let a = publish_fixture(&f, Some(&f.session_id), None, Utc::now());
+        let head = Path::new(&a.bundle_dir);
+        fs::rename(head, head.with_extension("old-crash")).unwrap();
+        fs::create_dir(head).unwrap();
+        let path = head.join("manifest.json");
+        fs::write(&path, "{").unwrap();
+        for mode in [PublishMode::Current, PublishMode::Final(SavepointCloseReason::Manual)] {
+            let err = publish_savepoint_impl(
+                &f.config_path, &f.home, &f.projects_dir, SavepointAgentKind::Claude,
+                &f.cwd, Some(&f.session_id), None, None, mode, Utc::now(), &mut |_| {},
+            ).unwrap_err();
+            assert!(err.contains("manifest.json"), "{err}");
+            assert_eq!(fs::read_to_string(&path).unwrap(), "{");
+        }
+    }
+
+    #[test]
     fn account_home_online_publish_is_rejected_before_creating_a_bundle() {
         let dir=tempdir().unwrap();let root=dir.path().join("base/cli_account_homes/codex/codex-A/sessions");
         let result=publish_savepoint_impl(&dir.path().join("missing.json"),dir.path(),&root,SavepointAgentKind::Codex,"/same/cwd",Some("11111111-1111-4111-8111-111111111111"),None,None,PublishMode::Current,Utc::now(),&mut |_|{});

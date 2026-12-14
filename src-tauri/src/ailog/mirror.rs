@@ -20,7 +20,7 @@ use std::time::{Duration, UNIX_EPOCH};
 use flate2::write::GzEncoder;
 use flate2::Compression;
 use serde::{Deserialize, Serialize};
-use sysinfo::Disks;
+use crate::util::disk_space;
 use tauri::AppHandle;
 
 use crate::ailog::{
@@ -31,7 +31,11 @@ use crate::util::atomic_write::AtomicWrite;
 pub const WARNING_TIER2_LOW_SPACE: &str = "ailog.mirror.warning.tier2_low_space";
 pub const WARNING_TIER2_SPACE_UNKNOWN: &str = "ailog.mirror.warning.tier2_space_unknown";
 
-const TIER2_FREE_SPACE_FLOOR: u64 = 10 * 1024 * 1024 * 1024;
+const TIER2_FREE_SPACE_FLOOR: u64 = 10 * disk_space::GIB;
+const TIER2_RESUME: u64 = 11 * disk_space::GIB;
+const STATE_LOW: &str = "ailog.mirror.warning.state_low_space";
+const STATE_UNKNOWN: &str = "ailog.mirror.warning.state_space_unknown";
+static SPACE: std::sync::LazyLock<disk_space::Watch> = std::sync::LazyLock::new(Default::default);
 // Far enough after launch that the first index pass does not land while the
 // window is still painting and the shells are still starting: a pass stats
 // roughly 22,000 files, and this app's startup cost is already something
@@ -117,22 +121,15 @@ fn run_lock() -> &'static Mutex<u64> {
     LOCK.get_or_init(|| Mutex::new(0))
 }
 
-fn warning_state() -> &'static Mutex<Option<String>> {
-    static WARNING: OnceLock<Mutex<Option<String>>> = OnceLock::new();
-    WARNING.get_or_init(|| Mutex::new(None))
+type Warning = (Option<String>, usize, usize, Option<disk_space::Volume>);
+static WARNING: Mutex<Warning> = Mutex::new((None, 0, 0, None));
+
+pub(crate) fn last_warning() -> Warning {
+    WARNING.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
-pub fn last_warning_code() -> Option<String> {
-    warning_state()
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .clone()
-}
-
-fn set_warning(code: Option<String>) {
-    *warning_state()
-        .lock()
-        .unwrap_or_else(|error| error.into_inner()) = code;
+fn set_warning(code: Option<String>, pending: usize, verified: usize, volume: Option<disk_space::Volume>) {
+    *WARNING.lock().unwrap_or_else(|e| e.into_inner()) = (code, pending, verified, volume);
 }
 
 /// Keep the index current, and keep a full-text copy off this machine.
@@ -146,15 +143,40 @@ fn set_warning(code: Option<String>) {
 /// So the schedule runs the index first and mirrors second. Mirroring is
 /// best-effort insurance; indexing is what actually keeps the analysis whole.
 pub fn start_scheduler(app_handle: AppHandle) {
+    // A held job need not wait for a fresh transcript or the next six-hour
+    // run. Poll only the affected volumes, never rescan the roots while low.
+    let retry_app = app_handle.clone();
+    tauri::async_runtime::spawn(async move {
+        loop {
+            let more = tauri::async_runtime::spawn_blocking(crate::history::retry_pending)
+                .await.unwrap_or(false);
+            tokio::time::sleep(Duration::from_secs(if more { 1 } else { 60 })).await;
+        }
+    });
+    tauri::async_runtime::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            if let Some(hold) = crate::commands::ailog::deferred_index() {
+                let ready = tauri::async_runtime::spawn_blocking(move || {
+                    crate::ailog::db_path().is_ok_and(|p| hold.can_resume(disk_space::available(&p)))
+                }).await.unwrap_or(false);
+                if ready { run_index_pass(&retry_app, Some(hold)).await; }
+            }
+            if last_warning().0.is_some() {
+                let app = retry_app.clone();
+                let _ = tauri::async_runtime::spawn_blocking(move || run_configured(&app, true)).await;
+            }
+        }
+    });
     tauri::async_runtime::spawn(async move {
         let start = tokio::time::Instant::now() + INITIAL_DELAY;
         let mut interval = tokio::time::interval_at(start, RUN_INTERVAL);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             interval.tick().await;
-            run_index_pass(&app_handle).await;
+            run_index_pass(&app_handle, crate::commands::ailog::deferred_index()).await;
             let app_handle = app_handle.clone();
-            let result = tauri::async_runtime::spawn_blocking(move || run_configured(&app_handle)).await;
+            let result = tauri::async_runtime::spawn_blocking(move || run_configured(&app_handle, false)).await;
             match result {
                 Ok(report) => {
                     for error in report.errors {
@@ -169,13 +191,14 @@ pub fn start_scheduler(app_handle: AppHandle) {
     });
 }
 
-/// One incremental index pass. A run already in flight (the user opened the
-/// panel, or the previous tick is still going) is left alone rather than
-/// queued: the next tick will find whatever it did not reach.
-async fn run_index_pass(app_handle: &AppHandle) {
-    // Incremental, never a full rebuild: a scheduled pass must not spend an
-    // hour re-reading everything behind the user's back.
-    let args = crate::commands::ailog::IndexStartArgs { full: false };
+pub(crate) fn retry_args(hold: Option<crate::ailog::index::IndexHold>) -> crate::commands::ailog::IndexStartArgs {
+    crate::commands::ailog::IndexStartArgs { full: hold.is_some_and(|job| job.full) }
+}
+
+// Ordinary scheduled passes stay incremental. Only retry a rebuild explicitly
+// requested before the storage hold.
+async fn run_index_pass(app_handle: &AppHandle, hold: Option<crate::ailog::index::IndexHold>) {
+    let args = retry_args(hold);
     match crate::commands::ailog::ailog_index_start(app_handle.clone(), args).await {
         Ok(result) if result.already_running => {
             crate::diag_warn!("ailog_mirror", "index already running; skipping this tick");
@@ -185,60 +208,39 @@ async fn run_index_pass(app_handle: &AppHandle) {
     }
 }
 
-pub(crate) trait FreeSpace {
-    fn available_bytes(&self, destination: &Path) -> Option<u64>;
-}
-
-struct SystemFreeSpace;
-
-impl FreeSpace for SystemFreeSpace {
-    fn available_bytes(&self, destination: &Path) -> Option<u64> {
-        let disks = Disks::new_with_refreshed_list();
-        available_on_mount(
-            destination,
-            disks.list().iter().map(|disk| (disk.mount_point(), disk.available_space())),
-        )
-    }
-}
-
-fn canonical_destination_ancestor(destination: &Path) -> Option<PathBuf> {
-    for path in destination.ancestors() {
-        match path.canonicalize() {
-            Ok(path) => return Some(path),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(_) => return None,
-        }
-    }
-    None
-}
-
+// Keep the two-argument interface used by the rebuild path. A direct
+// destination probe also covers unlisted mounts and per-user quotas.
 pub(crate) fn available_on_mount<'a>(
     destination: &Path,
-    mounts: impl IntoIterator<Item = (&'a Path, u64)>,
+    _mounts: impl IntoIterator<Item = (&'a Path, u64)>,
 ) -> Option<u64> {
-    let target = path_comparison_key(destination);
-    mounts
-        .into_iter()
-        .filter_map(|(path, available)| {
-            let mount = path_comparison_key(path);
-            target.starts_with(mount.as_ref()).then_some((mount.components().count(), available))
-        })
-        .max_by_key(|(length, _)| *length)
-        .map(|(_, available)| available)
+    disk_space::available(destination)
 }
 
-#[cfg(windows)]
-fn path_comparison_key(path: &Path) -> std::borrow::Cow<'_, Path> {
-    let path = crate::pty::path_norm::strip_extended_length_prefix(&path.to_string_lossy());
-    std::borrow::Cow::Owned(PathBuf::from(path.to_lowercase()))
+fn space_warning(config: &MirrorConfig, root: &Path) -> Option<String> {
+    let available = |path: &Path| available_on_mount(path, std::iter::empty());
+    // The compressed files and the restart stamps can live on different
+    // volumes. Don't start either write without room for both.
+    let target = SPACE.check(root, available(root), TIER2_FREE_SPACE_FLOOR, TIER2_RESUME);
+    let state = SPACE.check(&config.state_path, available(&config.state_path), disk_space::FLOOR, disk_space::RESUME);
+    match (target, state) {
+        (Some(disk_space::Reason::Low), _) => Some(WARNING_TIER2_LOW_SPACE.into()),
+        (Some(disk_space::Reason::Unknown), _) => Some(WARNING_TIER2_SPACE_UNKNOWN.into()),
+        (_, Some(disk_space::Reason::Low)) => Some(STATE_LOW.into()),
+        (_, Some(disk_space::Reason::Unknown)) => Some(STATE_UNKNOWN.into()),
+        _ => None,
+    }
 }
 
-#[cfg(not(windows))]
-fn path_comparison_key(path: &Path) -> std::borrow::Cow<'_, Path> {
-    std::borrow::Cow::Borrowed(path)
+fn warning_volume(config: &MirrorConfig, code: &str) -> Option<disk_space::Volume> {
+    let path = match code {
+        STATE_LOW | STATE_UNKNOWN => &config.state_path,
+        _ => config.tier2_root.as_ref()?,
+    };
+    Some(disk_space::volume(path, disk_space::available(path)))
 }
 
-fn run_configured(app_handle: &AppHandle) -> MirrorReport {
+fn run_configured(app_handle: &AppHandle, retry: bool) -> MirrorReport {
     let _guard = match run_lock().try_lock() {
         Ok(guard) => guard,
         Err(TryLockError::WouldBlock) => {
@@ -249,12 +251,28 @@ fn run_configured(app_handle: &AppHandle) -> MirrorReport {
         }
         Err(TryLockError::Poisoned(error)) => error.into_inner(),
     };
+    let mut volume = None;
     let report = match MirrorConfig::configured(app_handle) {
-        Ok(Some(config)) => run_once_with(&config, &SystemFreeSpace),
+        Ok(Some(config)) => {
+            if retry {
+                if let Some(root) = config.tier2_root.as_deref() {
+                    if let Some(code) = space_warning(&config, root) {
+                        let (_, pending, verified, _) = last_warning();
+                        let volume = warning_volume(&config, &code);
+                        set_warning(Some(code), pending, verified, volume);
+                        return MirrorReport::default();
+                    }
+                }
+            }
+            let report = run_once_with(&config);
+            volume = report.warning_code.as_deref().and_then(|code| warning_volume(&config, code));
+            report
+        }
         Ok(None) => MirrorReport::default(),
         Err(error) => MirrorReport { errors: vec![error], ..Default::default() },
     };
-    set_warning(report.warning_code.clone());
+    set_warning(report.warning_code.clone(), report.tier2_skipped_space,
+        report.tier2_written + report.tier2_skipped_unchanged, volume);
     report
 }
 
@@ -278,11 +296,11 @@ pub(crate) fn set_full_text_root<T: crate::db::storage::PersistentDataTarget + ?
     crate::db::storage::save_ailog_mirror_full_text_root(target, root.as_deref())
         .map_err(String::from)?;
     *revision += 1;
-    set_warning(None);
+    set_warning(None, 0, 0, None);
     Ok(FullTextRootSave { root, revision: *revision })
 }
 
-pub(crate) fn run_once_with(config: &MirrorConfig, free_space: &dyn FreeSpace) -> MirrorReport {
+pub(crate) fn run_once_with(config: &MirrorConfig) -> MirrorReport {
     let Some(tier2_root) = config.tier2_root.as_deref() else {
         return MirrorReport::default();
     };
@@ -294,19 +312,8 @@ pub(crate) fn run_once_with(config: &MirrorConfig, free_space: &dyn FreeSpace) -
             MirrorState::default()
         }
     };
-    let available_bytes = canonical_destination_ancestor(tier2_root)
-        .and_then(|path| free_space.available_bytes(&path));
-    let tier2_enabled = match available_bytes {
-        Some(bytes) if bytes >= TIER2_FREE_SPACE_FLOOR => true,
-        Some(_) => {
-            report.warning_code = Some(WARNING_TIER2_LOW_SPACE.to_string());
-            false
-        }
-        None => {
-            report.warning_code = Some(WARNING_TIER2_SPACE_UNKNOWN.to_string());
-            false
-        }
-    };
+    report.warning_code = space_warning(config, tier2_root);
+    let tier2_enabled = report.warning_code.is_none();
     let tier2_root_before = if tier2_enabled {
         tier2_root.canonicalize().ok()
     } else {
@@ -368,7 +375,7 @@ pub(crate) fn run_once_with(config: &MirrorConfig, free_space: &dyn FreeSpace) -
             }
             }
 
-            if !tier2_enabled {
+            if report.warning_code.is_some() {
                 report.tier2_skipped_space += 1;
                 continue;
             }
@@ -391,6 +398,11 @@ pub(crate) fn run_once_with(config: &MirrorConfig, free_space: &dyn FreeSpace) -
             {
                 report.tier2_skipped_unchanged += 1;
             } else {
+                if let Some(code) = space_warning(config, tier2_root) {
+                    report.warning_code = Some(code);
+                    report.tier2_skipped_space += 1;
+                    continue;
+                }
                 match write_full_gzip(&source, &tier2_destination) {
                     Ok(()) => {
                         report.tier2_written += 1;
@@ -409,6 +421,18 @@ pub(crate) fn run_once_with(config: &MirrorConfig, free_space: &dyn FreeSpace) -
     }
 
     if state_changed {
+        // If local space ran out mid-pass leave the old stamps intact.
+        // Rechecking an already copied file next time is safe.
+        if let Some(reason) = SPACE.check(&config.state_path,
+            disk_space::available(&config.state_path),
+            disk_space::FLOOR, disk_space::RESUME) {
+            report.warning_code = Some(match reason {
+                disk_space::Reason::Low => STATE_LOW,
+                disk_space::Reason::Unknown => STATE_UNKNOWN,
+            }.into());
+            report.tier2_skipped_space += report.tier2_written;
+            return report;
+        }
         if tier2_enabled {
             // A new root can first appear when its first file is written.
             // If an existing root moved during the pass, retry next time.
@@ -462,6 +486,13 @@ pub(crate) fn mirror_destination(
 }
 
 pub(crate) fn write_metadata_gzip(source: &Path, destination: &Path) -> Result<(), String> {
+    if let Some(reason) = SPACE.check(destination, disk_space::available(destination),
+        disk_space::FLOOR, disk_space::RESUME) {
+        return Err(match reason {
+            disk_space::Reason::Low => STATE_LOW,
+            disk_space::Reason::Unknown => STATE_UNKNOWN,
+        }.into());
+    }
     AtomicWrite::new("ailog metadata mirror", "failed to replace ailog metadata mirror")
         .create_parents()
         .write_with(destination, |file| {

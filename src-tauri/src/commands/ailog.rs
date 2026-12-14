@@ -24,11 +24,13 @@ pub const SUMMARIZE_PROGRESS_EVENT: &str = "ailog://summarize-progress";
 /// Live indexer state. One indexing pass runs at a time; a second start
 /// request is refused rather than queued so two writers can never race.
 struct IndexerState {
+    hold: Mutex<Option<index::IndexHold>>,
     running: AtomicBool,
     cancel: Arc<AtomicBool>,
     files_done: AtomicUsize,
     files_total: AtomicUsize,
     sessions: AtomicUsize,
+    reimport: Mutex<Option<index::ReimportSummary>>,
     last_finished_at: Mutex<i64>,
     last_error: Mutex<Option<String>>,
 }
@@ -74,13 +76,59 @@ impl SummarizerState {
 impl IndexerState {
     fn new() -> Self {
         Self {
+            hold: Mutex::new(None),
             running: AtomicBool::new(false),
             cancel: Arc::new(AtomicBool::new(false)),
             files_done: AtomicUsize::new(0),
             files_total: AtomicUsize::new(0),
             sessions: AtomicUsize::new(0),
+            reimport: Mutex::new(None),
             last_finished_at: Mutex::new(0),
             last_error: Mutex::new(None),
+        }
+    }
+
+    async fn run_index_job(
+        &self,
+        mut options: IndexOptions,
+        args: IndexStartArgs,
+        sink: Option<index::ProgressSink>,
+    ) {
+        // Panel refreshes and regular ticks must not downgrade a pending rebuild.
+        options.full = args.full || self.hold.lock().unwrap_or_else(|e| e.into_inner()).is_some_and(|job| job.full);
+        let full = options.full;
+        *self.reimport.lock().unwrap_or_else(|e| e.into_inner()) =
+            full.then(index::ReimportSummary::default);
+        let result = index::run_index(options, self.cancel.clone(), sink).await;
+        *self.hold.lock().unwrap_or_else(|e| e.into_inner()) =
+            result.as_ref().ok().and_then(|report| report.storage_hold);
+        match result {
+            Ok(report) if report.storage_hold.is_some() => {}
+            Ok(report) => {
+                self.sessions.store(report.sessions, Ordering::Relaxed);
+                *self
+                    .last_finished_at
+                    .lock()
+                    .unwrap_or_else(|err| err.into_inner()) = now_ms();
+                if full {
+                    // Never forward source paths or OS errors to the panel.
+                    let summary = report.reimport;
+                    if !report.cancelled && summary.missing + summary.unreadable > 0 {
+                        *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) =
+                            Some("取り込み直しで前のまま残した会話があります。".into());
+                        *self.reimport.lock().unwrap_or_else(|e| e.into_inner()) = Some(summary);
+                    }
+                } else if !report.errors.is_empty() {
+                    *self.last_error.lock().unwrap_or_else(|err| err.into_inner()) =
+                        Some(report.errors.join("; "));
+                }
+            }
+            Err(err) => {
+                *self
+                    .last_error
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner()) = Some(err);
+            }
         }
     }
 }
@@ -88,6 +136,10 @@ impl IndexerState {
 fn indexer_state() -> &'static IndexerState {
     static STATE: OnceLock<IndexerState> = OnceLock::new();
     STATE.get_or_init(IndexerState::new)
+}
+
+pub(crate) fn deferred_index() -> Option<index::IndexHold> {
+    *indexer_state().hold.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 fn summarizer_state() -> &'static SummarizerState {
@@ -215,9 +267,7 @@ pub async fn ailog_index_start(
     };
 
     let mut options = IndexOptions::new(db_path);
-    options.full = args.full;
     options.claude_fallback_root = fallback_root;
-    let cancel = state.cancel.clone();
 
     // The pass owns its own tasks and reports back through the event channel;
     // the command returns as soon as it has been handed off so the UI is never
@@ -240,29 +290,7 @@ pub async fn ailog_index_start(
             })
         };
 
-        let result = index::run_index(options, cancel, Some(sink)).await;
-        let state = indexer_state();
-        match result {
-            Ok(report) => {
-                state.sessions.store(report.sessions, Ordering::Relaxed);
-                *state
-                    .last_finished_at
-                    .lock()
-                    .unwrap_or_else(|err| err.into_inner()) = now_ms();
-                if !report.errors.is_empty() {
-                    *state
-                        .last_error
-                        .lock()
-                        .unwrap_or_else(|err| err.into_inner()) = Some(report.errors.join("; "));
-                }
-            }
-            Err(err) => {
-                *state
-                    .last_error
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner()) = Some(err);
-            }
-        }
+        state.run_index_job(options, args, Some(sink)).await;
         state.running.store(false, Ordering::SeqCst);
         runner_gate().store(false, Ordering::SeqCst);
     });
@@ -535,10 +563,16 @@ pub async fn ailog_index_cancel() -> Result<IndexCancelResult, String> {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct IndexStatus {
+    pub(crate) index_hold: Option<index::IndexHold>,
+    pub(crate) history_hold: Option<crate::history::HistoryHold>,
+    pub(crate) mirror_volume: Option<crate::util::disk_space::Volume>,
+    pub mirror_pending: usize,
+    pub mirror_verified: usize,
     pub running: bool,
     pub files_done: usize,
     pub files_total: usize,
     pub sessions: usize,
+    pub reimport: Option<index::ReimportSummary>,
     pub last_finished_at: i64,
     pub last_error: Option<String>,
     /// Set when the durable mirror had to skip the full-text tier -- the
@@ -554,13 +588,20 @@ pub async fn ailog_index_status() -> Result<IndexStatus, String> {
         .lock()
         .unwrap_or_else(|err| err.into_inner());
 
+    let (mirror_warning_code, mirror_pending, mirror_verified, mirror_volume) = crate::ailog::mirror::last_warning();
     Ok(IndexStatus {
+        index_hold: *state.hold.lock().unwrap_or_else(|e| e.into_inner()),
+        history_hold: crate::history::storage_hold(),
+        mirror_volume,
+        mirror_pending,
+        mirror_verified,
         running: state.running.load(Ordering::SeqCst),
         files_done: state.files_done.load(Ordering::Relaxed),
         files_total: state.files_total.load(Ordering::Relaxed),
         sessions: state.sessions.load(Ordering::Relaxed),
+        reimport: state.reimport.lock().unwrap_or_else(|e| e.into_inner()).clone(),
         last_finished_at: in_memory,
-        mirror_warning_code: crate::ailog::mirror::last_warning_code(),
+        mirror_warning_code,
         last_error: state
             .last_error
             .lock()
@@ -882,6 +923,37 @@ pub async fn set_ailog_mirror_full_text_root(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn storage_merge_automatic_retry_reports_missing_sessions_as_reimports() {
+        use crate::util::disk_space::{simulate, GIB};
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("index.db");
+        let logs = dir.path().join("logs");
+        std::fs::create_dir(&logs).unwrap();
+        let path = logs.join("example.jsonl");
+        std::fs::write(&path, concat!(
+            r#"{"type":"user","sessionId":"example","timestamp":"2026-01-01T01:00:00Z","message":{"role":"user","content":"hello"}}"#,
+            "\n",
+        )).unwrap();
+        let mut options = IndexOptions::new(db.clone());
+        options.roots = vec![(crate::ailog::KIND_CLAUDE, logs)];
+        let state = IndexerState::new();
+        let run = |full| state.run_index_job(options.clone(), IndexStartArgs { full }, None);
+        run(false).await;
+        assert!(state.last_error.lock().unwrap().is_none());
+        std::fs::rename(path, dir.path().join("unavailable")).unwrap();
+        simulate(&db, Some(GIB));
+        run(true).await;
+        assert!(state.hold.lock().unwrap().unwrap().full);
+        assert!(state.last_error.lock().unwrap().is_none());
+        simulate(&db, Some(4 * GIB));
+        run(false).await;
+        assert!(state.hold.lock().unwrap().is_none());
+        let summary = state.reimport.lock().unwrap();
+        assert_eq!(summary.as_ref().map(|s| (s.missing, s.unreadable)), Some((1, 0)));
+        assert_eq!(state.last_error.lock().unwrap().as_deref(), Some("取り込み直しで前のまま残した会話があります。"));
+    }
 
     #[test]
     fn idle_summarize_status_uses_memory_without_opening_the_database() {

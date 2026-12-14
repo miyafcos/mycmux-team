@@ -113,6 +113,8 @@ vi.mock("../../src/lib/ailog", async (importOriginal) => ({
   listenIndexProgress: vi.fn(), listenSummarizeProgress: vi.fn(),
 }));
 
+vi.mock("../../src/lib/appConfirmation", () => ({ confirm: vi.fn() }));
+import { confirm } from "../../src/lib/appConfirmation";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { AiLogPanel as renderPanel, bucketInputRange } from "../../src/components/ailog/AiLogPanel";
@@ -336,6 +338,90 @@ describe("AI log panel single-view flow", () => {
     expect(() => childByName(latest, "PanelMenu")).not.toThrow();
     expect(collect(latest).some((element) => componentName(element.type) === "Segment")).toBe(false);
     expect(collect(latest).some((element) => element.type === "button" && (element.props?.children === "変化" || element.props?.children === "問い" || element.props?.children === "学び" || element.props?.children === "記録" || element.props?.children === "日別"))).toBe(false);
+  });
+
+  it("storage_merge separates a hold from a resumed full pass that fails its space check", () => {
+    vi.mocked(confirm).mockClear();
+    const heading = "空きが足りないため、取り込み直しを始めませんでした。あと 1.2 GB の空きが要ります。";
+    const status = {
+      ...idleIndex, mirrorWarningCode: null, lastError: heading,
+      reimport: { missing: 0, unreadable: 0, details: [] },
+    };
+    const hold = { reason: "low" as const, lastFinishedAt: 1 };
+    useAilogJobStore.setState((s) => ({ index: { ...s.index, autoStarted: false, full: true, status: { ...status, indexHold: hold } } }));
+    expect(collect(harness.render()).some((item) => item.props?.role === "alert")).toBe(false);
+    useAilogJobStore.setState((s) => ({ index: { ...s.index, autoStarted: true, full: false, status } }));
+    const alert = collect(harness.render()).find((item) => item.props?.role === "alert")!;
+    expect(renderToStaticMarkup(createElement("div", alert.props))).toContain(heading);
+    expect(confirm).not.toHaveBeenCalled();
+  });
+
+  it("records_r3_leads_with_space_failures_and_confirms_full_retries", async () => {
+    await useAilogJobStore.getState().startIndex(true);
+    const start = vi.mocked(ailogIndexStart);
+    start.mockClear();
+    for (const heading of [
+      "空きが足りないため、取り込み直しを始めませんでした。あと 1.2 GB の空きが要ります。",
+      "空きを確かめられなかったため、取り込み直しを始めませんでした。",
+      "取り込み直しに失敗しました。",
+    ]) {
+      const status = { ...idleIndex, mirrorWarningCode: null, lastError: heading + "\n詳細情報" };
+      useAilogJobStore.setState((state) => ({ index: { ...state.index, status } }));
+      const alert = collect(harness.render()).find((item) => item.props?.role === "alert")!;
+      const html = renderToStaticMarkup(createElement("div", alert.props));
+      expect(html.split("技術情報")[0]).toContain(heading);
+      expect(html).not.toContain("新しい記録を取り込めませんでした");
+      const retry = collect(alert).find((item) => item.props?.children === "再試行")!;
+      const click = retry.props!.onClick as () => Promise<void>;
+      vi.mocked(confirm).mockResolvedValueOnce(false).mockResolvedValueOnce(true);
+      await click();
+      expect(start).not.toHaveBeenCalled();
+      await click();
+      expect(confirm).toHaveBeenLastCalledWith(expect.stringContaining("前回の取り込み内容を残します"), expect.anything());
+      expect(start).toHaveBeenCalledExactlyOnceWith(true);
+      start.mockClear();
+    }
+  });
+
+  it("records_r3_groups_missing_and_unreadable_conversations_without_raw_errors", () => {
+    const display = (unreadable: number) => {
+      const status = {
+        ...idleIndex, mirrorWarningCode: null, reimportSkipped: 2 + unreadable,
+        reimport: { missing: 2, unreadable, details: unreadable ? ["a.jsonl（読めない）"] : [] },
+        lastError: "open: private/session-id/a.jsonl",
+      };
+      useAilogJobStore.setState((state) => ({ index: { ...state.index, autoStarted: false, status } }));
+      return collect(harness.render()).filter((item) => item.props?.role === "status")
+        .map((item) => renderToStaticMarkup(createElement("div", item.props))).join("");
+    };
+    const missing = display(0);
+    expect(missing).toContain("元の記録が見つからない 2 件の会話は、前のまま残しました。");
+    expect(missing).not.toContain("<details");
+    const both = display(1);
+    expect(both).toContain("読めなかった 1 件の会話は、前のまま残しました。");
+    expect(both).toContain("a.jsonl（読めない）");
+    expect(both).not.toMatch(/open:|private|session-id/);
+  });
+
+  it("records_r2_shows_skips_as_a_warning_and_keeps_space_failures_visible", () => {
+    const display = (lastError: string, reimportSkipped: number) => {
+      const status = { ...idleIndex, mirrorWarningCode: null, lastError, reimportSkipped };
+      useAilogJobStore.setState((state) => ({
+        index: { ...state.index, autoStarted: false, status },
+      }));
+      const messages = collect(harness.render()).filter((item) =>
+        item.type === "div" && ["status", "alert"].includes(String(item.props?.role)),
+      );
+      return messages.map((item) => renderToStaticMarkup(createElement("div", item.props))).join("");
+    };
+
+    const warning = display("S1.jsonl を読み取れませんでした", 1);
+    expect(warning).toContain("1件のファイルを飛ばして取り込み直しました");
+    expect(warning).toContain("S1.jsonl");
+    expect(warning).not.toContain("表示中の集計は前回分です");
+    const error = display("必要な空き 5 GiB、現在の空き 4 GiB", 0);
+    expect(error).toContain("表示中の集計は前回分です");
+    expect(error).toContain("必要な空き 5 GiB、現在の空き 4 GiB");
   });
 
   it("starts incremental index once on open", () => {

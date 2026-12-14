@@ -36,6 +36,7 @@ fn assert_scoped_keychain_absent(_dir: &Path) {}
 struct FakeLogin {
     dir: PathBuf,
     child: Option<Child>,
+    stderr: Option<thread::JoinHandle<String>>,
     cleaned: bool,
 }
 
@@ -47,7 +48,7 @@ impl FakeLogin {
         // Check before constructing the cleanup guard: even a hash collision
         // must never make us delete a pre-existing Keychain item.
         assert_scoped_keychain_absent(&dir);
-        let mut fixture = Self { dir, child: None, cleaned: false };
+        let mut fixture = Self { dir, child: None, stderr: None, cleaned: false };
         fs::write(fixture.dir.join(".fake-cli-test"), TEST_MARKER).unwrap();
         if let Some(store) = config_store {
             fs::write(fixture.dir.join("config.toml"),
@@ -73,11 +74,15 @@ impl FakeLogin {
                 command.env(key, value);
             }
         }
-        fixture.child = Some(command.arg("-B").arg(script).args(args)
+        let mut child = command.arg("-B").arg(script).args(args)
             .env("MYCMUX_E2E_FAKE_CLI", "1").env(env_key, config_dir)
             .current_dir(&fixture.dir).stdin(Stdio::null())
-            .stdout(Stdio::null()).stderr(Stdio::inherit())
-            .spawn().expect("spawn Python 3.9+ fake CLI"));
+            .stdout(Stdio::null()).stderr(Stdio::piped())
+            .spawn().expect("spawn Python 3.9+ fake CLI");
+        let stderr = child.stderr.take().unwrap();
+        fixture.stderr = Some(thread::spawn(move || std::io::read_to_string(stderr)
+            .unwrap_or_else(|error| format!("reading fake CLI stderr: {error}"))));
+        fixture.child = Some(child);
         fixture
     }
 
@@ -85,7 +90,7 @@ impl FakeLogin {
         let started = Instant::now();
         while !self.dir.join(marker).exists() {
             if let Some(status) = self.child.as_mut().unwrap().try_wait().unwrap() {
-                panic!("fake CLI exited before {marker}: {status}");
+                panic!("fake CLI exited before {marker}: {status}\n{}", self.stderr_after_exit());
             }
             assert!(started.elapsed() < DEADLINE, "fake CLI marker timed out: {marker}");
             thread::sleep(Duration::from_millis(25));
@@ -101,12 +106,13 @@ impl FakeLogin {
         loop {
             if let Some(status) = self.child.as_mut().unwrap().try_wait().unwrap() {
                 if !status.success() {
+                    let stderr = self.stderr_after_exit();
                     let invocation = fs::read_to_string(self.dir.join("invocation.json")).ok()
                         .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok());
                     if invocation.as_ref().and_then(|value| value["error_code"].as_i64()) == Some(36) {
-                        panic!("login keychain locked: run from a GUI session (security exit 36)");
+                        panic!("login keychain locked: run from a GUI session (security exit 36)\n{stderr}");
                     }
-                    panic!("fake CLI failed: {status}");
+                    panic!("fake CLI failed: {status}\n{stderr}");
                 }
                 return;
             }
@@ -140,10 +146,17 @@ impl FakeLogin {
         assert_scoped_keychain_absent(&self.dir);
     }
 
+    fn stderr_after_exit(&mut self) -> String {
+        self.stderr.take().unwrap().join().expect("read fake CLI stderr")
+    }
+
     fn stop_child(&mut self) {
         if let Some(mut child) = self.child.take() {
             let _ = child.kill();
             let _ = child.wait();
+        }
+        if let Some(stderr) = self.stderr.take() {
+            let _ = stderr.join();
         }
     }
 }

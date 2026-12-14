@@ -48,11 +48,14 @@ export interface AgentCatalogEntry {
 const CLAUDE_EFFORTS = ["low", "medium", "high", "xhigh", "max"] as const;
 /**
  * Codex's current GPT-6 and 5.6 models support low through max; Astra, Sol
- * and Terra also support ultra. Luna stops at max. Verified against
- * Codex CLI 0.169.0's models_cache.json on 2026-11-18.
+ * and Terra also support ultra. Luna stops at max. GPT-6.3 Astra adds
+ * "persistent" (keep working on long-running tasks). Verified against
+ * Codex CLI 0.177.1's models_cache.json on 2026-12-12.
  */
 const CODEX_EFFORTS = claudeLaunchCatalog.tools.find((tool) => tool.id === "codex")!.efforts;
 const CODEX_LUNA_EFFORTS = CODEX_EFFORTS.filter((effort) => effort !== "ultra");
+const CODEX_PERSISTENT_MODELS: readonly string[] = ["gpt-6.3-astra"];
+const CODEX_PERSISTENT_EFFORTS: readonly string[] = [...CODEX_EFFORTS, "persistent"];
 /** Grok Build 1.0.77 models_cache.json, verified 2026-11-12; 4.5 stops at high. */
 const GROK_EFFORTS = claudeLaunchCatalog.tools.find((tool) => tool.id === "grok")!.efforts;
 const GROK_45_EFFORTS = GROK_EFFORTS.filter((effort) => effort !== "xhigh");
@@ -66,7 +69,8 @@ const AGY_EFFORTS = claudeLaunchCatalog.tools.find((tool) => tool.id === "agy")!
 const CLAUDE_MODELS: readonly ModelChoice[] = claudeLaunchCatalog.subagentModels;
 
 /**
- * Listed entries in Codex CLI 0.169.0's models_cache.json, verified 2026-11-18.
+ * Listed entries in Codex CLI 0.177.1's models_cache.json, verified 2026-12-12,
+ * plus gpt-5.6-sol/terra, which that cache now hides; they stay so saved choices keep a row.
  * Keep generations explicit so an old saved choice is never silently upgraded.
  */
 const CODEX_MODELS: readonly ModelChoice[] = claudeLaunchCatalog.tools.find((tool) => tool.id === "codex")!.models;
@@ -238,6 +242,7 @@ export function getLaunchEfforts(
     const installedEfforts = models?.find((choice) => choice.value === value)?.efforts;
     if (installedEfforts !== undefined) return installedEfforts;
     if (["gpt-6-luna", "gpt-5.6-luna"].includes(value)) return CODEX_LUNA_EFFORTS;
+    if (CODEX_PERSISTENT_MODELS.includes(value)) return CODEX_PERSISTENT_EFFORTS;
   }
   if (entry?.cli === "grok" && model?.trim() === "grok-4.5") {
     return GROK_45_EFFORTS;

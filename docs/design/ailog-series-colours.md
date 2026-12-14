@@ -57,7 +57,7 @@ OpenAI がブルーなのは、サイドバーで見慣れた Codex の色に揃
 
 ```
 anthropic: fable-5.2 > opus-5.5 > sonnet-5.5 > haiku-5.5          (4 rungs)
-openai:    gpt-6.2-astra > gpt-6.2-sol > gpt-6-luna                (3 rungs)
+openai:    gpt-6.3-astra > gpt-6.2-sol > gpt-6-luna                (3 rungs)
 xai:       grok-4.7                                              (1 rung)
 google:    gemini-4-carbon > gemini-4-hydrogen > gemini-3.5-flash-lite (3 rungs)
 ```
@@ -70,6 +70,9 @@ Gemini 3.8 Flash は Hydrogen と同じ高速段の muted 色にする。Carbon 
 
 `model` 軸では variant が畳まれた display family (`gpt-5.6`) が届く。ティアが確定しないので
 `FAMILY_REPRESENTATIVE` で代表段に解決する。**未登録扱いにはしない** (ハッチを出さない)。
+2026-12-12 に `gpt-6.3-astra` が最上段に入り、`gpt-6.2-astra` は旧世代として最上段の muted 色になった。
+`gpt-6.2` の family は現行の `gpt-6.2-sol` の段で塗る (旧世代の Astra で塗ると、現行の Sol の使用量まで
+古い色に見えるため)。
 
 ## 辞書に無いモデル
 

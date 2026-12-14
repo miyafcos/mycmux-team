@@ -1,10 +1,10 @@
-//! Balance the three +1 native handles leaked by tauri-runtime-wry 2.10.1.
+//! Balance the three +1 native handles leaked by tauri-runtime-wry 2.11.4.
 //!
 //! Its with_webview branch calls Retained::into_raw for WKWebView, the
 //! WKUserContentController and NSWindow. PlatformWebview has no Drop. Take
 //! each handle exactly once inside its main-thread closure, and release at
 //! closure exit (including unwinding). Do NOT use retain() here.
-//! The Python ownership contract pins tauri-runtime-wry = 2.10.1: an upstream
+//! The Python ownership contract pins tauri-runtime-wry = 2.11.4: an upstream
 //! ownership fix must fail that test before these from_raw calls can overrelease.
 use objc2::{rc::Retained, runtime::AnyObject};
 use tauri::webview::PlatformWebview;

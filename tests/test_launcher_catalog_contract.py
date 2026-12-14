@@ -33,6 +33,7 @@ LAUNCHER_SH = ROOT / "src-tauri" / "src" / "launcher.sh"
 # Fixed model snapshots from the checked CLIs (id, display label).
 REFRESHED_MODELS = {
     "codex": [
+        ("gpt-6.3-astra", "Astra (6.3)"),
         ("gpt-6.2-sol", "Sol (6.2)"),
         ("gpt-6.2-astra", "Astra (6.2)"),
         ("gpt-6.1-terra", "Terra (6.1)"),
@@ -806,40 +807,45 @@ def test_a_model_that_could_be_read_as_a_flag_is_dropped(case_id: str) -> None:
 # that is off by one on one side, which is exactly what a menu gets wrong.
 
 # (id, target, POSIX key bytes, PowerShell key names, typed lines, expected)
-# Codex: default, Sol 6.2, Astra 6.2, Terra 6.1, Sol 6.1, Astra 6, Sol 6,
-# Luna 6, Sol 5.6, Terra 5.6, Luna 5.6, type-in (shortcut 0).
-# Efforts: 1 default, 2 low, 3 medium, 4 high, 5 xhigh, 6 max, 7 ultra
-# (Luna has no ultra; its type-in row is 7).
+# Codex: default, Astra 6.3, Sol 6.2, Astra 6.2, Terra 6.1, Sol 6.1, Astra 6,
+# Sol 6, Luna 6, Sol 5.6, Terra 5.6, Luna 5.6, type-in (shortcut 0).
+# Efforts: 1 default, 2 low, 3 medium, 4 high, 5 xhigh, 6 max, 7 ultra,
+# 8 persistent on Astra 6.3 only (Luna has no ultra; its type-in row is 7).
 MENU_CASES = [
     ("omp-sol-xhigh", "omp", "75", ["7", "5"], [], "openai-codex/gpt-6-sol|xhigh"),
     ("omp-terra-56", "omp", "46", ["4", "6"], [], "openai-codex/gpt-5.6-terra|max"),
-    ("sol-62-ultra", "codex", "27", ["2", "7"], [], "gpt-6.2-sol|ultra"),
-    ("astra-62-ultra", "codex", "37", ["3", "7"], [], "gpt-6.2-astra|ultra"),
-    ("sol-61-max", "codex", "56", ["5", "6"], [], "gpt-6.1-sol|max"),
-    ("terra-61-max", "codex", "46", ["4", "6"], [], "gpt-6.1-terra|max"),
-    ("terra-61-claude-codex", "claude-codex", "46", ["4", "6"], [], "gpt-6.1-terra|max"),
-    ("digits", "codex", "94", ["9", "4"], [], "gpt-5.6-sol|high"),
+    ("astra-63-ultra", "codex", "27", ["2", "7"], [], "gpt-6.3-astra|ultra"),
+    ("astra-63-persistent", "codex", "28", ["2", "8"], [], "gpt-6.3-astra|persistent"),
+    # Up twice skips type-in and selects the last offered effort.
+    ("astra-63-cap", "codex", "2\\x1b[A\\x1b[A\\n", ["2", "up", "up", "enter"], [], "gpt-6.3-astra|persistent"),
+    ("astra-62-cap", "codex", "4\\x1b[A\\x1b[A\\n", ["4", "up", "up", "enter"], [], "gpt-6.2-astra|ultra"),
+    ("sol-62-ultra", "codex", "37", ["3", "7"], [], "gpt-6.2-sol|ultra"),
+    ("astra-62-ultra", "codex", "47", ["4", "7"], [], "gpt-6.2-astra|ultra"),
+    ("sol-61-max", "codex", "66", ["6", "6"], [], "gpt-6.1-sol|max"),
+    ("terra-61-max", "codex", "56", ["5", "6"], [], "gpt-6.1-terra|max"),
+    ("terra-61-claude-codex", "claude-codex", "56", ["5", "6"], [], "gpt-6.1-terra|max"),
+    ("digits", "codex", "94", ["9", "4"], [], "gpt-6-luna|high"),
     (
         "arrows",
         "codex",
-        "\\x1b[B" * 7 + "\\n\\x1b[B\\n",
-        ["down"] * 7 + ["enter", "down", "enter"],
+        "\\x1b[B" * 8 + "\\n\\x1b[B\\n",
+        ["down"] * 8 + ["enter", "down", "enter"],
         [],
         "gpt-6-luna|low",
     ),
-    ("astra-ultra", "codex", "67", ["6", "7"], [], "gpt-6-astra|ultra"),
-    ("sol-ultra", "codex", "77", ["7", "7"], [], "gpt-6-sol|ultra"),
-    ("luna-max", "codex", "86", ["8", "6"], [], "gpt-6-luna|max"),
+    ("astra-ultra", "codex", "77", ["7", "7"], [], "gpt-6-astra|ultra"),
+    ("sol-ultra", "codex", "87", ["8", "7"], [], "gpt-6-sol|ultra"),
+    ("luna-max", "codex", "96", ["9", "6"], [], "gpt-6-luna|max"),
     ("legacy-luna-max", "codex", "\\x1b[A\\x1b[A\\n6", ["up", "up", "enter", "6"], [], "gpt-5.6-luna|max"),
     ("terra-56-arrows", "codex", "\\x1b[A" * 3 + "\\n4", ["up"] * 3 + ["enter", "4"], [], "gpt-5.6-terra|high"),
     # Up from default selects type-in, then max: Luna's last effort.
-    ("luna-cap", "codex", "8\\x1b[A\\x1b[A\\n", ["8", "up", "up", "enter"], [], "gpt-6-luna|max"),
+    ("luna-cap", "codex", "9\\x1b[A\\x1b[A\\n", ["9", "up", "up", "enter"], [], "gpt-6-luna|max"),
     # Enter twice is the launch that happened before this menu existed.
     ("defaults", "claude", "\\n\\n", ["enter", "enter"], [], "|"),
     ("escape", "claude", "\\x1b", ["esc"], [], "CANCELLED"),
     ("typed", "codex", "0gpt-5.6-custom\\n1", ["0", "1"], ["gpt-5.6-custom"], "gpt-5.6-custom|"),
     ("typed-claude-codex", "claude-codex", "0gpt-6.1-terra\\n6", ["0", "6"], ["gpt-6.1-terra"], "gpt-6.1-terra|max"),
-    ("typed-effort", "codex", "50high\\n", ["5", "0"], ["high"], "gpt-6.1-sol|high"),
+    ("typed-effort", "codex", "60high\\n", ["6", "0"], ["high"], "gpt-6.1-sol|high"),
     ("typed-arrows", "codex", "\\x1b[A\\ngpt-5.6-custom\\n1", ["up", "enter", "1"], ["gpt-5.6-custom"], "gpt-5.6-custom|"),
     # Grok: default, 4.7, 4.7 Fast, 4.6, 4.5, type-in (row 6; shortcut 0 also works).
     ("typed-grok", "grok", "6grok-4-fast\\n4", ["6", "4"], ["grok-4-fast"], "grok-4-fast|high"),
@@ -942,7 +948,7 @@ if ($found -ne $wantFunctions.Count) { throw "expected $($wantFunctions.Count) f
 
 function Get-MycmuxClaudeCodexModelChoices { return @() }
 
-$wantVars = @("ClaudeModels","CodexModels","AgyModels","GrokModels","OmpModels","CursorModels","ClaudeEfforts","CodexEfforts","AgyEfforts","GrokEfforts","OmpEfforts","LaunchSpecCatalog")
+$wantVars = @("ClaudeModels","CodexModels","AgyModels","GrokModels","OmpModels","CursorModels","ClaudeEfforts","CodexEfforts","CodexPersistentModels","AgyEfforts","GrokEfforts","OmpEfforts","LaunchSpecCatalog")
 foreach ($a in $ast.FindAll({
   param($n) $n -is [System.Management.Automation.Language.AssignmentStatementAst]
 }, $true)) {

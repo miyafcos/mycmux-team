@@ -17,6 +17,10 @@ impl Fixture {
         let output = Command::new(if cfg!(windows) { "python" } else { "python3" }).arg("-B").args([script.to_str().unwrap(),self.home.to_str().unwrap(),action]).output().unwrap();
         assert!(output.status.success(),"{}",String::from_utf8_lossy(&output.stderr));
     }
+    fn run_git(&self, args: &[&str]) {
+        let output = Command::new("git").arg("-C").arg(&self.home).args(args).output().unwrap();
+        assert!(output.status.success(), "git {args:?}: {output:?}");
+    }
     fn item(&self, service: &str, name: &str, layer: u8, kind: &str, allowed: bool) -> Item {
         let path = self.home.join(name);
         Item { id: format!("{service}:{kind}:{name}"),service:service.into(),layer,display_name:safe::basename(&path),path:Some(path.to_string_lossy().into()),
@@ -95,8 +99,8 @@ fn git_binary_and_memory_never_read_bodies() {
 #[test]
 fn git_renamed_memory_stays_hidden_and_unknown_author_stays_unknown() {
     let f=Fixture::new();
-    let out=Command::new("git").args(["-C",f.home.to_str().unwrap(),"mv",".codex/memories/MEMORY.md",".claude/rules/moved.md"]).output().unwrap(); assert!(out.status.success());
-    let out=Command::new("git").args(["-C",f.home.to_str().unwrap(),"-c","user.name=Fixture Writer","-c","user.email=writer@example.test","commit","-qm","Move fixture document"]).output().unwrap(); assert!(out.status.success());
+    f.run_git(&["mv",".codex/memories/MEMORY.md",".claude/rules/moved.md"]);
+    f.run_git(&["-c","user.name=Fixture Writer","-c","user.email=writer@example.test","commit","-qm","Move fixture document"]);
     let item=f.get(".claude/rules/moved.md","claude","rule",3,true); let log=git(&f,&item);
     for change in &log.changes {
         let diff=git::diff(&f.home,&f.home,&item,change.hash.as_ref().unwrap(),&git::Runner::default()).unwrap();
@@ -110,11 +114,10 @@ fn git_renamed_memory_is_not_projected_as_settings() {
     let f=Fixture::new();
     let memory=f.home.join(".codex/memories/private-note.json");
     fs::write(&memory,format!("{{\"model\":\"{MEMORY}\",\"env\":{{\"KEY\":\"{SECRET}\"}}}}")).unwrap();
-    let run=|args:&[&str]| assert!(Command::new("git").arg("-C").arg(&f.home).args(args).status().unwrap().success());
-    run(&["add",".codex/memories/private-note.json"]);
-    run(&["-c","user.name=Fixture Writer","-c","user.email=writer@example.test","commit","-qm","Add fixture memory metadata"]);
-    run(&["mv",".codex/memories/private-note.json",".claude/settings.local.json"]);
-    run(&["-c","user.name=Fixture Writer","-c","user.email=writer@example.test","commit","-qm","Rename fixture memory to settings"]);
+    f.run_git(&["add",".codex/memories/private-note.json"]);
+    f.run_git(&["-c","user.name=Fixture Writer","-c","user.email=writer@example.test","commit","-qm","Add fixture memory metadata"]);
+    f.run_git(&["mv",".codex/memories/private-note.json",".claude/settings.local.json"]);
+    f.run_git(&["-c","user.name=Fixture Writer","-c","user.email=writer@example.test","commit","-qm","Rename fixture memory to settings"]);
     let item=f.get(".claude/settings.local.json","claude","settingsLocal",2,false); let log=git(&f,&item);
     assert_eq!(log.changes.len(),2);
     for change in &log.changes {
@@ -128,8 +131,8 @@ fn historical_symlink_is_not_read_as_a_document() {
     let f=Fixture::new(); let path=f.home.join(".claude/rules/link.md");
     std::os::unix::fs::symlink("../../auth.json",&path).unwrap();
     let commit=|subject:&str| {
-        assert!(Command::new("git").args(["-C",f.home.to_str().unwrap(),"add",".claude/rules/link.md"]).status().unwrap().success());
-        assert!(Command::new("git").args(["-C",f.home.to_str().unwrap(),"-c","user.name=Fixture Writer","-c","user.email=writer@example.test","commit","-qm",subject]).status().unwrap().success());
+        f.run_git(&["add",".claude/rules/link.md"]);
+        f.run_git(&["-c","user.name=Fixture Writer","-c","user.email=writer@example.test","commit","-qm",subject]);
     };
     commit("Add fixture link"); fs::remove_file(&path).unwrap(); fs::write(&path,"Public fixture rule").unwrap(); commit("Replace fixture link");
     let item=f.get(".claude/rules/link.md","claude","rule",3,true); let log=git(&f,&item);

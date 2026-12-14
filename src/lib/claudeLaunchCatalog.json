@@ -27,6 +27,10 @@
       "prompt": "codex",
       "models": [
         {
+          "value": "gpt-6.3-astra",
+          "label": "Astra (6.3)"
+        },
+        {
           "value": "gpt-6.2-sol",
           "label": "Sol (6.2)"
         },

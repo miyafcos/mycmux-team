@@ -129,7 +129,7 @@ describe("Codex cache choices", () => {
     arrange();
     await render(entry);
     expect(seen).toEqual(entry.models);
-    expect(seen.map((choice) => choice.value).slice(0, 2)).toEqual(["gpt-6.2-sol", "gpt-6.2-astra"]);
+    expect(seen.map((choice) => choice.value).slice(0, 3)).toEqual(["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.2-astra"]);
     expect(getLaunchEfforts(entry, "gpt-6-luna", seen)).not.toContain("ultra");
   });
 

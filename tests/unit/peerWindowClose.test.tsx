@@ -9,7 +9,7 @@ const mocks = vi.hoisted(() => ({
   handoff: vi.fn(async (_label: string, _event: string, _payload: unknown) => {}),
   takePending: vi.fn(async (): Promise<import("../../src/lib/ipc").WorkspaceConfig[]> => []),
   close: null as null | ((event: { preventDefault: () => void }) => Promise<void>),
-  confirm: vi.fn(async () => true),
+  confirm: vi.fn<typeof import("../../src/lib/paneCloseConfirmation").confirmPaneClose>(async () => true),
   intent: vi.fn(async (_closing: boolean, _persist?: true) => {}),
   dispatchIntent: vi.fn<(args: { closing: boolean; sequence?: number }) => Promise<void>>(),
   kill: vi.fn(async (_id: string) => {}),
@@ -73,6 +73,7 @@ vi.mock("../../src/components/feedback/feedbackApi", () => ({
 }));
 import { FeedbackDialog } from "../../src/components/feedback/FeedbackDialog";
 
+import { cancelAppConfirmations } from "../../src/lib/appConfirmation";
 import * as socketListener from "../../src/components/layout/SocketListener";
 import { useWorkspacePersist, toConfig, toTransferConfig, __resetWindowCloseStateForTests, WINDOW_CLOSE_TIMEOUT_MS } from "../../src/components/layout/SocketListener";
 import { useWorkspaceListStore } from "../../src/stores/workspaceListStore";
@@ -141,6 +142,7 @@ describe("native close-request path scopes its victims to the closing window", (
     host = document.createElement("div"); document.body.appendChild(host); root = createRoot(host);
   });
   afterEach(async () => {
+    cancelAppConfirmations();
     await act(async () => root.unmount()); host.remove();
     vi.useRealTimers(); vi.restoreAllMocks(); vi.unstubAllGlobals();
     useWorkspaceListStore.setState(original, true); setWindowRole(false);
@@ -207,7 +209,7 @@ describe("native close-request path scopes its victims to the closing window", (
     const dependencies = {
       agentWireTrialBoot: () => true, useWorkspaceListStore,
       prepareTrialWorkspaceClose: prepare, prepareTrialWindowClose: prepare,
-      confirmPaneClose: confirm, closeWorkspaceAfterConfirmation: (_id: string, plan: TrialCloseResult) => finish(plan),
+      confirmPaneClose: confirm, closeWorkspaceAfterConfirmation: (_id: string, ...args: Parameters<typeof finish>) => finish(...args),
       closePreparedTrialWindow: finish, closeWindowWorkspacesAndDestroy: vi.fn(),
       trialClosePresentation, useCallback: (invoke: unknown) => invoke,
       panes: initial.panes, pane: initial.panes[0], tabs: initial.panes[0].tabs,
@@ -221,7 +223,7 @@ describe("native close-request path scopes its victims to the closing window", (
     ))(...Object.values(dependencies));
     await run(initial.id);
     expect(confirm.mock.calls[0][0].flatMap(pane => pane.tabs.map(tab => tab.sessionId))).toContain("synthetic-added");
-    expect(finish).toHaveBeenCalledWith(expect.objectContaining({ operation: "synthetic-close" }));
+    expect(finish).toHaveBeenCalledWith(expect.objectContaining({ operation: "synthetic-close" }), expect.any(Set));
   });
 
   it.each(["partial", "complete"] as const)("C2BF keeps the replacement after a %s workspace close reply", async phase => {
@@ -638,29 +640,162 @@ describe("native close-request path scopes its victims to the closing window", (
     ]);
   });
 
-  it.each(["metadata", "fragments", "save", "kill"] as const)(
-    "destroys the window after a hung %s and accepts a second close request",
-    async (hungStep) => {
+  it("close-r2 saves after a non-timeout metadata failure following confirmation", async () => {
+    await boot("main");
+    const failure = new Error("metadata unavailable");
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    mocks.metadata.mockResolvedValueOnce({}).mockRejectedValueOnce(failure);
+    mocks.save.mockClear();
+    const closing = mocks.close!({ preventDefault: vi.fn() });
+    await vi.waitFor(() => expect(mocks.destroy.mock.calls.length || document.querySelector('[role="dialog"]')).toBeTruthy());
+    expect(document.querySelector('[role="dialog"]')).toBeNull();
+    await closing;
+    expect(mocks.confirm.mock.invocationCallOrder[0]).toBeLessThan(mocks.metadata.mock.invocationCallOrder.at(-1)!);
+    expect(warn).toHaveBeenCalledWith("[persist] Failed to flush pty metadata snapshot:", failure);
+    expect(mocks.save).toHaveBeenCalledOnce();
+    expect(mocks.save.mock.invocationCallOrder[0]).toBeLessThan(mocks.intent.mock.invocationCallOrder[0]);
+    expect(mocks.destroy).toHaveBeenCalledOnce();
+  });
+
+  it.each(["metadata", "fragments"] as const)(
+    "close-r2 explains a pre-confirmation %s timeout only in a normal window",
+    async step => {
+      await boot("main");
+      vi.useFakeTimers();
+      vi.spyOn(console, "warn").mockImplementation(() => {});
+      const pending = new Promise<never>(() => {});
+      if (step === "metadata") mocks.metadata.mockReturnValue(pending);
+      else mocks.getFragments.mockReturnValue(pending);
+      for (const trial of [false, true]) {
+        if (trial) bootTrial();
+        useToastStore.setState({ toasts: [] });
+        const closing = mocks.close!({ preventDefault: vi.fn() });
+        await vi.advanceTimersByTimeAsync(WINDOW_CLOSE_TIMEOUT_MS - 1);
+        expect(useToastStore.getState().toasts).toEqual([]);
+        await vi.advanceTimersByTimeAsync(1);
+        await closing;
+        expect(useToastStore.getState().toasts.map(toast => toast.message)).toEqual(trial ? [] : [
+          "ウィンドウの状態を確認できなかったため、閉じませんでした。もう一度 × を押してください。",
+        ]);
+        expect(mocks.confirm).not.toHaveBeenCalled();
+        expect(mocks.intent).not.toHaveBeenCalled();
+        expect(mocks.kill).not.toHaveBeenCalled();
+        expect(mocks.destroy).not.toHaveBeenCalled();
+      }
+    },
+  );
+
+  it.each(["metadata", "fragments"] as const)(
+    "COR-003 cancels before confirmation on a hung %s and permits another close",
+    async step => {
+      await boot("main");
+      vi.useFakeTimers();
+      vi.spyOn(console, "warn").mockImplementation(() => {});
+      let reply!: () => void;
+      if (step === "metadata") mocks.metadata.mockReturnValueOnce(new Promise(resolve => { reply = () => resolve({}); }));
+      else mocks.getFragments.mockReturnValueOnce(new Promise(resolve => { reply = () => resolve(mocks.fragments); }));
+      mocks.save.mockClear();
+      const first = mocks.close!({ preventDefault: vi.fn() });
+      await vi.advanceTimersByTimeAsync(WINDOW_CLOSE_TIMEOUT_MS - 1);
+      expect(mocks.confirm).not.toHaveBeenCalled();
+      expect(mocks.intent).not.toHaveBeenCalled();
+      await mocks.close!({ preventDefault: vi.fn() });
+      await vi.advanceTimersByTimeAsync(2);
+      await first;
+      reply();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(mocks.confirm).not.toHaveBeenCalled();
+      expect(mocks.save).not.toHaveBeenCalled();
+      expect(mocks.intent).not.toHaveBeenCalled();
+      expect(mocks.kill).not.toHaveBeenCalled();
+      expect(mocks.destroy).not.toHaveBeenCalled();
+      expect(alive.size).toBe(4);
+      expect(useWorkspaceListStore.getState().workspaces[0].id).toBe("victim-ws");
+      mocks.confirm.mockResolvedValueOnce(false);
+      await mocks.close!({ preventDefault: vi.fn() });
+      expect(mocks.confirm).toHaveBeenCalledExactlyOnceWith(expect.any(Array), "window", { peerWindowCount: 1 });
+      expect(mocks.intent).not.toHaveBeenCalled();
+      await mocks.close!({ preventDefault: vi.fn() });
+      expect(mocks.destroy).toHaveBeenCalledOnce();
+    },
+  );
+
+  it.each(["metadata timeout", "save timeout", "save rejection", "fragment rejection"] as const)(
+    "COR-003 returns to the window on Escape after %s and ignores a late response",
+    async step => {
+      await boot("main");
+      vi.useFakeTimers();
+      vi.spyOn(console, "warn").mockImplementation(() => {});
+      let reply!: () => void;
+      const late = new Promise<void>(resolve => { reply = resolve; });
+      if (step === "metadata timeout") mocks.metadata.mockResolvedValueOnce({}).mockReturnValueOnce(late.then(() => ({})));
+      if (step === "save timeout") mocks.save.mockReturnValueOnce(late);
+      if (step === "save rejection") mocks.save.mockRejectedValueOnce(new Error("write failed"));
+      if (step === "fragment rejection") mocks.getFragments.mockResolvedValueOnce(mocks.fragments).mockRejectedValueOnce(new Error("read failed"));
+      const close = mocks.close!({ preventDefault: vi.fn() });
+      await vi.advanceTimersByTimeAsync(WINDOW_CLOSE_TIMEOUT_MS - 1);
+      if (step.endsWith("timeout")) expect(document.querySelector('[role="dialog"]')).toBeNull();
+      await vi.advanceTimersByTimeAsync(2);
+      expect(mocks.confirm).toHaveBeenCalledOnce();
+      expect(mocks.intent).not.toHaveBeenCalled();
+      const dialog = document.querySelector('[role="dialog"]');
+      expect(dialog?.textContent).toContain("保存");
+      expect([...dialog!.querySelectorAll("button")].map(button => button.textContent)).toEqual(["戻る", "保存せずに閉じる"]);
+      document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+      await close;
+      reply();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(document.querySelector('[role="dialog"]')).toBeNull();
+      expect(mocks.kill).not.toHaveBeenCalled();
+      expect(mocks.destroy).not.toHaveBeenCalled();
+      expect(alive.size).toBe(4);
+      await mocks.close!({ preventDefault: vi.fn() });
+      expect(mocks.confirm).toHaveBeenCalledTimes(2);
+      expect(mocks.destroy).toHaveBeenCalledOnce();
+    },
+  );
+
+  it.each(["timeout", "rejection"])("COR-003 requires explicit consent to close after a save %s", async failure => {
+    await boot("main");
+    vi.useFakeTimers();
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    if (failure === "timeout") mocks.save.mockReturnValueOnce(new Promise(() => {}));
+    else mocks.save.mockRejectedValueOnce(new Error("write failed"));
+    const closing = mocks.close!({ preventDefault: vi.fn() });
+    await vi.advanceTimersByTimeAsync(WINDOW_CLOSE_TIMEOUT_MS * 3);
+    expect(mocks.intent).not.toHaveBeenCalled();
+    expect(mocks.kill).not.toHaveBeenCalled();
+    const button = [...document.querySelectorAll<HTMLButtonElement>('[role="dialog"] button')]
+      .find(button => button.textContent === "保存せずに閉じる");
+    expect(button).toBeDefined();
+    button!.click();
+    await vi.advanceTimersByTimeAsync(WINDOW_CLOSE_TIMEOUT_MS + 1);
+    await closing;
+    expect(mocks.intent).toHaveBeenCalledExactlyOnceWith(true);
+    expect(mocks.destroy).toHaveBeenCalledOnce();
+    expect([...alive].sort()).toEqual(["keeper-a", "keeper-b"]);
+  });
+
+  it(
+    "destroys the window after a hung kill and accepts a second close request",
+    async () => {
       await boot("main");
       vi.useFakeTimers();
       const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
       const pending = new Promise<never>(() => {});
-      if (hungStep === "metadata") mocks.metadata.mockReturnValue(pending);
-      if (hungStep === "fragments") mocks.getFragments.mockReturnValue(pending);
-      if (hungStep === "save") mocks.save.mockReturnValue(pending);
-      if (hungStep === "kill") mocks.kill.mockReturnValue(pending);
+      mocks.kill.mockReturnValue(pending);
       const first = mocks.close!({ preventDefault: vi.fn() });
       await act(async () => {
         await vi.advanceTimersByTimeAsync(WINDOW_CLOSE_TIMEOUT_MS - 1);
         expect(mocks.destroy).not.toHaveBeenCalled();
-        if (hungStep === "kill") expect(mocks.kill).toHaveBeenCalledTimes(2);
+        expect(mocks.kill).toHaveBeenCalledTimes(2);
         await vi.advanceTimersByTimeAsync(WINDOW_CLOSE_TIMEOUT_MS * 10);
         await first;
       });
       expect(mocks.destroy).toHaveBeenCalledOnce();
       expect(mocks.kill.mock.calls.map(([id]) => id)).toEqual(["victim-a", "victim-b"]);
       expect(useWorkspaceListStore.getState().workspaces).toEqual([]);
-      expect(warn).toHaveBeenCalledWith("[window-close] Continuing after timeout:", expect.any(String));
+      expect(warn).toHaveBeenCalledWith("[window-close] Timed out:", expect.any(String));
       const second = mocks.close!({ preventDefault: vi.fn() });
       await act(async () => {
         await vi.advanceTimersByTimeAsync(WINDOW_CLOSE_TIMEOUT_MS * 10);
@@ -736,6 +871,184 @@ describe("native close-request path scopes its victims to the closing window", (
     expect(usePaneMetadataStore.getState().metadata).toBe(metadataBeforeLateReply);
   });
 
+
+  describe("editor R2 close approval", () => {
+    const draft = { owner: "victim-a", sourcePath: "/test/a.md", sourceMtimeMs: 3,
+      dirty: true, content: "keep me", revision: 1 };
+    const key = "victim-draft";
+    beforeEach(async () => {
+      const drafts = await import("../../src/stores/artifactDraftStore");
+      drafts.putArtifactDraft(key, draft);
+    });
+    afterEach(async () => {
+      const drafts = await import("../../src/stores/artifactDraftStore");
+      drafts.discardArtifactDrafts([draft.owner]);
+    });
+
+    it("asks in the workspace question once and only covers that revision", async () => {
+      const dialogs = await import("../../src/lib/appConfirmation");
+      const drafts = await import("../../src/stores/artifactDraftStore");
+      const real = await vi.importActual<typeof import("../../src/lib/paneCloseConfirmation")>("../../src/lib/paneCloseConfirmation");
+      const answer = vi.spyOn(dialogs, "confirm").mockImplementation(async text => text.includes("保存していない資料の変更は失われます。"));
+      const approvedDrafts = new Set<symbol>();
+      expect(await real.confirmPaneClose(workspace().panes, "workspace", { approvedDrafts })).toBe(true);
+      expect(answer).toHaveBeenCalledTimes(1);
+      drafts.putArtifactDraft(key, { ...draft, revision: 2 });
+      expect((await closeWorkspaceAfterConfirmation("victim-ws", undefined, approvedDrafts)).closed).toBe(false);
+      expect(answer).toHaveBeenCalledTimes(2);
+      expect(mocks.kill).not.toHaveBeenCalled();
+      expect(await real.confirmPaneClose(workspace().panes, "workspace", { approvedDrafts })).toBe(true);
+      expect((await closeWorkspaceAfterConfirmation("victim-ws", undefined, approvedDrafts)).closed).toBe(true);
+      expect(answer).toHaveBeenCalledTimes(3);
+    });
+
+    it("returns false when a new draft cancels the destructive half", async () => {
+      const dialogs = await import("../../src/lib/appConfirmation");
+      vi.spyOn(dialogs, "confirm").mockResolvedValue(false);
+      const closed = await socketListener.closeWindowWorkspacesAndDestroy();
+      expect(closed).toBe(false);
+      expect(mocks.kill).not.toHaveBeenCalled();
+      expect(mocks.destroy).not.toHaveBeenCalled();
+    });
+
+    it("resumes autosave when a revision edited during final save is kept", async () => {
+      const dialogs = await import("../../src/lib/appConfirmation");
+      const drafts = await import("../../src/stores/artifactDraftStore");
+      const real = await vi.importActual<typeof import("../../src/lib/paneCloseConfirmation")>("../../src/lib/paneCloseConfirmation");
+      await boot("main");
+      vi.useFakeTimers();
+      mocks.confirm.mockImplementation(real.confirmPaneClose);
+      const answer = vi.spyOn(dialogs, "confirm").mockImplementation(async text =>
+        text.includes("保存していない資料の変更は失われます。"));
+      mocks.save.mockImplementationOnce(async () => {
+        drafts.putArtifactDraft(key, { ...draft, content: "new edit", revision: 2 });
+        useWorkspaceListStore.getState().renameWorkspace("victim-ws", "Changed while closing");
+      });
+      await mocks.close!({ preventDefault: vi.fn() });
+      expect(answer).toHaveBeenCalledTimes(2);
+      expect(answer.mock.calls[1][0]).toContain("a.md");
+      expect(mocks.kill).not.toHaveBeenCalled();
+      expect(mocks.destroy).not.toHaveBeenCalled();
+      expect(drafts.getArtifactDraft(key)?.content).toBe("new edit");
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(mocks.save.mock.lastCall?.[0].workspaces).toContainEqual(
+        expect.objectContaining({ id: "victim-ws", name: "Changed while closing" }));
+    });
+
+    it("keeps the draft when the separate save-failure question is declined", async () => {
+      const dialogs = await import("../../src/lib/appConfirmation");
+      const drafts = await import("../../src/stores/artifactDraftStore");
+      const real = await vi.importActual<typeof import("../../src/lib/paneCloseConfirmation")>("../../src/lib/paneCloseConfirmation");
+      await boot("main");
+      vi.spyOn(console, "warn").mockImplementation(() => {});
+      mocks.confirm.mockImplementation(real.confirmPaneClose);
+      const answer = vi.spyOn(dialogs, "confirm").mockImplementation(async text =>
+        text.includes("保存していない資料の変更は失われます。"));
+      mocks.save.mockRejectedValueOnce(new Error("save failed"));
+      await mocks.close!({ preventDefault: vi.fn() });
+      expect(answer).toHaveBeenCalledTimes(2);
+      expect(answer.mock.calls[1][0]).toContain("保存を確認できませんでした");
+      expect(mocks.kill).not.toHaveBeenCalled();
+      expect(mocks.destroy).not.toHaveBeenCalled();
+      expect(drafts.getArtifactDraft(key)).toBe(draft);
+    });
+
+    it("forgets approved drafts at workspace removal even if destroy times out", async () => {
+      const dialogs = await import("../../src/lib/appConfirmation");
+      const drafts = await import("../../src/stores/artifactDraftStore");
+      vi.spyOn(dialogs, "confirm").mockResolvedValue(true);
+      vi.spyOn(console, "warn").mockImplementation(() => {});
+      vi.useFakeTimers();
+      mocks.destroy.mockReturnValueOnce(new Promise(() => {}));
+      const closing = socketListener.closeWindowWorkspacesAndDestroy().catch(error => error);
+      await vi.advanceTimersByTimeAsync(WINDOW_CLOSE_TIMEOUT_MS * 3);
+      await closing;
+      expect(mocks.destroy).toHaveBeenCalledOnce();
+      expect(useWorkspaceListStore.getState().getWorkspace("victim-ws")).toBeUndefined();
+      expect(drafts.getArtifactDraft(key)).toBeUndefined();
+    });
+  });
+
+  it.each(["saved", "save failure", "save timeout", "prepare timeout"] as const)(
+    "editor R2 asks once about the hidden draft and window on %s",
+    async step => {
+      vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+      const drafts = await import("../../src/stores/artifactDraftStore");
+      const dialogs = await import("../../src/lib/appConfirmation");
+      const real = await vi.importActual<typeof import("../../src/lib/paneCloseConfirmation")>("../../src/lib/paneCloseConfirmation");
+      await boot("main");
+      vi.useFakeTimers();
+      vi.spyOn(console, "warn").mockImplementation(() => {});
+      const owner = drafts.dashboardDraftOwner;
+      const key = drafts.artifactDraftKey(owner, "/test/hidden.md");
+      const draft = { owner, sourcePath: "/test/hidden.md", sourceMtimeMs: 3,
+        dirty: true, content: "unwritten", revision: 1 };
+      drafts.putArtifactDraft(key, draft);
+      const answer = vi.spyOn(dialogs, "confirm").mockImplementation(async text =>
+        text.includes("保存していない資料の変更は失われます。") || text.includes("保存を確認できませんでした"));
+      mocks.confirm.mockImplementation(real.confirmPaneClose);
+      if (step === "prepare timeout") mocks.getFragments.mockReturnValueOnce(new Promise(() => {}));
+      if (step === "save failure") mocks.save.mockRejectedValueOnce(new Error("save failed"));
+      if (step === "save timeout") mocks.save.mockReturnValueOnce(new Promise(() => {}));
+      try {
+        const closing = mocks.close!({ preventDefault: vi.fn() });
+        // A timed-out save can also outlast the pending-write wait before destroy.
+        await vi.advanceTimersByTimeAsync(WINDOW_CLOSE_TIMEOUT_MS * 3);
+        await closing;
+        if (step === "prepare timeout") {
+          expect(answer).not.toHaveBeenCalled();
+          expect(mocks.kill).not.toHaveBeenCalled();
+          expect(mocks.destroy).not.toHaveBeenCalled();
+          expect(drafts.getArtifactDraft(key)).toBe(draft);
+          answer.mockResolvedValueOnce(false);
+          await mocks.close!({ preventDefault: vi.fn() });
+          expect(mocks.destroy).not.toHaveBeenCalled();
+          expect(drafts.getArtifactDraft(key)).toBe(draft);
+        } else {
+          expect(mocks.destroy).toHaveBeenCalledOnce();
+        }
+        const saveFailed = step === "save failure" || step === "save timeout";
+        expect(answer).toHaveBeenCalledTimes(saveFailed ? 2 : 1);
+        const [message, options] = answer.mock.calls[0];
+        expect(message).toContain("hidden.md");
+        expect(message).toContain("保存していない資料の変更は失われます。");
+        expect(options).toMatchObject({ okLabel: "破棄して閉じる", cancelLabel: "戻る" });
+        expect(message).toContain("タブ");
+        if (saveFailed) {
+          const [warning, buttons] = answer.mock.calls[1];
+          expect(warning).toContain("保存を確認できませんでした");
+          expect(warning).not.toContain("hidden.md");
+          expect(buttons).toMatchObject({ okLabel: "保存せずに閉じる", cancelLabel: "戻る" });
+        }
+      } finally {
+        drafts.discardArtifactDrafts([owner]);
+      }
+    },
+  );
+
+  it("can cancel a window close for a hidden dashboard artifact before killing anything", async () => {
+    const real = await vi.importActual<typeof import("../../src/lib/paneCloseConfirmation")>("../../src/lib/paneCloseConfirmation");
+    mocks.confirm.mockImplementationOnce(real.confirmPaneClose);
+    vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+    const { artifactDraftKey, dashboardDraftOwner, discardArtifactDrafts, getArtifactDraft, putArtifactDraft } =
+      await import("../../src/stores/artifactDraftStore");
+    const dialogs = await import("../../src/lib/appConfirmation");
+    const answer = vi.spyOn(dialogs, "confirm").mockResolvedValue(false);
+    await boot("mycmux-w2");
+    const key = artifactDraftKey(dashboardDraftOwner, "/test/hidden.md");
+    const draft = { owner: dashboardDraftOwner, sourcePath: "/test/hidden.md", sourceMtimeMs: 3,
+      dirty: true, content: "work in progress", revision: 1 };
+    putArtifactDraft(key, draft);
+    try {
+      await act(async () => mocks.close!({ preventDefault: vi.fn() }));
+      expect(answer).toHaveBeenCalledWith(expect.stringContaining("hidden.md"), expect.anything());
+      expect(mocks.kill).not.toHaveBeenCalled();
+      expect(mocks.destroy).not.toHaveBeenCalled();
+      expect(getArtifactDraft(key)).toBe(draft);
+    } finally {
+      discardArtifactDrafts([dashboardDraftOwner]);
+    }
+  });
 
   it("waits for the feedback copy-or-discard choice before an OS close can destroy the window", async () => {
     await boot("mycmux-w2");

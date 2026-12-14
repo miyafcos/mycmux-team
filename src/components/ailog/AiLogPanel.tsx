@@ -11,7 +11,7 @@ import { useAiSettingsStore } from "../../stores/aiSettingsStore";
 import { aiSettingsStrings } from "../settings/settingsStrings";
 import { ReportCacheStatus } from "./ReportCacheStatus";
 import { IndexBadge } from "./IndexBadge";
-import { PanelMenu } from "./PanelMenu";
+import { confirmReimport, PanelMenu } from "./PanelMenu";
 import { RangeBar } from "./RangeBar";
 import { SessionDetailView } from "./SessionDetailView";
 import { UsageView } from "./UsageView";
@@ -125,11 +125,22 @@ export function AiLogPanel({ open, visible, closing = false, embedded = false, o
   const statusPending = index.status === null && index.statusError === null;
   const neverIndexed = index.status !== null && index.status.lastFinishedAt === 0;
   const noData = Boolean(store.overview) && (store.overview?.totals.sessions ?? 0) === 0;
-  const indexError = !index.autoStarted ? jobDisplayError(index) : null;
+  // A scheduled retry of a held reimport still has a user-requested result.
+  const showResult = !index.autoStarted || !!index.status?.reimport;
+  const indexError = showResult && !index.status?.indexHold ? jobDisplayError(index) : null;
+  const reimportSkipped = indexError && indexError === index.status?.lastError ? index.status.reimportSkipped ?? 0 : 0;
+  const reimport = indexError && indexError === index.status?.lastError ? index.status.reimport : null;
+  const fullRetry = index.full || !!reimport;
+  const retryIndex = fullRetry ? () => confirmReimport(useAilogJobStore.getState().startIndex) : startIndex;
+  const spaceFailure = fullRetry && (indexError?.startsWith("空きが足りないため、") || indexError?.startsWith("空きを確かめられなかったため、"));
+  const [heading, ...technical] = spaceFailure ? indexError!.split("\n") : [
+    fullRetry ? "取り込み直しに失敗しました。" : "新しい記録を取り込めませんでした。表示中の集計は前回分です。",
+    indexError,
+  ];
   const summarizeError = jobDisplayError(summarize);
 
   const content = <>
-    <header style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, flexWrap: "wrap", padding: "12px 16px", borderBottom: "1px solid var(--cmux-border)" }}>
+    <header style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, flexWrap: "nowrap", padding: "12px 16px", borderBottom: "1px solid var(--cmux-border)" }}>
       <div style={{ minWidth: 0 }}>
         {!embedded && <h1 style={{ margin: 0, fontSize: 14, fontWeight: 700 }}>AI ログ分析</h1>}
         <div role="status" aria-live="polite" style={{ ...noteStyle, marginTop: 2 }}>
@@ -138,7 +149,7 @@ export function AiLogPanel({ open, visible, closing = false, embedded = false, o
         </div>
         <ReportCacheStatus />
       </div>
-      <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0, flexWrap: "wrap" }}>
+      <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0, flexWrap: "nowrap", whiteSpace: "nowrap" }}>
         <IndexBadge />
         <PanelMenu summaryPreset={store.summaryPreset} onSummaryPreset={store.setSummaryPreset} aiDisabledReason={aiDisabledReason} onStartSummarize={startSummarize} />
         {!embedded && <button type="button" aria-label="閉じる" onClick={closePanel} style={{ ...subtleButtonStyle, padding: "3px 8px" }}>×</button>}
@@ -146,7 +157,29 @@ export function AiLogPanel({ open, visible, closing = false, embedded = false, o
     </header>
     <div style={{ flex: 1, minHeight: 0, overflowY: "auto", overflowX: "hidden" }}><div style={{ display: "flex", flexDirection: "column", gap: 12, padding: "12px 16px 20px", minWidth: 0 }}>
       <RangeBar preset={store.preset} customFrom={store.customFrom} customTo={store.customTo} onPreset={store.setPreset} onCustomRange={store.setCustomRange} overview={store.overview} usageRhythm={store.usageRhythm} onRefresh={activeLoad} loading={visibleBusy} excludeSynthetic={store.excludeSynthetic} onExcludeSynthetic={store.setExcludeSynthetic} includeSidechain={store.includeSidechain} onIncludeSidechain={store.setIncludeSidechain} usdJpyRate={store.usdJpyRate} onUsdJpyRate={store.setUsdJpyRate} />
-      {indexError ? <div role="alert" style={{ fontSize: "var(--cmux-font-size-xs)", color: "var(--cmux-red)", overflowWrap: "anywhere" }}>新しい記録を取り込めませんでした。表示中の集計は前回分です。 <button type="button" onClick={startIndex} style={subtleButtonStyle}>再試行</button> <button type="button" onClick={dismissIndexError} style={subtleButtonStyle}>閉じる</button><div aria-label="技術情報"><strong>技術情報</strong>{indexError}</div></div> : null}
+      {reimport && (reimport.missing > 0 || reimport.unreadable > 0) ? (
+        <div role="status" style={{ fontSize: "var(--cmux-font-size-xs)", overflowWrap: "anywhere" }}>
+          {reimport.missing > 0 && <div>元の記録が見つからない {reimport.missing} 件の会話は、前のまま残しました。</div>}
+          {reimport.unreadable > 0 && <div>読めなかった {reimport.unreadable} 件の会話は、前のまま残しました。</div>}
+          {reimport.details.length > 0 && (
+            <details><summary>詳細</summary>{reimport.details.map((line, i) => <div key={i}>{line}</div>)}</details>
+          )}
+          <button type="button" onClick={dismissIndexError} style={subtleButtonStyle}>閉じる</button>
+        </div>
+      ) : reimportSkipped > 0 ? (
+        <div role="status" style={{ fontSize: "var(--cmux-font-size-xs)", overflowWrap: "anywhere" }}>
+          {reimportSkipped}件のファイルを飛ばして取り込み直しました。飛ばした分は前回の記録を残しています。
+          <button type="button" onClick={dismissIndexError} style={subtleButtonStyle}>閉じる</button>
+          <details><summary>飛ばしたファイルと理由</summary>{indexError}</details>
+        </div>
+      ) : indexError ? (
+        <div role="alert" style={{ fontSize: "var(--cmux-font-size-xs)", color: "var(--cmux-red)", overflowWrap: "anywhere" }}>
+          <strong>{heading}</strong>{" "}
+          <button type="button" onClick={retryIndex} style={subtleButtonStyle}>再試行</button>{" "}
+          <button type="button" onClick={dismissIndexError} style={subtleButtonStyle}>閉じる</button>
+          {technical.length > 0 && <div aria-label="技術情報"><strong>技術情報</strong>{technical.join("\n")}</div>}
+        </div>
+      ) : null}
       {summarizeError ? <div role="alert" style={{ fontSize: "var(--cmux-font-size-xs)", color: "var(--cmux-red)", overflowWrap: "anywhere" }}>要約を更新できませんでした。 <button type="button" onClick={startSummarize} style={subtleButtonStyle}>再試行</button> <button type="button" onClick={dismissSummarizeError} style={subtleButtonStyle}>閉じる</button><div aria-label="技術情報"><strong>技術情報</strong>{summarizeError}</div></div> : null}
       <UsageView overview={store.overview} previousTotalsStatus={store.previousTotalsStatus} models={store.models} modelsLoading={store.modelsLoading} modelsError={store.modelsError} onRetryModels={retryModels} sessions={store.sessions} series={store.usageSeries} rhythm={store.usageRhythm} loading={store.loading} usageLoading={store.usageLoading} usageError={store.usageError} error={store.dashboardError} statusPending={statusPending} neverIndexed={neverIndexed} noData={noData} running={running} preset={store.preset} metric={store.usageMetric} bucket={store.usageBucket} seriesAxis={store.usageSeriesAxis} excludeSynthetic={store.excludeSynthetic} selection={store.selection} breakdownDimension={store.breakdownDimension} breakdown={store.breakdown} breakdownError={store.breakdownError} breakdownLoading={store.breakdownLoading} pivot={store.pivot} pivotRowBy={store.pivotRowBy} pivotColBy={store.pivotColBy} pivotLoading={store.pivotLoading} pivotError={store.pivotError} sessionSort={store.sessionSort} sessionPage={store.sessionPage} sessionQuery={store.sessionQuery} sessionAppliedQuery={store.sessionAppliedQuery} sessionAppliedSort={store.sessionAppliedSort} sessionAppliedPage={store.sessionAppliedPage} sessionLoading={store.sessionLoading} sessionError={store.sessionError} detailKey={store.detailKey} onRefresh={retryOverview} onRetryUsage={retryUsage} onStartIndex={startIndex} onMetric={store.setUsageMetric} onSeriesAxis={store.setUsageSeriesAxis} onPickDay={pickUsageDay} onSelect={store.setSelection} onBreakdownDimension={store.setBreakdownDimension} onRefreshBreakdown={refreshBreakdown} onPivotRowBy={store.setPivotRowBy} onPivotColBy={store.setPivotColBy} onRetryPivot={retryPivot} onSessionSort={store.setSessionSort} onSessionPage={store.setSessionPage} onSessionQuery={applySessionQuery} onRetrySessions={retrySessions} onOpenDetail={openDetail} />
     </div></div>

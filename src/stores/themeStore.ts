@@ -1,5 +1,11 @@
 import { create } from "zustand";
-import { hanabiRecommendedBackground, normalizeHanabiBackgroundRestore } from "../lib/themeBackgrounds";
+import {
+  DEFAULT_THEME_BACKGROUND,
+  READABLE_THEME_BACKGROUND,
+  hanabiRecommendedBackground,
+  normalizeHanabiBackgroundRestore,
+  normalizeThemeBackground,
+} from "../lib/themeBackgrounds";
 import type { ThemeBackgroundSettings, ThemeDefinition, ThemeTweakColorKey, ThemeTweaks } from "../types";
 import { DEFAULT_THEME_ID, getTheme, resolveThemeId } from "../components/theme/themeDefinitions";
 import { stackBreaksBoxDrawing, stackFallsBackEntirely, type UiFontSource } from "../lib/fontAvailability";
@@ -197,6 +203,8 @@ export interface ThemeSnapshot {
   themeTweaks: ThemeTweaks;
 }
 
+type BackgroundSelection = Pick<ThemeTweaks, "background" | "hanabiBackgroundRestore">;
+
 interface ThemeState {
   themeId: string;
   theme: ThemeDefinition;
@@ -205,6 +213,8 @@ interface ThemeState {
   lineHeight: number;
   themeTweaks: ThemeTweaks;
   previousThemeSnapshot: ThemeSnapshot | null;
+  /** Window-local only. Autosave and theme undo always use the committed themeTweaks. */
+  backgroundPreview: BackgroundSelection | null;
   uiDensity: UiDensity;
   uiFontScale: number;
   /** The saved preference. Null follows the OS, and strings from newer versions round-trip. */
@@ -232,6 +242,10 @@ interface ThemeState {
   setThemeTweakColor: (key: ThemeTweakColorKey, color: string) => void;
   applyThemeTweakPreset: (colors: Partial<Record<ThemeTweakColorKey, string>>) => void;
   setThemeBackground: (background: Partial<ThemeBackgroundSettings>) => void;
+  resetThemeBackground: () => void;
+  previewReadableBackground: () => void;
+  adoptBackgroundPreview: () => void;
+  cancelBackgroundPreview: () => void;
   clearThemeTweakColor: (key: ThemeTweakColorKey) => void;
   resetThemeTweaks: () => void;
   hydrateSettings: (settings: { themeId?: string; fontSize?: number; fontFamily?: unknown; lineHeight?: unknown; themeTweaks?: unknown; uiDensity?: unknown; uiFontScale?: unknown; uiFontSource?: unknown }) => void;
@@ -259,7 +273,33 @@ function normalizeStoredThemeTweaks(input: unknown): ThemeTweaks {
     ? input as Record<string, unknown> : {};
   const restore = tweaks.background.mode === "scene"
     ? normalizeHanabiBackgroundRestore(record.hanabiBackgroundRestore) : undefined;
-  return restore ? { ...tweaks, hanabiBackgroundRestore: restore } : tweaks;
+  return restore && restore.surfacePolicy === tweaks.background.surfacePolicy
+    ? { ...tweaks, hanabiBackgroundRestore: restore }
+    : tweaks;
+}
+
+export function displayedBackground(state: ThemeState): ThemeBackgroundSettings {
+  return state.backgroundPreview?.background ?? state.themeTweaks.background;
+}
+
+function initialBackground(background: ThemeBackgroundSettings): ThemeBackgroundSettings {
+  return background.surfacePolicy === "readable-v1" ? READABLE_THEME_BACKGROUND : DEFAULT_THEME_BACKGROUND;
+}
+
+// Never copy colours into the preview. Changes elsewhere in the dialog survive
+// both adoption and cancellation, and a reset can explicitly drop the memo.
+function commitBackground(tweaks: ThemeTweaks, selection: BackgroundSelection): ThemeTweaks {
+  return normalizeStoredThemeTweaks({
+    ...tweaks,
+    background: selection.background,
+    hanabiBackgroundRestore: selection.hanabiBackgroundRestore,
+  });
+}
+
+function updateBackground(state: ThemeState, selection: BackgroundSelection): Partial<ThemeState> {
+  return state.backgroundPreview
+    ? { backgroundPreview: selection }
+    : { themeTweaks: commitBackground(state.themeTweaks, selection) };
 }
 
 function migrateLegacyThemeSettings(themeId: string | undefined, themeTweaksInput: unknown): ThemeTweaks {
@@ -333,6 +373,7 @@ export const useThemeStore = create<ThemeState>((set) => ({
   lineHeight: 1.35,
   themeTweaks: DEFAULT_THEME_TWEAKS,
   previousThemeSnapshot: null,
+  backgroundPreview: null,
   uiDensity: "standard",
   uiFontScale: UI_FONT_SCALE_DEFAULT,
   uiFontSource: null,
@@ -392,6 +433,7 @@ export const useThemeStore = create<ThemeState>((set) => ({
         themeId: nextThemeId,
         theme: resolveTheme(nextThemeId, themeTweaks),
         themeTweaks,
+        backgroundPreview: null,
         previousThemeSnapshot: {
           themeId: state.themeId,
           themeTweaks: state.themeTweaks,
@@ -411,6 +453,7 @@ export const useThemeStore = create<ThemeState>((set) => ({
         themeId: snapshot.themeId,
         theme: resolveTheme(snapshot.themeId, themeTweaks),
         themeTweaks,
+        backgroundPreview: null,
         previousThemeSnapshot: null,
       };
     });
@@ -497,23 +540,49 @@ export const useThemeStore = create<ThemeState>((set) => ({
     });
   },
 
-  setThemeBackground: (background) => {
+  setThemeBackground: (patch) => {
     set((state) => {
-      const edited = Object.keys(background).some(key => !["completionFireworks", "backgroundCustomized"].includes(key));
-      const themeTweaks = normalizeStoredThemeTweaks({
-        ...state.themeTweaks,
-        hanabiBackgroundRestore: edited ? undefined : state.themeTweaks.hanabiBackgroundRestore,
-        background: {
-          ...state.themeTweaks.background,
-          ...background,
+      const selection = state.backgroundPreview ?? state.themeTweaks;
+      const edited = Object.keys(patch).some(key => key !== "completionFireworks" && key !== "backgroundCustomized");
+      return updateBackground(state, {
+        background: normalizeThemeBackground({
+          ...selection.background,
+          ...patch,
           ...(edited ? { backgroundCustomized: true } : {}),
-        },
+        }),
+        hanabiBackgroundRestore: edited ? undefined : selection.hanabiBackgroundRestore,
       });
+    });
+  },
+
+  resetThemeBackground: () => {
+    set((state) => updateBackground(state, { background: initialBackground(displayedBackground(state)) }));
+  },
+
+  previewReadableBackground: () => {
+    set((state) => {
+      const { background, hanabiBackgroundRestore } = state.themeTweaks;
+      if (state.backgroundPreview || background.surfacePolicy) return state;
       return {
-        themeTweaks,
-        theme: resolveTheme(state.themeId, themeTweaks),
+        backgroundPreview: {
+          background: { ...background, surfacePolicy: "readable-v1" },
+          hanabiBackgroundRestore: hanabiBackgroundRestore
+            ? { ...hanabiBackgroundRestore, surfacePolicy: "readable-v1" }
+            : undefined,
+        },
       };
     });
+  },
+
+  adoptBackgroundPreview: () => {
+    set((state) => state.backgroundPreview ? {
+      themeTweaks: commitBackground(state.themeTweaks, state.backgroundPreview),
+      backgroundPreview: null,
+    } : state);
+  },
+
+  cancelBackgroundPreview: () => {
+    set((state) => state.backgroundPreview ? { backgroundPreview: null } : state);
   },
 
   clearThemeTweakColor: (key) => {
@@ -533,8 +602,9 @@ export const useThemeStore = create<ThemeState>((set) => ({
 
   resetThemeTweaks: () => {
     set((state) => ({
-      themeTweaks: DEFAULT_THEME_TWEAKS,
+      themeTweaks: { ...DEFAULT_THEME_TWEAKS, background: initialBackground(state.themeTweaks.background) },
       theme: resolveTheme(state.themeId, DEFAULT_THEME_TWEAKS),
+      backgroundPreview: null,
     }));
   },
 
@@ -569,6 +639,7 @@ export const useThemeStore = create<ThemeState>((set) => ({
       lineHeight: nextLineHeight,
       themeTweaks,
       previousThemeSnapshot: null,
+      backgroundPreview: null,
       uiDensity: normalizeUiDensity(settings.uiDensity),
       uiFontScale: normalizeUiFontScale(settings.uiFontScale),
       uiFontSource: typeof settings.uiFontSource === "string" ? settings.uiFontSource : null,

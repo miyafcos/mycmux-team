@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 
-import { act } from "react";
+import { act, useState } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { readFileSync } from "node:fs";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -90,7 +90,27 @@ function stubMinimapTarget(target: HTMLElement): void {
 async function renderDndPanel(workspaces: Workspace[], onSelect = vi.fn()): Promise<void> {
   useWorkspaceListStore.setState({ workspaces, activeWorkspaceId: "ws-a" });
   const states = new Map<string, DashboardDisplayState>([["a", "running"], ["b", "running"]]);
-  await act(async () => root.render(<LayoutMinimapPanel workspaces={workspaces} displayStateByTabId={states} selectedTabId="a" activePaneSessionId={null} onSelect={onSelect} />));
+  function ConnectedMinimap() {
+    const current = useWorkspaceListStore(state => state.workspaces);
+    return <LayoutMinimapPanel workspaces={current} displayStateByTabId={states} selectedTabId="a" activePaneSessionId={null} onSelect={onSelect} />;
+  }
+  await act(async () => root.render(<ConnectedMinimap />));
+}
+
+function expectMinimapSourceAfterDrop(sourceKeepsTab: boolean): void {
+  const state = useWorkspaceListStore.getState();
+  const source = state.getWorkspace("ws-a");
+  if (sourceKeepsTab) {
+    expect(source?.panes.flatMap(pane => pane.tabs.map(tab => tab.sessionId))).toEqual(["session-stay"]);
+    expect(container.querySelector("[data-minimap-workspace='ws-a'] [data-minimap-tab='stay']")).not.toBeNull();
+    expect(state.activeWorkspaceId).toBe("ws-a");
+    expect(useUiStore.getState().focusRevision).toBe(0);
+  } else {
+    expect(source).toBeUndefined();
+    expect(container.querySelector("[data-minimap-workspace='ws-a']")).toBeNull();
+    expect(state.activeWorkspaceId).toBe("ws-b");
+    expect(useUiStore.getState().focusRevision).toBe(1);
+  }
 }
 
 describe("minimapMapHeightPx", () => {
@@ -317,8 +337,14 @@ describe("LayoutMinimapPanel", () => {
     expect(newWorkspace.splitColumns).toEqual([[newWorkspace.panes[0].id]]);
   });
 
-  it("uses a pane-cell background as a pane drag source without arming the marquee", async () => {
+  it.each([true, false])("uses a pane-cell background as a pane drag source without arming the marquee (source keeps a tab: %s)", async (sourceKeepsTab) => {
     const workspaces = dndWorkspaces();
+    if (sourceKeepsTab) {
+      const sourceWorkspace = workspaces[0];
+      sourceWorkspace.panes.push(pane("stay", [tab("stay")]));
+      sourceWorkspace.splitColumns = [["a"], ["stay"]];
+      sourceWorkspace.gridTemplateId = "2x1";
+    }
     await renderDndPanel(workspaces);
     const stack = container.querySelector<HTMLElement>(".cmux-minimap-stack")!;
     const source = container.querySelector<HTMLElement>("[data-minimap-pane='a'] [data-minimap-pane-grip]")!;
@@ -349,9 +375,8 @@ describe("LayoutMinimapPanel", () => {
     expect(mutationSpy).toHaveBeenCalledTimes(1);
     expect(replaceSpy).toHaveBeenCalledTimes(1);
     expect(useWorkspaceListStore.getState().getWorkspace("ws-b")?.panes[0].tabs.map((item) => item.id)).toEqual(["b", "a"]);
-    expect(useWorkspaceListStore.getState().activeWorkspaceId).toBe("ws-a");
+    expectMinimapSourceAfterDrop(sourceKeepsTab);
     expect(focusSpy).not.toHaveBeenCalled();
-    expect(useUiStore.getState().focusRevision).toBe(0);
   });
 
   it("lifts a minimap pane with the existing ghost while dimming its source", async () => {
@@ -503,7 +528,7 @@ describe("LayoutMinimapPanel", () => {
   });
 
   it("commits one atomic center drop across workspaces without changing active workspace or focus", async () => {
-    const workspaces = dndWorkspaces();
+    const workspaces = newWorkspaceDndWorkspaces();
     await renderDndPanel(workspaces);
     const source = container.querySelector<HTMLElement>("[data-minimap-tab='a']")!;
     const target = container.querySelector<HTMLElement>("[data-minimap-dnd-pane-id='b']")!;
@@ -534,7 +559,7 @@ describe("LayoutMinimapPanel", () => {
     { zone: "up", x: 50, y: 1 },
     { zone: "down", x: 50, y: 59 },
   ] as const)("commits one atomic $zone-edge split without changing active workspace", async ({ zone, x, y }) => {
-    const workspaces = dndWorkspaces();
+    const workspaces = newWorkspaceDndWorkspaces();
     await renderDndPanel(workspaces);
     const source = container.querySelector<HTMLElement>("[data-minimap-tab='a']")!;
     const target = container.querySelector<HTMLElement>("[data-minimap-dnd-pane-id='b']")!;
@@ -574,7 +599,7 @@ describe("LayoutMinimapPanel", () => {
     { zone: "right", x: 99, y: 30 },
     { zone: "up", x: 50, y: 1 },
     { zone: "down", x: 50, y: 59 },
-  ] as const)("commits one atomic pane $zone-edge split without changing active workspace", async ({ zone, x, y }) => {
+  ] as const)("removes the emptied workspace from the minimap after an atomic pane $zone-edge split", async ({ zone, x, y }) => {
     const workspaces = dndWorkspaces();
     await renderDndPanel(workspaces);
     const source = container.querySelector<HTMLElement>("[data-minimap-pane='a'] [data-minimap-pane-grip]")!;
@@ -596,8 +621,10 @@ describe("LayoutMinimapPanel", () => {
     if (zone === "right") expect(targetWorkspace.splitColumns).toEqual([[targetPane.id], [movedPane.id]]);
     if (zone === "up") expect(targetWorkspace.splitColumns).toEqual([[movedPane.id, targetPane.id]]);
     if (zone === "down") expect(targetWorkspace.splitColumns).toEqual([[targetPane.id, movedPane.id]]);
-    expect(useWorkspaceListStore.getState().activeWorkspaceId).toBe("ws-a");
-    expect(useUiStore.getState().focusRevision).toBe(0);
+    expect(useWorkspaceListStore.getState().activeWorkspaceId).toBe("ws-b");
+    expect(container.querySelector("[data-minimap-workspace='ws-a']")).toBeNull();
+    expect(container.querySelector("[data-minimap-workspace='ws-b'] [data-minimap-tab='a']")).not.toBeNull();
+    expect(useUiStore.getState().focusRevision).toBe(1);
   });
 
   it.each(["Escape", "pointercancel", "blur"] as const)("cancels an active minimap drag with %s without changing layout", async (cancel) => {
@@ -793,15 +820,12 @@ describe("LayoutMinimapPanel", () => {
     expect(chipB.classList.contains("is-bundle-selected")).toBe(false);
   });
 
-  it("commits a selected bundle in one atomic layout mutation", async () => {
-    const workspaces: Workspace[] = [
-      { id: "ws-a", name: "A", gridTemplateId: "1x1", status: "running", createdAt: 1,
-        panes: [pane("a", [tab("a"), tab("c")])], splitColumns: [["a"]] },
-      { id: "ws-b", name: "B", gridTemplateId: "1x1", status: "running", createdAt: 1,
-        panes: [pane("b", [tab("b")])], splitColumns: [["b"]] },
-    ];
-    useWorkspaceListStore.setState({ workspaces, activeWorkspaceId: "ws-a" });
-    await act(async () => root.render(<LayoutMinimapPanel workspaces={workspaces} displayStateByTabId={new Map()} selectedTabId="a" activePaneSessionId={null} onSelect={vi.fn()} />));
+  it.each([true, false])("commits a selected bundle in one atomic layout mutation (source keeps a tab: %s)", async (sourceKeepsTab) => {
+    const workspaces = dndWorkspaces();
+    const sourceTabs = workspaces[0].panes[0].tabs;
+    sourceTabs.push(tab("c"));
+    if (sourceKeepsTab) sourceTabs.push(tab("stay"));
+    await renderDndPanel(workspaces);
     const chipC = container.querySelector<HTMLElement>("[data-minimap-tab='c']")!;
     await act(async () => chipC.dispatchEvent(new MouseEvent("click", { bubbles: true, ctrlKey: true })));
     const source = container.querySelector<HTMLElement>("[data-minimap-tab='a']")!;
@@ -822,9 +846,220 @@ describe("LayoutMinimapPanel", () => {
     expect(mutationSpy.mock.calls[0][1]).toMatchObject({ kind: "move-tabs", tabIds: ["a", "c"], anchorTabId: "a" });
     expect(replaceSpy).toHaveBeenCalledTimes(1);
     expect(useWorkspaceListStore.getState().getWorkspace("ws-b")?.panes[0].tabs.map((item) => item.id)).toEqual(["b", "a", "c"]);
-    expect(useWorkspaceListStore.getState().activeWorkspaceId).toBe("ws-a");
+    expectMinimapSourceAfterDrop(sourceKeepsTab);
     expect(focusSpy).not.toHaveBeenCalled();
-    expect(useUiStore.getState().focusRevision).toBe(0);
+  });
+
+  describe("multi-pane minimap selection", () => {
+    function ConnectedMinimap() {
+      const workspaces = useWorkspaceListStore((state) => state.workspaces);
+      const [primary, setPrimary] = useState<string | null>(null);
+      return <LayoutMinimapPanel workspaces={workspaces} displayStateByTabId={new Map()} selectedTabId={primary}
+        activePaneSessionId={null} onSelect={setPrimary} />;
+    }
+
+    async function arrange() {
+      // Storage order, visual order and click order deliberately differ.
+      const [wsA, wsB] = dndWorkspaces();
+      const workspaces: Workspace[] = [
+        { ...wsA, panes: [{ ...pane("right", [tab("c"), tab("stay")]), pinnedTabId: "c" }, pane("left", [tab("a")])],
+          splitColumns: [["left"], ["right"]] },
+        { ...wsB, panes: [pane("other", [tab("b"), tab("keep")])], splitColumns: [["other"]] },
+        { ...wsA, id: "dest", panes: [{ ...pane("target", [tab("d"), tab("e")]), pinnedTabId: "d" }],
+          splitColumns: [["target"]] },
+      ];
+      useWorkspaceListStore.setState({ workspaces, activeWorkspaceId: "ws-a" });
+      await act(async () => root.render(<ConnectedMinimap />));
+      for (const [index, id] of ["b", "c", "a"].entries()) {
+        await act(async () => chip(id).dispatchEvent(new MouseEvent("click", { bubbles: true, ctrlKey: index > 0 })));
+      }
+      expect(selected()).toEqual(["a", "b", "c"]);
+    }
+
+    function chip(id: string) {
+      return container.querySelector<HTMLButtonElement>(`[data-minimap-tab='${id}']`)!;
+    }
+
+    function selected() {
+      return [...container.querySelectorAll<HTMLElement>("[data-minimap-tab][aria-pressed='true']")]
+        .map((button) => button.dataset.minimapTab).sort();
+    }
+
+    async function drop(tabId: string, targetSelector: string, x = 56, y = 30, ctrlKey = false) {
+      stubMinimapTarget(container.querySelector<HTMLElement>(targetSelector)!);
+      await act(async () => {
+        const down = pointer("pointerdown", 50, 30);
+        Object.defineProperty(down, "ctrlKey", { value: ctrlKey });
+        chip(tabId).dispatchEvent(down);
+        window.dispatchEvent(pointer("pointermove", x, y));
+        window.dispatchEvent(pointer("pointerup", x, y));
+      });
+    }
+
+    function visualTabIds(workspace: Workspace) {
+      const panes = new Map(workspace.panes.map(cell => [cell.id, cell]));
+      return workspace.splitColumns!.map(column => column.map(id => panes.get(id)!.tabs.map(item => item.id)));
+    }
+
+    it.each([
+      { target: "center", x: 56, y: 30 },
+      { target: "left", x: 1, y: 30 },
+      { target: "right", x: 99, y: 30 },
+      { target: "up", x: 50, y: 1 },
+      { target: "down", x: 50, y: 59 },
+      { target: "new workspace", x: 56, y: 30 },
+    ] as const)("keeps source panes and their active tabs on a $target drop", async ({ target, x, y }) => {
+      const [source, destination] = dndWorkspaces();
+      const upper = { ...pane("upper", [tab("a1"), tab("a2")]), activeTabId: "a2", sessionId: "session-a2" };
+      const lower = pane("lower", [tab("b1"), tab("b2")]);
+      source.panes = [lower, upper];
+      source.splitColumns = [["upper", "lower"]];
+      useWorkspaceListStore.setState({ workspaces: [source, destination], activeWorkspaceId: source.id });
+      await act(async () => root.render(<ConnectedMinimap />));
+      for (const [index, id] of ["b2", "a2", "b1", "a1"].entries()) {
+        await act(async () => chip(id).dispatchEvent(new MouseEvent("click", { bubbles: true, ctrlKey: index > 0 })));
+      }
+
+      const isNew = target === "new workspace";
+      const snapshots: string[][] = [];
+      const unsubscribe = useWorkspaceListStore.subscribe(({ workspaces }) => {
+        snapshots.push(workspaces.flatMap(ws => ws.panes.flatMap(cell => cell.tabs.map(item => item.sessionId))).sort());
+      });
+      try {
+        await drop("b2", isNew ? "[data-minimap-new-workspace-target]" : "[data-minimap-pane='b']", x, y);
+      } finally {
+        unsubscribe();
+      }
+
+      const list = useWorkspaceListStore.getState();
+      const movedTo = isNew ? list.workspaces.at(-1)! : list.getWorkspace(destination.id)!;
+      const a = ["a1", "a2"];
+      const b = ["b1", "b2"];
+      const targetTabs = ["b"];
+      const expected = {
+        center: [[a, [...targetTabs, ...b]]],
+        left: [[a], [b], [targetTabs]],
+        right: [[targetTabs], [a], [b]],
+        up: [[a, b, targetTabs]],
+        down: [[targetTabs, a, b]],
+        "new workspace": [[a, b]],
+      };
+      expect(visualTabIds(movedTo)).toEqual(expected[target]);
+      expect(movedTo.panes.find(cell => cell.tabs.some(item => item.id === "a1")))
+        .toMatchObject({ activeTabId: "a2", sessionId: "session-a2" });
+      expect(movedTo.panes.find(cell => cell.tabs.some(item => item.id === "b2")))
+        .toMatchObject({ activeTabId: "b1", sessionId: "session-b1" });
+      expect(list.getWorkspace(source.id)).toBeUndefined();
+      expect(selected()).toEqual(["a1", "a2", "b1", "b2"]);
+      expect(snapshots.length).toBeGreaterThan(0);
+      for (const sessions of snapshots) {
+        expect(sessions).toEqual(["session-a1", "session-a2", "session-b", "session-b1", "session-b2"]);
+      }
+    });
+
+    it.each(["center", "new workspace"])("drops all selected tabs in visual order onto %s and can drag them again", async (target) => {
+      await arrange();
+      const newWorkspace = target === "new workspace";
+      const layouts: string[][] = [];
+      const unsubscribe = useWorkspaceListStore.subscribe(({ workspaces }) => {
+        layouts.push(workspaces.flatMap(ws => ws.panes.flatMap(cell => cell.tabs.map(item => item.sessionId))).sort());
+      });
+      const sessions = ["a", "b", "c", "d", "e", "keep", "stay"].map(id => `session-${id}`);
+      try {
+        await drop("c", newWorkspace ? "[data-minimap-new-workspace-target]" : "[data-minimap-pane='target']");
+      } finally {
+        unsubscribe();
+      }
+      const list = useWorkspaceListStore.getState();
+      const destination = newWorkspace ? list.workspaces.at(-1)! : list.getWorkspace("dest")!;
+      expect(visualTabIds(destination)).toEqual(
+        newWorkspace ? [[["a"]], [["c"]], [["b"]]] : [[["a"], ["d", "e", "c"], ["b"]]],
+      );
+      expect(layouts).toEqual([sessions]);
+      expect(destination.panes.find(cell => cell.tabs.some(item => item.id === "c"))?.activeTabId).toBe("c");
+      expect(list.getWorkspace("ws-a")?.panes[0].pinnedTabId).toBeUndefined();
+      expect(list.getWorkspace("ws-a")?.panes.flatMap((cell) => cell.tabs.map((item) => item.id))).toEqual(["stay"]);
+      expect(list.getWorkspace("ws-b")?.panes[0].tabs.map((item) => item.id)).toEqual(["keep"]);
+      expect(selected()).toEqual(["a", "b", "c"]);
+      await drop("b", "[data-minimap-pane='target']", 99);
+      const after = useWorkspaceListStore.getState();
+      const dest = after.getWorkspace("dest")!;
+      expect(visualTabIds(dest))
+        .toEqual([[["d", "e"]], [["a"]], [["c"]], [["b"]]]);
+      expect(dest.panes.find((cell) => cell.id === "target")?.pinnedTabId).toBe("d");
+      expect(after.workspaces.flatMap((ws) => ws.panes.flatMap((cell) => cell.tabs.map((item) => item.sessionId))).sort())
+        .toEqual(sessions);
+      expect(selected()).toEqual(["a", "b", "c"]);
+      expect(after.activeWorkspaceId).toBe("ws-a");
+    });
+
+    it("drags exactly the marquee selection after a dashboard refresh", async () => {
+      await arrange();
+      const stack = container.querySelector<HTMLElement>(".cmux-minimap-stack")!;
+      for (const [id, x] of [["c", 15], ["b", 30]] as const) {
+        vi.spyOn(chip(id), "getBoundingClientRect").mockReturnValue(new DOMRect(x, 15, 5, 5));
+      }
+      await act(async () => {
+        stack.dispatchEvent(pointer("pointerdown", 10, 10));
+        stack.dispatchEvent(pointer("pointermove", 40, 25));
+        stack.dispatchEvent(pointer("pointerup", 40, 25));
+      });
+      expect(selected()).toEqual(["b", "c"]);
+      await act(async () => useWorkspaceListStore.setState(state => ({ workspaces: [...state.workspaces] })));
+      await drop("b", "[data-minimap-pane='target']");
+      expect(visualTabIds(useWorkspaceListStore.getState().getWorkspace("dest")!))
+        .toEqual([[["c"], ["d", "e", "b"]]]);
+      expect(selected()).toEqual(["b", "c"]);
+    });
+
+    it("moves the same selection from the new-workspace button", async () => {
+      await arrange();
+      await act(async () => container.querySelector<HTMLButtonElement>("[data-minimap-new-workspace-button]")!.click());
+      expect(visualTabIds(useWorkspaceListStore.getState().workspaces.at(-1)!)).toEqual([[["a"]], [["c"]], [["b"]]]);
+      expect(selected()).toEqual(["a", "b", "c"]);
+    });
+
+    it("does not create a partial workspace when a selected tab disappears during the drag", async () => {
+      await arrange();
+      stubMinimapTarget(container.querySelector<HTMLElement>("[data-minimap-new-workspace-target]")!);
+      await act(async () => {
+        chip("c").dispatchEvent(pointer("pointerdown", 50, 30));
+        window.dispatchEvent(pointer("pointermove", 56, 30));
+      });
+      const workspaces = structuredClone(useWorkspaceListStore.getState().workspaces);
+      workspaces[1].panes[0] = pane("other", [tab("keep")]);
+      await act(async () => useWorkspaceListStore.setState({ workspaces }));
+      await act(async () => window.dispatchEvent(pointer("pointerup", 56, 30)));
+      expect(useWorkspaceListStore.getState().workspaces).toBe(workspaces);
+    });
+
+    it("replaces the group when dragging an unselected chip", async () => {
+      await arrange();
+      await drop("stay", "[data-minimap-pane='target']");
+      expect(useWorkspaceListStore.getState().getWorkspace("dest")?.panes[0].tabs.map((item) => item.id))
+        .toEqual(["d", "e", "stay"]);
+      expect(selected()).toEqual(["stay"]);
+    });
+
+    it("can place peer groups beside the grabbed tab's own pane while Ctrl is still held", async () => {
+      await arrange();
+      await drop("b", "[data-minimap-pane='other']", 56, 30, true);
+      expect(visualTabIds(useWorkspaceListStore.getState().getWorkspace("ws-b")!))
+        .toEqual([[["a"], ["c"], ["keep", "b"]]]);
+    });
+
+    it.each([{ type: "online" as const }, { ephemeral: true }])("honors the single-tab drop rules for a group containing %j", async (restricted) => {
+      await arrange();
+      const list = useWorkspaceListStore.getState();
+      const workspaces = structuredClone(list.workspaces);
+      Object.assign(workspaces[1].panes[0].tabs[0], restricted);
+      await act(async () => useWorkspaceListStore.setState({ workspaces }));
+      await drop("c", "[data-minimap-pane='target']");
+      expect(useWorkspaceListStore.getState().workspaces).toBe(workspaces);
+      // The existing new-workspace action can move these tab kinds locally.
+      await drop("c", "[data-minimap-new-workspace-target]");
+      expect(visualTabIds(useWorkspaceListStore.getState().workspaces.at(-1)!)).toEqual([[["a"]], [["c"]], [["b"]]]);
+    });
   });
 
   it("uses a 5px marquee state machine, recomputes in scroll content coordinates, and restores on Escape", async () => {

@@ -24,6 +24,11 @@ export function stopNewLayoutOperations(): Promise<void[]> {
   return Promise.all(pending);
 }
 
+/** An abandoned quit must preserve pending operations and any reload lease. */
+export function resumeLayoutAfterQuitCancel(): void {
+  preparingToQuit = false;
+}
+
 /** The reload lease ends on refusal or timeout; quit keeps its own latch. */
 export function pauseLayoutForReload() {
   preparingReload = true;

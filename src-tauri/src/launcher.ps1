@@ -199,7 +199,7 @@ function global:claude {
 }
 
 function Write-MycmuxClaudeLaunchRecord {
-  param([string]$Id)
+  param([string]$Id, [switch]$ResumeFallback)
   if ($script:MycmuxProfile -cnotmatch '^v3-[0-9a-f]{24}$') { return $true }
   if ($Id -cnotmatch '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$') { return $false }
   $runtime = if ($env:MYCMUX_RUNTIME_DIR) { $env:MYCMUX_RUNTIME_DIR } else { Join-Path $HOME '.mycmux' }
@@ -210,8 +210,14 @@ function Write-MycmuxClaudeLaunchRecord {
     $script:MycmuxProfile = $null
     $script:MycmuxProfileRecord = $null
     $script:MycmuxProfileEnv = @{}
-    Write-Warning 'Claude launch profile is unavailable; starting without it.'
-    return $true
+    # A resume fallback (in the shell or in Rust) inherits the previous conversation's profile.
+    if ($ResumeFallback -or $script:MycmuxClaudeFresh -ceq '1') {
+      Write-Warning 'Claude launch profile is unavailable; starting without it.'
+      return $true
+    }
+    [IO.File]::Delete((Join-Path (Join-Path $root 'claims') $Id))
+    Write-Warning '組み合わせの設定ファイルが見つかりません。Claude Code の起動を中止しました。起動メニューで組み合わせを選び直してください。'
+    return $false
   }
   try {
     if (-not $script:MycmuxProfileRecord) { throw 'Missing launch record' }
@@ -1150,7 +1156,7 @@ function Invoke-MycmuxResumeFromEnv {
         $script:MycmuxPendingLaunchKind = "new"
         Write-Host "  Previous conversation could not be restored; starting a new session."
         $sid = Get-MycmuxStableSessionId (Get-MycmuxClaudeProjectDir) -Fresh
-        if (-not (Write-MycmuxClaudeLaunchRecord $sid)) { return $true }
+        if (-not (Write-MycmuxClaudeLaunchRecord $sid -ResumeFallback)) { return $true }
         Write-MycmuxSessionMapping $env:MYCMUX_PANE_SESSION_ID "claude" $sid
         Invoke-MycmuxCommandArray -Command (Add-MycmuxLaunchSpecToCommandArray @("claude", "--allow-dangerously-skip-permissions", "--permission-mode", "auto", "--session-id", $sid))
       }
@@ -1216,8 +1222,11 @@ $ClaudeModels = @(
   New-MycmuxModelChoice "Sonnet" "sonnet"
   New-MycmuxModelChoice "Haiku" "haiku"
 )
-# Codex CLI 0.169.0 models_cache.json (visibility=list), verified 2026-11-18.
+# Codex CLI 0.177.1 models_cache.json (visibility=list), verified 2026-12-12.
+# 0.172.0 does not list gpt-6.3-astra and the ChatGPT backend refuses it there.
+# gpt-5.6-sol/terra are hidden there now; they stay so saved choices keep a row.
 $CodexModels = @(
+  New-MycmuxModelChoice "Astra (6.3)" "gpt-6.3-astra"
   New-MycmuxModelChoice "Sol (6.2)" "gpt-6.2-sol"
   New-MycmuxModelChoice "Astra (6.2)" "gpt-6.2-astra"
   New-MycmuxModelChoice "Terra (6.1)" "gpt-6.1-terra"
@@ -1298,6 +1307,9 @@ $CursorModels = @(
 )
 $ClaudeEfforts = @("low", "medium", "high", "xhigh", "max")
 $CodexEfforts = @("low", "medium", "high", "xhigh", "max", "ultra")
+# Codex CLI 0.177.1 offers "persistent" (keep working on long-running tasks)
+# only for these models; verified 2026-12-12.
+$CodexPersistentModels = @("gpt-6.3-astra")
 # Menu effort levels from agy 1.5.27 --help, verified 2026-12-09.
 $AgyEfforts = @("low", "medium", "high", "xhigh", "max")
 # Grok Build 1.0.77 models_cache.json, verified 2026-11-12.
@@ -1753,6 +1765,9 @@ function Invoke-MycmuxLaunchSpecMenu {
     if ($Option.Target -eq "codex" -and $model -cin @("gpt-6-luna", "gpt-5.6-luna") -and $effort -eq "ultra") { continue }
     if ($Option.Target -eq "grok" -and $model -ceq "grok-4.5" -and $effort -eq "xhigh") { continue }
     $effortChoices += [pscustomobject]@{ Label = $effort; Value = $effort }
+  }
+  if ($Option.Target -eq "codex" -and $model -cin $CodexPersistentModels) {
+    $effortChoices += [pscustomobject]@{ Label = "persistent"; Value = "persistent" }
   }
   $effort = Show-MycmuxSpecMenu -Title ("{0} - effort" -f $Option.Label) -Choices $effortChoices -Note $note
   if ($null -eq $effort) { return $false }

@@ -1120,6 +1120,9 @@ pub async fn measured_kill_session(
 
 // Tauri exports command macros at crate scope, so the measuring wrapper
 // needs a unique Rust name. The handler aliases preserve the public IPC name.
+// Since Tauri 2.11 the handler also reads the name from a separate macro.
+// Take it from the original command so dispatch still matches kill_session.
+pub(crate) use crate::commands::terminal::__tauri_command_name_kill_session;
 pub(crate) use __cmd__measured_kill_session as __cmd__kill_session;
 pub(crate) use measured_kill_session as kill_session;
 
@@ -1501,7 +1504,7 @@ mod mac_process_failed {
         let class: &AnyClass = delegate.class();
         // wry names its ObjC classes with module_path and the crate version.
         // This exact registered name matches the pinned Cargo.lock dependency.
-        if class.name().to_bytes() != b"wry::wkwebview::class::wry_navigation_delegate::WryNavigationDelegate0.54.4" {
+        if class.name().to_bytes() != b"wry::wkwebview::class::wry_navigation_delegate::WryNavigationDelegate0.55.1" {
             return Err(format!("unexpected navigation delegate {}", class.name().to_string_lossy()));
         }
         let method = class.instance_method(objc2::sel!(webViewWebContentProcessDidTerminate:))
@@ -1633,6 +1636,11 @@ mod mac_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn measured_kill_session_keeps_its_public_ipc_name() {
+        assert_eq!(super::__tauri_command_name_kill_session!(), "kill_session");
+    }
 
     #[test]
     fn account_management_is_unavailable_during_watchdog_reload_until_the_child_resubscribes() {

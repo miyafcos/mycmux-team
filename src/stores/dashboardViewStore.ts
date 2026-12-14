@@ -1,7 +1,8 @@
+import { dashboardDraftOwner, discardArtifactDrafts, hasDirtyArtifactDrafts } from "./artifactDraftStore";
 import { create } from "zustand";
 import { dashboardStrings } from "../components/dashboard/dashboardStrings";
 import type { ArtifactSourceKind } from "../types";
-import { sourceKindFromPath, sourceKindLabel } from "../lib/artifactSourceKind";
+import { sameArtifactPath, sourceKindFromPath, sourceKindLabel } from "../lib/artifactSourceKind";
 import { useToastStore } from "./toastStore";
 
 export type DashboardStateFilter = "needsHuman" | "running" | "noUpdate" | "done";
@@ -37,7 +38,7 @@ export const DASHBOARD_CHAT_COLUMN_LIMIT_DEFAULT = 3;
 export const DASHBOARD_CHAT_COLUMN_LIMIT_STORAGE_KEY = "mycmux:dashboard-chat-column-limit";
 export const DASHBOARD_CHAT_COLUMN_PINS_STORAGE_KEY = "mycmux:dashboard-chat-column-pins";
 export const DASHBOARD_INBOX_COLUMN_ID = "__mycmux_report_inbox__";
-export const DASHBOARD_PREVIEW_COLUMN_ID = "__mycmux_preview__";
+export const DASHBOARD_PREVIEW_COLUMN_ID = dashboardDraftOwner;
 
 export type DashboardPreviewSource = {
   previewPath: string;
@@ -227,8 +228,8 @@ function normalizeDashboardPreviewSource(info: DashboardPreviewSource): Omit<Das
 }
 
 function confirmDiscardDashboardPreview(preview: DashboardPreviewColumn | null): boolean {
-  if (!preview?.isDirty) return true;
-  return window.confirm(`${preview.label} has unsaved edits. Discard them and reload?`);
+  if (!preview || (!preview.isDirty && !hasDirtyArtifactDrafts([dashboardDraftOwner]))) return true;
+  return window.confirm(`「${preview.label}」の未保存の変更を破棄しますか？`);
 }
 
 function previewColumnDropped(previousIds: readonly string[], nextIds: readonly string[]): boolean {
@@ -243,6 +244,7 @@ function applyPreviewColumnDrop<T extends { chatColumnTabIds: string[] }>(
     return { ...next, previewColumn: state.previewColumn };
   }
   if (!confirmDiscardDashboardPreview(state.previewColumn)) return null;
+  discardArtifactDrafts([dashboardDraftOwner]);
   return {
     ...next,
     previewColumn: state.previewColumn ? { ...state.previewColumn, isDirty: false } : null,
@@ -555,17 +557,18 @@ export const useDashboardViewStore = create<DashboardViewState>((set, get) => ({
   openOrReloadPreviewColumn: (info) => set((state) => {
     const normalized = normalizeDashboardPreviewSource(info);
     const alreadyOpen = state.chatColumnTabIds.includes(DASHBOARD_PREVIEW_COLUMN_ID);
-    if (alreadyOpen && !confirmDiscardDashboardPreview(state.previewColumn)) return state;
+    if (!confirmDiscardDashboardPreview(state.previewColumn)) return state;
     const next = alreadyOpen
       ? applyFocusChatColumn(state, DASHBOARD_PREVIEW_COLUMN_ID)
       : applyPreviewColumnDrop(state, applyFocusChatColumn(state, DASHBOARD_PREVIEW_COLUMN_ID));
     if (!next) return state;
     if (!next.chatColumnTabIds.includes(DASHBOARD_PREVIEW_COLUMN_ID)) return next;
+    discardArtifactDrafts([dashboardDraftOwner]);
     return {
       ...next,
       previewColumn: {
         ...normalized,
-        reloadKey: alreadyOpen || state.previewColumn?.sourcePath === normalized.sourcePath
+        reloadKey: alreadyOpen || sameArtifactPath(state.previewColumn?.sourcePath, normalized.sourcePath)
           ? (state.previewColumn?.reloadKey ?? 0) + 1
           : 0,
         isDirty: false,
@@ -577,7 +580,7 @@ export const useDashboardViewStore = create<DashboardViewState>((set, get) => ({
     return { previewColumn: { ...state.previewColumn, isDirty } };
   }),
   applyPreviewSaved: (result) => set((state) => {
-    if (!state.previewColumn) return state;
+    if (!state.previewColumn || !sameArtifactPath(state.previewColumn.sourcePath, result.sourcePath)) return state;
     const sourcePath = normalizeDashboardPreviewPath(result.sourcePath);
     const previewPath = normalizeDashboardPreviewPath(result.previewPath);
     return {
@@ -586,7 +589,7 @@ export const useDashboardViewStore = create<DashboardViewState>((set, get) => ({
         htmlPath: previewPath,
         sourcePath,
         previewPath,
-        isDirty: false,
+        isDirty: hasDirtyArtifactDrafts([dashboardDraftOwner]),
         reloadKey: state.previewColumn.reloadKey + 1,
         label: dashboardPreviewLabel(sourcePath, state.previewColumn.sourceKind),
       },

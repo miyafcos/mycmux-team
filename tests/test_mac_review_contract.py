@@ -7,7 +7,7 @@ ROOT=Path(__file__).resolve().parents[1]
 def test_native_handle_ownership_is_pinned_to_the_leaking_runtime_version():
     lock=(ROOT/'src-tauri/Cargo.lock').read_text(encoding='utf-8')
     versions=re.findall(r'name = "tauri-runtime-wry"\nversion = "([^"]+)"',lock)
-    assert versions==['2.10.1'], 'Review from_raw ownership before updating tauri-runtime-wry'
+    assert versions==['2.11.4'], 'Review from_raw ownership before updating tauri-runtime-wry'
     source=(ROOT/'src-tauri/src/mac_webview.rs').read_text(encoding='utf-8')
     for method in ['inner','controller','ns_window']:
         assert source.count(f'Retained::<AnyObject>::from_raw(platform.{method}().cast())')==1

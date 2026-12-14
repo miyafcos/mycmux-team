@@ -13,6 +13,9 @@ fn publish_savepoint_impl(
     progress: &mut dyn FnMut(PublishProgressPayload),
 ) -> Result<PublishSavepointResult, String> {
     super::online::reject_account_home_savepoint(agent_kind, agent_session_id, Some(transcript_root))?;
+    if agent_kind == SavepointAgentKind::ClaudeCodex && !agent_session_id.is_some_and(is_hybrid_uuid) {
+        return Err("Hybrid savepoint requires an exact UUID session id".into());
+    }
     let _publish_guard = PUBLISH_LOCK
         .lock()
         .map_err(|_| "Savepoint publisher lock is unavailable".to_string())?;
@@ -87,19 +90,14 @@ fn publish_savepoint_impl(
     } else {
         author_slug
     };
-    let short_id: String = session_id.chars().take(8).collect();
-    let head_dir = match agent_kind {
-        SavepointAgentKind::Claude => online_dir.join(format!("{author_slug}_{short_id}")),
-        SavepointAgentKind::Codex => online_dir.join(format!("{author_slug}_codex_{short_id}")),
-        SavepointAgentKind::ClaudeCodex => online_dir.join(format!("{author_slug}_claude-codex_{short_id}")),
-    };
+    let (head_dir, previous_manifest) =
+        resolve_head(&online_dir, &author_slug, agent_kind, &session_id)?;
 
     // Mutable head preserves its identity while active. Publishing again after
     // a finalized generation starts a new checkpoint linked to the previous one.
     let jst = FixedOffset::east_opt(9 * 3600).expect("JST offset");
     let now_jst = now.with_timezone(&jst);
     let now_text = now_jst.to_rfc3339_opts(SecondsFormat::Secs, false);
-    let previous_manifest = read_head_manifest_with_recovery(&head_dir);
     let previous_lifecycle = lifecycle_from_manifest(previous_manifest.as_ref());
     let previous_final_exists = previous_lifecycle.checkpoint_id.as_ref().is_some_and(|id| {
         final_records_dir

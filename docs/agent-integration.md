@@ -38,11 +38,11 @@ Claude Codex のキャラ (`#7A9DFF`) として識別される。通常版 Claud
 
 ランチャーと新規ワークスペースでは、モデル ID と effort を指定できる。モデル欄の既定を選ぶと CLI の既定で立ち上がる。手入力欄は固定一覧にない ID も受け付ける。ID は英数字で始まり、英数字と `. _ / -` のみを含む128文字以内とする。
 
-2026-11-18 に確認した起動候補は次のとおり。シェル側の固定一覧は `launcher.ps1` と `launcher.sh`、GUI 側の固定一覧は `src/lib/agentCatalog.ts` にある。
+2026-11-18 に確認した起動候補は次のとおり (Codex の行は 2026-12-12 に更新)。シェル側の固定一覧は `launcher.ps1` と `launcher.sh`、GUI 側の固定一覧は `src/lib/agentCatalog.ts` にある。
 
 | CLI | 確認方法と起動候補 |
 | --- | --- |
-| Codex 0.169.0 | `models_cache.json` の `visibility=list` をファイル順で確認。`gpt-6.2-sol`、`gpt-6.2-astra`、`gpt-6.1-terra`、`gpt-6.1-sol`、`gpt-6-astra`、`gpt-6-sol`、`gpt-6-luna`、`gpt-5.6-sol`、`gpt-5.6-terra`、`gpt-5.6-luna`。Luna は `max`、他は `ultra` まで |
+| Codex 0.177.1 | `models_cache.json` の `visibility=list` をファイル順で確認。`gpt-6.3-astra`、`gpt-6.2-sol`、`gpt-6.2-astra`、`gpt-6.1-terra`、`gpt-6.1-sol`、`gpt-6-astra`、`gpt-6-sol`、`gpt-6-luna`、`gpt-5.6-luna`。`gpt-5.6-sol` と `gpt-5.6-terra` は一覧から隠れたが、保存済みの選択が行を失わないよう固定一覧に残す。Luna は `max`、6.3 Astra は `ultra` の上に `persistent` (長い作業を続ける) があり、他は `ultra` まで。0.172.0 以前の CLI は `gpt-6.3-astra` を知らず、ChatGPT のアカウントでは拒まれる |
 | Antigravity 1.5.10 | `agy models` の18件。Gemini 4 Carbon / Argon / Hydrogen、Orchestrator 2種、Gemini 3.8 Flash、Claude Sonnet / Opus 4.6 Thinking、GPT-OSS 120B。effort 付き ID と `--effort` の指定をそれぞれ渡せる |
 | Claude Code 2.1.327 | 固定候補は `fable`、`opus`、`sonnet`、`haiku`。CLI が別名を解決する |
 | Oh My Pi 18.2.11 | `omp models openai-codex --no-extensions` の6件。GPT-5.6 の Luna / Sol / Terra と GPT-6 の Astra / Luna / Sol |

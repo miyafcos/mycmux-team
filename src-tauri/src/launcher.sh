@@ -360,8 +360,14 @@ __mycmux_record_claude_launch() {
   if [ ! -f "$root/profiles/$__MYCMUX_PROFILE/settings.json" ] ||
      [ ! -f "$root/profiles/$__MYCMUX_PROFILE/prompt.txt" ]; then
     unset __MYCMUX_PROFILE __MYCMUX_PROFILE_RECORD __MYCMUX_PROFILE_ENV
-    printf '%s\n' 'Claude launch profile is unavailable; starting without it.' >&2
-    return 0
+    # A resume fallback (in the shell or in Rust) inherits the previous conversation's profile.
+    if [ "${2:-}" = resume-fallback ] || [ "${__MYCMUX_CLAUDE_FRESH:-}" = 1 ]; then
+      printf '%s\n' 'Claude launch profile is unavailable; starting without it.' >&2
+      return 0
+    fi
+    rm -- "$root/claims/$id"
+    printf '%s\n' '組み合わせの設定ファイルが見つかりません。Claude Code の起動を中止しました。起動メニューで組み合わせを選び直してください。' >&2
+    return 1
   fi
   local staged target="$root/sessions/$id"
   if [ -n "${__MYCMUX_PROFILE_RECORD:-}" ] && mkdir -p "$root/sessions" "$root/required" &&
@@ -1478,7 +1484,7 @@ if [ -n "$MYCMUX_RESUME" ]; then
         __MYCMUX_PENDING_LAUNCH_KIND=new
         __trust_claude_cwd
         echo "  Previous conversation could not be restored; starting a new session."
-        if __sid="$(__stable_new_session_id "$(__get_claude_project_dir)" 1)" && __mycmux_record_claude_launch "$__sid"; then
+        if __sid="$(__stable_new_session_id "$(__get_claude_project_dir)" 1)" && __mycmux_record_claude_launch "$__sid" resume-fallback; then
           __write_session_mapping "$MYCMUX_PANE_SESSION_ID" "claude" "$__sid"
           eval "$(__add_launch_spec_to_cmd "claude --allow-dangerously-skip-permissions --permission-mode auto --session-id $__sid")"
         fi
@@ -1578,9 +1584,12 @@ __spec_models_for() {
     # read its installed models.json; this menu keeps the GPT tiers, and its
     # type-in row reaches any other id. It serves macOS, where neither Mac has
     # claude-codex (2026-09-18), and a Windows pane whose shell is Git Bash.
-    # Codex CLI 0.169.0 models_cache.json (visibility=list), verified 2026-11-18.
+    # Codex CLI 0.177.1 models_cache.json (visibility=list), verified 2026-12-12.
+    # 0.172.0 does not list gpt-6.3-astra and the ChatGPT backend refuses it there.
+    # gpt-5.6-sol/terra are hidden there now; they stay so saved choices keep a row.
     codex|claude-codex)
       printf '%s\n' \
+        "Astra (6.3)|gpt-6.3-astra" \
         "Sol (6.2)|gpt-6.2-sol" \
         "Astra (6.2)|gpt-6.2-astra" \
         "Terra (6.1)|gpt-6.1-terra" \
@@ -1670,6 +1679,8 @@ __spec_efforts_for() {
     codex)
       case "${2:-}" in
         gpt-6-luna|gpt-5.6-luna) printf '%s\n' low medium high xhigh max ;;
+        # Codex CLI 0.177.1 offers "persistent" only here; verified 2026-12-12.
+        gpt-6.3-astra) printf '%s\n' low medium high xhigh max ultra persistent ;;
         *) printf '%s\n' low medium high xhigh max ultra ;;
       esac ;;
     # Grok Build 1.0.77 models_cache.json, verified 2026-11-12.

@@ -8,6 +8,7 @@ ROOT = Path(__file__).resolve().parents[1]
 RUST_ROOT = ROOT / "src-tauri" / "src"
 MODEL_IDS = (
     "gpt-6.2-sol",
+    "gpt-6.3-astra",
     "gpt-6.2-astra",
     "gpt-6.1-sol",
     "gpt-6-sol",

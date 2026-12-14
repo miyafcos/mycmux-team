@@ -1,9 +1,10 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::autonomy::{AutonomyTracker, SessionAutonomy};
+use super::native_ids::NativeIds;
 use super::reducer::{PendingInputKind, PendingOption};
 use super::telemetry::{extract_claude, extract_codex, BillableTokens, CodexTotals, TelemetryDelta};
 use super::{sha256_hex, unix_ms};
@@ -84,6 +85,34 @@ pub enum UserMessageKind {
     Ack,
 }
 
+// Only carry the open calls and current turn needed to decode a held
+// range. IDs already committed are checked against the history database.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub(crate) struct HistoryState {
+    open_questions: HashMap<String, String>,
+    open_tools: HashMap<String, (String, Option<String>)>,
+    codex_turn_id: Option<String>,
+    // A pair can straddle the start of a range or a replay batch.
+    codex_unpaired_users: Vec<(bool, String)>,
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static ADAPTER_CLONES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+#[derive(Debug)]
+struct CloneProbe;
+
+#[cfg(test)]
+impl Clone for CloneProbe {
+    fn clone(&self) -> Self {
+        ADAPTER_CLONES.set(ADAPTER_CLONES.get() + 1);
+        Self
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct AgentAdapter {
     kind: String,
@@ -92,8 +121,10 @@ pub struct AgentAdapter {
     open_questions: HashMap<String, String>,
     open_tools: HashMap<String, (String, Option<String>)>,
     open_started_at: HashMap<String, i64>,
-    seen_native_ids: HashSet<String>,
-    replayed_autonomy_ids: Option<HashSet<String>>,
+    #[cfg(test)]
+    _clone_probe: CloneProbe,
+    seen_native_ids: NativeIds,
+    replay_window_ids: Option<NativeIds>,
     seen_operator_message: bool,
     claude_billed: HashMap<String, BillableTokens>,
     codex_turn_id: Option<String>,
@@ -123,8 +154,10 @@ impl AgentAdapter {
             open_questions: HashMap::new(),
             open_tools: HashMap::new(),
             open_started_at: HashMap::new(),
-            seen_native_ids: HashSet::new(),
-            replayed_autonomy_ids: None,
+            #[cfg(test)]
+            _clone_probe: CloneProbe,
+            seen_native_ids: NativeIds::default(),
+            replay_window_ids: None,
             seen_operator_message: false,
             claude_billed: HashMap::new(),
             codex_turn_id: None,
@@ -150,6 +183,22 @@ impl AgentAdapter {
             .then_some(at as u64)
     }
 
+    pub(crate) fn history_state(&self) -> HistoryState {
+        HistoryState {
+            open_questions: self.open_questions.clone(),
+            open_tools: self.open_tools.clone(),
+            codex_turn_id: self.codex_turn_id.clone(),
+            codex_unpaired_users: self.codex_unpaired_users.clone(),
+        }
+    }
+
+    pub(crate) fn restore_history_state(&mut self, state: &HistoryState) {
+        self.open_questions.clone_from(&state.open_questions);
+        self.open_tools.clone_from(&state.open_tools);
+        self.codex_turn_id.clone_from(&state.codex_turn_id);
+        self.codex_unpaired_users.clone_from(&state.codex_unpaired_users);
+    }
+
     pub fn take_telemetry_delta(&mut self) -> Option<TelemetryDelta> {
         self.last_telemetry_delta.take()
     }
@@ -162,8 +211,21 @@ impl AgentAdapter {
         byte_range: ByteRange,
         source_revision: u64,
     ) -> Result<Vec<SemanticEventEnvelope>, String> {
-        let value: Value = serde_json::from_str(raw_line)
-            .map_err(|_| "invalid complete JSONL record".to_string())?;
+        self.decode_for_refresh(raw_line, byte_range, source_revision)?
+            .ok_or_else(|| "invalid complete JSONL record".to_string())
+    }
+
+    // A malformed line can be skipped. An unavailable ID index must instead
+    // abort the read so we never commit a cursor past an undecided record.
+    pub(crate) fn decode_for_refresh(
+        &mut self,
+        raw_line: &str,
+        byte_range: ByteRange,
+        source_revision: u64,
+    ) -> Result<Option<Vec<SemanticEventEnvelope>>, String> {
+        let Ok(value) = serde_json::from_str::<Value>(raw_line) else {
+            return Ok(None);
+        };
         let native_id = if self.kind == "grok" {
             grok_native_id(&value, byte_range)
         } else {
@@ -172,10 +234,17 @@ impl AgentAdapter {
         let dedupe_id = if self.kind != "grok" && value.get("uuid").or_else(|| value.get("id")).or_else(|| value.pointer("/payload/id")).is_none() {
             format!("{native_id}:{}", sha256_hex(raw_line.as_bytes()))
         } else { native_id.clone() };
-        let already_observed = self.replayed_autonomy_ids.as_ref().is_some_and(|ids| ids.contains(&dedupe_id));
-        if !self.seen_native_ids.insert(dedupe_id) {
+        let index_error = |_| "transcript ID index unavailable".to_string();
+        let already_observed = !self.seen_native_ids.insert(&dedupe_id).map_err(index_error)?;
+        // Rebuild display state once per ID in this window, but charge work
+        // only for IDs not already observed in this conversation.
+        let emit = match &mut self.replay_window_ids {
+            Some(window) => window.insert(&dedupe_id).map_err(index_error)?,
+            None => !already_observed,
+        };
+        if !emit {
             self.last_telemetry_delta = None;
-            return Ok(Vec::new());
+            return Ok(Some(Vec::new()));
         }
         self.last_telemetry_delta = self.extract_telemetry(&value);
         let recorded_at = if self.kind == "grok" {
@@ -206,7 +275,7 @@ impl AgentAdapter {
                 _ => {}
             }
         }
-        Ok(kinds
+        Ok(Some(kinds
             .drain(..)
             .enumerate()
             .map(|(index, kind)| SemanticEventEnvelope {
@@ -217,7 +286,7 @@ impl AgentAdapter {
                 source_byte_end: byte_range.end,
                 kind,
             })
-            .collect())
+            .collect()))
     }
 
     pub fn autonomy_at(&self, now: i64, process_started_at: Option<i64>) -> SessionAutonomy {
@@ -247,14 +316,15 @@ impl AgentAdapter {
             self.open_questions = previous.open_questions.clone();
             self.open_tools = previous.open_tools.clone();
             self.open_started_at = previous.open_started_at.clone();
-            self.replayed_autonomy_ids = Some(previous.seen_native_ids.clone());
+            self.seen_native_ids = previous.seen_native_ids.clone();
+            self.replay_window_ids = Some(NativeIds::default());
         } else {
             self.inherit_autonomy(previous, i64::MIN, None);
         }
     }
 
     pub fn finish_replay(&mut self) {
-        if let Some(ids) = self.replayed_autonomy_ids.take() { self.seen_native_ids.extend(ids); }
+        self.replay_window_ids = None;
     }
 
     pub fn has_prior_process_work(&self, start: Option<i64>) -> bool {
@@ -282,6 +352,29 @@ impl AgentAdapter {
 
     pub fn prune_autonomy(&mut self, now: i64, process_started_at: Option<i64>) {
         self.autonomy.prune(now, process_started_at);
+    }
+
+    pub(super) fn pending_id_spill(&self) -> Option<NativeIds> {
+        self.seen_native_ids.spill_due().then(|| self.seen_native_ids.clone())
+    }
+
+    pub(super) fn finish_id_spill(&mut self, ids: NativeIds) {
+        self.seen_native_ids = ids;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn interrupt_native_lookup(&mut self) -> Box<dyn FnOnce()> {
+        self.seen_native_ids.interrupt_lookup()
+    }
+
+    #[cfg(test)]
+    pub(super) fn native_ids_for_test(&self) -> &NativeIds {
+        &self.seen_native_ids
+    }
+
+    #[cfg(test)]
+    pub(super) fn buffered_native_ids(&self) -> (usize, usize) {
+        self.seen_native_ids.buffered()
     }
 
     #[cfg(test)]

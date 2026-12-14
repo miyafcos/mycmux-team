@@ -44,16 +44,32 @@ export const DEFAULT_THEME_BACKGROUND: ThemeBackgroundSettings = {
   imagePath: "",
   imageOpacity: 1,
   imageBlur: 0,
-  // The old `imageDim: 0.08` black scrim, read through the signed tone scale.
-  // Dark themes must keep painting exactly this; the light branch substitutes
-  // its own default in the resolver (see resolveWallpaperTone).
+  // Both schemes keep the old 8% black scrim on the signed tone scale.
   wallpaperTone: -0.08,
   panelOpacity: 0.68,
   terminalOpacity: 0.62,
   solidSurfaces: false,
 };
 
-/** Floor for panel/terminal glass sliders. Clear preset lands at 0.15. */
+export const READABLE_THEME_BACKGROUND: ThemeBackgroundSettings = {
+  ...DEFAULT_THEME_BACKGROUND,
+  surfacePolicy: "readable-v1",
+};
+
+/**
+ * Call only after a successful settings read. The storage default has no
+ * background at all ({enabled: false, colors: {}}). An existing background,
+ * even an empty object or one re-saved by an older client, stays unmarked.
+ */
+export function themeTweaksForLoad(input: unknown): unknown {
+  const record = input === undefined ? {} : toRecord(input);
+  if (!record || Object.keys(record).some(key => key !== "enabled" && key !== "colors")) return input;
+  const colors = record.colors === undefined ? {} : toRecord(record.colors);
+  if (!colors || Object.keys(colors).length || (record.enabled !== undefined && record.enabled !== false)) return input;
+  return { ...record, background: READABLE_THEME_BACKGROUND };
+}
+
+/** Floor for the stored preferences. The readable sliders show the effective values. */
 export const SURFACE_OPACITY_MIN = 0.1;
 
 export const THEME_BACKGROUND_PRESETS: ThemeBackgroundPreset[] = [
@@ -113,6 +129,7 @@ export function normalizeThemeBackground(input: unknown): ThemeBackgroundSetting
       DEFAULT_THEME_BACKGROUND.terminalOpacity,
     ),
     solidSurfaces: record.solidSurfaces === true,
+    ...(record.surfacePolicy === "readable-v1" ? { surfacePolicy: record.surfacePolicy } : {}),
     ...(record.backgroundCustomized === true ? { backgroundCustomized: true } : {}),
   };
 }
@@ -125,6 +142,7 @@ export function normalizeHanabiBackgroundRestore(input: unknown): ThemeBackgroun
   // Unlike ordinary old preferences, a damaged restore memo must be discarded,
   // not repaired into an invented background the user never had.
   if (!Object.keys(DEFAULT_THEME_BACKGROUND).every(key => record[key] === background[key as keyof ThemeBackgroundSettings])
+    || record.surfacePolicy !== background.surfacePolicy
     || (record.backgroundCustomized !== undefined && record.backgroundCustomized !== true)) return undefined;
   return background;
 }
@@ -132,6 +150,8 @@ export function normalizeHanabiBackgroundRestore(input: unknown): ThemeBackgroun
 export function isDefaultThemeBackground(background: ThemeBackgroundSettings): boolean {
   return (
     background.mode === DEFAULT_THEME_BACKGROUND.mode &&
+    (background.sceneId ?? DEFAULT_THEME_BACKGROUND.sceneId) === DEFAULT_THEME_BACKGROUND.sceneId &&
+    !background.backgroundCustomized &&
     (background.completionFireworks ?? true) === DEFAULT_THEME_BACKGROUND.completionFireworks &&
     background.presetId === DEFAULT_THEME_BACKGROUND.presetId &&
     background.imagePath === DEFAULT_THEME_BACKGROUND.imagePath &&
@@ -148,7 +168,14 @@ export function isDefaultThemeBackground(background: ThemeBackgroundSettings): b
 export function hanabiRecommendedBackground(background: ThemeBackgroundSettings): ThemeBackgroundSettings {
   // A chosen image or preset wallpaper is the user's; only a plain solid background becomes the scene.
   if (background.mode !== "solid") return background;
-  const customized = background.backgroundCustomized || !isDefaultThemeBackground({ ...background, completionFireworks: true });
+  // New profiles start with the same standard preference for scenes and
+  // wallpapers. Keep manual values and only uncover a hidden scene temporarily.
+  if (background.surfacePolicy === "readable-v1") {
+    return { ...background, mode: "scene", sceneId: "winter-night", solidSurfaces: false };
+  }
+  const customized = background.backgroundCustomized || !isDefaultThemeBackground({
+    ...background, sceneId: DEFAULT_THEME_BACKGROUND.sceneId, completionFireworks: true,
+  });
   // Opaque surfaces would hide the scene completely, and their stored opacities were never in effect,
   // so they get the theme's recommended glass. Opacities the user set on glass stay as they are.
   return customized && !background.solidSurfaces

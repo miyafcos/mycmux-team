@@ -2,10 +2,12 @@ import { useEffect, useRef } from "react";
 import type { HanabiSceneId } from "../../types/theme";
 import { createHanabiScene } from "../../lib/hanabiScenery";
 import { normalizeHanabiSceneId } from "../../lib/hanabiScenes";
+import { watchArtPalette } from "../../lib/hanabiArtwork";
+import { watchNightReading } from "../../lib/hanabiReading";
 import "./hanabi.css";
 import { isTauri } from "@tauri-apps/api/core";
 import { createHanabiTerminalSurfaces } from "../../lib/hanabiTerminalSurfaces";
-import { paintNightStill, paintWinterNight, paintNightFireworks } from "../../lib/hanabiCanvas";
+import { paintNightStill, paintWinterNight, paintNightFireworks, paintTerminalCue, softenReadingHighlights } from "../../lib/hanabiCanvas";
 import { createNightFireworks, fireworkEnd, nightCanvasScale, WINTER_NIGHT_SEED, type CelebrationKind, type NightFirework, type NightSceneLayout, type NightRect } from "../../lib/hanabiScene";
 import { connectHanabiCelebrations } from "../../stores/hanabiCelebrationObserver";
 
@@ -40,10 +42,21 @@ export function WinterNightBackground({
     const still = document.createElement("canvas");
     const stillCtx = still.getContext("2d", { alpha: false });
     if (!stillCtx) return;
-    const surfaces = terminalColor ? createHanabiTerminalSurfaces(canvas, terminalColor, terminalOpacity, () => { if (!disposed && visible()) paint(time()); }) : undefined;
+    const root = canvas.closest('[data-cmux-themed-root], .stage') ?? host;
+    const reading = watchNightReading(root, host);
+    // Pixel scenes keep every moving highlight out of the reading area. Cache
+    // its static treatment separately so a moved panel reveals the original sky.
+    let shaded: HTMLCanvasElement | undefined;
+    let shadedRects: readonly NightRect[] | undefined;
+    const surfaces = terminalColor ? createHanabiTerminalSurfaces(canvas, terminalColor, terminalOpacity, () => {
+      reading.invalidate();
+      if (!disposed && visible()) paint(time());
+    }) : undefined;
     const motion = window.matchMedia("(prefers-reduced-motion: reduce)");
     const frozen = previewTimeMs !== undefined;
     let scene = createHanabiScene(sceneId, 1, 1);
+    let lightSky = false;
+    let settledTerminals: readonly NightRect[] | undefined;
     let fireworks: NightFirework[] = [];
     let sequence = WINTER_NIGHT_SEED;
     let frameId: number | undefined;
@@ -60,7 +73,6 @@ export function WinterNightBackground({
 
     // Read layout only on resize/celebration, never on the animation hot path.
     function readLayout(): NightSceneLayout {
-      const root = canvas!.closest('[data-cmux-themed-root], .stage') ?? host!;
       const origin = host!.getBoundingClientRect();
       const visibleRect = (element: Element): NightRect | undefined => {
         const r = element.getBoundingClientRect();
@@ -76,12 +88,44 @@ export function WinterNightBackground({
       const input = Array.from(root.querySelectorAll(".input, .cmux-composer-shell")).map(visibleRect).find(r => !!r);
       return { sidebarWidth, conversationRect, inputRect: input };
     }
+    function pixelBackdrop(rects: readonly NightRect[]) {
+      if (scene.scenery?.illustration || scene.layout.lightSky || !rects.length) return still;
+      if (shaded && shadedRects && (shadedRects === rects || (shadedRects.length === rects.length &&
+        shadedRects.every((r, i) => r.left === rects[i].left && r.top === rects[i].top &&
+          r.right === rects[i].right && r.bottom === rects[i].bottom)))) {
+        shadedRects = rects;
+        return shaded;
+      }
+      shaded ??= document.createElement("canvas");
+      if (shaded.width !== still.width) shaded.width = still.width;
+      if (shaded.height !== still.height) shaded.height = still.height;
+      const shade = shaded.getContext("2d", { alpha: false });
+      if (!shade) return still;
+      shade.drawImage(still, 0, 0);
+      // A terminal cropped on a fractional CSS boundary samples its neighbour.
+      softenReadingHighlights(shade, scene, 1);
+      shadedRects = rects;
+      return shaded;
+    }
     function paint(at: number) {
       const before = onStats ? performance.now() : 0;
+      scene.layout.motionRects = reading.read();
       fireworks = fireworks.filter(firework => fireworkEnd(firework) > at);
-      paintWinterNight(ctx!, scene, at, still, [], reduced());
-      surfaces?.paint(at, fireworks, reduced());
-      if (!reduced()) paintNightFireworks(ctx!, scene, at, fireworks);
+      const backdrop = pixelBackdrop(scene.layout.motionRects);
+      paintWinterNight(ctx!, scene, at, backdrop, [], reduced());
+      if (backdrop === still) softenReadingHighlights(ctx!, scene);
+      // Reading regions already stop motion under the terminal. Keep its last
+      // pixels until geometry, lighting or activity changes. The first frame
+      // after the last firework must also paint to clear the emitted light.
+      if (surfaces) {
+        const stable = reading.terminals.length && !fireworks.length ? reading.terminals : undefined;
+        if (!stable || settledTerminals !== stable) surfaces.paint(at, fireworks, reduced());
+        settledTerminals = stable;
+      }
+      if (!reduced()) {
+        paintNightFireworks(ctx!, scene, at, fireworks);
+        if (!surfaces && fireworks.length) paintTerminalCue(ctx!, scene, at, fireworks, reading.terminals, reading.text);
+      }
       if (onStats) {
         const duration = performance.now() - before;
         frames += 1; totalMs += duration; maxMs = Math.max(maxMs, duration);
@@ -110,6 +154,7 @@ export function WinterNightBackground({
       releaseCelebrations?.(); releaseCelebrations = undefined;
       fireworks = [];
       if (!visible()) return;
+      reading.invalidate();
       if (frozen && previewFireworks && !reduced()) fireworks = createNightFireworks(previewFireworks, scene.width, scene.height, 0, 0, { ...scene.layout, ...readLayout() }, sceneId);
       paint(time());
       if (!previewMode && !frozen && !reduced() && fireworksEnabled) releaseCelebrations = connectHanabiCelebrations(launch);
@@ -118,9 +163,12 @@ export function WinterNightBackground({
       schedule();
     }
     function resize() {
+      reading.invalidate();
       const bounds = host!.getBoundingClientRect();
       const scale = nightCanvasScale(window.devicePixelRatio);
       scene = createHanabiScene(sceneId, bounds.width || window.innerWidth, bounds.height || window.innerHeight, WINTER_NIGHT_SEED, readLayout());
+      scene.layout.lightSky = lightSky;
+      shadedRects = undefined;
       canvas!.width = Math.round(scene.width * scale); canvas!.height = Math.round(scene.height * scale);
       ctx!.setTransform(scale, 0, 0, scale, 0, 0);
       ctx!.imageSmoothingEnabled = false;
@@ -133,7 +181,9 @@ export function WinterNightBackground({
     function launch(kind: CelebrationKind) {
       if (disposed || frozen || !visible() || reduced() || !fireworksEnabled) return;
       // Placement and ray attenuation use the same current conversation geometry.
+      reading.invalidate();
       const currentLayout = { ...scene.layout, ...readLayout() };
+      currentLayout.motionRects = reading.read();
       // Keep the scene object shared with the terminal light surfaces.
       scene.layout = currentLayout;
       fireworks = [...fireworks, ...createNightFireworks(kind, scene.width, scene.height, time(), sequence++, currentLayout, sceneId)].slice(-12);
@@ -159,6 +209,14 @@ export function WinterNightBackground({
     window.addEventListener("blur", onFocus);
     document.addEventListener("visibilitychange", syncActivity);
     motion.addEventListener("change", syncActivity);
+    const releasePalette = watchArtPalette(canvas, light => {
+      lightSky = light;
+      if (disposed || scene.layout.lightSky === undefined || scene.layout.lightSky === light) return;
+      scene.layout.lightSky = light;
+      settledTerminals = undefined;
+      if (scene.scenery?.illustration?.lightSky) paintNightStill(stillCtx, scene);
+      if (visible()) paint(time());
+    });
     launchRef.current = launch;
     resize();
     if (isTauri()) {
@@ -174,7 +232,7 @@ export function WinterNightBackground({
     return () => {
       disposed = true; launchRef.current = () => {};
       if (frameId !== undefined) cancelAnimationFrame(frameId);
-      releaseCelebrations?.(); resizeObserver?.disconnect(); surfaces?.dispose();
+      releaseCelebrations?.(); resizeObserver?.disconnect(); reading.dispose(); surfaces?.dispose(); releasePalette?.();
       nativeReleases.forEach(release => release());
       window.removeEventListener("resize", resize);
       window.removeEventListener("focus", onFocus); window.removeEventListener("blur", onFocus);

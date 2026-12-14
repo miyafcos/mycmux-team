@@ -779,13 +779,9 @@ mod tests {
 
     fn initialize_repository(root: &std::path::Path) {
         std::fs::create_dir_all(root).unwrap();
-        assert!(Command::new("git")
-            .current_dir(root)
-            .args(["init"])
-            .status()
-            .unwrap()
-            .success());
-        assert!(Command::new("git")
+        let init = Command::new("git").current_dir(root).args(["init"]).output().unwrap();
+        assert!(init.status.success(), "{init:?}");
+        let commit = Command::new("git")
             .current_dir(root)
             .args([
                 "-c",
@@ -797,9 +793,9 @@ mod tests {
                 "-m",
                 "init",
             ])
-            .status()
-            .unwrap()
-            .success());
+            .output()
+            .unwrap();
+        assert!(commit.status.success(), "{commit:?}");
     }
 
     #[tokio::test]

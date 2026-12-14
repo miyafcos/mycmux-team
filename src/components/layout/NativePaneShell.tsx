@@ -9,6 +9,7 @@ import { useTearoutStore, regrabTearoutWindow } from "../../lib/tearout/runtime"
 import { nativePaneTearoutEnabled } from "../../lib/tearout/feature";
 import { useSettingsStore } from "../../stores/settingsStore";
 import { useWorkspaceListStore } from "../../stores/workspaceListStore";
+import type { ArtifactDiscardConsent } from "../../stores/artifactDraftStore";
 import { confirmPaneClose } from "../../lib/paneCloseConfirmation";
 import { getTabDisplayLabel } from "../../lib/tabDisplayLabel";
 import { closePreparedTrialWindow, closeWindowWorkspacesAndDestroy, prepareTrialWindowClose } from "./SocketListener";
@@ -151,6 +152,7 @@ export default function NativePaneShell() {
         ? new Set((await getWindowFragments()).map((fragment) => fragment.window_label)
           .filter((label) => label && label !== windowLabel())).size
         : 0;
+      const approvedDrafts: ArtifactDiscardConsent = new Set();
       if (agentWireTrialBoot()) {
         const plan = await prepareTrialWindowClose();
         if (!plan) return;
@@ -158,16 +160,16 @@ export default function NativePaneShell() {
           const { panes: confirmedPanes, targetLabels } = trialClosePresentation(
             plan, useWorkspaceListStore.getState().workspaces, { kind: "window" },
           );
-          if (targetLabels.length && !await confirmPaneClose(confirmedPanes, targetLabels.length === 1 ? "pane" : "window",
-            { peerWindowCount, targetLabels })) return;
-          await closePreparedTrialWindow(plan);
+          if (!await confirmPaneClose(confirmedPanes, targetLabels.length === 1 ? "pane" : "window",
+            { peerWindowCount, targetLabels, closingWindow: true, approvedDrafts })) return;
+          await closePreparedTrialWindow(plan, approvedDrafts);
         } finally {
           await cancelTrialClose(plan.operation).catch(() => {});
         }
         return;
       }
-      if (!await confirmPaneClose(panes, tabs.length === 1 ? "pane" : "window", { peerWindowCount })) return;
-      await closeWindowWorkspacesAndDestroy();
+      if (!await confirmPaneClose(panes, tabs.length === 1 ? "pane" : "window", { peerWindowCount, closingWindow: true, approvedDrafts })) return;
+      await closeWindowWorkspacesAndDestroy(approvedDrafts);
     } catch (error) {
       setFailed(true);
       console.warn("[tearout] close failed", error);

@@ -663,23 +663,16 @@ describe("pane socket responses", () => {
       moved: [],
       closed: tabs.map((tab) => tab.id),
       skipped: [],
-      removedPanes: ["pane-0", "pane-1"],
-      retainedEmptyPanes: ["pane-2"],
-      removedColumns: 2,
+      removedPanes: ["pane-0", "pane-1", "pane-2"],
+      retainedEmptyPanes: [],
+      removedColumns: 3,
       affectedWorkspaces: [workspace.id],
       staleRevision: false,
       victims: [],
     });
     expect(replace).toHaveBeenCalledTimes(1);
-    const updated = useWorkspaceListStore.getState().getWorkspace(workspace.id)!;
-    expect(updated.panes).toHaveLength(1);
-    expect(updated.panes[0]).toMatchObject({ id: "pane-2", tabs: [], activeTabId: "" });
-    expect(updated.splitColumns).toEqual([["pane-2"]]);
-    // The two closed columns take their dividers with them; nothing was pinned,
-    // so the one that is left fills the axis.
-    expect(updated.columnWidths).toEqual([1]);
-    expect(updated.rowHeightsPerCol).toEqual([[100]]);
-    expect(updated.columnDividerPins).toEqual([]);
+    expect(useWorkspaceListStore.getState().workspaces).toEqual([]);
+    expect(useWorkspaceListStore.getState().activeWorkspaceId).toBeNull();
     expect(getClosedPaneCount()).toBe(3);
     replace.mockRestore();
   });

@@ -120,6 +120,37 @@ describe("applyLayoutMutation", () => {
     expect(ids(input)).toEqual(["t1", "t2", "t3", "t4", "t5", "t6"]);
   });
 
+  it("keeps partial groups separate when the center target also supplies selected tabs", () => {
+    const input = fixture();
+    input[0].panes[0] = makePane("a1", ["t1", "t2", "t7"], "t1");
+    input[1].panes[0] = makePane("b1", ["t5", "t6", "t8"], "t5", "t5");
+    const { workspaces, summary } = applyLayoutMutation(input, {
+      kind: "move-tabs", operationId: "partial", preserveSourcePanes: true,
+      tabIds: ["t8", "t7", "t6", "t2"], anchorTabId: "t7",
+      to: { workspaceId: "b", paneId: "b1" }, sourceLayoutRevision: 1,
+    }, 1);
+    expect(summary.moved).toEqual(["t2", "t7", "t6", "t8"]);
+    expect(workspaces[1].splitColumns).toEqual([["b1", "pane-partial"]]);
+    const [target, peer] = workspaces[1].panes;
+    expect(target.tabs.map(tab => tab.id)).toEqual(["t5", "t2", "t7"]);
+    expect(target).toMatchObject({ activeTabId: "t7", pinnedTabId: "t5" });
+    expect(peer.tabs.map(tab => tab.id)).toEqual(["t6", "t8"]);
+    expect(peer.activeTabId).toBe("t6");
+    assertWellFormed(workspaces, ids(input));
+  });
+
+  it("activates the grabbed background tab when the minimap selection comes from one pane", () => {
+    const input = fixture();
+    const { workspaces } = applyLayoutMutation(input, {
+      kind: "move-tabs", operationId: "single-source", preserveSourcePanes: true,
+      tabIds: ["t2", "t1"], anchorTabId: "t2", to: { workspaceId: "b", paneId: "b1" }, sourceLayoutRevision: 1,
+    }, 1);
+    expect(workspaces[1].splitColumns).toEqual([["b1"]]);
+    expect(workspaces[1].panes[0].tabs.map(tab => tab.id)).toEqual(["t5", "t6", "t1", "t2"]);
+    expect(workspaces[1].panes[0].activeTabId).toBe("t2");
+    assertWellFormed(workspaces, ids(input));
+  });
+
   it("reconciles widths and row heights after panes and columns disappear", () => {
     const { workspaces } = applyLayoutMutation(fixture(), {
       kind: "move-tabs", operationId: "metrics", tabIds: ["t3", "t4"], anchorTabId: "t4",
@@ -135,23 +166,23 @@ describe("applyLayoutMutation", () => {
     assertWellFormed(workspaces, ["t1", "t2", "t3", "t4", "t5", "t6"]);
   });
 
-  it("keeps the last pane empty and accounts closed tabs separately", () => {
+  it("removes a workspace when its last pane is emptied and accounts for every closed tab", () => {
     const { workspaces, summary } = applyLayoutMutation([fixture()[1]], {
       kind: "close-tabs", operationId: "close", tabIds: ["t5", "t6"],
     }, 0);
-    expect(workspaces[0].panes).toHaveLength(1);
-    expect(workspaces[0].panes[0]).toMatchObject({ id: "b1", tabs: [], activeTabId: "" });
-    expect(summary).toMatchObject({ closed: ["t5", "t6"], moved: [], retainedEmptyPanes: ["b1"] });
+    expect(workspaces).toEqual([]);
+    expect(summary).toMatchObject({ closed: ["t5", "t6"], moved: [], removedPanes: ["b1"], retainedEmptyPanes: [] });
     assertWellFormed(workspaces, []);
   });
 
-  it("deterministically retains the last pane when an entire multi-pane workspace is closed", () => {
+  it("accounts for all removed panes and columns when an entire workspace is closed", () => {
     const { workspaces, summary } = applyLayoutMutation([fixture()[0]], {
       kind: "close-tabs", operationId: "close-all", tabIds: ["t1", "t2", "t3", "t4"],
     }, 0);
-    expect(workspaces[0].panes.map((pane) => pane.id)).toEqual(["a3"]);
-    expect(summary.removedPanes).toEqual(["a1", "a2"]);
-    expect(summary.retainedEmptyPanes).toEqual(["a3"]);
+    expect(workspaces).toEqual([]);
+    expect(summary.removedPanes).toEqual(["a1", "a2", "a3"]);
+    expect(summary.removedColumns).toBe(2);
+    expect(summary.retainedEmptyPanes).toEqual([]);
     assertWellFormed(workspaces, []);
   });
 

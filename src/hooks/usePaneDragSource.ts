@@ -108,10 +108,11 @@ export function canDropTarget(item: PaneDragItem, target: PaneDropTarget): boole
     return false;
   }
   if (item.kind === "tab-bundle") {
-    const selectedInSource = new Set(item.tabIds);
-    const isSourcePane = item.workspaceId === target.workspaceId && item.paneId === target.paneId;
-    if (isSourcePane && target.zone !== "center" && sourcePane.tabs.every((tab) => selectedInSource.has(tab.id))) {
-      return false;
+    if (item.workspaceId === target.workspaceId && item.paneId === target.paneId) {
+      const selected = new Set(item.tabIds);
+      const selectedHere = sourcePane.tabs.filter(tab => selected.has(tab.id)).length;
+      // A center drop here can place the other selected panes alongside the anchor.
+      return target.zone === "center" ? selectedHere < selected.size : selectedHere < sourcePane.tabs.length;
     }
   }
   return isPaneDropTargetEligible({
@@ -286,6 +287,14 @@ export function commitPaneDragDrop(
   }
 
   const listStore = useWorkspaceListStore.getState();
+  const activateDestination = (workspaceId: string) => {
+    const current = useWorkspaceListStore.getState();
+    // Removing the displayed source has already selected its sidebar neighbor.
+    if (listStore.activeWorkspaceId === item.workspaceId && !current.getWorkspace(item.workspaceId)
+      && current.activeWorkspaceId !== workspaceId) return;
+    current.setActiveWorkspace(workspaceId);
+    focusController.request("drag", { sessionId: focusSessionId, focus: true });
+  };
 
   if (target.kind === "tab-index") {
     if (item.kind !== "tab") return;
@@ -294,8 +303,7 @@ export function commitPaneDragDrop(
     }));
     if (result.status !== "moved") return;
     selectPaneHeaderTab(target.workspaceId, target.paneId, item.tabId);
-    useWorkspaceListStore.getState().setActiveWorkspace(target.workspaceId);
-    focusController.request("drag", { sessionId: focusSessionId, focus: true });
+    activateDestination(target.workspaceId);
     return;
   }
 
@@ -307,10 +315,9 @@ export function commitPaneDragDrop(
   if (target.kind === "new-workspace") {
     const workspaceId = crypto.randomUUID();
     const workspaceName = `Workspace ${listStore.workspaces.length + 1}`;
-    const moved = moveDragItemToNewWorkspace(item, workspaceId, workspaceName, { nameSource: "auto" });
+    const moved = moveDragItemToNewWorkspace(item, workspaceId, workspaceName, { activate: false, nameSource: "auto" });
     if (!moved) return;
-    useWorkspaceListStore.getState().setActiveWorkspace(workspaceId);
-    focusController.request("drag", { sessionId: focusSessionId, focus: true });
+    activateDestination(workspaceId);
     return;
   }
 
@@ -319,8 +326,7 @@ export function commitPaneDragDrop(
   }));
   if (result.status !== "moved") return;
 
-  useWorkspaceListStore.getState().setActiveWorkspace(target.workspaceId);
-  focusController.request("drag", { sessionId: focusSessionId, focus: true });
+  activateDestination(target.workspaceId);
 }
 
 export function usePaneDragSource() {

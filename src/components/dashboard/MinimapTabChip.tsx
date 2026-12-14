@@ -5,6 +5,7 @@ import { stateLabels } from "./stateLabels";
 import { dashboardStrings } from "./dashboardStrings";
 import type { MinimapChip } from "./minimapModel";
 import { formatLastOutputAge, formatLastOutputAgeCompact } from "../layout/tabSweep";
+import { minimapTabDragItem } from "./minimapWorkspaceActions";
 import { usePaneDragSource } from "../../hooks/usePaneDragSource";
 import { usePaneDragStore } from "../../stores/paneDragStore";
 import { dormantAgentDescription } from "../../lib/agentDormancy";
@@ -263,11 +264,7 @@ export function MinimapTabChip({ chip, workspaceId, paneId, selected, open, colu
   const jumpHint = "ダブルクリックでこのタブへ移動";
   const groupHint = "Alt+クリックで起動元が共通のタブを選択。親子関係がないタブは同じ作業フォルダでまとめて選択";
   const beginChipDrag = (event: ReactPointerEvent<HTMLButtonElement>) => {
-    if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
-    const dragItem = isBundleSelected && selectedTabIds.size > 1
-      ? { kind: "tab-bundle" as const, surface: "minimap" as const, workspaceId, paneId, tabIds: [...selectedTabIds], anchorTabId: chip.tabId, label }
-      : { kind: "tab" as const, surface: "minimap" as const, workspaceId, paneId, tabId: chip.tabId, label };
-    beginPointerDrag(event, dragItem);
+    beginPointerDrag(event, minimapTabDragItem(workspaceId, paneId, chip.tabId, label, selectedTabIds));
   };
   const declarationOnly = chip.declared && labels.attention === null;
   const statusMark = <DashboardStatusMark state={declarationOnly ? "notStarted" : displayState} label={declarationOnly ? DECLARED_META_LABEL : labels.attention === "needsReview" ? dashboardStrings.stateNeedsReview : labels.primary} hasElapsed={Boolean(age) && ageFits} />;

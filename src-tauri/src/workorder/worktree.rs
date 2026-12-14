@@ -210,8 +210,8 @@ mod tests {
         let temp = tempdir().unwrap();
         let root = temp.path().join("repo");
         std::fs::create_dir_all(&root).unwrap();
-        let init = Command::new("git").current_dir(&root).args(["init"]).status().unwrap();
-        assert!(init.success());
+        let init = Command::new("git").current_dir(&root).args(["init"]).output().unwrap();
+        assert!(init.status.success(), "{init:?}");
         let commit = Command::new("git")
             .current_dir(&root)
             .args([
@@ -224,9 +224,9 @@ mod tests {
                 "-m",
                 "init",
             ])
-            .status()
+            .output()
             .unwrap();
-        assert!(commit.success());
+        assert!(commit.status.success(), "{commit:?}");
         let plan = plan_for(&order_id(), &root);
         let first = ensure_worktree(&plan).await.unwrap();
         let listed_after_first = registered_worktree_count(&root);
@@ -253,12 +253,8 @@ mod tests {
         let root = temp.path().join("repo");
         let nested = root.join("src").join("deep");
         std::fs::create_dir_all(&nested).unwrap();
-        assert!(Command::new("git")
-            .current_dir(&root)
-            .args(["init"])
-            .status()
-            .unwrap()
-            .success());
+        let init = Command::new("git").current_dir(&root).args(["init"]).output().unwrap();
+        assert!(init.status.success(), "{init:?}");
 
         let resolved = resolve_repo_root(nested).await.unwrap();
         assert_eq!(resolved, root.canonicalize().unwrap());

@@ -2,7 +2,17 @@ import type { HanabiSceneId } from "../types/theme";
 
 /** Seeded geometry and animation maths: no DOM, clock, or ambient randomness. */
 export interface NightRect { left: number; top: number; right: number; bottom: number }
-export interface NightSceneLayout { sidebarWidth?: number; conversationRect?: NightRect; inputRect?: NightRect; rightForestTip?: { x: number; y: number }; skyline?: { x: number; y: number }[]; reflectionRange?: { left: number; right: number } }
+export interface NightSceneLayout {
+  /** Visible text regions in canvas coordinates, updated only on layout changes. */
+  motionRects?: readonly NightRect[];
+  lightSky?: boolean;
+  sidebarWidth?: number;
+  conversationRect?: NightRect;
+  inputRect?: NightRect;
+  rightForestTip?: { x: number; y: number };
+  skyline?: { x: number; y: number }[];
+  reflectionRange?: { left: number; right: number };
+}
 export interface NightStar { x: number; y: number; size: number; alpha: number; phase: number; speed: number; cross: boolean }
 export interface NightSnow { x: number; y: number; size: number; speed: number; drift: number; phase: number; layer: number }
 export interface NightTree { x: number; y: number; height: number; width: number; layer: "far" | "near"; shade: number; side: "left" | "right" }
@@ -189,6 +199,34 @@ function circleOverlaps(x: number, y: number, radius: number, rect: NightRect): 
   return dx * dx + dy * dy < radius * radius;
 }
 
+/** Check the complete set of visible reading regions once per launch. Prefer
+ * a free disk, then a free core. With no gutter keep the subdued terminal cue.
+ * Scenes using the original placement model do not provide motionRects. */
+function openSky(width: number, height: number, layout: NightSceneLayout,
+  preferred: { x: number; y: number; radius: number }, done: boolean) {
+  const rects = layout.motionRects;
+  if (!rects?.length) return preferred;
+  const { radius } = preferred;
+  const sidebar = layout.sidebarWidth ?? 0;
+  const left = sidebar + radius + 4, right = width - radius - 4;
+  const clear = (x: number, y: number, r: number) => !rects.some(rect => circleOverlaps(x, y, r + 10, rect));
+  const core = radius * 0.3;
+  if (clear(preferred.x, preferred.y, done ? radius : core) || left > right) return preferred;
+  let best = preferred, cost = Infinity;
+  for (let i = 0; i <= 24; i++) {
+    const x = right - (right - left) * i / 24;
+    const bottom = Math.min(layout.inputRect?.top ?? height, nightSkylineY(width, height, layout, x)) - radius - 4;
+    for (let j = 0; j <= 12 && bottom >= radius + 4; j++) {
+      const y = radius + 4 + (bottom - radius - 4) * j / 12;
+      if (!clear(x, y, core)) continue;
+      const score = Math.hypot(x - preferred.x, y - preferred.y)
+        + (done && !clear(x, y, radius) ? width + height : 0);
+      if (score < cost) { cost = score; best = { x, y, radius }; }
+    }
+  }
+  return best;
+}
+
 /** Keep the completed burst outside visible conversation/input ink, when present. */
 export function doneFireworkPlacement(width: number, height: number, layout: NightSceneLayout = {}) {
   let radius = Math.min(width, height) * 0.12;
@@ -310,6 +348,7 @@ export function createNightFireworks(kind: CelebrationKind, width: number, heigh
         ...layout, skyline: [{ x: 0, y: height * 0.7 }, { x: width, y: height * 0.7 }],
         reflectionRange: { left: (layout.sidebarWidth ?? 0) + (width - (layout.sidebarWidth ?? 0)) * 0.2, right: width * 0.85 },
       } : layout, placement, final);
+    if (layout.motionRects?.length) placement = openSky(width, height, layout, placement, kind === "done");
     const rays = style === "ring" ? 28 : primary ? 24 : 30;
     return { ...placement,
       startedAt: startedAt + (final ? 2500 : index * 530), launchMs: 760,

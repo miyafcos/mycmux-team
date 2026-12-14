@@ -24,6 +24,7 @@ mod excerpt;
 pub(crate) mod excerpt_ja;
 pub(crate) mod intervene;
 pub(crate) mod message_send;
+mod native_ids;
 mod reducer;
 pub(crate) mod naming;
 mod telemetry;
@@ -48,6 +49,7 @@ use crate::pty::monitor::MetadataStore;
 use crate::AppState;
 
 pub use autonomy::SessionAutonomy;
+pub(crate) use adapter::HistoryState;
 pub use adapter::{AgentAdapter, ByteRange, SemanticEventEnvelope, SemanticEventKind, UserMessageKind};
 pub(crate) use excerpt::ContextExcerpt;
 pub use intervene::{InterventionAction, InterventionExpectation, InterventionResult};
@@ -210,7 +212,9 @@ pub(crate) struct CachedAttentionSession {
 
 #[derive(Default)]
 struct ServiceState {
-    sessions: HashMap<String, SessionSnapshot>,
+    // Only the refresh reader holds a second reference, for the duration
+    // of I/O. Subscribers receive LiveSessionBrief or bounded event views.
+    sessions: Arc<HashMap<String, SessionSnapshot>>,
     brief_revision: u64,
     refresh_in_progress: bool,
     last_refresh_started_at: Option<Instant>,
@@ -219,6 +223,10 @@ struct ServiceState {
 }
 
 impl ServiceState {
+    fn sessions_mut(&mut self) -> &mut HashMap<String, SessionSnapshot> {
+        Arc::make_mut(&mut self.sessions)
+    }
+
     fn observe_presend_overlap(&mut self, now: i64) {
         let mut seen = HashSet::new();
         for snapshot in self.sessions.values() {
@@ -322,7 +330,7 @@ mod presend_reply_tests {
             let mut snapshot = with_reply_at(pty, record, start, generation, revision);
             snapshot.cursor.stream_generation = file_generation;
             let mut state = self.state.lock().unwrap();
-            state.sessions.insert(pty.into(), snapshot);
+            state.sessions_mut().insert(pty.into(), snapshot);
             state.last_refresh_finished_at = Some(std::time::Instant::now());
         }
     }
@@ -332,15 +340,15 @@ mod presend_reply_tests {
         let from_shared_period = r#"{"type":"assistant","uuid":"from-b","timestamp":"2026-11-24T01:00:00Z","message":{"content":[{"type":"text","text":"synthetic reply from second tab"}]}}"#;
         let from_sole_period = r#"{"type":"assistant","uuid":"from-a","timestamp":"2026-11-24T01:00:02Z","message":{"content":[{"type":"text","text":"synthetic reply from remaining tab"}]}}"#;
         let mut state = ServiceState::default();
-        state.sessions.insert("first".into(), with_reply("first", from_shared_period));
-        state.sessions.insert("second".into(), with_reply("second", from_shared_period));
+        state.sessions_mut().insert("first".into(), with_reply("first", from_shared_period));
+        state.sessions_mut().insert("second".into(), with_reply("second", from_shared_period));
         assert!(presend_reply_source(&state, "first").is_none());
 
         let observed = chrono::DateTime::parse_from_rfc3339("2026-11-24T01:00:01Z").unwrap().timestamp_millis();
         state.finish_presend_scan(&["first".into()], observed);
-        state.sessions.remove("second");
+        state.sessions_mut().remove("second");
         assert!(presend_reply_source(&state, "first").is_none(), "closing the second tab proved no writer");
-        state.sessions.insert("first".into(), with_reply("first", from_sole_period));
+        state.sessions_mut().insert("first".into(), with_reply("first", from_sole_period));
         state.finish_presend_scan(&["first".into()], observed + 2_000);
         assert!(presend_reply_source(&state, "first").is_some(), "a newer reply followed the sole-owner observation");
     }
@@ -350,9 +358,9 @@ mod presend_reply_tests {
         let old = r#"{"type":"assistant","uuid":"toy-old","timestamp":"2026-11-24T01:00:00Z","message":{"content":[{"type":"text","text":"first synthetic reply"}]}}"#;
         let new = r#"{"type":"assistant","uuid":"toy-new","timestamp":"2026-11-24T01:00:00Z","message":{"content":[{"type":"text","text":"other synthetic reply"}]}}"#;
         let mut state = ServiceState::default();
-        state.sessions.insert("first".into(), with_reply("first", old));
+        state.sessions_mut().insert("first".into(), with_reply("first", old));
         let before = presend_reply_source(&state, "first").unwrap();
-        state.sessions.insert("first".into(), with_reply("first", new));
+        state.sessions_mut().insert("first".into(), with_reply("first", new));
         let after = presend_reply_source(&state, "first").unwrap();
         assert_eq!(before.occurred_at, after.occurred_at);
         assert_ne!(before, after, "equal times must not make different replies interchangeable");
@@ -392,7 +400,7 @@ mod presend_reply_tests {
             snapshot.brief.binding.pty_generation = epoch;
             {
                 let mut state = service.state.lock().unwrap();
-                state.sessions.insert("first".into(), snapshot);
+                state.sessions_mut().insert("first".into(), snapshot);
                 state.finish_presend_scan(&["first".into()], 2);
                 state.last_refresh_finished_at = Some(std::time::Instant::now());
             }
@@ -415,11 +423,11 @@ mod presend_reply_tests {
         let untimed = r#"{"type":"assistant","uuid":"toy-old","message":{"content":[{"type":"text","text":"old synthetic reply"}]}}"#;
         let timed = r#"{"type":"assistant","uuid":"toy-new","timestamp":"2026-11-24T01:00:00Z","message":{"content":[{"type":"text","text":"fresh synthetic reply"}]}}"#;
         let mut state = ServiceState::default();
-        state.sessions.insert("first".into(), with_reply("first", untimed));
+        state.sessions_mut().insert("first".into(), with_reply("first", untimed));
         assert!(presend_reply_source(&state, "first").is_none());
-        state.sessions.insert("first".into(), with_reply("first", timed));
+        state.sessions_mut().insert("first".into(), with_reply("first", timed));
         assert!(presend_reply_source(&state, "first").is_some());
-        state.sessions.insert("second".into(), with_reply("second", timed));
+        state.sessions_mut().insert("second".into(), with_reply("second", timed));
         assert!(presend_reply_source(&state, "first").is_none());
         assert!(presend_reply_source(&state, "second").is_none());
     }
@@ -541,9 +549,9 @@ impl LiveBriefService {
         crate::perf_timeline::mark("livebrief.refresh.enter", None);
         let session_ids: Vec<String> = self.manager.iter_pids().into_iter().map(|(id, _)| id).collect();
         let mappings = agent_mappings_for_ids(session_ids.iter().map(String::as_str));
-        let priors: HashMap<String, SessionSnapshot> = {
+        let priors = {
             let state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-            state.sessions.clone()
+            Arc::clone(&state.sessions)
         };
         let mut next = HashMap::new();
         let mut reused: Vec<String> = Vec::new();
@@ -554,17 +562,21 @@ impl LiveBriefService {
                 None => reused.push(session_id.clone()),
             }
         }
+        // RefreshInProgress excludes other writers. Release the reader's
+        // handle before updating timestamps so the map stays unique.
+        drop(priors);
         let ingested = history_round.finish();
         let now = unix_ms();
         let mut state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         state.observe_presend_overlap(now);
         for session_id in reused {
             let Some(owner) = self.manager.get(&session_id) else { continue; };
-            if let Some(snapshot) = state.sessions.get_mut(&session_id).filter(|s| owner.session_epoch() == s.brief.binding.pty_generation) {
+            if let Some(snapshot) = state.sessions_mut().get_mut(&session_id).filter(|s| owner.session_epoch() == s.brief.binding.pty_generation) {
                 snapshot.brief.last_successful_read_at = Some(now);
                 snapshot.brief.updated_at = now;
             }
         }
+        let mut spills = Vec::new();
         for (session_id, snapshot) in next {
             let Some(owner) = self.manager.get(&session_id) else { continue; };
             if owner.session_epoch() != snapshot.brief.binding.pty_generation { continue; }
@@ -585,10 +597,27 @@ impl LiveBriefService {
                 // frontend's merge guard) still, and emit nothing.
                 snapshot.brief.brief_revision = previous_revision;
             }
-            state.sessions.insert(session_id, snapshot);
+            if let Some(ids) = snapshot.adapter.pending_id_spill() {
+                spills.push((session_id.clone(), ids));
+            }
+            state.sessions_mut().insert(session_id, snapshot);
         }
         state.finish_presend_scan(&session_ids, now);
-        state.sessions.retain(|session_id, _| session_ids.contains(session_id));
+        state.sessions_mut().retain(|session_id, _| session_ids.contains(session_id));
+        if !spills.is_empty() {
+            // RefreshInProgress still excludes other writers. Readers can use
+            // the published pending keys while SQLite runs outside the lock.
+            drop(state);
+            for (_, ids) in &mut spills {
+                ids.spill();
+            }
+            state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            for (id, ids) in spills {
+                if let Some(snapshot) = state.sessions_mut().get_mut(&id) {
+                    snapshot.adapter.finish_id_spill(ids);
+                }
+            }
+        }
         state.last_refresh_started_at = Some(started);
         state.last_refresh_finished_at = Some(std::time::Instant::now());
         crate::perf_timeline::mark("livebrief.refresh.done", None);
@@ -1456,19 +1485,67 @@ fn bootstrap_transcript(
     bootstrap_transcript_seeded(path, kind, binding, service_epoch, &mut TranscriptHistory::default(), MAX_BOOTSTRAP_BYTES, None)
 }
 
-/// Bounded read for a saved conversation; never creates a PTY or a live binding.
-pub(crate) fn read_dormancy_record_events(path: &Path, kind: &str, session_id: &str, pty: &str, require_complete: bool) -> Result<LiveSessionEvents, String> {
-    let binding = LiveBinding {
+fn dormancy_binding(kind: &str, session_id: &str, pty: &str) -> LiveBinding {
+    LiveBinding {
         pty_session_id: pty.into(), agent_session_id: session_id.into(), agent_kind: kind.into(),
         pty_instance_id: "dormant-record".into(), pty_generation: 0, source_revision: 0, pty_input_revision: 0,
-    };
-    let snapshot = bootstrap_transcript(path, kind, &binding, "dormant-record")?;
-    let last_reply = snapshot.events.iter().rposition(|event| matches!(event.kind, SemanticEventKind::AgentMessage { .. }));
-    let last_input = snapshot.events.iter().rposition(|event| matches!(event.kind, SemanticEventKind::UserMessage { .. }));
-    if require_complete && (snapshot.brief.pending_input_kind.is_some()
-        || last_reply.is_none() || last_input.zip(last_reply).is_some_and(|(input, reply)| input > reply)) {
+    }
+}
+
+/// Verify exactly the JSONL being installed. Decode the usual bounded tail
+/// while streaming the full source to the temp file, without a second open.
+pub(crate) fn write_dormancy_record(
+    mut reader: impl std::io::BufRead, mut writer: impl std::io::Write, len: u64,
+    kind: &str, session_id: &str, pty: &str,
+) -> Result<(), String> {
+    let mut adapter = AgentAdapter::new(kind)?;
+    let mut reducer = LiveBriefReducer::new();
+    let mut events = VecDeque::new();
+    let mut line = String::new();
+    let mut offset = 0;
+    let mut revision = 0;
+    let window_start = len.saturating_sub(MAX_BOOTSTRAP_BYTES);
+    if window_start > 0 { adapter.mark_truncated_history(); }
+    loop {
+        line.clear();
+        let n = reader.read_line(&mut line).map_err(|e| e.to_string())?;
+        if n == 0 { break; }
+        let start = offset;
+        offset += n as u64;
+        if offset > len { return Err("Conversation changed while saving".into()); }
+        if line.trim().is_empty() { continue; }
+        if !line.ends_with('\n') { line.push('\n'); }
+        let raw = line.trim_end_matches(['\r', '\n']);
+        if start < window_start || raw.len() > MAX_LINE_BYTES {
+            serde_json::from_str::<serde_json::Value>(raw)
+                .map_err(|_| "Conversation record contains an incomplete JSONL record")?;
+        } else {
+            revision += 1;
+            let range = ByteRange { start, end: start + line.len() as u64 };
+            for event in adapter.decode_record(raw, range, revision)? {
+                reducer.apply(&event);
+                events.push_back(event);
+                if events.len() > RING_CAPACITY { events.pop_front(); }
+            }
+        }
+        writer.write_all(line.as_bytes()).map_err(|e| e.to_string())?;
+    }
+    if offset != len { return Err("Conversation changed while saving".into()); }
+    let binding = dormancy_binding(kind, session_id, pty);
+    let brief = reducer.to_brief(binding, "live", "dormant-record", unix_ms());
+    let last_message = events.iter().rev().find(|event| matches!(event.kind,
+        SemanticEventKind::UserMessage { .. } | SemanticEventKind::AgentMessage { .. }));
+    if brief.pending_input_kind.is_some()
+        || !last_message.is_some_and(|event| matches!(event.kind, SemanticEventKind::AgentMessage { .. })) {
         return Err("Conversation has no saved reply or is awaiting input".into());
     }
+    writer.flush().map_err(|e| e.to_string())
+}
+
+/// Bounded read for a saved conversation; never creates a PTY or a live binding.
+pub(crate) fn read_dormancy_record_events(path: &Path, kind: &str, session_id: &str, pty: &str) -> Result<LiveSessionEvents, String> {
+    let binding = dormancy_binding(kind, session_id, pty);
+    let snapshot = bootstrap_transcript(path, kind, &binding, "dormant-record")?;
     Ok(LiveSessionEvents { pty_session_id: pty.into(), brief_revision: snapshot.brief.brief_revision,
         telemetry_health: "ended".into(), events: snapshot.events.into_iter().collect(), presend_reply_source: None })
 }
@@ -1515,7 +1592,7 @@ fn bootstrap_transcript_seeded(
         &mut history_events,
         parsed.records,
         0,
-    );
+    )?;
     adapter.finish_replay();
     // Retain evidence only for still-open work omitted from the replacement;
     // old user messages and already-resolved questions never enter the new ring.
@@ -1652,14 +1729,20 @@ fn apply_decoded_records(
     history_events: &mut Vec<JournalEvent>,
     records: Vec<(&str, ByteRange)>,
     mut source_revision: u64,
-) -> (u64, usize) {
+) -> Result<(u64, usize), String> {
     let mut skipped = 0;
+    // Capture once before decoding, including context-only records (e.g.
+    // turn_context) preceding the first event in this batch.
+    let start = history_events.len();
+    let seed = records.first().map(|(_, range)| {
+        (range.start, source_revision, adapter.history_state())
+    });
     for (raw, range) in records {
         source_revision = source_revision.saturating_add(1);
         // Keep the naming reader's existing 1 MiB whole-line bound, including its newline.
         if range.end.saturating_sub(range.start) > MAX_LINE_BYTES as u64 { reducer.naming_unknown(); }
-        match adapter.decode_record(raw, range, source_revision) {
-            Ok(decoded) => {
+        match adapter.decode_for_refresh(raw, range, source_revision)? {
+            Some(decoded) => {
                 if let Some(delta) = adapter.take_telemetry_delta() {
                     reducer.apply_telemetry(delta);
                 }
@@ -1673,10 +1756,13 @@ fn apply_decoded_records(
                     }
                 }
             }
-            Err(_) => { reducer.naming_unknown(); skipped += 1; }
+            None => { reducer.naming_unknown(); skipped += 1; }
         }
     }
-    (source_revision, skipped)
+    if let Some(first) = history_events.get_mut(start) {
+        first.seed = seed.map(Box::new);
+    }
+    Ok((source_revision, skipped))
 }
 
 fn skipped_line_warning(_path: &Path, skipped: usize) -> Option<String> {
@@ -1729,7 +1815,7 @@ fn advance_transcript_with_history(
         &mut history_events,
         parsed.records,
         snapshot.brief.binding.source_revision,
-    );
+    )?;
     warn_skipped_lines(&snapshot.cursor.path, parsed.skipped.saturating_add(decode_skipped));
     let pending_bytes = parsed.pending_bytes;
     history.record(&snapshot.cursor.path, binding, history_events);
@@ -2082,6 +2168,41 @@ mod tests {
             source_revision: 0,
             pty_input_revision: 9,
         }
+    }
+
+    #[test]
+    fn subscribed_unchanged_sweeps_do_not_clone_parser_or_its_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        let _home = crate::unit_test_dirs::fixture_home(&dir);
+        let manager = Arc::new(SessionManager::new());
+        let store = crate::pty::monitor::new_metadata_store();
+        let service = LiveBriefService::new(manager.clone(), store.clone());
+        let pane = "fixture-pane";
+        manager.install_fixture_owner(pane, 11, Duration::from_secs(60), store);
+        let id = Uuid::new_v4().to_string();
+        let mappings = mapping_dir().unwrap();
+        std::fs::create_dir_all(&mappings).unwrap();
+        std::fs::write(mappings.join(format!("{pane}.txt")), format!("codex:{id}")).unwrap();
+        let path = dir.path().join(format!("rollout-{id}.jsonl"));
+        let body: String = (0..1000).map(|n| format!("{{\"id\":\"{n}\"}}\n")).collect();
+        std::fs::write(&path, body + &codex_user_line("seed")).unwrap();
+        missing_transcripts().lock().unwrap().paths.insert(
+            ("codex".into(), id), (path, Instant::now()),
+        );
+        service.subscribe("fixture");
+        let first = service.snapshots().pop().unwrap();
+        assert_eq!(first.telemetry_health, "live");
+        assert_eq!(first.binding.source_revision, 1001);
+        adapter::ADAPTER_CLONES.set(0);
+        for _ in 0..10 {
+            service.state.lock().unwrap().last_refresh_finished_at = None;
+            let again = service.snapshots().pop().unwrap();
+            assert_eq!(again.brief_revision, first.brief_revision);
+            assert_eq!(again.binding, first.binding);
+            assert!(service.state.lock().unwrap().last_refresh_finished_at.is_some());
+        }
+        eprintln!("1001 records, ten sweeps: {} parser clones", adapter::ADAPTER_CLONES.get());
+        assert_eq!(adapter::ADAPTER_CLONES.get(), 0);
     }
 
     #[test]
@@ -2743,7 +2864,7 @@ mod tests {
         let service = LiveBriefService::new(Arc::new(SessionManager::new()), crate::pty::monitor::new_metadata_store());
         {
             let mut state = service.state.lock().unwrap();
-            state.sessions.insert(binding.pty_session_id.clone(), recovered.clone());
+            state.sessions_mut().insert(binding.pty_session_id.clone(), recovered.clone());
             state.last_refresh_finished_at = Some(Instant::now());
         }
         service.subscribe("synthetic-view");
@@ -3482,7 +3603,7 @@ mod tests {
         let service=LiveBriefService::new(Arc::new(SessionManager::new()),crate::pty::monitor::new_metadata_store());
         let mut snapshot=unavailable_snapshot(test_binding(),"live",&service.service_epoch);
         snapshot.brief.last_successful_read_at=Some(123);snapshot.brief.task=Some("must not serialize".into());snapshot.brief.brief_revision=7;
-        let id=snapshot.brief.binding.pty_session_id.clone();service.state.lock().unwrap().sessions.insert(id.clone(),snapshot);
+        let id=snapshot.brief.binding.pty_session_id.clone();service.state.lock().unwrap().sessions_mut().insert(id.clone(),snapshot);
         let proof=service.read_observations(&vec![id.clone();100]);assert_eq!(proof.len(),60);
         assert!(proof.iter().all(|p|p.last_successful_read_at==123));let encoded=serde_json::to_string(&proof).unwrap();assert!(!encoded.contains("must not serialize"));assert!(!encoded.contains("briefRevision"));
         assert!(service.read_observations(&["foreign".into()]).is_empty());
@@ -3507,7 +3628,7 @@ mod tests {
             path: "src/test.rs".into(), change: "modified".into(),
         }));
         let id = snapshot.brief.binding.pty_session_id.clone();
-        service.state.lock().unwrap().sessions.insert(id, snapshot);
+        service.state.lock().unwrap().sessions_mut().insert(id, snapshot);
 
         let cached = service.cached_attention_sessions();
         assert_eq!(cached.len(), 1);
@@ -3622,4 +3743,20 @@ mod fixr_r05_material_tests {
         put(&old, 10); put(&fresh, 20);
         assert_eq!(locate_record_in_roots(&[root], CliProvider::Grok, ID).unwrap(), Some(fresh));
     }
+}
+
+#[cfg(test)]
+pub(crate) fn history_fixture_batch(
+    adapter: &mut AgentAdapter, lines: &[&str], start: u64,
+) -> Vec<JournalEvent> {
+    let mut offset = start;
+    let records = lines.iter().map(|raw| {
+        let start = offset;
+        offset += raw.len() as u64 + 1;
+        (*raw, ByteRange { start, end: offset })
+    }).collect();
+    let mut journal = Vec::new();
+    apply_decoded_records(adapter, &mut LiveBriefReducer::new(), &mut VecDeque::new(),
+        &mut journal, records, 0).unwrap();
+    journal
 }

@@ -1,4 +1,7 @@
 import {
+  confirmArtifactDiscard, discardArtifactDrafts, hasDirtyArtifactDrafts, unsavedArtifactDraftError, type ArtifactDiscardConsent,
+} from "../stores/artifactDraftStore";
+import {
   agentWireTrialBoot, cancelTrialClose, confirmTrialClose, finalizeTrialClose,
   captureTrialCloseOwners, prepareTrialClose, requireCompleteTrialClose, stoppedTrialCloseOwners, wireTabs,
   type TrialCloseResult,
@@ -25,10 +28,17 @@ export interface WorkspaceCloseResult {
 export async function closeWorkspaceAfterConfirmation(
   workspaceId: string,
   prepared?: TrialCloseResult,
+  approvedDrafts?: ArtifactDiscardConsent | "cli",
 ): Promise<WorkspaceCloseResult> {
+  const stores = await import("../stores/workspaceStore");
+  const owners = stores.useWorkspaceListStore.getState().getWorkspace(workspaceId)?.panes.flatMap(pane => pane.tabs.map(tab => tab.id)) ?? [];
+  if (approvedDrafts === "cli") {
+    if (hasDirtyArtifactDrafts(owners)) throw new Error(unsavedArtifactDraftError);
+  } else if (hasDirtyArtifactDrafts(owners, approvedDrafts) && !await confirmArtifactDiscard(owners, approvedDrafts)) {
+    return { closed: false, name: null, paneCount: 0, tabCount: 0, killedSessionIds: [], undoRecorded: 0 };
+  }
   if (agentWireTrialBoot()) return closeTrialWorkspace(workspaceId, prepared);
-  const [stores, { pushClosedWorkspace }, { evictTerminalCache }, ipc, { tabHasPty }] = await Promise.all([
-    import("../stores/workspaceStore"),
+  const [{ pushClosedWorkspace }, { evictTerminalCache }, ipc, { tabHasPty }] = await Promise.all([
     import("../stores/closedPaneStore"),
     import("../components/terminal/XTermWrapper"),
     import("./ipc"),
@@ -41,6 +51,8 @@ export async function closeWorkspaceAfterConfirmation(
   if (!ws) {
     return { closed: false, name: null, paneCount: 0, tabCount: 0, killedSessionIds: [], undoRecorded: 0 };
   }
+  const currentOwners = ws.panes.flatMap(pane => pane.tabs.map(tab => tab.id));
+  if (approvedDrafts === "cli" && hasDirtyArtifactDrafts(currentOwners)) throw new Error(unsavedArtifactDraftError);
   // Record the workspace's tabs before their sessions die so
   // Ctrl+Shift+T can undo the close. Bounded by
   // CLOSED_WORKSPACE_BULK_LIMIT (half the history) — one gesture must not
@@ -65,6 +77,7 @@ export async function closeWorkspaceAfterConfirmation(
   // Remove synchronously with the kill snapshot so a spawn cannot add an
   // unaccounted-for tab while scrollback cleanup is pending.
   useWorkspaceListStore.getState().removeWorkspace(workspaceId);
+  discardArtifactDrafts(currentOwners);
   await removeWorkspaceScrollback(workspaceId, killedSessionIds).catch((err) =>
     console.warn("[mycmux] removeWorkspaceScrollback failed", workspaceId, err),
   );
@@ -107,6 +120,10 @@ async function closeTrialWorkspace(
     await cancelTrialClose(plan.operation);
     throw new Error("workspace.close refuses the active workspace");
   }
+  if (!prepared && hasDirtyArtifactDrafts(latest.getWorkspace(workspaceId)?.panes.flatMap(pane => pane.tabs.map(tab => tab.id)) ?? [])) {
+    await cancelTrialClose(plan.operation).catch(() => {});
+    throw new Error(unsavedArtifactDraftError);
+  }
   const owners = captureTrialCloseOwners(latest.workspaces);
   const receipt = await confirmTrialClose(plan.operation, wireTabs(latest.workspaces, scope)).catch(async error => {
     await cancelTrialClose(plan.operation).catch(() => {});
@@ -137,6 +154,7 @@ async function closeTrialWorkspace(
     killedSessionIds.push(tab.sessionId);
   }
   useWorkspaceListStore.getState().removeWorkspace(workspaceId);
+  discardArtifactDrafts(live.panes.flatMap(pane => pane.tabs.map(tab => tab.id)));
   await finalizeTrialClose(plan.operation);
   await ipc.removeWorkspaceScrollback(workspaceId, killedSessionIds).catch(() => {});
   return {

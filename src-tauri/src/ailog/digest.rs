@@ -663,6 +663,22 @@ mod tests {
     #[test]
     #[ignore = "calls the local Codex CLI once; run explicitly for the release smoke"]
     fn real_codex_smoke_saves_digest_json() {
+        // On Windows the production timeout path runs taskkill with inherited streams.
+        #[cfg(windows)]
+        {
+            const CHILD: &str = "MYCMUX_TEST_DIGEST_SMOKE_CHILD";
+            if std::env::var_os(CHILD).is_none() {
+                let test_thread = std::thread::current();
+                let name = test_thread.name().expect("libtest thread name");
+                let output = Command::new(std::env::current_exe().unwrap())
+                    .args(["--ignored", "--exact", name])
+                    .env(CHILD, "1")
+                    .output().unwrap();
+                assert!(output.status.success(), "{output:?}");
+                assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed;"), "{output:?}");
+                return;
+            }
+        }
         let mut conn = seeded();
         let ai = crate::ai::AiConfig::default();
         let report =

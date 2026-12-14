@@ -36,7 +36,8 @@ beforeEach(() => {
     addEventListener: (_: string, callback: () => void) => { motionListener = callback; },
     removeEventListener: () => { motionListener = undefined; } }));
   vi.stubGlobal("ResizeObserver", class { observe() {} disconnect() {} });
-  ctx = Object.fromEntries(["fillRect", "drawImage", "putImageData", "setTransform", "beginPath", "moveTo", "lineTo", "stroke", "arc", "fill", "closePath", "save", "restore", "rect", "clip"].map(key => [key, vi.fn()]));
+  ctx = Object.fromEntries(["fillRect", "drawImage", "putImageData", "setTransform", "beginPath", "moveTo", "lineTo", "stroke", "arc", "fill", "closePath", "save", "restore", "rect", "clip",
+    "translate", "scale", "rotate", "quadraticCurveTo", "bezierCurveTo", "ellipse"].map(key => [key, vi.fn()]));
   ctx.createImageData = vi.fn((w: number, h: number) => ({ data: new Uint8ClampedArray(w * h * 4) }));
   ctx.createRadialGradient = vi.fn(() => ({ addColorStop: vi.fn() }));
   ctx.createLinearGradient = vi.fn(() => ({ addColorStop: vi.fn() }));
@@ -145,6 +146,36 @@ describe("winter scene lifetime and render budget", () => {
     step(100);
     expect(paint.mock.calls.at(-1)?.[1].layout.conversationRect).toEqual({ left: 520, top: 240, right: 1050, bottom: 560 });
     expect(sharedScene.layout.conversationRect).toEqual({ left: 520, top: 240, right: 1050, bottom: 560 });
+  });
+  it("reuses the still terminal until a layout change, repaints fireworks and clears their last frame", () => {
+    const box = { left: 0, top: 0, right: 320, bottom: 200, width: 320, height: 200 } as DOMRect;
+    vi.mocked(host.getBoundingClientRect).mockReturnValue(box);
+    host.className = "stage";
+    let now = 0;
+    vi.spyOn(performance, "now").mockImplementation(() => now);
+    act(() => root.render(<>
+      <WinterNightBackground sceneId="harbor-dawn" terminalColor="#171535" fireworksEnabled />
+      <div data-hanabi-terminal-surface="true" ref={element => {
+        if (element) vi.spyOn(element, "getBoundingClientRect").mockReturnValue(box);
+      }} />
+    </>));
+    const sky = host.querySelector("[data-hanabi-scene]");
+    const copies = () => ctx.drawImage.mock.calls.filter(call => call[0] === sky).length;
+    expect(copies()).toBe(1);
+    step(0); step(40);
+    expect(copies()).toBe(1);
+    act(() => { window.dispatchEvent(new Event("mycmux:workspace-visibility-change")); });
+    step(80); step(120);
+    expect(copies()).toBe(2);
+    act(() => mocks.connect.mock.calls.at(-1)![0]("done"));
+    step(160); step(200);
+    expect(copies()).toBe(4);
+    now = 8000;
+    step(240); step(280);
+    expect(copies()).toBe(5);
+    act(() => { reduced = true; motionListener?.(); });
+    expect(copies()).toBe(6);
+    expect(callbacks.size).toBe(0);
   });
   it("does not acquire terminal observations when celebrations are disabled or frozen", () => {
     act(() => root.render(<WinterNightBackground fireworksEnabled={false} />));

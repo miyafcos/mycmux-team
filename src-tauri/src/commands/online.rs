@@ -222,7 +222,7 @@ impl SavepointManifest {
                 kind: SavepointAgentKind::Codex,
                 session_id: session_id.to_string(),
             }),
-            (Some(SavepointAgentKind::ClaudeCodex), Some(session_id), None) if Uuid::parse_str(session_id).is_ok() => Ok(SavepointIdentity {
+            (Some(SavepointAgentKind::ClaudeCodex), Some(session_id), None) if super::online_publish::is_hybrid_uuid(session_id) => Ok(SavepointIdentity {
                 kind: SavepointAgentKind::ClaudeCodex,
                 session_id: session_id.to_string(),
             }),

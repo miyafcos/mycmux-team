@@ -79,7 +79,8 @@ export interface ThemeTweaks {
 
 export type ThemeBackgroundMode = "solid" | "preset" | "image" | "scene";
 
-export type HanabiSceneId = "winter-night" | "summer-seaside" | "sakura-night" | "harbor-night" | "onsen-autumn";
+export type HanabiSceneId = "winter-night" | "summer-seaside" | "sakura-night" | "harbor-night" | "onsen-autumn"
+  | "harbor-dawn" | "lantern-river" | "firefly-marsh" | import("../lib/hanabiScenes").IllustrationId;
 
 export interface ThemeBackgroundSettings {
   mode: ThemeBackgroundMode;
@@ -89,6 +90,8 @@ export interface ThemeBackgroundSettings {
   completionFireworks?: boolean;
   /** Set only by a user background/surface edit; prevents theme recommendations overwriting it. */
   backgroundCustomized?: boolean;
+  /** Missing in older profiles. Only a fresh background or explicit adoption opts in. */
+  surfacePolicy?: "readable-v1";
   presetId: string;
   imagePath: string;
   imageOpacity: number;

@@ -180,11 +180,19 @@ function ArchiveReaderView({reader,descriptor,visible=true,compact=false,tabPres
     reader.setFollowing(next);
   });
   const updateGeometry = useCallback((node: HTMLElement) => {
-    const top = node.scrollTop, height = node.clientHeight;
-    logViewport.current = { top, height };
+    const scrollTop = node.scrollTop, height = node.clientHeight;
+    logViewport.current = { top: scrollTop, height };
     const viewport = height || 600;
+    // Select rows in the same estimated coordinates as archiveWindow. A DOM
+    // offset corrected for a tall mounted row could otherwise unmount that row.
+    let top = scrollTop;
+    if (reader.getSnapshot().following && state.reachedFence) {
+      top = Math.max(0, layout[displayItems.length] - viewport);
+    } else if (anchor.current) {
+      top = anchoredScrollTop(anchor.current, displayItems, layout) ?? scrollTop;
+    }
     setGeometry(old => old.top === top && old.height === viewport ? old : { top, height: viewport });
-  }, []);
+  }, [reader, state.reachedFence, displayItems, layout]);
   const pinnedExtent = useRef(0);
   const pinToBottom = useCallback((node: HTMLElement) => {
     pinnedExtent.current = node.scrollHeight;

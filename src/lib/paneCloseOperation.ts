@@ -1,3 +1,4 @@
+import { discardArtifactDrafts, hasDirtyArtifactDrafts } from "../stores/artifactDraftStore";
 import type { Workspace } from "../types";
 import {
   trialClosePresentation,
@@ -30,12 +31,12 @@ export type PaneCloseSource = "ui" | "cli";
 export interface PaneCloseOptions {
   // Bulk callers retain the existing capability to publish their layout mutation.
   commitBulkLayout?: (workspaces: Workspace[]) => void;
-  /** Single-tab automation must explicitly discard unsaved document edits. */
+  /** Only bypass the tab flag. Automation cannot discard an actual draft. */
   force?: boolean;
 }
 export interface PaneCloseResult {
   status: "closed" | "needs_confirmation" | "refused" | "cancelled" | "failed" | "pending";
-  reason?: "last" | "missing" | "busy" | "unsaved";
+  reason?: "last" | "missing" | "busy" | "unsaved" | "unsaved_artifact_draft";
   error?: unknown;
   summary?: MutationSummary;
   closedTabIds?: string[];
@@ -98,18 +99,32 @@ function showFailure(op: CloseOperation, pending: boolean): void {
   });
 }
 
+function hasUnsavedDocument(tab: PaneCloseOwner["tab"]): boolean {
+  return tabNeedsCloseConfirmation(tab) || hasDirtyArtifactDrafts([tab.id]);
+}
+
+function automationRefusal(op: CloseOperation, owners: readonly PaneCloseOwner[]): PaneCloseResult | undefined {
+  if (op.source !== "cli") return;
+  if (hasDirtyArtifactDrafts(owners.map(({ tab }) => tab.id))) {
+    return { status: "refused", reason: "unsaved_artifact_draft" };
+  }
+  if (!op.options.force && owners.some(({ tab }) => tabNeedsCloseConfirmation(tab))) {
+    return { status: "needs_confirmation", reason: "unsaved" };
+  }
+}
+
 async function execute(op: CloseOperation): Promise<PaneCloseResult> {
   let plan = readPlan(op.target, op);
   if (!plan.ok) return { status: "refused", reason: plan.reason };
   while (true) {
     op.owners = plan.owners;
-    if (op.source === "cli" && op.target.kind === "tab" && !op.options.force
-      && plan.owners.some(({ tab }) => tabNeedsCloseConfirmation(tab))) return { status: "needs_confirmation", reason: "unsaved" };
+    const refusal = automationRefusal(op, plan.owners);
+    if (refusal) return refusal;
     const before = fingerprint(plan);
     if (op.source === "ui") {
       if (!await confirmPaneClose(plan.panes, op.target.kind === "tab" ? "tab" : "pane", { targetKind: op.target.kind })) return { status: "cancelled" };
       for (const { tab } of plan.owners) {
-        if (tabNeedsCloseConfirmation(tab) && !await confirm(`${getTabDisplayLabel(tab)} has unsaved edits. Close it anyway?`)) return { status: "cancelled" };
+        if (hasUnsavedDocument(tab) && !await confirm(`「${getTabDisplayLabel(tab)}」の未保存の変更を破棄してタブを閉じますか？`)) return { status: "cancelled" };
       }
     }
     const current = readPlan(op.target, op);
@@ -175,6 +190,7 @@ function commitStoppedLayout(
       }
     }
   }
+  discardArtifactDrafts(closedTabIds);
   const activeSession = useUiStore.getState().activePaneId;
   const remaining = useWorkspaceListStore.getState();
   if (activeSession && closing.some(owner => owner.tab.sessionId === activeSession)
@@ -224,10 +240,8 @@ async function executeTrial(op: CloseOperation): Promise<PaneCloseResult> {
   const scope: TrialCloseScope = target.kind === "pane"
     ? { kind: "place", place: { workspaceId: target.workspaceId, paneId: target.paneId } }
     : { kind: "tabs", tabIds: plan.owners.map(owner => owner.tab.id) };
-  if (op.source === "cli" && target.kind === "tab" && !op.options.force
-    && plan.owners.some(({ tab }) => tabNeedsCloseConfirmation(tab))) {
-    return { status: "needs_confirmation", reason: "unsaved" };
-  }
+  const refusal = automationRefusal(op, plan.owners);
+  if (refusal) return refusal;
   const tabs = () => wireTabs(useWorkspaceListStore.getState().workspaces, scope);
   const prepared = await prepareTrialClose(scope, tabs(), op.source === "cli");
   let confirmed = false;
@@ -240,13 +254,15 @@ async function executeTrial(op: CloseOperation): Promise<PaneCloseResult> {
       if (!await confirmPaneClose(presentation.panes, target.kind === "tab" ? "tab" : "pane",
         { targetKind: target.kind, targetLabels: presentation.targetLabels })) return { status: "cancelled" };
       for (const { tab } of plan.owners) {
-        if (tabNeedsCloseConfirmation(tab) && !await confirm(getTabDisplayLabel(tab) + " has unsaved edits. Close it anyway?")) {
+        if (hasUnsavedDocument(tab) && !await confirm(`「${getTabDisplayLabel(tab)}」の未保存の変更を破棄してタブを閉じますか？`)) {
           return { status: "cancelled" };
         }
       }
     }
     const current = readPlan(op.target, op);
     if (!current.ok || fingerprint(current) !== before) return { status: "refused", reason: "busy" };
+    const changed = automationRefusal(op, current.owners);
+    if (changed) return changed;
     op.phase = "terminating";
     op.startTermination();
     const owners = captureTrialCloseOwners(useWorkspaceListStore.getState().workspaces);

@@ -382,7 +382,7 @@ fn daily_aggregate_tool_only_updates_invalidate_event_days_before_and_after_rese
 }
 
 #[test]
-fn full_reingest_clears_heavy_state_for_empty_removed_and_cancelled_inputs() {
+fn full_reingest_preserves_heavy_state_for_empty_removed_and_cancelled_inputs() {
     use super::fixtures::{Fixture, CLAUDE_MIXED_MODELS};
     use crate::ailog::{index::{self,IndexOptions},KIND_CLAUDE};
     use std::sync::{Arc,atomic::AtomicBool};
@@ -392,11 +392,12 @@ fn full_reingest_clears_heavy_state_for_empty_removed_and_cancelled_inputs() {
         conn.execute("INSERT OR REPLACE INTO index_state(key,value) VALUES ('derivation_version','project-work-v2')",[]).unwrap();
         finish(&mut conn);
         assert!(conn.query_row("SELECT COUNT(*) FROM heavy_handoff_pair",[],|r|r.get::<_,i64>(0)).unwrap()>0);
+        let previous = ["heavy_aggregate_day","heavy_session_day","heavy_handoff_chunk",
+            "heavy_handoff_pair","heavy_tool_day","heavy_file_session","heavy_rhythm_day"]
+            .map(|table| (table, conn.query_row(&format!("SELECT COUNT(*) FROM {table}"),[],|r|r.get::<_,i64>(0)).unwrap()));
         drop(conn);
         // Old fixture sessions live on days the replacement will never touch.
         if scene!="empty" { f.write("replacement.jsonl",CLAUDE_MIXED_MODELS); }
-        // run_index clears full input before observing cancellation while
-        // queuing sources. Nonempty input is therefore left unimported here.
         let cancel=Arc::new(AtomicBool::new(scene=="cancelled"));
         let mut options=IndexOptions::new(f.db.clone());
         options.full=true;options.roots=vec![(KIND_CLAUDE,f.logs.clone())];
@@ -406,17 +407,13 @@ fn full_reingest_clears_heavy_state_for_empty_removed_and_cancelled_inputs() {
         assert_eq!(report.cancelled,scene=="cancelled");
         if scene=="cancelled" { assert_eq!(report.files_done,0,"cancelled replacement must leave input unimported"); }
         let mut conn=f.conn();
-        for table in ["heavy_aggregate_day","heavy_aggregate_dirty","heavy_session_day",
-            "heavy_handoff_chunk","heavy_handoff_pair","heavy_tool_day","heavy_file_session",
-            "heavy_file_ready","heavy_rhythm_day"] {
-            // Dirty rows from the new import are expected, published values are not.
-            if table=="heavy_aggregate_dirty" || table=="heavy_file_ready" { continue; }
-            assert_eq!(conn.query_row(&format!("SELECT COUNT(*) FROM {table}"),[],|r|r.get::<_,i64>(0)).unwrap(),0,
-                "full import must clear {table} atomically");
+        assert_eq!(conn.query_row("SELECT COUNT(*) FROM session WHERE session_id LIKE 'session-%'",[],|r|r.get::<_,i64>(0)).unwrap(),16);
+        assert_eq!(conn.query_row("SELECT COUNT(*) FROM session WHERE kind='claude'",[],|r|r.get::<_,i64>(0)).unwrap()>0,scene=="removed");
+        for (table, count) in previous {
+            assert_eq!(conn.query_row(&format!("SELECT COUNT(*) FROM {table}"),[],|r|r.get::<_,i64>(0)).unwrap(),count,
+                "previously published days must survive {scene} in {table}");
         }
-        assert_eq!(conn.query_row("SELECT COUNT(*) FROM index_state WHERE key='heavy_aggregate_cursor'",[],|r|r.get::<_,i64>(0)).unwrap(),0);
         assert_eq!(conn.query_row("SELECT value FROM index_state WHERE key='heavy_aggregate_version'",[],|r|r.get::<_,String>(0)).unwrap(),agg::VERSION);
-        assert_eq!(conn.query_row("SELECT COUNT(*) FROM session WHERE session_id LIKE 'session-%'",[],|r|r.get::<_,i64>(0)).unwrap(),0);
         for range in ranges().into_iter().chain([Range::default()]) {
             assert_matches_raw(&conn,&range,&Filters::default());
         }
@@ -433,24 +430,27 @@ fn full_reingest_clears_heavy_state_for_empty_removed_and_cancelled_inputs() {
 }
 
 #[test]
-fn full_reingest_heavy_reset_rolls_back_with_the_raw_reset() {
+fn full_reingest_final_write_failure_rolls_back_raw_and_heavy_changes() {
     use super::fixtures::Fixture;
     use crate::ailog::{index::{self,IndexOptions},KIND_CLAUDE};
     use std::sync::{Arc,atomic::AtomicBool};
     let f=Fixture::new();
     let mut conn=populated_fixture(Connection::open(&f.db).unwrap());finish(&mut conn);
     let before=reports(&conn,&ranges()[0],&Filters::default());
-    conn.execute_batch("CREATE TRIGGER abort_heavy_clear BEFORE DELETE ON heavy_rhythm_day
-        BEGIN SELECT RAISE(ABORT,'injected clear rollback'); END;").unwrap();
+    f.write("replacement.jsonl",super::fixtures::CLAUDE_MIXED_MODELS);
+    conn.execute_batch("CREATE TRIGGER abort_full_import BEFORE INSERT ON index_state
+        WHEN NEW.key='last_finished_at'
+        BEGIN SELECT RAISE(ABORT,'injected final rollback'); END;").unwrap();
     drop(conn);
     let mut options=IndexOptions::new(f.db.clone());
     options.full=true;options.roots=vec![(KIND_CLAUDE,f.logs.clone())];
     let runtime=tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
     let error=runtime.block_on(index::run_index(options,Arc::new(AtomicBool::new(false)),None)).unwrap_err();
-    assert!(error.contains("injected clear rollback"));
+    assert!(error.contains("injected final rollback"));
+    assert_eq!(f.count("session"),17); // 16 conversations and the tool-only session
     let conn=f.conn();
     assert_eq!(reports(&conn,&ranges()[0],&Filters::default()),before,
-        "raw and heavy reset must roll back together");
+        "raw and heavy changes must roll back together");
     assert_matches_raw(&conn,&ranges()[0],&Filters::default());
 }
 

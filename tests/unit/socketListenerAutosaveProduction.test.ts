@@ -102,6 +102,7 @@ import {
   useGroupingRuntimeStore,
 } from "../../src/stores/groupingRuntimeStore";
 import { useWorkspaceListStore } from "../../src/stores/workspaceListStore";
+import { useThemeStore } from "../../src/stores/themeStore";
 import { useWorkspaceLayoutStore } from "../../src/stores/workspaceLayoutStore";
 import {
   __resetPersistenceCoordinatorForTests,
@@ -166,6 +167,102 @@ describe("SocketListener production autosave subscriptions", () => {
     host?.remove();
     root = null;
     host = null;
+  });
+
+  async function mountWithBackground(themeTweaks: unknown, label = "main") {
+    productionRaceMocks.windowLabel = label;
+    resetWindowContextCacheForTests();
+    productionRaceMocks.claimLeader.mockResolvedValue(label === "main");
+    const settings = { theme_id: "mayonaka", theme_tweaks: themeTweaks, schema_version: 1 };
+    productionRaceMocks.readAgentSessionMappings.mockResolvedValue({});
+    productionRaceMocks.getAppSettings.mockResolvedValue(settings);
+    productionRaceMocks.loadPersistentData.mockResolvedValue({
+      supported: true, schemaVersion: 1, data: { schema_version: 1, workspaces: [], settings },
+    });
+    useWorkspaceListStore.setState({ workspaces: [], activeWorkspaceId: null });
+    const Harness = () => { useWorkspacePersist(); return null; };
+    host = document.body.appendChild(document.createElement("div"));
+    root = createRoot(host);
+    await act(async () => root?.render(createElement(Harness)));
+  }
+
+  it("saves a fresh default only after the initial settings read", async () => {
+    useThemeStore.getState().hydrateSettings({});
+    expect(useThemeStore.getState().themeTweaks.background).not.toHaveProperty("surfacePolicy");
+    await mountWithBackground({ enabled: false, colors: {} });
+    await vi.waitFor(() => {
+      const saved = productionRaceMocks.savePersistentData.mock.calls.at(-1)?.[0];
+      expect(saved?.settings.theme_tweaks.background).toMatchObject({ mode: "solid", surfacePolicy: "readable-v1" });
+    }, { timeout: 4000 });
+  });
+
+  it("keeps a trial out of concurrent autosaves and saves its version and values together on adoption", async () => {
+    await mountWithBackground({ background: { mode: "scene", sceneId: "winter-night", imageDim: 0.33 } });
+    const state = useThemeStore.getState();
+    expect(state.themeTweaks.background).not.toHaveProperty("surfacePolicy");
+    await act(async () => {
+      state.previewReadableBackground();
+      state.setThemeBackground({ terminalOpacity: 0.23, panelOpacity: 0.44 });
+      state.setFontSize(17);
+    });
+    const savedSettings = () => productionRaceMocks.savePersistentData.mock.calls.at(-1)?.[0].settings;
+    await vi.waitFor(() => expect(savedSettings()?.font_size).toBe(17), { timeout: 4000 });
+    expect(savedSettings().theme_tweaks.background).toEqual(state.themeTweaks.background);
+    expect(savedSettings().theme_tweaks.background.wallpaperTone).toBe(-0.33);
+    expect(JSON.stringify(savedSettings())).not.toContain("readable-v1");
+    await act(async () => { state.adoptBackgroundPreview(); });
+    await vi.waitFor(() => expect(savedSettings().theme_tweaks.background).toMatchObject({
+      surfacePolicy: "readable-v1", mode: "scene", wallpaperTone: -0.33, terminalOpacity: 0.23, panelOpacity: 0.44,
+    }), { timeout: 4000 });
+    expect(savedSettings()).not.toHaveProperty("backgroundPreview");
+  });
+
+  it.each([undefined, "readable-v1"])("hydrates the saved background in a new peer window (%s)", async policy => {
+    const background = { mode: "scene", sceneId: "unknown", imageDim: 0.31, terminalOpacity: 0.24, surfacePolicy: policy };
+    await mountWithBackground(JSON.parse(JSON.stringify({ background })), "mycmux-w1");
+    expect(productionRaceMocks.getAppSettings).toHaveBeenCalled();
+    expect(productionRaceMocks.loadPersistentData).not.toHaveBeenCalled();
+    const state = useThemeStore.getState();
+    expect(state.themeTweaks.background).toMatchObject({
+      mode: "scene", sceneId: "winter-night", wallpaperTone: -0.31, terminalOpacity: 0.24,
+    });
+    expect(state.themeTweaks.background.surfacePolicy).toBe(policy);
+    expect(state.backgroundPreview).toBeNull();
+    expect(productionRaceMocks.savePersistentData).not.toHaveBeenCalled();
+  });
+
+  it.each([false, true])("cleans saved zero-tab workspaces on startup (legacy pane present: %s)", async keepLegacy => {
+    const { restoreWorkspaceConfigs: restore } =
+      await vi.importActual<typeof import("../../src/lib/workspaceRestore")>("../../src/lib/workspaceRestore");
+    vi.mocked(restoreWorkspaceConfigs).mockImplementationOnce(restore);
+    const row = { id: "old-empty", name: "Old", grid_template_id: "1x1", created_at: 1 };
+    const pane = { pane_id: "p", agent_id: "shell", label: null };
+    const workspaces = [
+      { ...row, panes: [] },
+      { ...row, id: "old-empty-pane", panes: [{ ...pane, tabs: [] }] },
+      ...(keepLegacy ? [{ ...row, id: "legacy", panes: [pane] }] : []),
+    ];
+    useWorkspaceListStore.setState({ workspaces: [], activeWorkspaceId: null });
+    productionRaceMocks.readAgentSessionMappings.mockResolvedValue({});
+    productionRaceMocks.loadPersistentData.mockResolvedValue({ supported: true, schemaVersion: 1,
+      data: { schema_version: 1, settings: { theme_id: "default" }, workspaces, active_workspace_id: row.id },
+    });
+
+    const Harness = () => { useWorkspacePersist(); return null; };
+    host = document.body.appendChild(document.createElement("div"));
+    root = createRoot(host);
+    await act(async () => root?.render(createElement(Harness)));
+
+    const expected = keepLegacy ? ["legacy"] : [];
+    const state = useWorkspaceListStore.getState();
+    expect(state.workspaces.map(ws => ws.id)).toEqual(expected);
+    expect(state.activeWorkspaceId).toBe(keepLegacy ? "legacy" : null);
+    if (keepLegacy) expect(state.workspaces[0].panes[0].tabs).toHaveLength(1);
+    await vi.waitFor(() => {
+      const saved = productionRaceMocks.savePersistentData.mock.calls.at(-1)?.[0];
+      expect(saved?.workspaces.map((ws: { id: string }) => ws.id)).toEqual(expected);
+    }, { timeout: 4000 });
+    expect(productionRaceMocks.killSession).not.toHaveBeenCalled();
   });
 
   it("restores all four main workspaces when startup already shows only one persistable tab", async () => {
@@ -291,10 +388,10 @@ describe("SocketListener production autosave subscriptions", () => {
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     try {
       await act(async () => {
-        prepareQuit({ event: QUIT_PREPARE_EVENT, id: 0, payload: undefined });
+        prepareQuit({ event: QUIT_PREPARE_EVENT, id: 0, payload: { attempt: 1, phase: "prepare" } });
       });
       expect(warn).toHaveBeenCalledWith("[quit] Failed to prepare this window:", error);
-      expect(productionRaceMocks.quitPrepared).toHaveBeenCalledExactlyOnceWith(false);
+      expect(productionRaceMocks.quitPrepared).toHaveBeenCalledExactlyOnceWith(1, false, false, false);
     } finally {
       warn.mockRestore();
     }
@@ -317,9 +414,9 @@ describe("SocketListener production autosave subscriptions", () => {
       productionRaceMocks.publishWindowFragment.mockClear();
       const [, prepareQuit] = vi.mocked(listen).mock.calls.find(([event]) => event === QUIT_PREPARE_EVENT)!;
       await act(async () => {
-        prepareQuit({ event: QUIT_PREPARE_EVENT, id: 0, payload: undefined });
+        prepareQuit({ event: QUIT_PREPARE_EVENT, id: 0, payload: { attempt: 1, phase: "prepare" } });
       });
-      expect(productionRaceMocks.quitPrepared).toHaveBeenCalledExactlyOnceWith(false);
+      expect(productionRaceMocks.quitPrepared).toHaveBeenCalledExactlyOnceWith(1, false, false, false);
       expect(productionRaceMocks.publishWindowFragment).not.toHaveBeenCalled();
     } finally {
       warn.mockRestore();
@@ -351,7 +448,7 @@ describe("SocketListener production autosave subscriptions", () => {
         tabs: [{ tab_id: "live-tab", session_id: "pty-live", agent_id: "shell", type: "terminal" }] }],
     };
     productionRaceMocks.getWindowFragments.mockResolvedValue([{
-      window_label: label, workspaces: [saved], active_workspace_id: saved.id,
+      window_label: label, workspaces: [saved, { ...saved, id: "old-empty", panes: [{ ...saved.panes[0], tabs: [] }] }], active_workspace_id: saved.id,
       active_pane_id: "live-pane", active_tab_id: "live-tab",
     }, {
       window_label: label === "main" ? "mycmux-w1" : "main",
@@ -398,8 +495,42 @@ describe("SocketListener production autosave subscriptions", () => {
   function dispatchQuitTestEvent(event: string, payload?: unknown) {
     const registration = vi.mocked(listen).mock.calls.findLast(([name]) => name === event);
     if (!registration) throw new Error(`No listener for ${event}`);
+    if (event === QUIT_PREPARE_EVENT && (payload === undefined || payload === "seal")) {
+      payload = { attempt: 1, phase: payload ?? "prepare" };
+    }
+    if (event === QUIT_SAVE_EVENT) payload ??= 1;
     return registration[1]({ event, id: 0, payload });
   }
+
+  it("COR-003 resumes input and rejects late replies when a coordinated quit is canceled", async () => {
+    const { isPreparingLayoutQuit, beginLayoutOperation } = await import("../../src/lib/layoutQuit");
+    await mountQuitWindow("main", quitWorkspace("editing"));
+    let finishSave!: () => void;
+    productionRaceMocks.savePersistentData.mockReturnValueOnce(new Promise<void>(resolve => { finishSave = resolve; }));
+    const prepare = (attempt: number, phase: "prepare" | "cancel") =>
+      act(async () => { dispatchQuitTestEvent(QUIT_PREPARE_EVENT, { attempt, phase }); });
+    await prepare(1, "prepare");
+    expect(document.body.hasAttribute("inert")).toBe(true);
+    await act(async () => { dispatchQuitTestEvent(QUIT_SAVE_EVENT, 1); });
+    expect(productionRaceMocks.savePersistentData).toHaveBeenCalledOnce();
+    await prepare(1, "cancel");
+    expect(document.body.hasAttribute("inert")).toBe(false);
+    expect(isPreparingLayoutQuit()).toBe(false);
+    const finish = beginLayoutOperation();
+    expect(finish).toBeDefined();
+    finish!();
+    await prepare(1, "prepare");
+    expect(isPreparingLayoutQuit()).toBe(false);
+    await prepare(2, "prepare");
+    await prepare(1, "cancel");
+    expect(isPreparingLayoutQuit()).toBe(true);
+    await act(async () => { finishSave(); });
+    expect(productionRaceMocks.quitSaved).not.toHaveBeenCalled();
+    await act(async () => { dispatchQuitTestEvent(QUIT_SAVE_EVENT, 2); });
+    expect(productionRaceMocks.quitSaved).toHaveBeenCalledExactlyOnceWith(2);
+    await prepare(2, "cancel");
+    expect(document.body.hasAttribute("inert")).toBe(false);
+  });
 
   async function beginSlowTabClose(workspace: Workspace) {
     let finish!: () => void;
@@ -447,7 +578,7 @@ describe("SocketListener production autosave subscriptions", () => {
     const child = quitWorkspace("child");
     await mountQuitWindow("mycmux-w1", child);
     await act(async () => { dispatchQuitTestEvent(QUIT_PREPARE_EVENT); });
-    expect(productionRaceMocks.quitPrepared).toHaveBeenCalledExactlyOnceWith(true);
+    expect(productionRaceMocks.quitPrepared).toHaveBeenCalledExactlyOnceWith(1, true, false, false);
     productionRaceMocks.publishWindowFragment.mockClear();
     await act(async () => {
       useWorkspaceListStore.setState({ workspaces: [{ ...child, name: "Late background rename" }] });
@@ -471,7 +602,7 @@ describe("SocketListener production autosave subscriptions", () => {
     });
     expect(productionRaceMocks.quitPrepared).not.toHaveBeenCalled();
     await act(async () => { finishFirst(); });
-    expect(productionRaceMocks.quitPrepared).toHaveBeenCalledExactlyOnceWith(true);
+    expect(productionRaceMocks.quitPrepared).toHaveBeenCalledExactlyOnceWith(1, true, false, false);
     const childFragment = productionRaceMocks.publishWindowFragment.mock.lastCall?.[0];
 
     await act(async () => root?.unmount());
@@ -494,7 +625,7 @@ describe("SocketListener production autosave subscriptions", () => {
     });
     await act(async () => { dispatchQuitTestEvent(QUIT_PREPARE_EVENT); });
     await act(async () => { dispatchQuitTestEvent(QUIT_PREPARE_EVENT, "seal"); });
-    expect(productionRaceMocks.quitPrepared).toHaveBeenLastCalledWith(true, true);
+    expect(productionRaceMocks.quitPrepared).toHaveBeenLastCalledWith(1, true, true, false);
     expect(peerFragments[0].workspaces[0].name).toBe(child.name);
 
     // A has already replied. The leader has yet to receive the remaining peers' replies.
@@ -525,9 +656,9 @@ describe("SocketListener production autosave subscriptions", () => {
     await act(async () => {
       useWorkspaceListStore.setState({ workspaces: [{ ...child, name: "Latest update" }] });
     });
-    expect(productionRaceMocks.quitPrepared.mock.calls).toEqual([[true]]);
+    expect(productionRaceMocks.quitPrepared.mock.calls).toEqual([[1, true, false, false]]);
     await act(async () => { completePublish(); });
-    expect(productionRaceMocks.quitPrepared.mock.calls).toEqual([[true], [true, true]]);
+    expect(productionRaceMocks.quitPrepared.mock.calls).toEqual([[1, true, false, false], [1, true, true, false]]);
     expect(productionRaceMocks.publishWindowFragment.mock.lastCall?.[0].workspaces[0].name).toBe("Latest update");
   });
 
@@ -762,7 +893,7 @@ describe("SocketListener production autosave subscriptions", () => {
       finish();
       expect(await close).toMatchObject({ status: "closed" });
     });
-    expect(productionRaceMocks.quitPrepared).toHaveBeenCalledExactlyOnceWith(true);
+    expect(productionRaceMocks.quitPrepared).toHaveBeenCalledExactlyOnceWith(1, true, false, false);
     const childFragment = productionRaceMocks.publishWindowFragment.mock.calls
       .findLast(([fragment]) => fragment.window_label === "mycmux-w1")?.[0];
     expect(childFragment).toBeDefined();
@@ -773,7 +904,7 @@ describe("SocketListener production autosave subscriptions", () => {
     productionRaceMocks.getWindowFragments.mockResolvedValue([childFragment]);
     await mountQuitWindow("main", quitWorkspace("main-workspace"));
     await act(async () => { dispatchQuitTestEvent(QUIT_PREPARE_EVENT); });
-    expect(productionRaceMocks.quitPrepared.mock.calls).toEqual([[true], [true]]);
+    expect(productionRaceMocks.quitPrepared.mock.calls).toEqual([[1, true, false, false], [1, true, false, false]]);
     await act(async () => { dispatchQuitTestEvent(QUIT_SAVE_EVENT); });
     expect(productionRaceMocks.quitSaved).toHaveBeenCalledOnce();
     const saved = productionRaceMocks.savePersistentData.mock.lastCall?.[0];
@@ -796,13 +927,13 @@ describe("SocketListener production autosave subscriptions", () => {
       const responses = productionRaceMocks.quitPrepared.mock.calls.slice();
       await act(async () => { dispatchQuitTestEvent(QUIT_SAVE_EVENT); });
       expect(productionRaceMocks.quitSaved).toHaveBeenCalledOnce();
-      expect(responses).toEqual([[false]]);
+      expect(responses).toEqual([[1, false, false, true]]);
       expect(productionRaceMocks.publishWindowFragment).not.toHaveBeenCalled();
     } finally {
       await act(async () => { finish(); await close; });
       vi.useRealTimers();
     }
-    expect(productionRaceMocks.quitPrepared.mock.calls).toEqual([[false]]);
+    expect(productionRaceMocks.quitPrepared.mock.calls).toEqual([[1, false, false, true]]);
   });
 
   it("refuses UI and peer socket tab additions after a child answers quit", async () => {
@@ -810,7 +941,7 @@ describe("SocketListener production autosave subscriptions", () => {
     const label = "mycmux-w1";
     await mountQuitWindow(label, child);
     await act(async () => { dispatchQuitTestEvent(QUIT_PREPARE_EVENT); });
-    expect(productionRaceMocks.quitPrepared).toHaveBeenCalledExactlyOnceWith(true);
+    expect(productionRaceMocks.quitPrepared).toHaveBeenCalledExactlyOnceWith(1, true, false, false);
 
     const pane = child.panes[0];
     const context = webPaneCommandContext("pane.declare_tab");

@@ -1,9 +1,18 @@
 import { useRef, useState } from "react";
 
+import { confirm } from "../../lib/appConfirmation";
 import { SUMMARY_RANGE_PRESETS, type SummaryRangePreset } from "../../lib/ailog";
 import { useDismissOnOutside } from "../../hooks/useDismissOnOutside";
 import { useAilogJobStore } from "../../stores/useAilogJobStore";
 import { ButtonGroup, subtleButtonStyle } from "./ui";
+
+export async function confirmReimport(startIndex: (full: boolean) => Promise<void>) {
+  const accepted = await confirm(
+    "すべての会話の記録を取り込み直します。元の記録が残っていない分は、前回の取り込み内容を残します。続けますか？",
+    { title: "全記録を取り込み直す", okLabel: "取り込み直す", kind: "warning" },
+  );
+  if (accepted) await startIndex(true);
+}
 
 export function PanelMenu({
   summaryPreset,
@@ -67,7 +76,10 @@ export function PanelMenu({
             <button
               type="button"
               role="menuitem"
-              onClick={() => void startIndex(true)}
+              onClick={async () => {
+                setOpen(false);
+                await confirmReimport(startIndex);
+              }}
               disabled={summarizing}
               style={{ ...menuItemStyle, opacity: summarizing ? 0.5 : 1 }}
             >

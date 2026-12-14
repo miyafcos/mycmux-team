@@ -1,3 +1,4 @@
+import { hasDirtyArtifactDrafts, unsavedArtifactDraftError } from "../../stores/artifactDraftStore";
 import { hasClaudeLaunchOptions, socketClaudeLaunchEnv } from "../../lib/claudeLaunchProfile";
 import { applyTabAccountToLaunchEnv } from "../terminal/terminalLaunchParams";
 import {
@@ -189,6 +190,7 @@ async function preflightCloseTabs(args: SocketArgs): Promise<void> {
   const tabIds = socketCommandTargets("pane.close_tabs", args).map(target => target.id);
   const workspaces = useWorkspaceListStore.getState().workspaces;
   socketCommandWindowsForRequest("pane.close_tabs", args, workspaces, [], windowLabel());
+  if (hasDirtyArtifactDrafts(tabIds)) throw new Error(unsavedArtifactDraftError);
   const plan = preflightPaneClose(workspaces, { kind: "tabs", tabIds });
   if (!plan.ok) requireClosedResult({ status: "refused", reason: plan.reason });
 }
@@ -224,7 +226,7 @@ async function routeSocketCommand(cmd: string, args: SocketArgs, context: WebPan
     // Resolve every id and check every owner's structural guard before the first
     // kill. Termination remains sequential; this is not a distributed transaction.
     const requests = Array.from(groups, ([owner, targets]) => ({
-      owner, groupArgs: { tabIds: targets.map(target => target.id) },
+      owner, groupArgs: { tabIds: targets.map(target => target.id), ...(args?.force === undefined ? {} : { force: args.force }) },
     }));
     for (const { owner, groupArgs } of requests) {
       if (owner === label) await preflightCloseTabs(groupArgs);
@@ -2110,6 +2112,7 @@ async function closeTab(args: SocketArgs) {
   const { workspace, pane, tab } = owner;
   const { closePaneOperation } = await import("../../lib/paneCloseOperation");
   const force = socketOptionalBoolean(args, "force") ?? false;
+  if (hasDirtyArtifactDrafts([tab.id])) throw new Error(unsavedArtifactDraftError);
   const result = await closePaneOperation({ kind: "tab", workspaceId: workspace.id, paneId: pane.id, tabId: tab.id }, "cli", { force });
   if (result.status !== "needs_confirmation") requireClosedResult(result);
   const capabilities = paneKindCapabilities(tab);
@@ -2125,6 +2128,7 @@ async function closeTab(args: SocketArgs) {
 
 function requireClosedResult(result: import("../../lib/paneCloseOperation").PaneCloseResult): void {
   if (result.status === "closed") return;
+  if (result.reason === "unsaved_artifact_draft") throw new Error(unsavedArtifactDraftError);
   if (result.reason === "last") throw new Error("refusing to close the last tab of the last pane");
   if (result.status === "failed") throw new Error("pane close termination failed: " + String(result.error));
   if (result.status === "pending") throw new Error("pane close termination pending; the pane remains visible");
@@ -2148,7 +2152,9 @@ async function closeTabs(args: SocketArgs) {
   const { windowLabel } = await import("../../lib/windowContext");
   socketCommandWindowsForRequest("pane.close_tabs", args, useWorkspaceListStore.getState().workspaces, [], windowLabel());
   if (isPreparingLayoutQuit()) throw new Error(SOCKET_LAYOUT_QUIT_REFUSAL);
+  if (hasDirtyArtifactDrafts(tabIds)) throw new Error(unsavedArtifactDraftError);
   const result = await closePaneOperation({ kind: "tabs", tabIds }, "cli", {
+    force: socketOptionalBoolean(args, "force") ?? false,
     commitBulkLayout: workspaces => useWorkspaceListStore.getState()._replaceWorkspaces(workspaces),
   });
   requireClosedResult(result);
@@ -2911,13 +2917,19 @@ async function closeWorkspace(args: SocketArgs) {
   const { useWorkspaceListStore } = await import("../../stores/workspaceStore");
   const workspace = useWorkspaceListStore.getState().getWorkspace(workspaceId);
   if (!workspace) throw new Error(`workspace not found: ${workspaceId}`);
+  if (hasDirtyArtifactDrafts(workspace.panes.flatMap(pane => pane.tabs.map(tab => tab.id)))) {
+    throw new Error(unsavedArtifactDraftError);
+  }
   if (useWorkspaceListStore.getState().activeWorkspaceId === workspaceId) {
     throw new Error(
       "workspace.close refuses the active workspace: closing it would move the operator's foreground",
     );
   }
+  if (workspace.panes.some(pane => pane.tabs.some(tab => tab.type === "browser" && tab.isDirty))) {
+    throw new Error("workspace.close refuses unsaved document edits");
+  }
   const { closeWorkspaceAfterConfirmation } = await import("../../lib/workspaceClose");
-  const result = await closeWorkspaceAfterConfirmation(workspaceId);
+  const result = await closeWorkspaceAfterConfirmation(workspaceId, undefined, "cli");
   return {
     workspaceId,
     name: result.name,

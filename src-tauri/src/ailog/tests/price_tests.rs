@@ -300,6 +300,7 @@ fn current_generations_have_their_own_published_rates() {
     for (raw, family, input, output, read, write) in [
         ("claude-fable-5-2", "fable-5.2", 8.0, 40.0, 0.20, 10.0),
         ("claude-haiku-5-5", "haiku-5.5", 0.10, 0.50, 0.01, 0.125),
+        ("gpt-6.3-astra", "gpt-6.3", 8.0, 40.0, 0.40, 10.0),
         ("gpt-6.2-astra", "gpt-6.2", 8.0, 40.0, 0.40, 10.0),
         ("gpt-6.2-sol", "gpt-6.2", 2.0, 10.0, 0.10, 2.50),
         ("gemini-4-carbon", "gemini-4-carbon", 4.0, 20.0, 0.20, 4.0),
@@ -345,6 +346,7 @@ fn snapshots_and_context_qualifiers_resolve_but_future_versions_do_not_inherit_p
     for (alias, base) in [
         ("claude-opus-5-5[1m]", "claude-opus-5-5"),
         ("claude-sonnet-5-5-20260928", "claude-sonnet-5-5"),
+        ("gpt-6.3[astra]", "gpt-6.3-astra"),
         ("gpt-6.2[sol]", "gpt-6.2-sol"),
         ("gpt-6.2-astra-2026-11-17", "gpt-6.2-astra"),
         ("gpt-6.1[sol]", "gpt-6.1-sol"),
@@ -360,6 +362,7 @@ fn snapshots_and_context_qualifiers_resolve_but_future_versions_do_not_inherit_p
         "claude-opus-5-7",
         "claude-fable-5-3",
         "claude-sonnet-5-55",
+        "gpt-6.3-nova",
         "gpt-6.2-nova",
         "gpt-6.1-nova",
         "gpt-5.5-pro",
@@ -384,6 +387,7 @@ fn long_context_rates_use_total_input_and_respect_the_boundary() {
         ("gpt-6.1-sol", 2.0, 10.0, 0.10, 2.50, 2.50),
         ("gpt-6.2-sol", 2.0, 10.0, 0.10, 2.50, 5.00),
         ("gpt-6.2-astra", 8.0, 40.0, 0.40, 10.0, 20.0),
+        ("gpt-6.3-astra", 8.0, 40.0, 0.40, 10.0, 20.0),
     ] {
         let short = table.price_for_input(model, 272_000).unwrap();
         let long = table.price_for_input(model, 272_001).unwrap();

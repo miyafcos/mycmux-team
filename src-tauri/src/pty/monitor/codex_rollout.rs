@@ -1,3 +1,4 @@
+use crate::util::atomic_write::DiskStamp;
 use crate::session_state::{
     AttentionKind, Evidence, EvidenceSignal, EvidenceSource, MonitorStatus, ProcessIdentity,
 };
@@ -5,10 +6,10 @@ use crate::session_state::{
 use chrono::TimeZone;
 use chrono::{DateTime, Local, Utc};
 use serde_json::Value;
-use std::collections::{HashMap, HashSet};
-#[cfg(test)]
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 
 const BIND_WINDOW_MS: u64 = 30_000;
@@ -52,7 +53,7 @@ struct PendingCall {
     turn_id: Option<String>,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct RolloutMeta {
     id: String,
     timestamp_ms: u64,
@@ -86,6 +87,7 @@ pub(super) struct CodexRolloutDetector {
     bindings: HashMap<String, BoundRollout>,
     known_identities: HashMap<String, CodexProcessIdentity>,
     claimed_paths: HashMap<PathBuf, String>,
+    headers: HeaderCache,
 }
 
 impl CodexRolloutDetector {
@@ -95,6 +97,7 @@ impl CodexRolloutDetector {
             bindings: HashMap::new(),
             known_identities: HashMap::new(),
             claimed_paths: HashMap::new(),
+            headers: HeaderCache::default(),
         }
     }
 
@@ -102,9 +105,7 @@ impl CodexRolloutDetector {
     fn with_sessions_root(sessions_root: PathBuf) -> Self {
         Self {
             sessions_root: Some(sessions_root),
-            bindings: HashMap::new(),
-            known_identities: HashMap::new(),
-            claimed_paths: HashMap::new(),
+            ..Self::new()
         }
     }
 
@@ -140,7 +141,7 @@ impl CodexRolloutDetector {
                 return Vec::new();
             }
             let Some((path, meta)) = super::runner::measure_folder_listing(|| {
-                find_unique_rollout(&roots, identity, exact_rollout_id)
+                find_unique_rollout(&roots, identity, exact_rollout_id, &mut self.headers)
             }) else { return Vec::new(); };
             if self
                 .claimed_paths
@@ -190,6 +191,9 @@ impl CodexRolloutDetector {
         }
         self.known_identities
             .retain(|session_id, _| active.contains(session_id));
+        if active.is_empty() {
+            self.headers.entries.clear();
+        }
     }
 
     fn drop_binding(&mut self, session_id: &str) {
@@ -205,38 +209,92 @@ impl CodexRolloutDetector {
     }
 }
 
+// Shared across tabs on the monitor thread. Only the parsed header is reusable:
+// roots, read access, time window, uniqueness and ownership are checked anew.
+const MAX_CACHED_HEADERS: usize = 128;
+const MAX_CACHED_ID_BYTES: usize = 256;
+
+#[derive(Default)]
+struct HeaderCache {
+    entries: VecDeque<(PathBuf, DiskStamp, RolloutMeta)>,
+}
+
+impl HeaderCache {
+    fn read(&mut self, path: &Path, started_at: Option<u64>) -> Option<RolloutMeta> {
+        // Open even on a hit: a successful stat does not prove read permission.
+        // DiskStamp includes the volume and file ID, not just size and mtime.
+        let file = File::open(path).ok()?;
+        if let Some(start) = started_at {
+            // A replacement between enumeration and open must pass as well.
+            if !file_created_near(&file.metadata().ok()?, start) {
+                return None;
+            }
+        }
+        let stamp = DiskStamp::read(&file).ok();
+        if let Some(index) = self.entries.iter().position(|(key, _, _)| key == path) {
+            let (_, saved, meta) = &self.entries[index];
+            if Some(*saved) == stamp {
+                return Some(meta.clone());
+            }
+            self.entries.remove(index);
+        }
+
+        let mut file = crate::transcript_io::TranscriptFile::from_file("pty.monitor.codex_rollout", path, file);
+        let mut line = String::new();
+        #[cfg(test)]
+        HEADER_READS.set(HEADER_READS.get() + 1);
+        BufReader::new(&mut file).read_line(&mut line).ok()?;
+        let meta = parse_rollout_meta(&line)?;
+        if let Some(stamp) = stamp {
+            if line.ends_with('\n') && meta.id.len() <= MAX_CACHED_ID_BYTES
+                && DiskStamp::read(file.as_file()).ok() == Some(stamp)
+            {
+                if self.entries.len() == MAX_CACHED_HEADERS {
+                    self.entries.pop_front();
+                }
+                self.entries.push_back((path.to_owned(), stamp, meta.clone()));
+            }
+        }
+        Some(meta)
+    }
+}
+
 fn find_unique_rollout(
     sessions_roots: &[PathBuf],
     identity: CodexProcessIdentity,
     exact_rollout_id: Option<&str>,
+    headers: &mut HeaderCache,
 ) -> Option<(PathBuf, RolloutMeta)> {
     let search_roots = sessions_roots.iter().flat_map(|root| rollout_search_roots(root, identity.started_at, exact_rollout_id));
-    let mut matches = Vec::new();
+    let mut found = None;
     for root in search_roots {
-        visit_rollout_files(&root, exact_rollout_id, &mut |path| {
-            let Some(meta) = read_rollout_meta(path) else {
-                return;
+        let result = visit_rollout_files(&root, exact_rollout_id, &mut |path, metadata| {
+            // Creation time was already mandatory for an implicit bind. A
+            // filename timestamp need not agree and cannot disqualify a match.
+            if exact_rollout_id.is_none() && !file_created_near(metadata, identity.started_at) {
+                return ControlFlow::Continue(());
+            }
+            let start = exact_rollout_id.is_none().then_some(identity.started_at);
+            let Some(meta) = headers.read(path, start) else {
+                return ControlFlow::Continue(());
             };
             let matches_identity = match exact_rollout_id {
                 Some(exact) => meta.id == exact,
-                None => {
-                    meta.timestamp_ms.abs_diff(identity.started_at) <= BIND_WINDOW_MS
-                        && file_created_near(path, identity.started_at)
-                }
+                None => meta.timestamp_ms.abs_diff(identity.started_at) <= BIND_WINDOW_MS,
             };
             if matches_identity {
-                matches.push((path.to_path_buf(), meta));
+                if found.is_some() {
+                    return ControlFlow::Break(());
+                }
+                found = Some((path.to_owned(), meta));
             }
+            ControlFlow::Continue(())
         });
-        if matches.len() > 1 {
+        if result.is_break() {
             return None;
         }
     }
-    if matches.len() == 1 {
-        matches.pop()
-    } else {
-        None
-    }
+    found
 }
 
 fn rollout_search_roots(
@@ -271,16 +329,21 @@ fn rollout_search_roots(
     roots
 }
 
-fn visit_rollout_files(dir: &Path, exact_rollout_id: Option<&str>, visit: &mut impl FnMut(&Path)) {
-    if !crate::agent_home_roots::record_path_allowed(dir) { return; }
+fn visit_rollout_files(
+    dir: &Path,
+    exact_rollout_id: Option<&str>,
+    visit: &mut impl FnMut(&Path, &std::fs::Metadata) -> ControlFlow<()>,
+) -> ControlFlow<()> {
+    if !crate::agent_home_roots::record_path_allowed(dir) { return ControlFlow::Continue(()); }
     let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
+        return ControlFlow::Continue(());
     };
     for entry in entries.flatten() {
         let path = entry.path();
         if !crate::agent_home_roots::record_path_allowed(&path) { continue; }
-        if path.is_dir() {
-            visit_rollout_files(&path, exact_rollout_id, visit);
+        let Ok(metadata) = path.metadata() else { continue };
+        if metadata.is_dir() {
+            visit_rollout_files(&path, exact_rollout_id, visit)?;
             continue;
         }
         if path.extension().and_then(|value| value.to_str()) != Some("jsonl") {
@@ -295,14 +358,17 @@ fn visit_rollout_files(dir: &Path, exact_rollout_id: Option<&str>, visit: &mut i
                 continue;
             }
         }
-        visit(&path);
+        visit(&path, &metadata)?;
     }
+    ControlFlow::Continue(())
 }
 
-fn read_rollout_meta(path: &Path) -> Option<RolloutMeta> {
-    let file = crate::transcript_io::TranscriptFile::open("pty.monitor.codex_rollout", path).ok()?;
-    let mut line = String::new();
-    BufReader::new(file).read_line(&mut line).ok()?;
+#[cfg(test)]
+thread_local! {
+    static HEADER_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn parse_rollout_meta(line: &str) -> Option<RolloutMeta> {
     let value: Value = serde_json::from_str(line.trim_end()).ok()?;
     validate_envelope(&value).ok()?;
     if value.get("type").and_then(Value::as_str) != Some("session_meta") {
@@ -321,8 +387,8 @@ fn read_rollout_meta(path: &Path) -> Option<RolloutMeta> {
     Some(RolloutMeta { id, timestamp_ms })
 }
 
-fn file_created_near(path: &Path, started_at: u64) -> bool {
-    let Ok(created) = path.metadata().and_then(|metadata| metadata.created()) else {
+fn file_created_near(metadata: &std::fs::Metadata, started_at: u64) -> bool {
+    let Ok(created) = metadata.created() else {
         return false;
     };
     let Ok(created) = created.duration_since(std::time::UNIX_EPOCH) else {
@@ -794,6 +860,125 @@ mod tests {
     }
 
     #[test]
+    fn unresolved_polls_read_each_stable_header_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = crate::session_state::unix_epoch_millis();
+        for id in ["one", "two"] {
+            write_rollout(&dir.path().join(format!("rollout-{id}.jsonl")), id, now, &[]);
+        }
+        let mut detector = CodexRolloutDetector::with_sessions_root(dir.path().to_path_buf());
+        HEADER_READS.set(0);
+        for _ in 0..10 {
+            assert!(detector.poll("pty", identity(now), None).is_empty());
+            assert!(detector.bindings.is_empty());
+        }
+        eprintln!("two candidates, ten polls: {} header reads", HEADER_READS.get());
+        assert_eq!(HEADER_READS.get(), 2, "ten scans of two ambiguous candidates");
+    }
+
+    #[test]
+    fn out_of_window_creation_skips_headers_but_not_explicit_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        let start = crate::session_state::unix_epoch_millis() - 2 * BIND_WINDOW_MS;
+        let path = dir.path().join("rollout-explicit.jsonl");
+        write_rollout(&path, "explicit", start, &[]);
+        let mut detector = CodexRolloutDetector::with_sessions_root(dir.path().to_path_buf());
+        HEADER_READS.set(0);
+        detector.poll("pty", identity(start), None);
+        assert!(detector.bindings.is_empty());
+        eprintln!("outside creation window: {} header reads", HEADER_READS.get());
+        assert_eq!(HEADER_READS.get(), 0);
+        detector.poll("pty", identity(start), Some("explicit"));
+        assert_eq!(detector.bindings["pty"].path, path);
+        assert_eq!(HEADER_READS.get(), 1);
+    }
+
+    #[test]
+    fn completed_and_replaced_headers_are_reconsidered_across_tabs() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = crate::session_state::unix_epoch_millis();
+        let outside = now - 2 * BIND_WINDOW_MS;
+        let a = dir.path().join("rollout-a.jsonl");
+        let b = dir.path().join("rollout-b.jsonl");
+        write_rollout(&a, "old", outside, &[]);
+        std::fs::write(&b, "{\"type\":").unwrap();
+        let mut detector = CodexRolloutDetector::with_sessions_root(dir.path().to_path_buf());
+        HEADER_READS.set(0);
+        for pane in ["one", "two"] {
+            detector.poll(pane, identity(now), None);
+            assert!(detector.bindings.is_empty());
+        }
+        assert_eq!(HEADER_READS.get(), 3, "only the partial line is retried");
+        write_rollout(&b, "two", now, &[]);
+        let original = a.metadata().unwrap();
+        let replacement = dir.path().join("new.tmp");
+        write_rollout(&replacement, "new", now, &[]);
+        assert_eq!(original.len(), replacement.metadata().unwrap().len());
+        File::options().write(true).open(&replacement).unwrap()
+            .set_modified(original.modified().unwrap()).unwrap();
+        std::fs::rename(&replacement, &a).unwrap();
+        detector.poll("one", identity(now), None);
+        assert!(detector.bindings.is_empty(), "two candidates after replacement");
+        assert_eq!(HEADER_READS.get(), 5);
+
+        write_rollout(&b, "different", outside, &[]);
+        detector.poll("two", identity(now), None);
+        assert_eq!(detector.bindings["two"].rollout_id, "new");
+        assert_eq!(HEADER_READS.get(), 6);
+    }
+
+    #[test]
+    fn header_scan_stops_on_second_match_and_bounds_validated_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = crate::session_state::unix_epoch_millis();
+        for n in 0..=MAX_CACHED_HEADERS {
+            let path = dir.path().join(format!("rollout-probe-{n}.jsonl"));
+            write_rollout(&path, &format!("actual-{n}"), now, &[]);
+        }
+        let mut detector = CodexRolloutDetector::with_sessions_root(dir.path().to_path_buf());
+        HEADER_READS.set(0);
+        detector.poll("pty", identity(now), None);
+        assert!(detector.bindings.is_empty());
+        eprintln!("{} candidates: {} header reads", MAX_CACHED_HEADERS + 1, HEADER_READS.get());
+        assert_eq!(HEADER_READS.get(), 2);
+        detector.retain_active(&HashSet::new());
+
+        // Select one filename per poll in a known order, independent of
+        // read_dir ordering. The ID inside never matches that filename.
+        HEADER_READS.set(0);
+        let mut probe = |n: usize| {
+            detector.poll("pty", identity(now), Some(&format!("probe-{n}")));
+            assert!(detector.bindings.is_empty());
+        };
+        for n in 0..=MAX_CACHED_HEADERS {
+            probe(n);
+        }
+        assert_eq!(HEADER_READS.get(), MAX_CACHED_HEADERS + 1);
+        probe(1);
+        assert_eq!(HEADER_READS.get(), MAX_CACHED_HEADERS + 1, "second entry retained");
+        probe(0);
+        assert_eq!(HEADER_READS.get(), MAX_CACHED_HEADERS + 2, "oldest entry evicted");
+        detector.retain_active(&HashSet::new());
+        detector.poll("pty", identity(now), Some("probe-0"));
+        assert_eq!(HEADER_READS.get(), MAX_CACHED_HEADERS + 3, "no active tabs");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn cached_header_still_requires_read_access() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("locked.jsonl");
+        write_rollout(&path, "id", crate::session_state::unix_epoch_millis(), &[]);
+        let mut cache = HeaderCache::default();
+        assert!(cache.read(&path, None).is_some());
+        let lock = File::options().read(true).share_mode(0).open(&path).unwrap();
+        assert!(cache.read(&path, None).is_none());
+        drop(lock);
+        assert!(cache.read(&path, None).is_some());
+    }
+
+    #[test]
     fn ambiguous_or_wrong_creation_time_does_not_bind() {
         let dir = tempfile::tempdir().unwrap();
         let now = crate::session_state::unix_epoch_millis();
@@ -1047,7 +1232,7 @@ mod fix2b1_link_tests {
     fn fix2b1_monitor_tail_follows_global_root_ancestor_and_nested_directory_links() {
         for mode in MODES {
             let f=Fixture::new(mode);let identity=CodexProcessIdentity {pid:42,started_at:f.started_at,session_epoch:7};
-            let found=find_unique_rollout(&[f.root.path],identity,Some(ID));assert_eq!(found.unwrap().1.id,ID,"{mode:?}");
+            let found=find_unique_rollout(&[f.root.path],identity,Some(ID), &mut HeaderCache::default());assert_eq!(found.unwrap().1.id,ID,"{mode:?}");
         }
     }
 }

@@ -1,3 +1,4 @@
+import { adjacentWorkspace, hasWorkspaceTabs, lostLastWorkspaceTab } from "../../lib/workspaceRemoval";
 import { DEFAULT_LAYOUT_SIZE, normalizeDividerPins } from "../../lib/layoutMetrics";
 import {
   canonicalize,
@@ -683,14 +684,34 @@ function canonicalCompileInput(
   };
 }
 
+function groupingFocusAfterMove(
+  before: readonly Workspace[],
+  after: readonly Workspace[],
+  context: GroupingCompileContext,
+  activeTabId: string | null,
+  movedIds: ReadonlySet<string>,
+  tabs: GroupingExpectedResult["tabs"],
+): Pick<GroupingExpectedResult, "focusWorkspaceId" | "focusSessionId" | "focusTabId"> {
+  const moved = activeTabId && movedIds.has(activeTabId) ? tabs[activeTabId] : undefined;
+  if (context.activeWorkspaceId && !after.some(workspace => workspace.id === context.activeWorkspaceId)) {
+    const neighbor = adjacentWorkspace(before, after, context.activeWorkspaceId);
+    if (!moved || neighbor?.id !== moved.workspaceId) {
+      const pane = neighbor?.panes.find(pane => pane.tabs.length > 0);
+      return { focusWorkspaceId: neighbor?.id ?? null, focusSessionId: pane?.sessionId || null, focusTabId: null };
+    }
+  }
+  return {
+    focusWorkspaceId: moved?.workspaceId ?? context.activeWorkspaceId,
+    focusSessionId: moved?.sessionId ?? context.activeSessionId,
+    focusTabId: moved ? activeTabId : null,
+  };
+}
+
 function compileGroupingPlanCore(
   plan: GroupingPlan,
   input: CanonicalCompileInput,
 ): CompileResult {
   const current = structuredClone(input.layout.workspaces) as Workspace[];
-  const nonEmptyWorkspaceIds = new Set(current
-    .filter((workspace) => workspace.panes.some((item) => item.tabs.length > 0))
-    .map((workspace) => workspace.id));
   const context: GroupingCompileContext = {
     baseline: structuredClone(input.baseline),
     activeWorkspaceId: input.activeWorkspaceId,
@@ -857,6 +878,7 @@ function compileGroupingPlanCore(
     }
   }
 
+  const emptiedWorkspaceIds = new Set<string>();
   const previousById = new Map(current.map((workspace) => [workspace.id, workspace]));
   for (const workspace of current) {
     const nextWorkspace = next.find((candidate) => candidate.id === workspace.id);
@@ -864,9 +886,11 @@ function compileGroupingPlanCore(
     const before = workspace.panes.flatMap((item) => item.tabs.map((itemTab) => itemTab.id)).join("\0");
     const after = nextWorkspace.panes.flatMap((item) => item.tabs.map((itemTab) => itemTab.id)).join("\0");
     if (before !== after) modified.add(workspace.id);
+    const preserveDesk = plan.preserveNamedWorkspaces && workspace.nameSource !== "auto";
+    if (!preserveDesk && lostLastWorkspaceTab(workspace, nextWorkspace)) emptiedWorkspaceIds.add(workspace.id);
   }
   const result = [
-    ...next.map((workspace) => modified.has(workspace.id)
+    ...next.filter(workspace => !emptiedWorkspaceIds.has(workspace.id)).map((workspace) => modified.has(workspace.id)
       ? metricsFor(previousById.get(workspace.id), workspace)
       : workspace),
     ...newWorkspaces,
@@ -892,8 +916,6 @@ function compileGroupingPlanCore(
       }
     }
   }
-  const focus = preferredTabId ? tabs[preferredTabId] : undefined;
-  const focusMoved = Boolean(preferredTabId && targetIds.has(preferredTabId));
   const deferred = new Set(plan.groups.filter((group) => !group.adopted || group.disposition === "keep")
     .flatMap((group) => group.tabIds));
   const kept = context.baseline.map((entry) => entry.tabId)
@@ -908,15 +930,9 @@ function compileGroupingPlanCore(
         movedTabIds: [...targetIds],
         keptTabIds: [...new Set([...kept, ...deferred])].filter((id) => !targetIds.has(id)),
         unassignedTabIds: [...plan.unassignedTabIds],
-        emptyWorkspaceIds: result.filter((workspace) => (
-          nonEmptyWorkspaceIds.has(workspace.id)
-          && workspace.panes.every((item) => item.tabs.length === 0)
-        ))
-          .map((workspace) => workspace.id),
+        emptyWorkspaceIds: [...emptiedWorkspaceIds],
         newWorkspaceIds: newWorkspaces.map((workspace) => workspace.id),
-        focusWorkspaceId: focusMoved && focus ? focus.workspaceId : context.activeWorkspaceId,
-        focusSessionId: focusMoved && focus ? focus.sessionId : context.activeSessionId,
-        focusTabId: focusMoved ? preferredTabId : null,
+        ...groupingFocusAfterMove(current, result, context, preferredTabId, targetIds, tabs),
         splitColumns,
         activeTabs,
       },
@@ -1034,31 +1050,19 @@ function expectedResultErrors(
     ...deferred,
   ])].filter((id) => !targetIds.has(id));
   if (!sameIds(transaction.expected.keptTabIds, expectedKept)) errors.push("今の場所に残すタブが確認時と一致しません");
-  const nonEmptyBeforeWorkspaceIds = new Set(before
-    .filter((workspace) => workspace.panes.some((pane) => pane.tabs.length > 0))
-    .map((workspace) => workspace.id));
-  const expectedEmpty = transaction.workspaces
-    .filter((workspace) => (
-      nonEmptyBeforeWorkspaceIds.has(workspace.id)
-      && workspace.panes.every((pane) => pane.tabs.length === 0)
-    ))
-    .map((workspace) => workspace.id);
+  const remainingIds = new Set(transaction.workspaces.map(workspace => workspace.id));
+  const expectedEmpty = before.filter(workspace => hasWorkspaceTabs(workspace) && !remainingIds.has(workspace.id))
+    .map(workspace => workspace.id);
   if (!sameIds(transaction.expected.emptyWorkspaceIds, expectedEmpty)) errors.push("空になるワークスペースが確認時と一致しません");
   const beforeIds = new Set(before.map((workspace) => workspace.id));
   const expectedNew = transaction.workspaces.filter((workspace) => !beforeIds.has(workspace.id)).map((workspace) => workspace.id);
   if (!sameIds(transaction.expected.newWorkspaceIds, expectedNew)) errors.push("新しく作るワークスペースが確認時と一致しません");
 
   const activeTabId = selectedTabId(before, context.activeSessionId, context.activeWorkspaceId);
-  const activeWasMoved = Boolean(activeTabId && targetIds.has(activeTabId));
-  const activeLocation = activeTabId ? actualTabs[activeTabId] : undefined;
-  const expectedFocus = {
-    workspaceId: activeWasMoved && activeLocation ? activeLocation.workspaceId : context.activeWorkspaceId,
-    sessionId: activeWasMoved && activeLocation ? activeLocation.sessionId : context.activeSessionId,
-    tabId: activeWasMoved ? activeTabId : null,
-  };
-  if (transaction.expected.focusWorkspaceId !== expectedFocus.workspaceId
-    || transaction.expected.focusSessionId !== expectedFocus.sessionId
-    || transaction.expected.focusTabId !== expectedFocus.tabId) {
+  const focus = groupingFocusAfterMove(before, transaction.workspaces, context, activeTabId, targetIds, actualTabs);
+  if (transaction.expected.focusWorkspaceId !== focus.focusWorkspaceId
+    || transaction.expected.focusSessionId !== focus.focusSessionId
+    || transaction.expected.focusTabId !== focus.focusTabId) {
     errors.push("再配置後に選択するタブやワークスペースが確認時と一致しません");
   }
   return errors;

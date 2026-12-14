@@ -33,7 +33,7 @@ fn integ4_process_boundary_eviction_matches_ordinary_naming_plan() {
         "message":{"content":[{"type":"tool_use","id":"old","name":"Bash","input":{}}]}}).to_string();
     apply_decoded_records(&mut snapshot.adapter, &mut snapshot.reducer, &mut snapshot.events,
         &mut Vec::new(), vec![(&user, ByteRange {start: 0, end: 99}),
-            (&tool, ByteRange {start: 100, end: 199})], 0);
+            (&tool, ByteRange {start: 100, end: 199})], 0).unwrap();
     // One retained instruction, followed by non-naming events: unlike 200 user
     // messages, this detects a ring loss that the naming cap has not already seen.
     while snapshot.events.len() < RING_CAPACITY {
@@ -50,7 +50,7 @@ fn integ4_process_boundary_eviction_matches_ordinary_naming_plan() {
     let result = json!({"type":"user","uuid":"ordinary-result","message":{"content":[
         {"type":"tool_result","tool_use_id":"old","content":"ok"}]}}).to_string();
     apply_decoded_records(&mut ordinary.adapter, &mut ordinary.reducer, &mut ordinary.events,
-        &mut Vec::new(), vec![(&result, ByteRange {start: 0, end: 0})], 1);
+        &mut Vec::new(), vec![(&result, ByteRange {start: 0, end: 0})], 1).unwrap();
     assert_eq!(ordinary.events.len(), RING_CAPACITY);
     let replaced = refresh_autonomy(None, Some(&snapshot), now + 10_000, Some(now + 2000)).unwrap();
     assert_eq!(replaced.events.len(), RING_CAPACITY);
@@ -82,7 +82,6 @@ mod poll_performance {
     use std::alloc::{GlobalAlloc, Layout, System};
     use std::cell::Cell;
     use std::hint::black_box;
-    use std::io::Write;
 
     thread_local! {
         static COUNTING: Cell<bool> = const { Cell::new(false) };
@@ -138,7 +137,7 @@ mod poll_performance {
         }
     }
     fn after_poll(panes: &[SessionSnapshot], now: i64) {
-        let priors: Vec<_> = panes.to_vec(); // existing refresh_all copy is preserved
+        let priors: Vec<_> = panes.to_vec(); // conservative upper bound including a snapshot copy
         for prior in &priors {
             assert!(refresh_autonomy(None, Some(prior), now, None).is_none());
         }
@@ -185,8 +184,6 @@ mod poll_performance {
         let before = measure(|| before_poll(&panes, now), 7);
         let after = measure(|| after_poll(&panes, now), 7);
         assert!(after.1 < before.1 && after.2 < before.2);
-        // Direct stdout (not println!) survives libtest capture on passing tests.
-        writeln!(std::io::stdout(),"F14_PERF {}",json!({"panes":50,"transcriptBytesPerPane":lines.len(),"retainedProviderIdsPerPane":4000,"repetitions":7,"before":{"nsPerPoll":before.0,"allocationsPerPoll":before.1,"allocatedBytesPerPoll":before.2},"after":{"nsPerPoll":after.0,"allocationsPerPoll":after.1,"allocatedBytesPerPoll":after.2},"comparison":"pre-FIX polling algorithm replay on identical snapshots; thread-local allocation counters"})).unwrap();
 
         let mut d = Driver::new("claude");
         for id in 0..200 {

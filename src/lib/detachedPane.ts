@@ -163,20 +163,21 @@ export function isTransferableTab(tab: { type?: string | null; ephemeral?: boole
   return canTransferTab(tab);
 }
 
-/** Capture the source position before moving a single tab into its transfer workspace. */
+/** Capture the source position before detaching a tab or a one-tab pane. */
 export function detachedOriginForDrag(
   workspace: Workspace | undefined,
   item: { kind: string; paneId: string; tabId?: string },
 ): DetachedPaneOrigin | undefined {
-  if (!workspace || item.kind !== "tab") return undefined;
+  if (!workspace) return undefined;
   const pane = workspace.panes.find((candidate) => candidate.id === item.paneId);
-  const index = pane?.tabs.findIndex((tab) => tab.id === item.tabId) ?? -1;
-  const tab = pane?.tabs[index];
+  if (!pane || (item.kind !== "tab" && !(item.kind === "pane" && pane.tabs.length === 1))) return undefined;
+  const index = item.kind === "pane" ? 0 : pane.tabs.findIndex(tab => tab.id === item.tabId);
+  const tab = pane.tabs[index];
   if (!tab || !isDetachableTab(tab)) return undefined;
   const columns = workspace.splitColumns?.length ? workspace.splitColumns : [workspace.panes.map((pane) => pane.id)];
-  const column = columns.findIndex((ids) => ids.includes(pane!.id));
-  const position = column < 0 ? {} : { column, row: columns[column].indexOf(pane!.id), column_size: columns[column].length };
-  return { workspace_id: workspace.id, pane_id: pane!.id, tab_id: tab.id, index, ...position };
+  const column = columns.findIndex((ids) => ids.includes(pane.id));
+  const position = column < 0 ? {} : { column, row: columns[column].indexOf(pane.id), column_size: columns[column].length };
+  return { workspace_id: workspace.id, pane_id: pane.id, tab_id: tab.id, index, ...position };
 }
 
 /** Normalize an already moved, single-tab workspace for a content-only child. */
@@ -189,8 +190,10 @@ export function detachedWorkspaceConfig(
   if (config.panes.length !== 1 || pane.tabs?.length !== 1 || !tab || !isDetachableTab(tab)) return null;
   return {
     ...config,
-    name_source: tab.label_source === "user" ? undefined : "auto",
-    name: getTabDisplayLabel({ label: tab.label ?? undefined, labelSource: tab.label_source ?? undefined, displayName: tab.display_name ?? undefined, agentId: tab.agent_id, cwd: tab.cwd ?? undefined }),
+    ...(config.id === origin.workspace_id ? {} : {
+      name_source: tab.label_source === "user" ? undefined : "auto",
+      name: getTabDisplayLabel({ label: tab.label ?? undefined, labelSource: tab.label_source ?? undefined, displayName: tab.display_name ?? undefined, agentId: tab.agent_id, cwd: tab.cwd ?? undefined }),
+    }),
     grid_template_id: "1x1",
     panes: [{ ...pane, active_tab_id: tab.tab_id, tabs: [tab] }],
     split_columns: [[0]],

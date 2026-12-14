@@ -5,6 +5,7 @@
 //! `commands`, `pty`, `db`, and `cli_accounts` alike.
 
 pub mod atomic_write;
+pub(crate) mod disk_space;
 pub mod ids;
 pub mod process;
 pub mod task;
