@@ -347,6 +347,9 @@ def build_parser() -> argparse.ArgumentParser:
     answer = subparsers.add_parser("answer-ask", help="Answer a visible AskUserQuestion")
     answer.add_argument("--session", required=True)
     answer.add_argument("--answers-json", required=True, type=parse_answers)
+    answer.add_argument("--expected-fingerprint", help="Reject changes since the question was displayed")
+    answer.add_argument("--expected-target-json", type=json.loads,
+                        help="Bind to the displayed PTY, attention, input revision and pending questions")
     return parser
 def main(argv: Sequence[str] | None = None) -> int:
     for stream in (sys.stdout, sys.stderr):
@@ -376,17 +379,28 @@ def main(argv: Sequence[str] | None = None) -> int:
                 expected_attention=args.expect_attention,
             )
         elif args.subcommand == "answer-ask":
-            result = bridge.answer_ask(args.session, args.answers_json)
+            result = bridge.answer_ask(args.session, args.answers_json,
+                                       expected_fingerprint=args.expected_fingerprint,
+                                       expected_target=args.expected_target_json)
         else:  # pragma: no cover
             raise BridgeError("verification_unavailable", f"unsupported command: {args.subcommand}")
     except BridgeError as exc:
-        print(json.dumps({"result": exc.kind, "error": str(exc),
-                          **({"enter_sent": False} if args.subcommand == "send" else {})},
-                         ensure_ascii=False), file=sys.stderr)
+        error = {"result": exc.kind, "error": str(exc)}
+        if args.subcommand == "send":
+            error["enter_sent"] = False
+        if args.subcommand == "answer-ask":
+            error["ask_stage"] = exc.ask_stage
+            if exc.advanced_fingerprint is not None:
+                error["advanced_fingerprint"] = exc.advanced_fingerprint
+                error["advanced_input_revision"] = exc.advanced_input_revision
+            if exc.next_question:
+                error["next_question"] = True
+        print(json.dumps(error, ensure_ascii=False), file=sys.stderr)
         return 1
     except (RuntimeError, OSError) as exc:
         print(
             json.dumps({"result": "verification_unavailable", "error": transport_error(exc),
+                        **({"ask_stage": "unknown"} if args.subcommand == "answer-ask" else {}),
                         **({"enter_sent": False} if args.subcommand == "send" else {})}, ensure_ascii=False),
             file=sys.stderr,
         )

@@ -573,13 +573,12 @@ def test_permission_denies_with_one_digit_then_sends_required_instruction(tmp_pa
     assert not bridge.writes[0].get("key") and bridge.writes[0]["enter"] is False
     assert instructions == [DENY_TEXT]
 
-def test_single_ask_answers_first_option_with_no_enter(tmp_path):
+def test_single_ask_without_a_transcript_is_escalated(tmp_path):
     fixture = Path(__file__).parent / "fixtures" / "screens" / "ask_single.txt"
     bridge = FakeBridge(fixture.read_text(encoding="utf-8").splitlines())
-    guard, _, _, _ = setup(tmp_path, bridge)
+    guard, _, _, alerts = setup(tmp_path, bridge)
     guard.cycle()
-    assert len(bridge.writes) == 1 and bridge.writes[0]["text"] == "1"
-    assert not bridge.writes[0].get("key") and bridge.writes[0]["enter"] is False
+    assert not bridge.writes and len(alerts) == 1
 
 
 def child_guard_for_kind_test():
@@ -627,8 +626,7 @@ def test_bokan_session_reregistered_as_child_uses_latest_kind(tmp_path, new_slug
 
     assert target["slug"] == new_slug
     assert target["verdict"]["action"] == "answer_ask"
-    assert [write["text"] for write in bridge.writes] == ["1"]
-    assert not alerts
+    assert not bridge.writes and len(alerts) == 1
 
 
 def test_bokan_kind_survives_status_only_update(tmp_path):
@@ -886,7 +884,7 @@ def test_sk_r4_03_without_a_mothership_run_the_same_tab_is_still_a_child(tmp_pat
     assert _run_hook_process(_hook_copy_without_the_ledger_module(tmp_path), path, tmp_path, name="home2") == 2
     target = guard.cycle()["targets"]["s"]
     assert target["slug"] == "261207-child" and target["verdict"]["action"] == "answer_ask"
-    assert [write["text"] for write in bridge.writes] == ["1"] and not alerts
+    assert not bridge.writes and len(alerts) == 1
 
 
 @pytest.mark.parametrize("mother_status", ["closed", "lost"])
@@ -899,7 +897,7 @@ def test_sk_r4_03_a_closed_mothership_run_does_not_make_the_tab_ambiguous(tmp_pa
     assert _run_hook_process(_hook_copy_without_the_ledger_module(tmp_path), path, tmp_path, name="home2") == 2
     target = guard.cycle()["targets"]["s"]
     assert target["slug"] == "261207-child" and target["verdict"]["action"] == "answer_ask"
-    assert [write["text"] for write in bridge.writes] == ["1"] and not alerts
+    assert not bridge.writes and len(alerts) == 1
 
 
 def test_sk_r4_03_two_open_runs_that_agree_on_the_role_keep_the_rule_as_before(tmp_path):
@@ -1116,3 +1114,69 @@ def test_sk_r3_11_a_refused_block_is_not_remembered_as_done_and_the_next_cycle_b
     # 実施できた処理の重複抑止は保つ
     third = guard.cycle()["targets"]["s"]
     assert third["result"] == {"action": "block", "suppressed": "terminal"} and len(alerts) == 1
+
+
+@pytest.mark.parametrize("fixture", ["ask_single", "ask_review", "ask_multi"])
+def test_old_bridge_cannot_bypass_verification(tmp_path, monkeypatch, fixture):
+    import guard_actions
+    screen = Path(__file__).parent / "fixtures" / "screens" / (fixture + ".txt")
+    bridge = FakeBridge(screen.read_text(encoding="utf-8").splitlines())
+    guard, _, _, alerts = setup(tmp_path, bridge)
+    monkeypatch.setattr(guard_actions, "load_bridge", lambda: object())
+    guard.cycle()
+    assert not bridge.writes and len(alerts) == 1
+
+
+@pytest.mark.parametrize("mismatch", [None, "tool", "history", "tail", "result"])
+def test_guard_binds_a_single_child_to_its_pending_request(tmp_path, monkeypatch, mismatch):
+    import guard_actions
+    module = dispatch_send.load_bridge()
+    lines = ["\u2500" * 52, "Ask \u00b7 Fruit", "Pick one?", "\u276f 1. Apple", "2. Pear",
+             "3. Type something else", "enter to select \u00b7 esc to cancel"]
+    question = dict(header="Fruit", question="Pick one?", multiSelect=False,
+                    options=[dict(label="Other" if mismatch == "tool" else "Apple"), dict(label="Pear")])
+    call = dict(type="tool_use", id="first", name="AskUserQuestion", input={"questions": [question]})
+    entry = dict(type="assistant", message=dict(content=[call], stop_reason="tool_use"))
+    path = tmp_path / "child.jsonl"
+    path.write_text(json.dumps(entry) + "\n" + ("{" if mismatch == "tail" else ""), encoding="utf-8")
+    monkeypatch.setattr(dg, "transcript_path", lambda child, tab: path)
+    writes = []
+    if mismatch == "history":
+        lines.insert(0, "Example output follows")
+
+    def request(command, args):
+        if command == "pane.list_all":
+            return {"panes": [dict(id="p", workspaceId="w", tabs=[
+                dict(id="tab", type="terminal", sessionId="s", agentKind="claude", claudeSessionId="child")])]}
+        if command == "session.state_view":
+            attention = (dict(kind="none", attention_id=None, sources=[]) if writes or mismatch == "history"
+                         else dict(kind="input", attention_id="a", sources=["hook"]))
+            view = dict(session_id="s", lifecycle="alive", health="fresh", session_epoch=1,
+                        session_revision=len(writes), activity="waiting", attention=attention)
+            return {"sessions": [dict(session_id="s", view=view, input_revision=len(writes))]}
+        if command == "pane.read":
+            receipt = ["\u25cf Answered Claude's questions:", "\u23bf  \u00b7 Pick one? \u2192 Apple"]
+            return dict(sessionId="s", lines=receipt if writes else lines)
+        assert command == "pane.send_text"
+        writes.append(args.get("key") or args["text"])
+        if mismatch == "result":
+            result = dict(type="tool_result", tool_use_id="first", is_error=True, content="declined")
+            with path.open("a", encoding="utf-8") as stream:
+                stream.write(json.dumps(dict(type="user", message=dict(content=[result]))) + "\n")
+        return dict(ok=True, sent=True, confirmed=True)
+
+    bridge = module.Bridge(request, sleep=lambda _: None)
+    action = Actions(bridge, root=tmp_path)
+    action.escalate = lambda *a: {"result": "escalate"}
+    action.audit = lambda *a, **kw: None
+    monkeypatch.setattr(action, "audited_bridge", lambda: bridge)
+    state = bridge.status("s")
+    obs = Observation(screen_lines=lines, is_dispatch_child=True, state_view=dict(state["view"], input_revision=0))
+    verdict = guard_actions.classify(obs)
+    if verdict.action != "answer_ask":
+        assert not hasattr(getattr(module, "_support", None), "read_ask_transcript")
+        return
+    result = action.execute("s", verdict, obs, {"tab_session_id": "s"})
+    supported = hasattr(getattr(module, "_support", None), "read_ask_transcript")
+    assert writes == (["1"] if supported and mismatch in (None, "result") else [])
+    assert result["result"] == ("observed_delivered" if supported and mismatch is None else "escalate")

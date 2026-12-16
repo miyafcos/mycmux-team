@@ -122,7 +122,10 @@ fn join_savepoint_full_checked(bundle_dir: &Path, config_path: &Path, home: &Pat
     let (resolved_cwd, cwd_missing) =
         resolve_join_cwd(&manifest.cwd, config.dropbox_root.as_deref(), home);
     let resolved_cwd_string = resolved_cwd.to_string_lossy().into_owned();
-    let transcript = find_transcript(&bundle_dir)?;
+    let transcript = match identity.legacy_hybrid_transcript(&bundle_dir, manifest.transfer.is_some())? {
+        Some(path) => path,
+        None => find_transcript(&bundle_dir)?,
+    };
     let (resume_session_id, command_argv) = match identity.kind {
         SavepointAgentKind::Claude | SavepointAgentKind::ClaudeCodex => {
             let root = if identity.kind == SavepointAgentKind::ClaudeCodex {

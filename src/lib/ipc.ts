@@ -71,6 +71,7 @@ interface SaveEditableArtifactArgs extends SourcePathArgs {
   content: string;
   markdownInput?: "source" | "htmlFragment";
   expectedMtimeMs?: number;
+  expectedSourceRevision?: number;
   previewPath?: string;
 }
 interface ExportSavepointTransferArgs extends BundleDirArgs { destinationPath: string }
@@ -659,6 +660,8 @@ export interface EditableArtifactSource {
   content: string;
   rawContent?: string;
   sourceMtimeMs?: number | null;
+  /** Successful saves to this source in this app process, independent of mtime. */
+  sourceRevision?: number;
 }
 
 export interface SaveEditableArtifactResult {
@@ -667,6 +670,7 @@ export interface SaveEditableArtifactResult {
   backupPath: string;
   previewPath: string;
   sourceMtimeMs?: number | null;
+  sourceRevision?: number;
 }
 
 export async function previewArtifactUriForSessionV2(
@@ -698,11 +702,13 @@ export async function saveEditableArtifact(
   content: string,
   previewPath?: string,
   expectedMtimeMs?: number,
+  expectedSourceRevision?: number,
 ): Promise<SaveEditableArtifactResult> {
   return invoke<SaveEditableArtifactResult>("save_editable_artifact", {
     sourcePath: editableArtifactPath(sourcePath), sourceKind, content, previewPath,
     markdownInput: sourceKind === "markdown" ? "source" : undefined,
     ...(expectedMtimeMs === undefined ? {} : { expectedMtimeMs }),
+    ...(expectedSourceRevision === undefined ? {} : { expectedSourceRevision }),
   } satisfies SaveEditableArtifactArgs);
 }
 
@@ -1447,13 +1453,17 @@ export interface WindowOpenFailure {
 
 /** Sent to every window when the app is quitting: publish, then answer. */
 export const QUIT_PREPARE_EVENT = "mycmux://prepare-quit";
-export type QuitEvent = { attempt: number; phase: "prepare" | "seal" | "cancel" };
+export type QuitEvent =
+  | { attempt: number; phase: "prepare" | "seal" | "cancel" | "check-update" }
+  | { attempt: number; phase: "apply-update"; approvedAttempt: number };
 /** Sent to the window that owns data.json once its peers have published. */
 export const QUIT_SAVE_EVENT = "mycmux://save-and-quit";
 
-/** This window has published everything it holds; the quit may proceed. */
-export async function quitPrepared(attempt: number, fragmentPublished: boolean, sealed: boolean, timedOut: boolean): Promise<void> {
-  return invoke<void>("quit_prepared", { attempt, fragmentPublished, sealed, timedOut });
+/** The draft answer belongs to this preparation, never an earlier window notification. */
+export async function quitPrepared(
+  attempt: number, fragmentPublished: boolean, sealed: boolean, timedOut: boolean, dirtyArtifacts: boolean,
+): Promise<void> {
+  return invoke<void>("quit_prepared", { attempt, fragmentPublished, sealed, timedOut, dirtyArtifacts });
 }
 
 /** data.json is written; the app may exit. */

@@ -391,7 +391,7 @@ describe("SocketListener production autosave subscriptions", () => {
         prepareQuit({ event: QUIT_PREPARE_EVENT, id: 0, payload: { attempt: 1, phase: "prepare" } });
       });
       expect(warn).toHaveBeenCalledWith("[quit] Failed to prepare this window:", error);
-      expect(productionRaceMocks.quitPrepared).toHaveBeenCalledExactlyOnceWith(1, false, false, false);
+      expect(productionRaceMocks.quitPrepared).toHaveBeenCalledExactlyOnceWith(1, false, false, false, false);
     } finally {
       warn.mockRestore();
     }
@@ -416,7 +416,7 @@ describe("SocketListener production autosave subscriptions", () => {
       await act(async () => {
         prepareQuit({ event: QUIT_PREPARE_EVENT, id: 0, payload: { attempt: 1, phase: "prepare" } });
       });
-      expect(productionRaceMocks.quitPrepared).toHaveBeenCalledExactlyOnceWith(1, false, false, false);
+      expect(productionRaceMocks.quitPrepared).toHaveBeenCalledExactlyOnceWith(1, false, false, false, false);
       expect(productionRaceMocks.publishWindowFragment).not.toHaveBeenCalled();
     } finally {
       warn.mockRestore();
@@ -502,6 +502,101 @@ describe("SocketListener production autosave subscriptions", () => {
     return registration[1]({ event, id: 0, payload });
   }
 
+  it("0912-010 checks each child's edits without blocking the download and rejects a newer revision", async () => {
+    const { putArtifactDraft, getArtifactDraft, discardArtifactDraft } = await import("../../src/stores/artifactDraftStore");
+    const { isPreparingLayoutQuit } = await import("../../src/lib/layoutQuit");
+    const key = "update-in-child";
+    const draft = {
+      owner: "doc", sourcePath: "D:/private.md", sourceMtimeMs: 0, content: "unpublished",
+      dirty: true, revision: 1, editId: Symbol(),
+    };
+    const send = (attempt: number, phase: string, approvedAttempt?: number) =>
+      act(async () => { dispatchQuitTestEvent(QUIT_PREPARE_EVENT, { attempt, phase, approvedAttempt }); });
+    await mountQuitWindow("mycmux-w1", quitWorkspace("peer"));
+    try {
+      putArtifactDraft(key, draft);
+      await send(1, "check-update");
+      expect(productionRaceMocks.quitPrepared).toHaveBeenLastCalledWith(1, false, false, false, true);
+      expect(document.body.hasAttribute("inert")).toBe(false);
+      expect(isPreparingLayoutQuit()).toBe(false);
+      await send(1, "cancel");
+      putArtifactDraft(key, { ...draft, content: "snapshot of the same edit" });
+      await send(2, "apply-update", 1);
+      expect(productionRaceMocks.quitPrepared).toHaveBeenLastCalledWith(2, false, false, false, false);
+      expect(document.body.hasAttribute("inert")).toBe(true);
+      await send(2, "cancel");
+      expect(document.body.hasAttribute("inert")).toBe(false);
+      expect(isPreparingLayoutQuit()).toBe(false);
+
+      // A fresh edit can have the same owner, path and revision after reopening.
+      const newer = { ...draft, editId: Symbol(), content: "typed during download" };
+      putArtifactDraft(key, newer);
+      await send(3, "apply-update", 1);
+      expect(productionRaceMocks.quitPrepared).toHaveBeenLastCalledWith(3, false, false, false, true);
+      await send(2, "cancel");
+      expect(document.body.hasAttribute("inert")).toBe(true);
+      await send(3, "cancel");
+      await send(3, "apply-update", 1);
+      expect(document.body.hasAttribute("inert")).toBe(false);
+      expect(productionRaceMocks.quitPrepared).toHaveBeenCalledTimes(3);
+      expect(getArtifactDraft(key)).toEqual(newer);
+    } finally {
+      await send(3, "cancel");
+      discardArtifactDraft(key);
+    }
+  });
+
+  it("0912-010 refuses unreviewed drafts in a window that joined during the download", async () => {
+    const { putArtifactDraft, discardArtifactDraft, dashboardDraftOwner } = await import("../../src/stores/artifactDraftStore");
+    await mountQuitWindow("mycmux-w2", quitWorkspace("late"));
+    try {
+      putArtifactDraft("preview", {
+        owner: dashboardDraftOwner, sourcePath: "preview.html", sourceMtimeMs: null,
+        content: "changed", dirty: true, revision: 1,
+      });
+      await act(async () => { dispatchQuitTestEvent(QUIT_PREPARE_EVENT, {
+        attempt: 5, phase: "apply-update", approvedAttempt: 4,
+      }); });
+      expect(productionRaceMocks.quitPrepared).toHaveBeenCalledExactlyOnceWith(5, false, false, false, true);
+    } finally {
+      await act(async () => { dispatchQuitTestEvent(QUIT_PREPARE_EVENT, { attempt: 5, phase: "cancel" }); });
+      discardArtifactDraft("preview");
+    }
+  });
+
+  it("0912-009 reports a late edit in the response made with input blocked, scoped to this quit", async () => {
+    const { putArtifactDraft, discardArtifactDraft, getArtifactDraft } = await import("../../src/stores/artifactDraftStore");
+    const key = "quit-peer";
+    await mountQuitWindow("mycmux-w1", quitWorkspace("typing"));
+    const send = (attempt: number, phase: string) =>
+      act(async () => { dispatchQuitTestEvent(QUIT_PREPARE_EVENT, { attempt, phase }); });
+    let finish!: () => void;
+    productionRaceMocks.publishWindowFragment.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    try {
+      await send(1, "prepare");
+      expect(document.body.hasAttribute("inert")).toBe(true);
+      expect(productionRaceMocks.quitPrepared).not.toHaveBeenCalled();
+      // The edit arrives while publication is pending. No separate dirty notification is sent.
+      putArtifactDraft(key, {
+        owner: "tab", sourcePath: "memo.md", sourceMtimeMs: null,
+        content: "just typed", dirty: true, revision: 1, editId: Symbol(),
+      });
+      await act(async () => finish());
+      expect(productionRaceMocks.quitPrepared).toHaveBeenCalledExactlyOnceWith(1, true, false, false, true);
+      await send(1, "seal");
+      expect(productionRaceMocks.quitPrepared).toHaveBeenLastCalledWith(1, true, true, false, true);
+      await send(1, "cancel");
+      expect(document.body.hasAttribute("inert")).toBe(false);
+      expect(getArtifactDraft(key)?.content).toBe("just typed");
+      discardArtifactDraft(key);
+      await send(2, "prepare");
+      expect(productionRaceMocks.quitPrepared).toHaveBeenLastCalledWith(2, true, false, false, false);
+    } finally {
+      await send(2, "cancel");
+      discardArtifactDraft(key);
+    }
+  });
+
   it("COR-003 resumes input and rejects late replies when a coordinated quit is canceled", async () => {
     const { isPreparingLayoutQuit, beginLayoutOperation } = await import("../../src/lib/layoutQuit");
     await mountQuitWindow("main", quitWorkspace("editing"));
@@ -578,7 +673,7 @@ describe("SocketListener production autosave subscriptions", () => {
     const child = quitWorkspace("child");
     await mountQuitWindow("mycmux-w1", child);
     await act(async () => { dispatchQuitTestEvent(QUIT_PREPARE_EVENT); });
-    expect(productionRaceMocks.quitPrepared).toHaveBeenCalledExactlyOnceWith(1, true, false, false);
+    expect(productionRaceMocks.quitPrepared).toHaveBeenCalledExactlyOnceWith(1, true, false, false, false);
     productionRaceMocks.publishWindowFragment.mockClear();
     await act(async () => {
       useWorkspaceListStore.setState({ workspaces: [{ ...child, name: "Late background rename" }] });
@@ -602,7 +697,7 @@ describe("SocketListener production autosave subscriptions", () => {
     });
     expect(productionRaceMocks.quitPrepared).not.toHaveBeenCalled();
     await act(async () => { finishFirst(); });
-    expect(productionRaceMocks.quitPrepared).toHaveBeenCalledExactlyOnceWith(1, true, false, false);
+    expect(productionRaceMocks.quitPrepared).toHaveBeenCalledExactlyOnceWith(1, true, false, false, false);
     const childFragment = productionRaceMocks.publishWindowFragment.mock.lastCall?.[0];
 
     await act(async () => root?.unmount());
@@ -625,7 +720,7 @@ describe("SocketListener production autosave subscriptions", () => {
     });
     await act(async () => { dispatchQuitTestEvent(QUIT_PREPARE_EVENT); });
     await act(async () => { dispatchQuitTestEvent(QUIT_PREPARE_EVENT, "seal"); });
-    expect(productionRaceMocks.quitPrepared).toHaveBeenLastCalledWith(1, true, true, false);
+    expect(productionRaceMocks.quitPrepared).toHaveBeenLastCalledWith(1, true, true, false, false);
     expect(peerFragments[0].workspaces[0].name).toBe(child.name);
 
     // A has already replied. The leader has yet to receive the remaining peers' replies.
@@ -656,9 +751,9 @@ describe("SocketListener production autosave subscriptions", () => {
     await act(async () => {
       useWorkspaceListStore.setState({ workspaces: [{ ...child, name: "Latest update" }] });
     });
-    expect(productionRaceMocks.quitPrepared.mock.calls).toEqual([[1, true, false, false]]);
+    expect(productionRaceMocks.quitPrepared.mock.calls).toEqual([[1, true, false, false, false]]);
     await act(async () => { completePublish(); });
-    expect(productionRaceMocks.quitPrepared.mock.calls).toEqual([[1, true, false, false], [1, true, true, false]]);
+    expect(productionRaceMocks.quitPrepared.mock.calls).toEqual([[1, true, false, false, false], [1, true, true, false, false]]);
     expect(productionRaceMocks.publishWindowFragment.mock.lastCall?.[0].workspaces[0].name).toBe("Latest update");
   });
 
@@ -893,7 +988,7 @@ describe("SocketListener production autosave subscriptions", () => {
       finish();
       expect(await close).toMatchObject({ status: "closed" });
     });
-    expect(productionRaceMocks.quitPrepared).toHaveBeenCalledExactlyOnceWith(1, true, false, false);
+    expect(productionRaceMocks.quitPrepared).toHaveBeenCalledExactlyOnceWith(1, true, false, false, false);
     const childFragment = productionRaceMocks.publishWindowFragment.mock.calls
       .findLast(([fragment]) => fragment.window_label === "mycmux-w1")?.[0];
     expect(childFragment).toBeDefined();
@@ -904,7 +999,7 @@ describe("SocketListener production autosave subscriptions", () => {
     productionRaceMocks.getWindowFragments.mockResolvedValue([childFragment]);
     await mountQuitWindow("main", quitWorkspace("main-workspace"));
     await act(async () => { dispatchQuitTestEvent(QUIT_PREPARE_EVENT); });
-    expect(productionRaceMocks.quitPrepared.mock.calls).toEqual([[1, true, false, false], [1, true, false, false]]);
+    expect(productionRaceMocks.quitPrepared.mock.calls).toEqual([[1, true, false, false, false], [1, true, false, false, false]]);
     await act(async () => { dispatchQuitTestEvent(QUIT_SAVE_EVENT); });
     expect(productionRaceMocks.quitSaved).toHaveBeenCalledOnce();
     const saved = productionRaceMocks.savePersistentData.mock.lastCall?.[0];
@@ -927,13 +1022,13 @@ describe("SocketListener production autosave subscriptions", () => {
       const responses = productionRaceMocks.quitPrepared.mock.calls.slice();
       await act(async () => { dispatchQuitTestEvent(QUIT_SAVE_EVENT); });
       expect(productionRaceMocks.quitSaved).toHaveBeenCalledOnce();
-      expect(responses).toEqual([[1, false, false, true]]);
+      expect(responses).toEqual([[1, false, false, true, false]]);
       expect(productionRaceMocks.publishWindowFragment).not.toHaveBeenCalled();
     } finally {
       await act(async () => { finish(); await close; });
       vi.useRealTimers();
     }
-    expect(productionRaceMocks.quitPrepared.mock.calls).toEqual([[1, false, false, true]]);
+    expect(productionRaceMocks.quitPrepared.mock.calls).toEqual([[1, false, false, true, false]]);
   });
 
   it("refuses UI and peer socket tab additions after a child answers quit", async () => {
@@ -941,7 +1036,7 @@ describe("SocketListener production autosave subscriptions", () => {
     const label = "mycmux-w1";
     await mountQuitWindow(label, child);
     await act(async () => { dispatchQuitTestEvent(QUIT_PREPARE_EVENT); });
-    expect(productionRaceMocks.quitPrepared).toHaveBeenCalledExactlyOnceWith(1, true, false, false);
+    expect(productionRaceMocks.quitPrepared).toHaveBeenCalledExactlyOnceWith(1, true, false, false, false);
 
     const pane = child.panes[0];
     const context = webPaneCommandContext("pane.declare_tab");

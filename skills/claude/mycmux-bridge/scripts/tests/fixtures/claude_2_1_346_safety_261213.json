@@ -1,0 +1,103 @@
+{
+  "note": "2026-12-13. Tabbed free entry and removal of the last check. Each step is [before, key or text, after]. Text replies queued the requested UTF-8 bytes. Enter was confirmed. The input attention source was hook.",
+  "steps": [
+    [
+      "first",
+      "4",
+      "focus"
+    ],
+    [
+      "focus",
+      "Peach",
+      "typed"
+    ],
+    [
+      "typed",
+      "enter",
+      "colors"
+    ],
+    [
+      "colors",
+      "1",
+      "red"
+    ],
+    [
+      "red",
+      "1",
+      "colors"
+    ]
+  ],
+  "screens": {
+    "first": [
+      "────────────────────────────────────────────────────────────────────────────────",
+      "Ask  Fruit   Colors   Submit",
+      "Pick a fruit?",
+      "1. Apple",
+      "red",
+      "2. Pear",
+      "green",
+      "❯ 3. Plum",
+      "purple",
+      "4. Type something else",
+      "↑/↓ to navigate · ←/→ to switch · enter to select · esc to cancel"
+    ],
+    "focus": [
+      "────────────────────────────────────────────────────────────────────────────────",
+      "Ask  Fruit   Colors   Submit",
+      "Pick a fruit?",
+      "1. Apple",
+      "red",
+      "2. Pear",
+      "green",
+      "3. Plum",
+      "purple",
+      "❯ 4. Type something else",
+      "-- INSERT -- · ↑/↓ to navigate · enter to submit · ctrl+g to edit in Notepad"
+    ],
+    "typed": [
+      "────────────────────────────────────────────────────────────────────────────────",
+      "Ask  Fruit   Colors   Submit",
+      "Pick a fruit?",
+      "1. Apple",
+      "red",
+      "2. Pear",
+      "green",
+      "3. Plum",
+      "purple",
+      "❯ 4. Peach",
+      "-- INSERT -- · ↑/↓ to navigate · enter to submit · ctrl+g to edit in Notepad"
+    ],
+    "colors": [
+      "────────────────────────────────────────────────────────────────────────────────",
+      "Ask  Fruit ✔   Colors   Submit",
+      "Pick colors?",
+      "❯ 1. [ ] Red",
+      "warm",
+      "2. [ ] Blue",
+      "cool",
+      "3. [ ] Gold",
+      "bright",
+      "4. [ ] Gray",
+      "soft",
+      "5. [ ] Type something else",
+      "Next",
+      "↑/↓ to navigate · ←/→ to switch · space to toggle · esc to cancel"
+    ],
+    "red": [
+      "────────────────────────────────────────────────────────────────────────────────",
+      "Ask  Fruit ✔   Colors ✔   Submit",
+      "Pick colors?",
+      "❯ 1. [✔] Red",
+      "warm",
+      "2. [ ] Blue",
+      "cool",
+      "3. [ ] Gold",
+      "bright",
+      "4. [ ] Gray",
+      "soft",
+      "5. [ ] Type something else",
+      "Next",
+      "↑/↓ to navigate · ←/→ to switch · space to toggle · esc to cancel"
+    ]
+  }
+}

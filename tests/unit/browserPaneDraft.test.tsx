@@ -244,10 +244,36 @@ describe("editor R2 frame snapshots and source saves", () => {
     } finally { vi.useRealTimers(); }
   });
 
+  it.each([17, null])("keeps each tab's revision for one source with unchanged mtime %s", async mtime => {
+    vi.mocked(readEditableArtifact).mockResolvedValue({
+      sourcePath: path, sourceKind: "markdown", rawContent: "original", content: "",
+      sourceMtimeMs: mtime, sourceRevision: 0,
+    });
+    for (const tab of ["first", "second"]) {
+      await show(`${tab}-${mtime}`);
+      await click(labels.startEdit);
+      await type(tab);
+    }
+    vi.mocked(saveEditableArtifact).mockResolvedValueOnce({ ...saved, sourceMtimeMs: mtime, sourceRevision: 1 });
+    await click("Save changes to the source file");
+    await type("second again");
+    await click("Save changes to the source file");
+    await show(`first-${mtime}`, path, 0, true);
+    await click("Save changes to the source file");
+    const observed = mtime ?? undefined;
+    expect(vi.mocked(saveEditableArtifact).mock.calls.map(call => [call[2], call[4], call[5]])).toEqual([
+      ["second", observed, 0], ["second again", observed, 1], ["first", observed, 0],
+    ]);
+  });
+
   it.each([false, true])("asks before overwriting a changed source (overwrite=%s)", async overwrite => {
     const dialogs = await import("../../src/lib/appConfirmation");
     const answer = vi.spyOn(dialogs, "confirm").mockResolvedValue(overwrite);
     const id = "conflict-" + overwrite;
+    vi.mocked(readEditableArtifact).mockResolvedValue({
+      sourcePath: path, sourceKind: "markdown", rawContent: "original", content: "",
+      sourceMtimeMs: 17, sourceRevision: 4,
+    });
     await show(id);
     await click(labels.startEdit);
     await type("local edit");
@@ -257,9 +283,11 @@ describe("editor R2 frame snapshots and source saves", () => {
       expect.objectContaining({ okLabel: "上書きする", cancelLabel: "やめる" }));
     const calls = vi.mocked(saveEditableArtifact).mock.calls;
     expect(calls[0][4]).toBe(17);
+    expect(calls[0][5]).toBe(4);
     expect(calls).toHaveLength(overwrite ? 2 : 1);
     if (overwrite) {
       expect(calls[1][4]).toBeUndefined();
+      expect(calls[1][5]).toBeUndefined();
       expect(calls[1][2]).toBe("local edit");
     }
     await hide();

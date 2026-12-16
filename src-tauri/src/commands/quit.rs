@@ -35,28 +35,13 @@ pub struct QuitCoordinator {
     sealed: Mutex<HashMap<String, bool>>,
     saved: AtomicBool,
     preparation_timed_out: AtomicBool,
-    // Persists across canceled attempts. No document content leaves the window.
-    dirty_artifacts: Mutex<HashSet<String>>,
+    // Only this attempt's answers count. No document content leaves a window.
+    reported_drafts: Mutex<HashSet<String>>,
 }
 
 impl QuitCoordinator {
     pub fn new() -> Self {
         Self::default()
-    }
-
-    #[cfg(any(target_os = "macos", test))]
-    pub(super) fn note_artifact_dirty(&self, label: String, dirty: bool) {
-        let mut labels = self.dirty_artifacts.lock().unwrap_or_else(|error| error.into_inner());
-        if dirty {
-            labels.insert(label);
-        } else {
-            labels.remove(&label);
-        }
-    }
-
-    fn has_artifact_drafts(&self, participants: &HashSet<String>) -> bool {
-        let labels = self.dirty_artifacts.lock().unwrap_or_else(|error| error.into_inner());
-        !labels.is_disjoint(participants)
     }
 
     fn start(&self) -> bool {
@@ -70,6 +55,7 @@ impl QuitCoordinator {
         self.prepared.lock().unwrap_or_else(|error| error.into_inner()).clear();
         self.sealed.lock().unwrap_or_else(|error| error.into_inner()).clear();
         self.saved.store(false, Ordering::SeqCst);
+        self.reported_drafts.lock().unwrap_or_else(|error| error.into_inner()).clear();
         self.preparation_timed_out.store(false, Ordering::SeqCst);
         true
     }
@@ -88,6 +74,55 @@ impl QuitCoordinator {
     fn cancel(&self, reservations: &super::window::ChildWindowLabelReservations) {
         reservations.resume_after_quit_cancel();
         self.running.store(false, Ordering::SeqCst);
+    }
+
+    fn record_preparation(
+        &self, label: &str, published: bool, sealed: bool, timed_out: bool, dirty_artifacts: bool,
+    ) {
+        // Publish the draft bit before marking the reply complete. A late
+        // clean reply cannot revoke a dirty answer in the same attempt.
+        if dirty_artifacts {
+            self.reported_drafts.lock().unwrap_or_else(|error| error.into_inner())
+                .insert(label.to_owned());
+        }
+        if timed_out {
+            self.preparation_timed_out.store(true, Ordering::SeqCst);
+        }
+        if sealed {
+            self.note_sealed(label, published);
+        } else {
+            self.note_prepared(label, published);
+        }
+    }
+
+    fn reported_dirty(&self, participants: &HashSet<String>) -> bool {
+        let labels = self.reported_drafts.lock().unwrap_or_else(|error| error.into_inner());
+        !labels.is_disjoint(participants)
+    }
+
+    fn confirm_exit(
+        &self, participants: &HashSet<String>, trial: bool, ready: bool, saved: bool,
+        mut ask: impl FnMut(&'static str) -> bool,
+    ) -> bool {
+        if self.reported_dirty(participants) && !ask("保存していない資料の変更があります。保存せずに終了しますか？") {
+            return false;
+        }
+        allow_quit(trial, ready, saved, ask)
+    }
+
+    fn update_drafts(
+        &self, participants: &HashSet<String>, prepared: bool, verifying: bool,
+    ) -> Result<bool, String> {
+        if !prepared || participants.is_empty() || !self.all_prepared(participants)
+            || self.preparation_timed_out.load(Ordering::SeqCst)
+        {
+            return Err("update_drafts_unconfirmed".into());
+        }
+        let dirty = self.reported_dirty(participants);
+        if verifying && dirty {
+            return Err("update_drafts_changed".into());
+        }
+        Ok(dirty)
     }
 
     fn note_prepared(&self, label: &str, fragment_published: bool) {
@@ -141,17 +176,10 @@ impl QuitCoordinator {
 #[tauri::command(async)]
 pub async fn quit_prepared(
     window: tauri::Window, state: State<'_, QuitCoordinator>, fragment_published: bool,
-    sealed: bool, attempt: u32, timed_out: bool,
+    sealed: bool, attempt: u32, timed_out: bool, dirty_artifacts: bool,
 ) -> Result<(), String> {
     state.acknowledge(attempt, || {
-        if timed_out {
-            state.preparation_timed_out.store(true, Ordering::SeqCst);
-        }
-        if sealed {
-            state.note_sealed(window.label(), fragment_published);
-        } else {
-            state.note_prepared(window.label(), fragment_published);
-        }
+        state.record_preparation(window.label(), fragment_published, sealed, timed_out, dirty_artifacts);
     });
     Ok(())
 }
@@ -213,21 +241,17 @@ fn finish_quit(fragments_published: bool, save: impl FnOnce() -> bool, record: i
     saved
 }
 
-fn confirm_artifact_quit(drafts: bool, confirm_unsaved: impl FnOnce(&'static str) -> bool) -> bool {
-    !drafts || confirm_unsaved("保存していない資料の変更があります。保存せずに終了しますか？")
-}
-
 fn allow_quit(
     trial: bool, prepared: bool, saved: bool,
     confirm_unsaved: impl FnOnce(&'static str) -> bool,
 ) -> bool {
-    if trial || (prepared && saved) {
+    if prepared && (trial || saved) {
         return true;
     }
     confirm_unsaved(if prepared {
         "ワークスペースの保存を確認できませんでした。保存せずに終了しますか？"
     } else {
-        "応答しないウィンドウがあり、保存を確認できませんでした。保存せずに終了しますか？"
+        "一部のウィンドウで、ワークスペースを保存できたか、資料に未保存の変更があるかを確認できませんでした。保存せずに終了しますか？"
     })
 }
 
@@ -327,6 +351,57 @@ fn seal_fragments(app: &AppHandle, state: &QuitCoordinator, labels: &HashSet<Str
     })
 }
 
+fn cancel_windows(app: &AppHandle, attempt: u32) {
+    // Release even windows that did not answer and the excluded spare.
+    for label in super::window::all_window_labels(app) {
+        let _ = app.emit_to(label.as_str(), QUIT_PREPARE_EVENT, QuitEvent { attempt, phase: "cancel" });
+    }
+    let state = app.state::<crate::AppState>();
+    app.state::<QuitCoordinator>().cancel(&state.window_registry.child_window_labels);
+}
+
+/// Owns the short interval between verifying the drafts and handing control
+/// to the installer or process plugin. A failed check also releases the input.
+pub(crate) struct UpdatePreparation {
+    app: AppHandle,
+    pub(super) attempt: u32,
+    pub(super) dirty: bool,
+}
+
+impl Drop for UpdatePreparation {
+    fn drop(&mut self) {
+        cancel_windows(&self.app, self.attempt);
+    }
+}
+
+pub(crate) async fn prepare_update(
+    app: &AppHandle, approved_attempt: Option<u32>,
+) -> Result<UpdatePreparation, String> {
+    let app = app.clone();
+    crate::util::task::run_blocking("prepare update", move || {
+        let state = app.state::<QuitCoordinator>();
+        let app_state = app.state::<crate::AppState>();
+        if !state.start() {
+            return Err("update_drafts_unconfirmed".into());
+        }
+        let attempt = state.attempt();
+        let mut guard = UpdatePreparation { app: app.clone(), attempt, dirty: false };
+        let reservations = &app_state.window_registry.child_window_labels;
+        reservations.stop_for_quit();
+        let phase = if approved_attempt.is_some() { "apply-update" } else { "check-update" };
+        let event = serde_json::json!({ "attempt": attempt, "phase": phase, "approvedAttempt": approved_attempt });
+        // Include the spare as well: it could be taken during the download.
+        // This draft-only check never asks a window to publish a layout.
+        let (labels, ready) = prepare_windows(
+            &state, Instant::now() + PREPARE_TIMEOUT,
+            || reservations.quit_targets(|| super::window::all_window_labels(&app)),
+            |label| { let _ = app.emit_to(label, QUIT_PREPARE_EVENT, &event); },
+        );
+        guard.dirty = state.update_drafts(&labels, ready, approved_attempt.is_some())?;
+        Ok(guard)
+    }).await
+}
+
 /// Start a bounded quit attempt. The worker either exits or releases every window.
 pub fn begin_quit(app: &AppHandle) {
     let trial_lease = match crate::agent_wire::reserve_native_quit(app) {
@@ -353,28 +428,18 @@ pub fn begin_quit(app: &AppHandle) {
         let app_state = app.state::<crate::AppState>();
         let attempt = state.attempt();
         let reservations = &app_state.window_registry.child_window_labels;
-        let cancel = || {
-            // Also release windows that did not answer and the excluded spare.
-            for label in super::window::all_window_labels(&app) {
-                let _ = app.emit_to(label.as_str(), QUIT_PREPARE_EVENT, QuitEvent { attempt, phase: "cancel" });
-            }
-            state.cancel(reservations);
-        };
+        let cancel = || cancel_windows(&app, attempt);
         let participants = || quit_participants(
             reservations.quit_targets(|| super::window::all_window_labels(&app)),
             crate::tearout::idle_spare_label(&app),
         );
-        let drafts = state.has_artifact_drafts(&participants().0);
-        if !confirm_artifact_quit(drafts, |message| confirm_unsaved_quit(&app, message)) {
-            cancel();
-            return;
-        }
         let (labels, prepared) = prepare_windows(&state, Instant::now() + PREPARE_TIMEOUT,
             participants,
             |label| { let _ = app.emit_to(label, QUIT_PREPARE_EVENT, QuitEvent { attempt, phase: "prepare" }); },
         );
         let finish = |ready: bool, saved: bool| {
-            if allow_quit(trial, ready, saved, |message| confirm_unsaved_quit(&app, message)) {
+            // Ask after preparation and sealing, with input still blocked.
+            if state.confirm_exit(&labels, trial, ready, saved, |message| confirm_unsaved_quit(&app, message)) {
                 if saved && !labels.is_empty() {
                     crate::db::storage::record_coordinated_quit(&app);
                 }
@@ -563,59 +628,154 @@ mod tests {
     }
 
     #[test]
-    fn editor_r2_draft_question_precedes_prepare_and_cancel_allows_retry() {
+    fn update_drafts_include_peers_and_reject_new_edits_after_the_download() {
         use super::super::window::ChildWindowLabelReservations;
         let state = QuitCoordinator::new();
         let reservations = ChildWindowLabelReservations::default();
-        let labels = HashSet::from(["main".to_owned()]);
+        let labels = HashSet::from(["main".to_owned(), "mycmux-w1".to_owned()]);
+        assert!(state.start());
+        let scan = state.attempt();
+        state.record_preparation("main", false, false, false, false);
+        assert_eq!(state.update_drafts(&labels, false, false).unwrap_err(), "update_drafts_unconfirmed");
+        state.record_preparation("mycmux-w1", false, false, false, true);
+        assert_eq!(state.update_drafts(&labels, true, false), Ok(true));
+        state.cancel(&reservations);
+
+        // The second round checks the approved identities, even for a
+        // window which was clean at the time of the initial question.
+        assert!(state.start());
+        state.acknowledge(scan, || panic!("a late reply cannot approve the install"));
+        state.record_preparation("mycmux-w1", false, false, false, false);
+        state.record_preparation("main", false, false, false, true);
+        state.record_preparation("main", false, false, false, false);
+        assert_eq!(state.update_drafts(&labels, true, true).unwrap_err(), "update_drafts_changed");
+        state.cancel(&reservations);
+
+        assert!(state.start());
+        for label in &labels {
+            state.record_preparation(label, false, false, false, false);
+        }
+        assert_eq!(state.update_drafts(&labels, true, true), Ok(false));
+        // A timeout stays a refusal even if the last reply just arrived.
+        assert_eq!(state.update_drafts(&labels, false, true).unwrap_err(), "update_drafts_unconfirmed");
+    }
+
+    #[test]
+    fn update_drafts_wait_for_a_new_window_and_refuse_missing_replies() {
+        let state = QuitCoordinator::new();
+        assert!(state.start());
+        let mut polls = 0;
+        let (participants, ready) = prepare_windows(
+            &state, Instant::now() + Duration::from_secs(1),
+            || {
+                polls += 1;
+                let mut labels = HashSet::from(["main".to_owned()]);
+                if polls > 1 {
+                    labels.insert("mycmux-w2".to_owned());
+                }
+                (labels, polls == 1)
+            },
+            |label| state.record_preparation(label, false, false, false, label != "main"),
+        );
+        assert!(ready && participants.len() == 2);
+        assert_eq!(state.update_drafts(&participants, ready, true).unwrap_err(), "update_drafts_changed");
+        let (labels, ready) = prepare_windows(&state, Instant::now(),
+            || (HashSet::from(["unresponsive".to_owned()]), false), |_| {});
+        assert!(!ready);
+        assert_eq!(state.update_drafts(&labels, ready, true).unwrap_err(), "update_drafts_unconfirmed");
+        assert!(state.update_drafts(&HashSet::new(), true, true).is_err());
+    }
+
+    #[test]
+    fn editor_r2_quit_uses_this_attempts_replies_even_when_dirty_has_not_been_announced() {
+        use super::super::window::ChildWindowLabelReservations;
+        let state = QuitCoordinator::new();
+        let reservations = ChildWindowLabelReservations::default();
+        let labels = HashSet::from(["main".to_owned(), "mycmux-w1".to_owned()]);
         assert!(state.start());
         reservations.stop_for_quit();
-        assert!(confirm_artifact_quit(state.has_artifact_drafts(&labels), |_| panic!("clean window")));
-        state.note_artifact_dirty("main".into(), true);
+        let attempt = state.attempt();
+        assert!(!state.reported_dirty(&labels));
+        let (participants, ready) = prepare_windows(
+            &state, Instant::now() + Duration::from_secs(1), || (labels.clone(), false),
+            |label| state.acknowledge(attempt, || {
+                state.record_preparation(label, true, false, false, label == "mycmux-w1");
+            }),
+        );
+        assert!(ready && state.all_fragments_published(&participants));
+        // Even a later clean answer must not erase the report from the child.
+        state.acknowledge(attempt, || {
+            state.record_preparation("mycmux-w1", true, true, false, false);
+        });
         let mut prompts = Vec::new();
-        let accepted = confirm_artifact_quit(state.has_artifact_drafts(&labels), |message| {
+        assert!(!state.confirm_exit(&participants, false, ready, true, |message| {
             assert!(!state.start(), "second quit must not open another dialog");
             prompts.push(message);
             false
-        });
-        assert!(!accepted);
-        state.cancel(&reservations);
-        assert!(state.start());
-        assert!(reservations.resolve(Vec::new, None).is_ok());
+        }));
         assert_eq!(prompts, ["保存していない資料の変更があります。保存せずに終了しますか？"]);
-        let worker = include_str!("quit.rs").split_once("pub fn begin_quit(").unwrap().1;
-        let before_prepare = worker.split_once("prepare_windows(").unwrap().0;
-        assert!(before_prepare.contains("has_artifact_drafts"));
-        assert!(before_prepare.contains("confirm_unsaved_quit"));
-        assert!(before_prepare.contains("cancel();"));
+        state.cancel(&reservations);
+        assert!(reservations.resolve(Vec::new, None).is_ok());
+
+        assert!(state.start());
+        state.acknowledge(attempt, || panic!("stale draft report accepted"));
+        for label in &labels {
+            state.record_preparation(label, true, false, false, false);
+        }
+        assert!(state.confirm_exit(&labels, false, true, true, |_| panic!("already saved")));
+        state.record_preparation("mycmux-w1", true, true, false, true);
+        assert!(!state.confirm_exit(&labels, false, true, true, |_| false));
+    }
+
+    #[test]
+    fn unanswered_window_needs_explicit_consent_for_unknown_artifacts_even_in_trial_mode() {
+        let state = QuitCoordinator::new();
+        let labels = HashSet::from(["main".to_owned(), "mycmux-w1".to_owned()]);
+        assert!(state.start());
+        state.record_preparation("main", true, false, false, false);
+        let ready = state.all_prepared(&labels);
+        assert!(!ready);
+        // A reply arriving just after timeout cannot turn that attempt into
+        // an unattended exit, even if the leader has saved the layout.
+        state.record_preparation("mycmux-w1", true, false, false, false);
+        for trial in [false, true] {
+            for consent in [false, true] {
+                let mut prompts = 0;
+                assert_eq!(state.confirm_exit(&labels, trial, ready, true, |message| {
+                    prompts += 1;
+                    assert!(message.contains("資料に未保存の変更"));
+                    consent
+                }), consent);
+                assert_eq!(prompts, 1);
+            }
+        }
     }
 
     #[test]
     fn editor_r3_quit_asks_separately_for_drafts_and_unconfirmed_layouts() {
-        let state = QuitCoordinator::new();
         let labels = HashSet::from(["main".to_string(), "child".to_string()]);
-        state.note_artifact_dirty("retired".into(), true);
-        assert!(!state.has_artifact_drafts(&labels));
         let draft = "保存していない資料の変更があります。保存せずに終了しますか？";
         let failed = "ワークスペースの保存を確認できませんでした。保存せずに終了しますか？";
-        let unresponsive = "応答しないウィンドウがあり、保存を確認できませんでした。保存せずに終了しますか？";
+        let unresponsive = "一部のウィンドウで、ワークスペースを保存できたか、資料に未保存の変更があるかを確認できませんでした。保存せずに終了しますか？";
         for (dirty, ready, saved, expected) in [
             (true, true, true, vec![draft]),
             (true, true, false, vec![draft, failed]),
             (true, false, false, vec![draft, unresponsive]),
             (false, true, true, vec![]),
         ] {
-            state.note_artifact_dirty("child".into(), dirty);
-            let drafts = state.has_artifact_drafts(&labels);
-            assert_eq!(drafts, dirty);
+            let state = QuitCoordinator::new();
+            assert!(state.start());
+            state.record_preparation("retired", true, false, false, true);
+            state.record_preparation("main", true, false, false, false);
+            state.record_preparation("child", true, false, false, dirty);
+            assert_eq!(state.reported_dirty(&labels), dirty);
             for accepted in [false, true] {
                 let mut prompts = Vec::new();
                 let mut ask = |message: &'static str| {
                     prompts.push(message);
                     accepted
                 };
-                let exit = confirm_artifact_quit(drafts, &mut ask)
-                    && allow_quit(false, ready, saved, &mut ask);
+                let exit = state.confirm_exit(&labels, false, ready, saved, &mut ask);
                 if dirty && !accepted {
                     assert_eq!(prompts, [draft]);
                     assert!(!exit);
@@ -635,24 +795,22 @@ mod tests {
         let state = QuitCoordinator::new();
         let reservations = ChildWindowLabelReservations::default();
         let labels = HashSet::from(["main".to_owned()]);
-        state.note_artifact_dirty("main".into(), true);
         assert!(state.start());
         reservations.stop_for_quit();
-        let drafts = state.has_artifact_drafts(&labels);
+        state.record_preparation("main", true, false, false, true);
         let mut prompts = 0;
         let mut ask = |_: &'static str| {
             prompts += 1;
             let reply = if prompts == 1 { "保存せずに終了" } else { "戻る" };
             unsaved_quit_confirmed(Some(MessageDialogResult::Custom(reply.into())))
         };
-        let exit = confirm_artifact_quit(drafts, &mut ask)
-            && allow_quit(false, true, false, &mut ask);
+        let exit = state.confirm_exit(&labels, false, true, false, &mut ask);
         if !exit {
             state.cancel(&reservations);
         }
         assert_eq!(prompts, 2);
         assert!(!exit);
-        assert!(state.has_artifact_drafts(&labels));
+        assert!(state.reported_dirty(&labels));
         assert!(reservations.resolve(Vec::new, None).is_ok());
         assert!(state.start(), "return must allow the next quit attempt");
     }
@@ -663,7 +821,7 @@ mod tests {
             for consent in [false, true] {
                 let mut prompted = false;
                 let exit = allow_quit(false, false, saved, |message| {
-                    assert_eq!(message, "応答しないウィンドウがあり、保存を確認できませんでした。保存せずに終了しますか？");
+                    assert_eq!(message, "一部のウィンドウで、ワークスペースを保存できたか、資料に未保存の変更があるかを確認できませんでした。保存せずに終了しますか？");
                     prompted = true;
                     consent
                 });
@@ -677,7 +835,7 @@ mod tests {
             false
         }));
         assert!(allow_quit(false, true, false, |_| true));
-        assert!(allow_quit(true, false, false, |_| panic!("trial lease owns this exit")));
+        assert!(allow_quit(true, true, false, |_| panic!("trial lease owns the layout")));
     }
 
     #[test]

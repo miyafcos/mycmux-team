@@ -42,8 +42,9 @@ beforeEach(async () => {
 });
 
 it("explains why an install is held and leaves relaunch untouched", async () => {
-  mocks.invoke.mockImplementation(async (_command, args) => {
-    if (args?.installVersion) throw blocked;
+  mocks.invoke.mockImplementation(async (command, args) => {
+    if (command === "update_restart_pending" && args?.request?.kind === "checkDrafts") return { attempt: 1, dirty: false };
+    if (args?.request?.kind === "install") throw blocked;
     return null;
   });
   const { runUpdateCheck, installAvailableUpdate } = await import("../../src/lib/forcedAutoUpdater");
@@ -55,14 +56,21 @@ it("explains why an install is held and leaves relaunch untouched", async () => 
 });
 
 it("shows the hold while keeping an already applied update pending", async () => {
-  mocks.invoke.mockImplementation(async (command) => command === "update_restart_pending" ? selected : null);
+  mocks.invoke.mockImplementation(async (command, args) => {
+    if (command !== "update_restart_pending") return null;
+    const request = args?.request;
+    if (request?.kind === "checkDrafts" || request?.kind === "prepareRestart") {
+      return { attempt: request.approvedAttempt ? 2 : 1, dirty: false };
+    }
+    return selected;
+  });
   mocks.relaunch.mockRejectedValueOnce(blocked).mockResolvedValueOnce(undefined);
   const { installAvailableUpdate } = await import("../../src/lib/forcedAutoUpdater");
   const { useUpdateAvailabilityStore } = await import("../../src/stores/updateAvailabilityStore");
   expect(await installAvailableUpdate()).toMatchObject({ phase: "error", error: blocked, updateInstalled: true });
   expect(useUpdateAvailabilityStore.getState().message).toBe(`v1.1.0 の更新は完了しました。${message}`);
   expect(await installAvailableUpdate()).toMatchObject({ phase: "ready", updateInstalled: true });
-  expect(mocks.invoke.mock.calls.filter(([, args]) => args?.installVersion)).toEqual([]);
+  expect(mocks.invoke.mock.calls.filter(([, args]) => args?.request?.kind === "install")).toEqual([]);
 });
 
 it("explains the hold in the manual account switch", async () => {

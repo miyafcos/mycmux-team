@@ -23,6 +23,7 @@ from typing import Any
 from savepoint_publish import (
     DROPBOX_TOKEN,
     SCHEMA_VERSION,
+    is_link_or_junction,
     lifecycle_from_manifest,
     load_config,
     manifest_identity,
@@ -96,8 +97,14 @@ def expand_cwd(cwd_token: str | None, dropbox_root: str | None, home: Path) -> t
     return str(home), True
 
 
-def find_transcript(bundle_dir: Path) -> Path:
-    transcripts = sorted((bundle_dir / "transcript").glob("*.jsonl"))
+def find_transcript(bundle_dir: Path, original_stem: str | None = None) -> Path:
+    directory = bundle_dir / "transcript"
+    if original_stem is not None:
+        transcript = directory / f"{original_stem}.jsonl"
+        if is_link_or_junction(directory) or is_link_or_junction(transcript) or not transcript.is_file():
+            raise FileNotFoundError(f"元の会話に対応する記録がありません（{transcript}）")
+        return transcript
+    transcripts = sorted(directory.glob("*.jsonl"))
     if not transcripts:
         raise FileNotFoundError(f"transcript/*.jsonl がありません: {bundle_dir}")
     return transcripts[0]
@@ -127,9 +134,10 @@ def transcript_io_path(path: Path) -> Path:
 
 
 def prepare_full(
-    bundle_dir: Path, resolved_cwd: str, cwd_missing: bool, projects_dir: Path, agent_kind: str = "claude"
+    bundle_dir: Path, resolved_cwd: str, cwd_missing: bool, projects_dir: Path,
+    agent_kind: str = "claude", original_stem: str | None = None,
 ) -> dict[str, Any]:
-    transcript = find_transcript(bundle_dir)
+    transcript = find_transcript(bundle_dir, original_stem)
     project_dir = projects_dir / sanitize_project_dir(resolved_cwd)
     project_dir.mkdir(parents=True, exist_ok=True)
     # 常に新規 UUID 名でコピー = ID 衝突が構造的に起きない (Phase 0 でファイル名が正と実証済み)
@@ -173,7 +181,10 @@ def join(args: argparse.Namespace) -> dict[str, Any]:
     else:
         default_root = home / ".claude-codex" / "config" / "projects" if source_agent_kind == "claude-codex" else home / ".claude" / "projects"
         projects_dir = Path(args.claude_projects_dir).expanduser() if args.claude_projects_dir else default_root
-        result = prepare_full(bundle_dir, resolved_cwd, cwd_missing, projects_dir, source_agent_kind)
+        original_stem = None
+        if source_agent_kind == "claude-codex" and len(source_session_id) == 32:
+            original_stem = "session" if manifest.get("transfer") else source_session_id
+        result = prepare_full(bundle_dir, resolved_cwd, cwd_missing, projects_dir, source_agent_kind, original_stem)
     if source_agent_kind == "claude" and "launch_profile" in manifest:
         result["launch_profile"] = manifest["launch_profile"]
     result["source_agent_kind"] = source_agent_kind

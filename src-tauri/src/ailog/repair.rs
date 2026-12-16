@@ -941,7 +941,7 @@ fn stage_source(
                 } else {
                     parse_claude::parse_chunk_from_source(text, fallback, Path::new(&source.path))
                 };
-                if data.parse_errors > 0 {
+                if !data.parse_error_lines.is_empty() {
                     return Err("invalid JSON; family preserved".into());
                 }
                 for chunk in data.sessions.values_mut() {

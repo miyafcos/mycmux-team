@@ -1,0 +1,82 @@
+{
+ "source": "2026-12-13 real Claude Code 2.1.346 seat (52 columns, attention input from hook), read-only. Names and the user folder are replaced with same-width text (three names and the user folder; same display width). screen_lines: bridge read --lines 80. pending: the AskUserQuestion input of the last assistant record (tool id replaced).",
+ "columns": 52,
+ "screen_lines": [
+  "5 C:\\Users\\user1\\AppData\\Local\\Programs",
+  "\\Python\\Python312\\python.exe -X utf8",
+  "… +2 lines",
+  "Ran 3 shell commands",
+  "● D の作業フォルダは、7 日以上触っていない物だけで約",
+  "204GB ありました。C の分と合わせて 200GB",
+  "を超えるので、案をまとめます。",
+  "● Write(PLAN.md)",
+  "⎿  Wrote 55 lines to PLAN.md",
+  "1 読者＝山本さん／語り手＝この席",
+  "2",
+  "3 # C・D を合わせて 200GB 空ける案 (202",
+  "6-12-13 02:2x)",
+  "4",
+  "5 方針は佐々木さんへの DM (12/12 21:52)",
+  "のとおり: 7 日触っていない物は Drive",
+  "へ。版が複数ある物は最新だけ手元に残",
+  "す。AI のログは元のデータを Drive に",
+  "置き、手元には圧縮した物を残す。作り",
+  "… +51 lines (~3 KB)",
+  "────────────────────────────────────────────────────",
+  "Ask · 進める物",
+  "│ 佐々木さんへの DM の方針で、C・D を合わせて約",
+  "│ 260GB 空ける案を作りました (案は",
+  "│ C:/Users/user1/_work/disk-relief-20261212/PLAN",
+  "│ .md)。どれを進めますか？",
+  "│ A. C → Drive 約 74GB: _work の、7",
+  "│ 日以上書かれていないフォルダと下のフォルダ",
+  "│ (作業中の物は残す)。Drive の md5",
+  "│ で照合してから C から消す",
+  "│ B. C の一時の物を消す 約 11.8GB: Temp/claude",
+  "│ の 3 日以上書かれていない席 156 個 (1GB 以上の",
+  "│ 2 席は Drive へ)",
+  "│ C. D → Drive 約 141GB:",
+  "│ D:/cold/_work・D:/home/reports の 7",
+  "│ 日以上の物。数学第2回の退避 53.6GB",
+  "│ を含む。照合してから D から消す",
+  "│ D. AI のログ 約 15〜25GB: D・C",
+  "│ の古い会話ログを Drive",
+  "│ へ上げ、手元は消さずに透過圧縮",
+  "│ どれも restore_from_drive.py",
+  "│ で戻せ、各フォルダに置き手紙を残します。",
+  "1. [✔] A. C → Drive",
+  "約 74GB。C を先に流す (約 7 時間)",
+  "❯ 2. [✔] B. C の一時の物を消す",
+  "約 11.8GB。すぐ空く",
+  "3. [ ] C. D → Drive",
+  "約 141GB (約 13",
+  "時間)。数学第2回の退避を含む",
+  "4. [ ] D. AI のログを Drive＋圧縮",
+  "約 15〜25GB。手元のログは消さない",
+  "5. [ ] Type something else",
+  "Submit",
+  "space to toggle · esc to cancel"
+ ],
+ "pending": {
+  "id": "toolu_anon_cd_261213",
+  "questions": [
+   {
+    "header": "進める物",
+    "question": "佐々木さんへの DM の方針で、C・D を合わせて約 260GB 空ける案を作りました (案は C:/Users/user1/_work/disk-relief-20261212/PLAN.md)。どれを進めますか？\nA. C → Drive 約 74GB: _work の、7 日以上書かれていないフォルダと下のフォルダ (作業中の物は残す)。Drive の md5 で照合してから C から消す\nB. C の一時の物を消す 約 11.8GB: Temp/claude の 3 日以上書かれていない席 156 個 (1GB 以上の 2 席は Drive へ)\nC. D → Drive 約 141GB: D:/cold/_work・D:/home/reports の 7 日以上の物。数学第2回の退避 53.6GB を含む。照合してから D から消す\nD. AI のログ 約 15〜25GB: D・C の古い会話ログを Drive へ上げ、手元は消さずに透過圧縮\nどれも restore_from_drive.py で戻せ、各フォルダに置き手紙を残します。",
+    "multiSelect": true,
+    "labels": [
+     "A. C → Drive",
+     "B. C の一時の物を消す",
+     "C. D → Drive",
+     "D. AI のログを Drive＋圧縮"
+    ],
+    "descriptions": [
+     "約 74GB。C を先に流す (約 7 時間)",
+     "約 11.8GB。すぐ空く",
+     "約 141GB (約 13 時間)。数学第2回の退避を含む",
+     "約 15〜25GB。手元のログは消さない"
+    ]
+   }
+  ]
+ }
+}

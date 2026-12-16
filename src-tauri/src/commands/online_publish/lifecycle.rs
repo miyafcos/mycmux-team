@@ -103,8 +103,14 @@ fn lifecycle_from_manifest(manifest: Option<&Value>) -> SavepointLifecycle {
         .normalized()
 }
 
-pub(super) fn is_hybrid_uuid(id: &str) -> bool {
+fn is_hybrid_uuid(id: &str) -> bool {
     id.len() == 36 && uuid::Uuid::parse_str(id).is_ok()
+}
+
+// Older CLI bundles used the compact UUID verbatim as the transcript stem.
+// Preserve that spelling for identity comparisons, including head collisions.
+pub(super) fn is_hybrid_manifest_uuid(id: &str) -> bool {
+    matches!(id.len(), 32 | 36) && uuid::Uuid::parse_str(id).is_ok()
 }
 
 // Keep the legacy Claude shape and the generic identities in sync with
@@ -125,7 +131,7 @@ fn manifest_identity(manifest: &Value) -> Option<(SavepointAgentKind, &str)> {
             (SavepointAgentKind::Claude, id)
         }
         (Some("codex"), Some(id), None) => (SavepointAgentKind::Codex, id),
-        (Some("claude-codex"), Some(id), None) if is_hybrid_uuid(id) => {
+        (Some("claude-codex"), Some(id), None) if is_hybrid_manifest_uuid(id) => {
             (SavepointAgentKind::ClaudeCodex, id)
         }
         _ => return None,

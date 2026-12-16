@@ -33,6 +33,7 @@ use parse_codex::SessionBehavior;
 pub const PROGRESS_THROTTLE_MS: u128 = 250;
 const DERIVATION_VERSION: &str = "project-work-v3";
 const CODEX_PARSE_STATE_PREFIX: &str = "codex_ps:";
+const SKIPPED_LINES_PREFIX: &str = "skipped_lines:";
 const PREFIX_FINGERPRINT_LEN: usize = 4096;
 const FINGERPRINT_READ_CHUNK: usize = 64 * 1024;
 const REVERSE_WINDOW: u64 = 1024 * 1024;
@@ -168,21 +169,33 @@ pub(crate) struct IndexHold {
     last_finished_at: Option<i64>,
     #[serde(flatten)]
     volume: disk_space::Volume,
-    #[serde(skip)]
     pub(crate) full: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reimport_resume_bytes: Option<u64>,
 }
 
 impl IndexHold {
     pub(crate) fn can_resume(self, bytes: Option<u64>) -> bool {
-        disk_space::hold(bytes, self.reason == disk_space::Reason::Low,
-            disk_space::FLOOR, disk_space::RESUME).is_none()
+        disk_space::hold(
+            bytes,
+            self.reason == disk_space::Reason::Low,
+            disk_space::FLOOR,
+            self.reimport_resume_bytes.unwrap_or(disk_space::RESUME),
+        ).is_none()
     }
 }
 
 static SPACE: std::sync::LazyLock<disk_space::Watch> = std::sync::LazyLock::new(Default::default);
 
-pub(super) fn space_hold(path: &Path) -> Option<disk_space::Reason> {
-    SPACE.check(path, disk_space::available(path), disk_space::FLOOR, disk_space::RESUME)
+fn space_hold(path: &Path, full: bool) -> Option<disk_space::Reason> {
+    // Panel refreshes and scheduled passes also retry a pending full import.
+    // Keep it on hold if the ordinary threshold alone would still fail preflight.
+    let resume = if full && SPACE.reason(path) == Some(disk_space::Reason::Low) {
+        reingest_required_bytes(path, disk_space::RESUME).unwrap_or(disk_space::RESUME)
+    } else {
+        disk_space::RESUME
+    };
+    SPACE.check(path, disk_space::available(path), disk_space::FLOOR, resume)
 }
 
 fn checkpoint_after_hold(conn: &Connection) {
@@ -200,7 +213,15 @@ fn deferred(path: &Path, reason: disk_space::Reason, full: bool) -> IndexReport 
             "SELECT value FROM index_state WHERE key='last_finished_at'", [], |r| r.get::<_, String>(0),
         ).ok()).and_then(|s| s.parse().ok());
     let volume = disk_space::volume(path, disk_space::available(path));
-    IndexReport { storage_hold: Some(IndexHold { reason, last_finished_at, volume, full }), ..Default::default() }
+    let reimport_resume_bytes = if full && reason == disk_space::Reason::Low {
+        reingest_required_bytes(path, disk_space::RESUME).ok()
+    } else {
+        None
+    };
+    IndexReport {
+        storage_hold: Some(IndexHold { reason, last_finished_at, volume, full, reimport_resume_bytes }),
+        ..Default::default()
+    }
 }
 
 pub type ProgressSink = Arc<dyn Fn(IndexProgress) + Send + Sync>;
@@ -367,7 +388,7 @@ fn reingest_free_space(options: &IndexOptions) -> Option<u64> {
     crate::ailog::mirror::available_on_mount(&options.db_path, std::iter::empty())
 }
 
-fn check_reingest_space(options: &IndexOptions) -> Result<(), String> {
+fn reingest_required_bytes(path: &Path, minimum: u64) -> Result<u64, String> {
     fn size(path: &Path) -> Result<u64, String> {
         match path.metadata() {
             Ok(meta) => Ok(meta.len()),
@@ -379,12 +400,21 @@ fn check_reingest_space(options: &IndexOptions) -> Result<(), String> {
         }
     }
 
-    const GIB: u64 = 1024 * 1024 * 1024;
-    let mut wal = options.db_path.as_os_str().to_owned();
+    let mut wal = path.as_os_str().to_owned();
     wal.push("-wal");
-    let required = size(&options.db_path)?
-        .saturating_add(size(Path::new(&wal))?)
-        .saturating_add(3 * GIB);
+    Ok(reingest_bytes(size(path)?, size(Path::new(&wal))?, minimum))
+}
+
+fn reingest_bytes(db: u64, wal: u64, minimum: u64) -> u64 {
+    db.saturating_add(wal)
+        .saturating_add(3 * disk_space::GIB)
+        .max(minimum)
+}
+
+fn check_reingest_space(options: &IndexOptions) -> Result<(), String> {
+    use disk_space::GIB;
+
+    let required = reingest_required_bytes(&options.db_path, 0)?;
     let available = reingest_free_space(options)
         .ok_or("空きを確かめられなかったため、取り込み直しを始めませんでした。")?;
     if available < required {
@@ -408,7 +438,7 @@ pub async fn run_index(
     let started = Instant::now();
     // Gate before discovery, repair, or opening a writer (including a full
     // rebuild). A held pass cannot consume any source_file.parsed_bytes.
-    if let Some(reason) = space_hold(&options.db_path) {
+    if let Some(reason) = space_hold(&options.db_path, options.full) {
         return Ok(deferred(&options.db_path, reason, options.full));
     }
     if options.full {
@@ -614,7 +644,7 @@ pub async fn run_index(
             // A rebuild now replaces rows inside this same transaction.
             // Stop its readers too, but report a hold ahead of cancellation.
             let held = || {
-                let held = space_hold(&db_path).is_some();
+                let held = space_hold(&db_path, full).is_some();
                 if held { writer_cancel.store(true, Ordering::Relaxed); }
                 held
             };
@@ -681,7 +711,8 @@ pub async fn run_index(
                 } else if let Some(message) = messages.next() {
                     received += 1;
                     if let Some(plan) = &mut reingest {
-                        plan.receive(message, &mut errors, &mut ready);
+                        plan.receive(&tx, message, &mut errors, &mut ready)
+                            .map_err(|e| format!("check reimport history: {e}"))?;
                         continue;
                     }
                     message
@@ -723,7 +754,7 @@ pub async fn run_index(
                         }
                         let destructive_blocked = reset
                             && had_previous
-                            && (data.parse_errors > 0
+                            && (!data.parse_error_lines.is_empty()
                                 || shared_session_blocked(
                                     &tx,
                                     kind,
@@ -731,10 +762,10 @@ pub async fn run_index(
                                     &job_path,
                                 )?);
                         if destructive_blocked {
-                            let message = if data.parse_errors > 0 {
+                            let message = if !data.parse_error_lines.is_empty() {
                                 format!(
                                     "complete invalid JSON/UTF-8; refusing destructive reset ({} parse errors)",
-                                    data.parse_errors
+                                    data.parse_error_lines.len()
                                 )
                             } else {
                                 HISTORICAL_REPAIR_PENDING.to_string()
@@ -1574,6 +1605,25 @@ fn shared_session_blocked(
     Ok(source_count_for_session(tx, kind, session_id, Some(path))? > 0)
 }
 
+// A count cannot distinguish a previously skipped line from a different line
+// that broke later. Older databases have no positions, so assume none may be lost.
+fn skipped_lines(tx: &Transaction<'_>, path: &str) -> Result<Vec<u64>, String> {
+    // A separately repaired source can have a fresh cursor and no skipped rows.
+    let value: Option<String> = tx
+        .query_row(
+            "SELECT value FROM index_state WHERE key=?1 AND EXISTS (
+                SELECT 1 FROM source_file WHERE path=?2 AND parse_error IS NOT NULL
+             )",
+            params![format!("{SKIPPED_LINES_PREFIX}{path}"), path],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|e| format!("read skipped lines: {e}"))?;
+    Ok(value
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default())
+}
+
 fn apply_plain_chunk(
     tx: &Transaction<'_>,
     source_file_upsert: &mut rusqlite::CachedStatement<'_>,
@@ -1651,16 +1701,37 @@ fn apply_plain_chunk(
             reset,
         ])
         .map_err(|err| format!("write source_file: {err}"))?;
-    if data.parse_errors > 0 {
+    if !data.parse_error_lines.is_empty() {
+        let mut skipped = if reset {
+            Vec::new()
+        } else {
+            skipped_lines(tx, &job_path)?
+        };
+        skipped.extend(data.parse_error_lines.iter().map(|line| line_offset as u64 + line));
+        skipped.sort_unstable();
+        skipped.dedup();
+        tx.execute(
+            "INSERT INTO index_state (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            params![
+                format!("{SKIPPED_LINES_PREFIX}{job_path}"),
+                serde_json::to_string(&skipped).map_err(|e| e.to_string())?,
+            ],
+        )
+        .map_err(|e| format!("save skipped lines: {e}"))?;
         let message = format!(
             "complete invalid JSON/UTF-8 records skipped ({})",
-            data.parse_errors
+            data.parse_error_lines.len()
         );
         tx.execute(
             "UPDATE source_file SET parse_error = ?1 WHERE path = ?2",
             params![message, job_path],
         )
         .map_err(|err| format!("write source_file parse_error: {err}"))?;
+    } else if reset {
+        tx.prepare_cached("DELETE FROM index_state WHERE key=?1")
+            .and_then(|mut stmt| stmt.execute([format!("{SKIPPED_LINES_PREFIX}{job_path}")]))
+            .map_err(|e| format!("clear skipped lines: {e}"))?;
     }
     if let Some(state) = codex_end_state {
         persist_codex_state(tx, &job_path, parsed_bytes, &state, content_fp.as_deref())?;
@@ -1787,7 +1858,7 @@ fn read_and_parse(
             job.codex_content_fp.clone(),
         ));
     }
-    let (text, utf8_errors) = decode_complete_records(&buffer[..complete]);
+    let (text, lines, utf8_errors) = decode_complete_records(&buffer[..complete]);
     let observed_codex_state = (job.kind == KIND_CODEX)
         .then(|| parse_codex::parse_state_from_text(&text));
 
@@ -1901,8 +1972,8 @@ fn read_and_parse(
     data.consumed_bytes = complete as u64;
     // Cursor lines count physical records, including malformed and empty
     // ones, so occurrence identities cannot collide after an append.
-    data.lines = buffer[..complete].iter().filter(|byte| **byte == b'\n').count() as u64;
-    data.parse_errors += utf8_errors;
+    data.lines = lines;
+    data.parse_error_lines.extend(utf8_errors);
     let end_state = if job.kind == KIND_CODEX {
         seed.usage = usage_end.unwrap_or_default();
         let delta = observed_codex_state.unwrap_or_default();
@@ -2061,14 +2132,16 @@ fn strip_cr(bytes: &[u8]) -> &[u8] {
 
 /// Decode newline-terminated records one at a time so a single invalid UTF-8
 /// line cannot hide later valid records or force a whole-file failure.
-fn decode_complete_records(bytes: &[u8]) -> (String, u64) {
+fn decode_complete_records(bytes: &[u8]) -> (String, u64, Vec<u64>) {
     let mut text = String::new();
-    let mut errors = 0u64;
+    let mut lines = 0;
+    let mut errors = Vec::new();
     let mut start = 0usize;
     for (index, byte) in bytes.iter().enumerate() {
         if *byte != b'\n' {
             continue;
         }
+        lines += 1;
         let line = strip_cr(&bytes[start..index]);
         match std::str::from_utf8(line) {
             Ok(line) => {
@@ -2076,13 +2149,13 @@ fn decode_complete_records(bytes: &[u8]) -> (String, u64) {
                 text.push('\n');
             }
             Err(_) => {
-                errors += 1;
+                errors.push(lines);
                 text.push('\n');
             }
         }
         start = index + 1;
     }
-    (text, errors)
+    (text, lines, errors)
 }
 
 /// Read Grok metadata that lives beside `updates.jsonl` without indexing the
@@ -2172,12 +2245,63 @@ fn hex_digit(byte: u8) -> Option<u8> {
     }
 }
 
+struct PreviousSource {
+    path: String,
+    kind: String,
+    id: String,
+    lines: u64,
+    skipped: Vec<u64>,
+}
+
+impl PreviousSource {
+    // A blank or unrecognized record is valid input, but cannot replace an
+    // observed response. Look up the old path even when switching to/from gzip.
+    fn keeps_occurrences(&self, tx: &Transaction<'_>, data: &ChunkData) -> rusqlite::Result<bool> {
+        let mut stmt = tx.prepare_cached(
+            "SELECT source_line, COALESCE(source_session_id, ?3), source_event_id, execution_key,
+                    CASE WHEN kind='codex' AND decision='replay' THEN evidence_json END
+             FROM usage_occurrence WHERE kind=?1 AND source_path=?2 AND decision!='zero'",
+        )?;
+        let mut rows = stmt.query(params![self.kind, self.path, self.id])?;
+        while let Some(row) = rows.next()? {
+            let line: u64 = row.get(0)?;
+            let id: String = row.get(1)?;
+            let Some(session) = data.sessions.get(&id) else {
+                return Ok(false);
+            };
+            // Each parser emits occurrences in physical line order, including
+            // distinct streaming records that collapse into a single turn.
+            let occurrences = &session.occurrences;
+            let Ok(i) = occurrences.binary_search_by_key(&line, |o| o.line) else {
+                return Ok(false);
+            };
+            let new = &occurrences[i];
+            let event: Option<String> = row.get(2)?;
+            if new.decision == "zero" || (event.is_some() && event != new.event_id) {
+                return Ok(false);
+            }
+            let execution: Option<String> = row.get(3)?;
+            if execution.is_some() && execution != new.execution_key {
+                // Codex fork reconciliation may have assigned the parent's
+                // execution key. The source's recorded evidence stays intact.
+                let replay: Option<String> = row.get(4)?;
+                let evidence =
+                    replay.and_then(|json| serde_json::from_str::<serde_json::Value>(&json).ok());
+                if evidence.as_ref() != Some(&new.evidence) {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
+    }
+}
+
 /// Hold only chunks awaiting siblings. All replacements use the same
 /// transaction; failed sessions never detach their original source rows.
 #[derive(Default)]
 struct Reingest {
     // A live file and its gzip archive are two locations for the same source.
-    expected: HashMap<String, Vec<(String, String, u64)>>,
+    expected: HashMap<String, Vec<PreviousSource>>,
     sources: HashMap<(String, String), Vec<String>>,
     incomplete: HashSet<(String, String)>,
     failed: HashSet<(String, String)>,
@@ -2190,7 +2314,8 @@ impl Reingest {
     fn load(tx: &Transaction<'_>, replacements: &HashMap<String, String>) -> Result<Self, String> {
         let mut plan = Self::default();
         let mut stmt = tx.prepare(
-            "SELECT path, kind, session_id, parsed_lines FROM source_file WHERE session_id IS NOT NULL",
+            "SELECT path, kind, session_id, parsed_lines, parse_error IS NOT NULL
+             FROM source_file WHERE session_id IS NOT NULL",
         ).map_err(|e| format!("prepare reimport sources: {e}"))?;
         let rows = stmt
             .query_map([], |r| {
@@ -2199,17 +2324,21 @@ impl Reingest {
                     r.get::<_, String>(1)?,
                     r.get::<_, String>(2)?,
                     r.get::<_, u64>(3)?,
+                    r.get::<_, bool>(4)?,
                 ))
             })
             .map_err(|e| format!("query reimport sources: {e}"))?;
         for row in rows {
-            let (path, kind, id, lines) = row.map_err(|e| format!("read reimport source: {e}"))?;
+            let (path, kind, id, lines, had_errors) =
+                row.map_err(|e| format!("read reimport source: {e}"))?;
             if let Some(job) = replacements.get(&path) {
-                plan.expected.entry(job.clone()).or_default().push((
-                    kind.clone(),
-                    id.clone(),
+                plan.expected.entry(job.clone()).or_default().push(PreviousSource {
+                    path: path.clone(),
+                    kind: kind.clone(),
+                    id: id.clone(),
                     lines,
-                ));
+                    skipped: if had_errors { skipped_lines(tx, &path)? } else { Vec::new() },
+                });
                 plan.sources.entry((kind, id)).or_default().push(path);
             } else {
                 plan.incomplete.insert((kind, id));
@@ -2218,7 +2347,7 @@ impl Reingest {
         // The live and archived path of a single job count only once.
         for expected in plan.expected.values() {
             let mut seen = HashSet::new();
-            for (kind, id, _) in expected {
+            for PreviousSource { kind, id, .. } in expected {
                 if seen.insert((kind, id)) {
                     *plan.remaining.entry((kind.clone(), id.clone())).or_default() += 1;
                 }
@@ -2228,19 +2357,113 @@ impl Reingest {
         Ok(plan)
     }
 
+    // Grok and older databases may have turns without source positions.
+    // Check their identities across all siblings, not against each file alone.
+    fn keeps_unmapped_turns(
+        &self,
+        tx: &Transaction<'_>,
+        key: &(String, String),
+        current: &SessionChunk,
+    ) -> rusqlite::Result<bool> {
+        let mut stmt = tx.prepare_cached(
+            "SELECT COALESCE(t.execution_key, t.request_id) FROM turn t
+             WHERE t.kind=?1 AND t.session_id=?2 AND (
+                 t.usage_state IN ('legacy','suspected_duplicate','duplicate') OR NOT EXISTS (
+                     SELECT 1 FROM usage_occurrence e
+                     WHERE e.kind=t.kind AND e.source_session_id=t.session_id
+                       AND e.execution_key IS t.execution_key
+                 )
+             )",
+        )?;
+        let mut rows = stmt.query(params![key.0, key.1])?;
+        let mut missing = HashSet::new();
+        while let Some(row) = rows.next()? {
+            let Some(id) = row.get::<_, Option<String>>(0)? else {
+                return Ok(false);
+            };
+            missing.insert(id);
+        }
+        if missing.is_empty() {
+            return Ok(true);
+        }
+
+        let siblings = self
+            .pending
+            .get(key)
+            .into_iter()
+            .flatten()
+            .filter_map(|msg| match msg {
+                WriteMsg::Chunk { data, .. } => data.sessions.get(&key.1),
+                _ => None,
+            });
+        for session in std::iter::once(current).chain(siblings) {
+            for turn in &session.turns {
+                missing.remove(&turn.dedup_key);
+                if let Some(execution) = &turn.execution_key {
+                    missing.remove(execution);
+                }
+            }
+            // The pre-v3 Codex key uses the same fields as legacy_usage_proofs.
+            if key.0 == KIND_CODEX && !missing.is_empty() {
+                for o in &session.occurrences {
+                    if o.decision == "zero" {
+                        continue;
+                    }
+                    let ordinal = o.evidence["ordinal"].as_i64().unwrap_or(-1);
+                    let total = o.evidence["total"]["total_tokens"].as_i64().unwrap_or(0);
+                    missing.remove(&format!("tc:{ordinal}:{}:{total}", o.ts));
+                }
+            }
+        }
+        Ok(missing.is_empty())
+    }
+
+    fn preserves_history(
+        &self,
+        tx: &Transaction<'_>,
+        previous: &[PreviousSource],
+        kind: &str,
+        data: &ChunkData,
+    ) -> rusqlite::Result<bool> {
+        for old in previous {
+            let Some(session) = data.sessions.get(&old.id) else {
+                return Ok(false);
+            };
+            if kind != old.kind.as_str()
+                || data
+                    .parse_error_lines
+                    .iter()
+                    .any(|line| old.skipped.binary_search(line).is_err())
+                || !old.keeps_occurrences(tx, data)?
+            {
+                return Ok(false);
+            }
+
+            // Only the last expected source can account for the whole session.
+            let key = (old.kind.clone(), old.id.clone());
+            if self.remaining.get(&key) == Some(&1)
+                && !self.keeps_unmapped_turns(tx, &key, session)?
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     // Wait for the known sources of each session before detaching any old
     // cursors. A failed sibling drops the entire pending set in either order.
     fn receive(
         &mut self,
+        tx: &Transaction<'_>,
         message: WriteMsg,
         errors: &mut Vec<String>,
         ready: &mut std::collections::VecDeque<WriteMsg>,
-    ) {
+    ) -> rusqlite::Result<()> {
         let path = match &message {
             WriteMsg::Chunk { job_path, .. } | WriteMsg::Failed { job_path, .. } => job_path,
             WriteMsg::Metadata { .. } => {
                 ready.push_back(message);
-                return;
+                return Ok(());
             }
         };
         let previous = self.expected.remove(path).unwrap_or_default();
@@ -2256,10 +2479,11 @@ impl Reingest {
                 })
             }
             WriteMsg::Chunk { kind, data, .. } => {
-                // Individual invalid lines still go through apply_plain_chunk.
-                if previous.iter().any(|(_, _, lines)| data.lines < *lines) {
+                // Reject the whole session before prepare_chunk detaches any sibling.
+                // A new source has no prior rows. Known skips never contributed a row.
+                if previous.iter().any(|old| data.lines < old.lines) {
                     Some("途中で短くなった")
-                } else if previous.iter().any(|(old, id, _)| *kind != old || !data.sessions.contains_key(id)) {
+                } else if !self.preserves_history(tx, &previous, kind, data)? {
                     Some("壊れている")
                 } else {
                     None
@@ -2267,12 +2491,12 @@ impl Reingest {
             }
             WriteMsg::Metadata { .. } => unreachable!(),
         };
-        let keys: HashSet<_> = previous.into_iter().map(|(kind, id, _)| (kind, id)).collect();
+        let keys: HashSet<_> = previous.into_iter().map(|old| (old.kind, old.id)).collect();
         if let Some(reason) = reason {
             if keys.is_empty() {
                 self.summary.unreadable += 1;
             } else if keys.iter().all(|key| self.incomplete.contains(key)) {
-                return;
+                return Ok(());
             }
             for key in keys {
                 self.pending.remove(&key);
@@ -2285,7 +2509,7 @@ impl Reingest {
             errors.push(path.clone());
             let file = Path::new(path).file_name().unwrap_or_default().to_string_lossy();
             self.summary.details.push(format!("{file}（{reason}）"));
-            return;
+            return Ok(());
         }
         for key in keys {
             if let Some(remaining) = self.remaining.get_mut(&key) {
@@ -2299,6 +2523,7 @@ impl Reingest {
             }
         }
         self.queue_if_complete(message, ready);
+        Ok(())
     }
 
     fn queue_if_complete(
@@ -2358,8 +2583,11 @@ impl Reingest {
                 tx.execute("DELETE FROM source_file WHERE path=?1", [&old])
                     .map_err(|e| format!("replace source: {e}"))?;
                 tx.execute(
-                    "DELETE FROM index_state WHERE key=?1",
-                    [format!("{CODEX_PARSE_STATE_PREFIX}{old}")],
+                    "DELETE FROM index_state WHERE key IN (?1, ?2)",
+                    [
+                        format!("{CODEX_PARSE_STATE_PREFIX}{old}"),
+                        format!("{SKIPPED_LINES_PREFIX}{old}"),
+                    ],
                 )
                 .map_err(|e| format!("replace source cursor: {e}"))?;
             }
@@ -3060,4 +3288,31 @@ pub fn reprice_all_in_transaction(
     rollup::mark_all_dirty(tx)?;
     rollup::rebuild_dirty(tx)?;
     Ok(sessions.len())
+}
+
+#[test]
+fn held_reimport_waits_for_the_database_and_wal_even_above_the_normal_resume_threshold() {
+    use disk_space::{GIB, RESUME};
+
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("test.db");
+    std::fs::write(&path, [0; 20]).unwrap();
+    std::fs::write(temp.path().join("test.db-wal"), [0; 12]).unwrap();
+    assert_eq!(reingest_required_bytes(&path, 0).unwrap(), 3 * GIB + 32);
+
+    let required = reingest_bytes(2 * GIB, GIB, RESUME);
+    assert_eq!(required, 6 * GIB);
+    assert_eq!(reingest_bytes(0, 0, RESUME), RESUME);
+    assert_eq!(reingest_bytes(u64::MAX, GIB, RESUME), u64::MAX);
+    let hold = IndexHold {
+        reason: disk_space::Reason::Low,
+        last_finished_at: None,
+        volume: disk_space::Volume::default(),
+        full: true,
+        reimport_resume_bytes: Some(required),
+    };
+    assert!(!hold.can_resume(None));
+    assert!(!hold.can_resume(Some(RESUME)));
+    assert!(!hold.can_resume(Some(required - 1)));
+    assert!(hold.can_resume(Some(required)));
 }

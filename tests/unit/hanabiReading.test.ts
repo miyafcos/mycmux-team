@@ -12,7 +12,7 @@ const rect = (left: number, top: number, width: number, height: number) => ({
   left, right: left + width, top, bottom: top + height, width, height,
 } as DOMRect);
 
-it("protects all visible terminals, messages and composers without measuring on every frame", async () => {
+it("measures terminal, message and composer bounds only on layout changes", async () => {
   const root = document.createElement("main");
   document.body.append(root);
   vi.spyOn(root, "getBoundingClientRect").mockReturnValue(rect(10, 20, 1400, 900));
@@ -43,18 +43,15 @@ it("protects all visible terminals, messages and composers without measuring on 
   nodes[5].setAttribute("hidden", "");
   calls[5].mockReturnValue(rect(0, 0, 0, 0));
   await tick();
-  expect(reading.read()).toHaveLength(4);
-  expect(reading.terminals).toHaveLength(1);
-  expect(reading.text).toHaveLength(3);
+  expect(reading.read().map(r => r.left)).toEqual([0, 120, 505, 720]);
   nodes[0].setAttribute("data-terminal-pane-hidden", "");
   await tick();
-  expect(reading.read()).toHaveLength(3);
-  expect(reading.terminals).toHaveLength(0);
+  expect(reading.read().map(r => r.left)).toEqual([120, 505, 720]);
   nodes[0].removeAttribute("data-terminal-pane-hidden");
   await tick();
   const cached = reading.read();
   expect(cached).toHaveLength(4);
-  expect(reading.terminals[0]).toBe(cached[0]);
+  expect(cached[0]).toEqual(initial[0]);
   reading.dispose();
   window.dispatchEvent(new Event("mycmux:workspace-visibility-change"));
   nodes[3].setAttribute("aria-hidden", "true");
@@ -62,7 +59,7 @@ it("protects all visible terminals, messages and composers without measuring on 
   expect(reading.read()).toBe(cached);
 });
 
-it("keeps the centered archive column quiet at every scroll offset while using the actual gutters", async () => {
+it("tracks the centered archive column and gutters independently of scroll position", async () => {
   const root = document.createElement("main");
   root.className = "terminal-transcript-panel--tab";
   root.innerHTML = `<div class="cmux-archive-log"><div class="cmux-archive-row"></div></div>

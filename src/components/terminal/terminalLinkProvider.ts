@@ -10,7 +10,17 @@ const GENERIC_FILE_EXTENSION_SUFFIX_PATTERN = String.raw`${GENERIC_FILE_EXTENSIO
 const ARTIFACT_LINK_TERMINATOR_PATTERN = String.raw`(?=$|[\s\x60"'<>+\uFF0B.,!?;:)}\]\uFF08\uFF09\u30FB\u3002\u3001\uFF0C])`;
 const MSYS_DRIVE_PREFIX_PATTERN = String.raw`(?<![A-Za-z0-9._\\/:])\/[A-Za-z]\/`;
 const WINDOWS_DRIVE_PREFIX_PATTERN = String.raw`(?:\\\\\?\\)?[A-Za-z]:[\\/]`;
-export const WINDOWS_ABSOLUTE_PATH_REGEX = new RegExp(`^${WINDOWS_DRIVE_PREFIX_PATTERN}`);
+// A share is clickable without the background existence checks used for local paths.
+const UNC_DOCUMENT_PREFIX = String.raw`\\\\(?!\.{1,2}[\\/])[^\s\\/:*?"<>|]+[\\/][^\\/:*?"<>|\r\n]+[\\/]`;
+export const WINDOWS_ABSOLUTE_PATH_REGEX = new RegExp(`^(?:${WINDOWS_DRIVE_PREFIX_PATTERN}|${UNC_DOCUMENT_PREFIX})`);
+const UNC_DOCUMENT_DELIMITER = String.raw`[^\p{L}\p{N}._\\/:]`;
+// Check for a new UNC prefix after each character. A bare share can consume
+// the first backslash of the next path as its own separator.
+const UNC_DOCUMENT_TAIL = String.raw`(?:[^\r\n\x60"'<>:*?|](?<!${UNC_DOCUMENT_DELIMITER}\\\\))+?`;
+const UNC_DOCUMENT_REGEX = new RegExp(
+  String.raw`(?<=^|${UNC_DOCUMENT_DELIMITER})${UNC_DOCUMENT_PREFIX}${UNC_DOCUMENT_TAIL}\.(?:${ARTIFACT_EXTENSION_PATTERN})(?!\.\w)${ARTIFACT_LINK_TERMINATOR_PATTERN}`,
+  "giu",
+);
 const ARTIFACT_LINK_REGEX = new RegExp(
   String.raw`(?:file:\/\/\/[^\r\n"'<>+\uFF0B]*?\.(?:${GENERIC_FILE_EXTENSION_SUFFIX_PATTERN})|${WINDOWS_DRIVE_PREFIX_PATTERN}(?![\\/])[^\r\n"'<>+\uFF0B]*?\.(?:${GENERIC_FILE_EXTENSION_SUFFIX_PATTERN})|${MSYS_DRIVE_PREFIX_PATTERN}[^\r\n"'<>+\uFF0B]*?\.(?:${GENERIC_FILE_EXTENSION_SUFFIX_PATTERN})|file:\/\/\/[^\r\n"'<>+\uFF0B]*?[\\/]|${WINDOWS_DRIVE_PREFIX_PATTERN}(?![\\/])(?:[^\r\n"'<>+\uFF0B]*?[\\/])?|${MSYS_DRIVE_PREFIX_PATTERN}[^\r\n"'<>+\uFF0B]*?[\\/])${ARTIFACT_LINK_TERMINATOR_PATTERN}`,
   "gi",
@@ -370,6 +380,7 @@ export function isDirectoryLikeUri(uri: string): boolean {
 
 function hasArtifactLinkCandidate(text: string): boolean {
   return text.includes("file:///")
+    || text.includes("\\\\")
     || ARTIFACT_LINK_CANDIDATE_PREFIX_REGEX.test(text)
     || new RegExp(RELATIVE_LOCAL_PATH_PREFIX_REGEX.source, "iu").test(text)
     || new RegExp(BARE_LOCAL_FILE_PREFIX_REGEX.source, "iu").test(text);
@@ -675,6 +686,7 @@ export function registerArtifactLinkProvider(
   type RowPathData = {
     parts: ArtifactLinkPart[];
     filePathMatches: LocalFilePathLinkMatch[];
+    sharedDocuments: LocalFilePathLinkMatch[];
     prepared: PreparedPathCandidate[];
     needsHome: boolean;
   };
@@ -830,8 +842,13 @@ export function registerArtifactLinkProvider(
       if (part.hardBoundary) hardBoundaryOffsets.push(partOffset);
       partOffset += part.text.length;
     }
-    const filePathMatches = findLocalFilePathLinks(text);
-    const candidates = [...filePathMatches, ...findBareLocalPathCandidates(text, [])];
+    const sharedDocuments = Array.from(text.matchAll(UNC_DOCUMENT_REGEX), match => ({
+      text: match[0], index: match.index, endIndex: match.index + match[0].length,
+    }));
+    // A space inside a share path must not turn its tail into a local candidate.
+    const filePathMatches = findLocalFilePathLinks(text)
+      .filter(match => !sharedDocuments.some(shared => rangesOverlap(match, shared)));
+    const candidates = [...filePathMatches, ...findBareLocalPathCandidates(text, sharedDocuments)];
     const needsHome = !homeDirSettled
       && candidates.some((candidate) => /^~[\\/]/.test(candidate.text));
     const cwd = getCwd?.()?.trim() || undefined;
@@ -841,16 +858,18 @@ export function registerArtifactLinkProvider(
         .filter((candidate): candidate is PreparedPathCandidate => candidate !== null),
       LOCAL_PATH_PREWARM_MAX_CANDIDATES,
     );
-    return { parts, filePathMatches, prepared, needsHome };
+    return { parts, filePathMatches, sharedDocuments, prepared, needsHome };
   };
 
   const collectRowLinks = (bufferLineNumber: number): RowLinkCollection => {
     const data = collectRowPathData(bufferLineNumber);
     if (!data) return { links: [], missing: [], fallbackLinks: [], needsHome: false };
 
-    const fallbackLinks = data.filePathMatches
+    const linksFor = (matches: LocalFilePathLinkMatch[]) => matches
       .map((match) => createLocalPathLink(term, data.parts, bufferLineNumber, match, onActivate))
       .filter((link): link is ILink => link !== null);
+    const sharedLinks = linksFor(data.sharedDocuments);
+    const fallbackLinks = linksFor(data.filePathMatches).concat(sharedLinks);
     const missing = new Set<string>();
     const resolved = data.prepared.map((candidate) => {
       const cached = readLocalPathResolutionCache(candidate.lookupText);
@@ -874,6 +893,7 @@ export function registerArtifactLinkProvider(
         match.activationUri,
       ))
       .filter((link): link is ILink => link !== null)
+      .concat(sharedLinks)
       .sort(sortLinksByRange);
     return { links, missing: [...missing], fallbackLinks, needsHome: data.needsHome };
   };

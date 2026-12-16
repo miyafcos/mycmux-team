@@ -7,7 +7,7 @@ import { watchNightReading } from "../../lib/hanabiReading";
 import "./hanabi.css";
 import { isTauri } from "@tauri-apps/api/core";
 import { createHanabiTerminalSurfaces } from "../../lib/hanabiTerminalSurfaces";
-import { paintNightStill, paintWinterNight, paintNightFireworks, paintTerminalCue, softenReadingHighlights } from "../../lib/hanabiCanvas";
+import { paintNightStill, paintWinterNight, paintNightReflections, paintNightBursts, softenReadingHighlights } from "../../lib/hanabiCanvas";
 import { createNightFireworks, fireworkEnd, nightCanvasScale, WINTER_NIGHT_SEED, type CelebrationKind, type NightFirework, type NightSceneLayout, type NightRect } from "../../lib/hanabiScene";
 import { connectHanabiCelebrations } from "../../stores/hanabiCelebrationObserver";
 
@@ -44,8 +44,7 @@ export function WinterNightBackground({
     if (!stillCtx) return;
     const root = canvas.closest('[data-cmux-themed-root], .stage') ?? host;
     const reading = watchNightReading(root, host);
-    // Pixel scenes keep every moving highlight out of the reading area. Cache
-    // its static treatment separately so a moved panel reveals the original sky.
+    // Soften the still once per layout. Moving layers always go on top.
     let shaded: HTMLCanvasElement | undefined;
     let shadedRects: readonly NightRect[] | undefined;
     const surfaces = terminalColor ? createHanabiTerminalSurfaces(canvas, terminalColor, terminalOpacity, () => {
@@ -56,7 +55,6 @@ export function WinterNightBackground({
     const frozen = previewTimeMs !== undefined;
     let scene = createHanabiScene(sceneId, 1, 1);
     let lightSky = false;
-    let settledTerminals: readonly NightRect[] | undefined;
     let fireworks: NightFirework[] = [];
     let sequence = WINTER_NIGHT_SEED;
     let frameId: number | undefined;
@@ -66,7 +64,7 @@ export function WinterNightBackground({
     let nativeWindow: Awaited<ReturnType<typeof import("@tauri-apps/api/window")["getCurrentWindow"]>> | undefined;
     const nativeReleases: (() => void)[] = [];
     const start = performance.now();
-    let lastPaint = -Infinity, statsAt = start, frames = 0, totalMs = 0, maxMs = 0;
+    let lastPaint = -Infinity, idleCarry = 0, statsAt = start, frames = 0, totalMs = 0, maxMs = 0;
     const reduced = () => motion.matches || previewReducedMotion;
     const visible = () => !document.hidden && !nativeMinimized && !nativeHidden;
     const time = () => previewTimeMs ?? performance.now() - start;
@@ -88,8 +86,8 @@ export function WinterNightBackground({
       const input = Array.from(root.querySelectorAll(".input, .cmux-composer-shell")).map(visibleRect).find(r => !!r);
       return { sidebarWidth, conversationRect, inputRect: input };
     }
-    function pixelBackdrop(rects: readonly NightRect[]) {
-      if (scene.scenery?.illustration || scene.layout.lightSky || !rects.length) return still;
+    function sceneBackdrop(rects: readonly NightRect[]) {
+      if (scene.layout.lightSky || !rects.length) return still;
       if (shaded && shadedRects && (shadedRects === rects || (shadedRects.length === rects.length &&
         shadedRects.every((r, i) => r.left === rects[i].left && r.top === rects[i].top &&
           r.right === rects[i].right && r.bottom === rects[i].bottom)))) {
@@ -111,21 +109,14 @@ export function WinterNightBackground({
       const before = onStats ? performance.now() : 0;
       scene.layout.motionRects = reading.read();
       fireworks = fireworks.filter(firework => fireworkEnd(firework) > at);
-      const backdrop = pixelBackdrop(scene.layout.motionRects);
-      paintWinterNight(ctx!, scene, at, backdrop, [], reduced());
-      if (backdrop === still) softenReadingHighlights(ctx!, scene);
-      // Reading regions already stop motion under the terminal. Keep its last
-      // pixels until geometry, lighting or activity changes. The first frame
-      // after the last firework must also paint to clear the emitted light.
-      if (surfaces) {
-        const stable = reading.terminals.length && !fireworks.length ? reading.terminals : undefined;
-        if (!stable || settledTerminals !== stable) surfaces.paint(at, fireworks, reduced());
-        settledTerminals = stable;
-      }
-      if (!reduced()) {
-        paintNightFireworks(ctx!, scene, at, fireworks);
-        if (!surfaces && fireworks.length) paintTerminalCue(ctx!, scene, at, fireworks, reading.terminals, reading.text);
-      }
+      const paused = reduced();
+      paintWinterNight(ctx!, scene, at, sceneBackdrop(scene.layout.motionRects), [], paused);
+      // Share the moving water with every pane, then add the burst above
+      // each tint. Copy every frame even when no fireworks are active.
+      const bursting = !paused && fireworks.length > 0;
+      if (bursting) paintNightReflections(ctx!, scene, at, fireworks);
+      surfaces?.paint(at, fireworks, paused);
+      if (bursting) paintNightBursts(ctx!, scene, at, fireworks);
       if (onStats) {
         const duration = performance.now() - before;
         frames += 1; totalMs += duration; maxMs = Math.max(maxMs, duration);
@@ -143,8 +134,17 @@ export function WinterNightBackground({
       frameId = undefined;
       if (disposed || !visible() || reduced()) return;
       if (nativeWindow && now - lastNativeCheck >= 1000) void checkNativeVisibility();
-      const interval = 1000 / (fireworks.length ? 60 : 30);
-      if (now - lastPaint >= interval - 0.05) { lastPaint = now; paint(time()); }
+      const bursting = fireworks.length > 0;
+      const interval = 1000 / (bursting ? 60 : 30);
+      const late = now - lastPaint + (bursting ? 0 : idleCarry) - interval;
+      if (late >= -0.05) {
+        // Two display ticks can fall just short of 1/30 s. Retain only a
+        // fraction of a late tick so rounding doesn't cost a whole refresh
+        // every time. Never replay missed frames or borrow time for a burst.
+        idleCarry = bursting || late >= interval ? 0 : Math.min(late, interval / 4);
+        lastPaint = now;
+        paint(time());
+      }
       schedule();
     }
     function syncActivity() {
@@ -159,7 +159,7 @@ export function WinterNightBackground({
       paint(time());
       if (!previewMode && !frozen && !reduced() && fireworksEnabled) releaseCelebrations = connectHanabiCelebrations(launch);
       statsAt = performance.now(); frames = 0; totalMs = 0; maxMs = 0;
-      lastPaint = -Infinity;
+      lastPaint = -Infinity; idleCarry = 0;
       schedule();
     }
     function resize() {
@@ -213,8 +213,10 @@ export function WinterNightBackground({
       lightSky = light;
       if (disposed || scene.layout.lightSky === undefined || scene.layout.lightSky === light) return;
       scene.layout.lightSky = light;
-      settledTerminals = undefined;
-      if (scene.scenery?.illustration?.lightSky) paintNightStill(stillCtx, scene);
+      if (scene.scenery?.illustration?.lightSky) {
+        paintNightStill(stillCtx, scene);
+        shadedRects = undefined;
+      }
       if (visible()) paint(time());
     });
     launchRef.current = launch;

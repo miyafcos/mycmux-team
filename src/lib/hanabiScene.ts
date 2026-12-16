@@ -3,7 +3,7 @@ import type { HanabiSceneId } from "../types/theme";
 /** Seeded geometry and animation maths: no DOM, clock, or ambient randomness. */
 export interface NightRect { left: number; top: number; right: number; bottom: number }
 export interface NightSceneLayout {
-  /** Visible text regions in canvas coordinates, updated only on layout changes. */
+  /** Bounds for still highlights and burst placement. Never mask moving pixels. */
   motionRects?: readonly NightRect[];
   lightSky?: boolean;
   sidebarWidth?: number;
@@ -200,8 +200,7 @@ function circleOverlaps(x: number, y: number, radius: number, rect: NightRect): 
 }
 
 /** Check the complete set of visible reading regions once per launch. Prefer
- * a free disk, then a free core. With no gutter keep the subdued terminal cue.
- * Scenes using the original placement model do not provide motionRects. */
+ * a free disk, then a free core. With no gutter keep the original position. */
 function openSky(width: number, height: number, layout: NightSceneLayout,
   preferred: { x: number; y: number; radius: number }, done: boolean) {
   const rects = layout.motionRects;

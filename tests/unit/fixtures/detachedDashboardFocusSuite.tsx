@@ -142,6 +142,36 @@ describe.each(["native", "legacy"] as const)(`D1R-001 ${IS_MAC ? "Mac" : "Window
     expect(mocks.keys).toEqual(["search:" + tab.sessionId, "history:" + tab.sessionId]);
     expect(mocks.invoke.mock.calls.some(([command]) => command === "open_main_dashboard" || command === "focus_window")).toBe(false);
   });
+  it("resizes and folds the minimap locally without inheriting or saving the main layout", async () => {
+    const { minimapWidth, minimapCollapsed } = useDashboardViewStore.getState();
+    const savedWidth = localStorage.getItem("mycmux:dashboard-minimap-width");
+    const savedFold = localStorage.getItem("mycmux:dashboard-minimap-collapsed");
+    useDashboardViewStore.setState({ minimapWidth: 400, minimapCollapsed: true });
+    try {
+      await open(shell);
+      const view = host.querySelector<HTMLElement>(".cmux-dashboard-view")!;
+      view.getBoundingClientRect = () => new DOMRect(0, 0, 958, 640);
+      await act(async () => window.dispatchEvent(new Event("resize")));
+      const handle = view.querySelector<HTMLElement>("[data-dashboard-resizer]")!;
+      expect(handle?.getAttribute("aria-valuenow")).toBe("208");
+      handle.focus();
+      await act(async () => key("ArrowLeft"));
+      expect(handle.getAttribute("aria-valuenow")).toBe("224");
+      const toggle = view.querySelector<HTMLButtonElement>("[data-minimap-toggle]")!;
+      await act(async () => toggle.click());
+      expect(view.querySelector("[data-dashboard-resizer]")).toBeNull();
+      expect(view.querySelector<HTMLElement>(".cmux-dashboard-shell")!.style.getPropertyValue("--dashboard-minimap-width")).toBe("32px");
+      await act(async () => toggle.click());
+      expect(view.querySelector("[data-dashboard-resizer]")?.getAttribute("aria-valuenow")).toBe("224");
+      expect(localStorage.getItem("mycmux:dashboard-minimap-width")).toBe(savedWidth);
+      expect(localStorage.getItem("mycmux:dashboard-minimap-collapsed")).toBe(savedFold);
+      await act(async () => root.render(null));
+      expect(useDashboardViewStore.getState()).toMatchObject({ minimapWidth: 400, minimapCollapsed: true });
+    } finally {
+      useDashboardViewStore.setState({ minimapWidth, minimapCollapsed });
+    }
+  });
+
   it("rejects a foreign last-active session and returns to its own saved terminal", async () => {
     const terminal = await open(shell);
     const foreign = vi.fn();

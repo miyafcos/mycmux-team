@@ -1,4 +1,4 @@
-import { FolderPlus, X } from "lucide-react";
+import { FolderPlus, PanelRightClose, PanelRightOpen, X } from "lucide-react";
 import { DashboardIconButton } from "./DashboardUi";
 import { isDetachedDashboardHost } from "../../lib/dashboardHost";
 import { getTabDisplayLabel } from "../../lib/tabDisplayLabel";
@@ -124,6 +124,8 @@ function useMinimapClock(): number {
 }
 
 interface LayoutMinimapPanelProps {
+  collapsed?: boolean;
+  onToggleCollapsed?: () => void;
   workspaces: readonly Workspace[];
   displayStateByTabId: ReadonlyMap<string, DashboardDisplayState>;
   selectedTabId: string | null;
@@ -155,7 +157,10 @@ function intersects(left: number, top: number, right: number, bottom: number, ca
   return right >= candidate.left && left <= candidate.right && bottom >= candidate.top && top <= candidate.bottom;
 }
 
-export const LayoutMinimapPanel = memo(function LayoutMinimapPanel({ workspaces, displayStateByTabId, selectedTabId, openTabIds = [], activePaneSessionId, onSelect, onJump }: LayoutMinimapPanelProps) {
+export const LayoutMinimapPanel = memo(function LayoutMinimapPanel({
+  collapsed = false, onToggleCollapsed, workspaces, displayStateByTabId, selectedTabId,
+  openTabIds = [], activePaneSessionId, onSelect, onJump,
+}: LayoutMinimapPanelProps) {
   const stackRef = useRef<HTMLDivElement>(null);
   const pointerStateRef = useRef<MinimapPointerState>({ phase: "idle" });
   const selectedTabIdRef = useRef<string | null>(null);
@@ -231,7 +236,7 @@ export const LayoutMinimapPanel = memo(function LayoutMinimapPanel({ workspaces,
   }), []);
 
   useEffect(() => {
-    if (!selectedWorkspaceId) return;
+    if (collapsed || !selectedWorkspaceId) return;
     const root = stackRef.current;
     if (!root) return;
     const workspace = Array.from(root.querySelectorAll<HTMLElement>("[data-minimap-workspace]"))
@@ -244,7 +249,7 @@ export const LayoutMinimapPanel = memo(function LayoutMinimapPanel({ workspaces,
     } else if (workspaceRect.bottom > rootRect.bottom) {
       root.scrollTop += workspaceRect.bottom - rootRect.bottom;
     }
-  }, [selectedWorkspaceId]);
+  }, [collapsed, selectedWorkspaceId]);
   useEffect(() => () => {
     if (pulseTimerRef.current) window.clearTimeout(pulseTimerRef.current);
   }, []);
@@ -504,8 +509,8 @@ export const LayoutMinimapPanel = memo(function LayoutMinimapPanel({ workspaces,
     ? selectionRect(pointerState.start, pointerState.current)
     : null;
 
-  return <section className="cmux-minimap-panel" aria-label={dashboardStrings.layoutMinimapAriaLabel}>
-    <header className="cmux-dashboard-layout-heading"><strong>タブの配置</strong><span>{workspaces.reduce((count, workspace) => count + workspace.panes.reduce((n, pane) => n + pane.tabs.length, 0), 0)}</span></header>
+  const toggleTitle = collapsed ? dashboardStrings.layoutMinimapExpandTitle : dashboardStrings.layoutMinimapCollapseTitle;
+  const content = collapsed ? null : <>
     <div ref={stackRef} className={`cmux-minimap-stack${isMinimapDragging ? " is-minimap-dragging" : ""}`} onPointerDownCapture={handlePointerDown} onPointerMoveCapture={handlePointerMove} onPointerUpCapture={finishPointer} onPointerCancelCapture={cancelMarquee} onScroll={handleStackScroll}>
       {workspaces.map((workspace) => {
         const activePaneId = workspace.panes.find((pane) => paneContainsSession(pane, activePaneSessionId))?.id ?? null;
@@ -542,11 +547,34 @@ export const LayoutMinimapPanel = memo(function LayoutMinimapPanel({ workspaces,
         <button type="button" disabled={closing} onClick={() => { setCloseConfirmation(null); setCloseError(null); }}>戻る</button>
       </div>
     </section> : null}
+  </>;
+  return <section className="cmux-minimap-panel" aria-label={dashboardStrings.layoutMinimapAriaLabel} data-collapsed={collapsed}>
+    <header className="cmux-dashboard-layout-heading">
+      {!collapsed && <>
+        <strong>タブの配置</strong>
+        <span>{workspaces.reduce((count, workspace) => count + workspace.panes.reduce((n, pane) => n + pane.tabs.length, 0), 0)}</span>
+      </>}
+      {onToggleCollapsed && <button
+        type="button"
+        data-minimap-toggle="true"
+        className="cmux-dash-list-toggle"
+        aria-pressed={collapsed}
+        aria-expanded={!collapsed}
+        aria-label={toggleTitle}
+        title={toggleTitle}
+        onClick={onToggleCollapsed}
+      >
+        {collapsed ? <PanelRightOpen aria-hidden="true" /> : <PanelRightClose aria-hidden="true" />}
+      </button>}
+    </header>
+    {content}
   </section>;
 }, areMinimapPropsEqual);
 
 function areMinimapPropsEqual(previous: Readonly<LayoutMinimapPanelProps>, next: Readonly<LayoutMinimapPanelProps>): boolean {
-  return previous.workspaces === next.workspaces
+  return previous.collapsed === next.collapsed
+    && previous.onToggleCollapsed === next.onToggleCollapsed
+    && previous.workspaces === next.workspaces
     && previous.selectedTabId === next.selectedTabId
     && previous.activePaneSessionId === next.activePaneSessionId
     && previous.onSelect === next.onSelect

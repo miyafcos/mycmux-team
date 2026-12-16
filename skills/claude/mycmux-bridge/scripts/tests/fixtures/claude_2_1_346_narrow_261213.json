@@ -1,0 +1,625 @@
+{
+  "source": "2026-12-13. Claude Code 2.1.346, Haiku in a 52 x 24 Windows ConPTY inside one inactive mycmux workspace. Each record is [before, input, after]. The last rows of each question are verbatim. Receipts stop at the lower rule of the composer. The two text requests in declined were rejected (pending_prompt, no input revision change). The navigation keys were accepted under attention none. The final snack3 to snack_done Enter was issued by the bridge answering choice 3 with the displayed fingerprint.",
+  "columns": 52,
+  "rows": 24,
+  "attention": "none",
+  "steps": [
+    [
+      "single",
+      "down",
+      "fruit2"
+    ],
+    [
+      "fruit2",
+      "down",
+      "fruit3"
+    ],
+    [
+      "fruit3",
+      "down",
+      "fruit_edit"
+    ],
+    [
+      "fruit_edit",
+      "up",
+      "fruit3"
+    ],
+    [
+      "fruit3",
+      "enter",
+      "fruit_done"
+    ],
+    [
+      "multi",
+      "space",
+      "multi_red"
+    ],
+    [
+      "multi_red",
+      "down",
+      "multi2"
+    ],
+    [
+      "multi2",
+      "down",
+      "multi3"
+    ],
+    [
+      "multi3",
+      "down",
+      "multi4"
+    ],
+    [
+      "multi4",
+      "down",
+      "multi_edit"
+    ],
+    [
+      "multi_edit",
+      "down",
+      "submit"
+    ],
+    [
+      "submit",
+      "enter",
+      "multi_done"
+    ],
+    [
+      "tab1",
+      "down",
+      "tab1_pear"
+    ],
+    [
+      "tab1_pear",
+      "down",
+      "tab1_plum"
+    ],
+    [
+      "tab1_plum",
+      "down",
+      "tab1_edit"
+    ],
+    [
+      "tab1_edit",
+      "up",
+      "tab1_plum"
+    ],
+    [
+      "tab1_plum",
+      "up",
+      "tab1_pear"
+    ],
+    [
+      "tab1_pear",
+      "enter",
+      "tab2"
+    ],
+    [
+      "tab2",
+      "down",
+      "tab2_blue"
+    ],
+    [
+      "tab2_blue",
+      "space",
+      "tab2_checked"
+    ],
+    [
+      "tab2_checked",
+      "down",
+      "tab2_gold"
+    ],
+    [
+      "tab2_gold",
+      "down",
+      "tab2_gray"
+    ],
+    [
+      "tab2_gray",
+      "space",
+      "tab2_both"
+    ],
+    [
+      "tab2_both",
+      "down",
+      "tab2_edit"
+    ],
+    [
+      "tab2_edit",
+      "down",
+      "next"
+    ],
+    [
+      "next",
+      "enter",
+      "review"
+    ],
+    [
+      "review",
+      "enter",
+      "review_done"
+    ],
+    [
+      "snack",
+      "down",
+      "snack2"
+    ],
+    [
+      "snack2",
+      "down",
+      "snack3"
+    ],
+    [
+      "snack3",
+      "down",
+      "snack_edit"
+    ],
+    [
+      "snack_edit",
+      "up",
+      "snack3"
+    ],
+    [
+      "snack3",
+      "enter",
+      "snack_done"
+    ]
+  ],
+  "declined": [
+    [
+      "single",
+      "2",
+      "single"
+    ],
+    [
+      "snack_edit",
+      "Berry",
+      "snack_edit"
+    ]
+  ],
+  "screens": {
+    "single": [
+      "────────────────────────────────────────────────────",
+      "Ask · Fruit",
+      "Pick a fruit?",
+      "❯ 1. Apple (red)",
+      "Apple, red",
+      "2. Pear (green)",
+      "Pear, green",
+      "3. Plum (purple)",
+      "Plum, purple",
+      "4. Type something else",
+      "enter to select · esc to cancel"
+    ],
+    "fruit2": [
+      "────────────────────────────────────────────────────",
+      "Ask · Fruit",
+      "Pick a fruit?",
+      "1. Apple (red)",
+      "Apple, red",
+      "❯ 2. Pear (green)",
+      "Pear, green",
+      "3. Plum (purple)",
+      "Plum, purple",
+      "4. Type something else",
+      "enter to select · esc to cancel"
+    ],
+    "fruit3": [
+      "────────────────────────────────────────────────────",
+      "Ask · Fruit",
+      "Pick a fruit?",
+      "1. Apple (red)",
+      "Apple, red",
+      "2. Pear (green)",
+      "Pear, green",
+      "❯ 3. Plum (purple)",
+      "Plum, purple",
+      "4. Type something else",
+      "enter to select · esc to cancel"
+    ],
+    "fruit_edit": [
+      "────────────────────────────────────────────────────",
+      "Ask · Fruit",
+      "Pick a fruit?",
+      "1. Apple (red)",
+      "Apple, red",
+      "2. Pear (green)",
+      "Pear, green",
+      "3. Plum (purple)",
+      "Plum, purple",
+      "❯ 4. Type something else",
+      "-- INSERT -- · enter to submit · ctrl+g to edit",
+      "in Notepad"
+    ],
+    "fruit_done": [
+      "● Answered Claude's questions:",
+      "⎿  · Pick a fruit? → Plum (purple)",
+      "✽ Actioning… (5s · ↓ 626 tokens)",
+      "────────────────────────────────────────────────────",
+      "❯",
+      "────────────────────────────────────────────────────"
+    ],
+    "multi": [
+      "────────────────────────────────────────────────────",
+      "Ask · Colors",
+      "Pick colors?",
+      "❯ 1. [ ] Red (one)",
+      "Red, one",
+      "2. [ ] Blue (two)",
+      "Blue, two",
+      "3. [ ] Gold (three)",
+      "Gold, three",
+      "4. [ ] Gray (four)",
+      "Gray, four",
+      "5. [ ] Type something else",
+      "Submit",
+      "space to toggle · esc to cancel"
+    ],
+    "multi_red": [
+      "────────────────────────────────────────────────────",
+      "Ask · Colors",
+      "Pick colors?",
+      "❯ 1. [✔] Red (one)",
+      "Red, one",
+      "2. [ ] Blue (two)",
+      "Blue, two",
+      "3. [ ] Gold (three)",
+      "Gold, three",
+      "4. [ ] Gray (four)",
+      "Gray, four",
+      "5. [ ] Type something else",
+      "Submit",
+      "space to toggle · esc to cancel"
+    ],
+    "multi2": [
+      "────────────────────────────────────────────────────",
+      "Ask · Colors",
+      "Pick colors?",
+      "1. [✔] Red (one)",
+      "Red, one",
+      "❯ 2. [ ] Blue (two)",
+      "Blue, two",
+      "3. [ ] Gold (three)",
+      "Gold, three",
+      "4. [ ] Gray (four)",
+      "Gray, four",
+      "5. [ ] Type something else",
+      "Submit",
+      "space to toggle · esc to cancel"
+    ],
+    "multi3": [
+      "────────────────────────────────────────────────────",
+      "Ask · Colors",
+      "Pick colors?",
+      "1. [✔] Red (one)",
+      "Red, one",
+      "2. [ ] Blue (two)",
+      "Blue, two",
+      "❯ 3. [ ] Gold (three)",
+      "Gold, three",
+      "4. [ ] Gray (four)",
+      "Gray, four",
+      "5. [ ] Type something else",
+      "Submit",
+      "space to toggle · esc to cancel"
+    ],
+    "multi4": [
+      "────────────────────────────────────────────────────",
+      "Ask · Colors",
+      "Pick colors?",
+      "1. [✔] Red (one)",
+      "Red, one",
+      "2. [ ] Blue (two)",
+      "Blue, two",
+      "3. [ ] Gold (three)",
+      "Gold, three",
+      "❯ 4. [ ] Gray (four)",
+      "Gray, four",
+      "5. [ ] Type something else",
+      "Submit",
+      "space to toggle · esc to cancel"
+    ],
+    "multi_edit": [
+      "────────────────────────────────────────────────────",
+      "Ask · Colors",
+      "Pick colors?",
+      "1. [✔] Red (one)",
+      "Red, one",
+      "2. [ ] Blue (two)",
+      "Blue, two",
+      "3. [ ] Gold (three)",
+      "Gold, three",
+      "4. [ ] Gray (four)",
+      "Gray, four",
+      "❯ 5. [ ] Type something else",
+      "Submit",
+      "-- INSERT -- · ctrl+g to edit in Notepad"
+    ],
+    "submit": [
+      "────────────────────────────────────────────────────",
+      "Ask · Colors",
+      "Pick colors?",
+      "1. [✔] Red (one)",
+      "Red, one",
+      "2. [ ] Blue (two)",
+      "Blue, two",
+      "3. [ ] Gold (three)",
+      "Gold, three",
+      "4. [ ] Gray (four)",
+      "Gray, four",
+      "5. [ ] Type something else",
+      "❯    Submit",
+      "enter to confirm · esc to cancel"
+    ],
+    "multi_done": [
+      "● Answered Claude's questions:",
+      "⎿  · Pick colors? → Red (one)",
+      "· Actioning… (6s · ↓ 808 tokens)",
+      "────────────────────────────────────────────────────",
+      "❯",
+      "────────────────────────────────────────────────────"
+    ],
+    "tab1": [
+      "────────────────────────────────────────────────────",
+      "Ask  Fruit   Colors   Submit",
+      "Pick a fruit?",
+      "❯ 1. Apple (red)",
+      "Apple, red",
+      "2. Pear (green)",
+      "Pear, green",
+      "3. Plum (purple)",
+      "Plum, purple",
+      "4. Type something else",
+      "←/→ to switch · enter to select · esc to cancel"
+    ],
+    "tab1_pear": [
+      "────────────────────────────────────────────────────",
+      "Ask  Fruit   Colors   Submit",
+      "Pick a fruit?",
+      "1. Apple (red)",
+      "Apple, red",
+      "❯ 2. Pear (green)",
+      "Pear, green",
+      "3. Plum (purple)",
+      "Plum, purple",
+      "4. Type something else",
+      "←/→ to switch · enter to select · esc to cancel"
+    ],
+    "tab1_plum": [
+      "────────────────────────────────────────────────────",
+      "Ask  Fruit   Colors   Submit",
+      "Pick a fruit?",
+      "1. Apple (red)",
+      "Apple, red",
+      "2. Pear (green)",
+      "Pear, green",
+      "❯ 3. Plum (purple)",
+      "Plum, purple",
+      "4. Type something else",
+      "←/→ to switch · enter to select · esc to cancel"
+    ],
+    "tab1_edit": [
+      "────────────────────────────────────────────────────",
+      "Ask  Fruit   Colors   Submit",
+      "Pick a fruit?",
+      "1. Apple (red)",
+      "Apple, red",
+      "2. Pear (green)",
+      "Pear, green",
+      "3. Plum (purple)",
+      "Plum, purple",
+      "❯ 4. Type something else",
+      "-- INSERT -- · enter to submit · ctrl+g to edit",
+      "in Notepad"
+    ],
+    "tab2": [
+      "────────────────────────────────────────────────────",
+      "Ask  Fruit ✔   Colors   Submit",
+      "Pick colors?",
+      "❯ 1. [ ] Red (one)",
+      "Red, one",
+      "2. [ ] Blue (two)",
+      "Blue, two",
+      "3. [ ] Gold (three)",
+      "Gold, three",
+      "4. [ ] Gray (four)",
+      "Gray, four",
+      "5. [ ] Type something else",
+      "Next",
+      "←/→ to switch · space to toggle · esc to cancel"
+    ],
+    "tab2_blue": [
+      "────────────────────────────────────────────────────",
+      "Ask  Fruit ✔   Colors   Submit",
+      "Pick colors?",
+      "1. [ ] Red (one)",
+      "Red, one",
+      "❯ 2. [ ] Blue (two)",
+      "Blue, two",
+      "3. [ ] Gold (three)",
+      "Gold, three",
+      "4. [ ] Gray (four)",
+      "Gray, four",
+      "5. [ ] Type something else",
+      "Next",
+      "←/→ to switch · space to toggle · esc to cancel"
+    ],
+    "tab2_checked": [
+      "────────────────────────────────────────────────────",
+      "Ask  Fruit ✔   Colors ✔   Submit",
+      "Pick colors?",
+      "1. [ ] Red (one)",
+      "Red, one",
+      "❯ 2. [✔] Blue (two)",
+      "Blue, two",
+      "3. [ ] Gold (three)",
+      "Gold, three",
+      "4. [ ] Gray (four)",
+      "Gray, four",
+      "5. [ ] Type something else",
+      "Next",
+      "←/→ to switch · space to toggle · esc to cancel"
+    ],
+    "tab2_gold": [
+      "────────────────────────────────────────────────────",
+      "Ask  Fruit ✔   Colors ✔   Submit",
+      "Pick colors?",
+      "1. [ ] Red (one)",
+      "Red, one",
+      "2. [✔] Blue (two)",
+      "Blue, two",
+      "❯ 3. [ ] Gold (three)",
+      "Gold, three",
+      "4. [ ] Gray (four)",
+      "Gray, four",
+      "5. [ ] Type something else",
+      "Next",
+      "←/→ to switch · space to toggle · esc to cancel"
+    ],
+    "tab2_gray": [
+      "────────────────────────────────────────────────────",
+      "Ask  Fruit ✔   Colors ✔   Submit",
+      "Pick colors?",
+      "1. [ ] Red (one)",
+      "Red, one",
+      "2. [✔] Blue (two)",
+      "Blue, two",
+      "3. [ ] Gold (three)",
+      "Gold, three",
+      "❯ 4. [ ] Gray (four)",
+      "Gray, four",
+      "5. [ ] Type something else",
+      "Next",
+      "←/→ to switch · space to toggle · esc to cancel"
+    ],
+    "tab2_both": [
+      "────────────────────────────────────────────────────",
+      "Ask  Fruit ✔   Colors ✔   Submit",
+      "Pick colors?",
+      "1. [ ] Red (one)",
+      "Red, one",
+      "2. [✔] Blue (two)",
+      "Blue, two",
+      "3. [ ] Gold (three)",
+      "Gold, three",
+      "❯ 4. [✔] Gray (four)",
+      "Gray, four",
+      "5. [ ] Type something else",
+      "Next",
+      "←/→ to switch · space to toggle · esc to cancel"
+    ],
+    "tab2_edit": [
+      "────────────────────────────────────────────────────",
+      "Ask  Fruit ✔   Colors ✔   Submit",
+      "Pick colors?",
+      "1. [ ] Red (one)",
+      "Red, one",
+      "2. [✔] Blue (two)",
+      "Blue, two",
+      "3. [ ] Gold (three)",
+      "Gold, three",
+      "4. [✔] Gray (four)",
+      "Gray, four",
+      "❯ 5. [ ] Type something else",
+      "Next",
+      "-- INSERT -- · ctrl+g to edit in Notepad"
+    ],
+    "next": [
+      "────────────────────────────────────────────────────",
+      "Ask  Fruit ✔   Colors ✔   Submit",
+      "Pick colors?",
+      "1. [ ] Red (one)",
+      "Red, one",
+      "2. [✔] Blue (two)",
+      "Blue, two",
+      "3. [ ] Gold (three)",
+      "Gold, three",
+      "4. [✔] Gray (four)",
+      "Gray, four",
+      "5. [ ] Type something else",
+      "❯    Next",
+      "enter to confirm · esc to cancel"
+    ],
+    "review": [
+      "────────────────────────────────────────────────────",
+      "Ask  Fruit ✔   Colors ✔   Submit",
+      "Fruit:   Pear (green)",
+      "Colors:  Blue (two), Gray (four)",
+      "❯ 1. Submit answers",
+      "2. Cancel",
+      "←/→ to switch · enter to select · esc to cancel"
+    ],
+    "review_done": [
+      "● Answered Claude's questions:",
+      "⎿  · Pick a fruit? → Pear (green)",
+      "· Pick colors? → Blue (two), Gray (four)",
+      "✽ Actioning… (8s · ↓ 1.1k tokens)",
+      "────────────────────────────────────────────────────",
+      "❯",
+      "────────────────────────────────────────────────────"
+    ],
+    "snack": [
+      "────────────────────────────────────────────────────",
+      "Ask · Snack",
+      "Pick a snack?",
+      "❯ 1. Apple (red)",
+      "Apple, red",
+      "2. Pear (green)",
+      "Pear, green",
+      "3. Plum (purple)",
+      "Plum, purple",
+      "4. Type something else",
+      "enter to select · esc to cancel"
+    ],
+    "snack2": [
+      "────────────────────────────────────────────────────",
+      "Ask · Snack",
+      "Pick a snack?",
+      "1. Apple (red)",
+      "Apple, red",
+      "❯ 2. Pear (green)",
+      "Pear, green",
+      "3. Plum (purple)",
+      "Plum, purple",
+      "4. Type something else",
+      "enter to select · esc to cancel"
+    ],
+    "snack3": [
+      "────────────────────────────────────────────────────",
+      "Ask · Snack",
+      "Pick a snack?",
+      "1. Apple (red)",
+      "Apple, red",
+      "2. Pear (green)",
+      "Pear, green",
+      "❯ 3. Plum (purple)",
+      "Plum, purple",
+      "4. Type something else",
+      "enter to select · esc to cancel"
+    ],
+    "snack_edit": [
+      "────────────────────────────────────────────────────",
+      "Ask · Snack",
+      "Pick a snack?",
+      "1. Apple (red)",
+      "Apple, red",
+      "2. Pear (green)",
+      "Pear, green",
+      "3. Plum (purple)",
+      "Plum, purple",
+      "❯ 4. Type something else",
+      "-- INSERT -- · enter to submit · ctrl+g to edit",
+      "in Notepad"
+    ],
+    "snack_done": [
+      "● Answered Claude's questions:",
+      "⎿  · Pick a snack? → Plum (purple)",
+      "● Done",
+      "* Actioning… (running Stop hooks… 3/4 · 10s ·",
+      "↓ 1.3k tokens)",
+      "────────────────────────────────────────────────────",
+      "❯",
+      "────────────────────────────────────────────────────"
+    ]
+  }
+}

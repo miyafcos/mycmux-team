@@ -4,7 +4,7 @@ import { HANABI_SCENES, ILLUSTRATIONS, normalizeHanabiSceneId, usesReadingRegion
 import * as available from "../../src/lib/hanabiIllustrations";
 import { watchArtPalette, type Pen } from "../../src/lib/hanabiArtwork";
 import { createHanabiScene, scenerySkyColor } from "../../src/lib/hanabiScenery";
-import { paintNightStill, paintTerminalCue, paintWinterNight, softenReadingHighlights } from "../../src/lib/hanabiCanvas";
+import { paintNightFireworks, paintNightStill, paintWinterNight, softenReadingHighlights } from "../../src/lib/hanabiCanvas";
 import { createNightFireworks } from "../../src/lib/hanabiScene";
 import { normalizeThemeBackground } from "../../src/lib/themeBackgrounds";
 
@@ -41,7 +41,7 @@ describe("independently registered illustrations", () => {
       terminalOpacity: 0.43 })).toMatchObject({ mode: "scene", sceneId: "winter-night", completionFireworks: false,
       terminalOpacity: 0.43 });
   });
-  it.each(ILLUSTRATIONS)("draws $label without a second clock, and suppresses motion under a full terminal", design => {
+  it.each(ILLUSTRATIONS)("animates $label on one clock with or without a full terminal", design => {
     const offscreen = vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockImplementation(() => painter().ctx);
     const still = document.createElement("canvas");
     const scene = createHanabiScene(design.id, 1280, 800);
@@ -57,10 +57,13 @@ describe("independently registered illustrations", () => {
     expect(render(24400, true)).toEqual(render(0));
     expect(render(7100)).toEqual(render(7100));
     expect(offscreen).toHaveBeenCalledTimes(layers);
+    const start = render(0), later = render(9450);
+    expect(start).not.toEqual(later);
     scene.layout.motionRects = [{ left: 0, top: 0, right: 1280, bottom: 800 }];
-    expect(render(0)).toEqual(render(9450));
-    scene.layout.motionRects = [];
-    expect(render(0)).not.toEqual(render(9450));
+    expect(render(0)).toEqual(start);
+    expect(render(9450)).toEqual(later);
+    expect(render(9450, true)).toEqual(start);
+    expect(offscreen).toHaveBeenCalledTimes(layers);
   });
   it.each(ILLUSTRATIONS)("gives $label a brighter light sky without changing the scene", design => {
     const scene = createHanabiScene(design.id, 1440, 900);
@@ -149,22 +152,28 @@ describe("independently registered illustrations", () => {
     expect(reentry).toBeDefined();
     expect(Math.max(...reentry!)).toBeLessThan(scene.width * 0.1);
   });
-  it("holds the windmill and high clouds still while their entire paths are under text", () => {
+  it("keeps the windmill turning and both clouds drifting behind separate text panels", () => {
     vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockImplementation(() => painter().ctx);
     const design = available.paperSky;
     const scene = createHanabiScene(design.id, 1440, 900);
     const layers = (t: number) => {
       const { ctx, calls } = painter();
       design.motion(ctx, scene, scene.scenery!, t);
-      return calls.filter(c => c[0] === "translate" || c[0] === "rotate");
+      return {
+        clouds: calls.filter(c => c[0] === "translate").slice(0, 2).map(c => c[2]),
+        sails: calls.find(c => c[0] === "rotate")?.[2],
+      };
     };
-    const initial = layers(0);
-    expect(layers(6)).not.toEqual(initial);
+    const initial = layers(0), later = layers(6);
+    expect(later.sails).not.toBe(initial.sails);
+    expect(later.clouds[0]).not.toBe(initial.clouds[0]);
+    expect(later.clouds[1]).not.toBe(initial.clouds[1]);
     scene.layout.motionRects = [
       { left: 0, top: 0, right: 1440, bottom: 150 },
       { left: 950, top: 590, right: 1210, bottom: 800 },
     ];
-    expect(layers(6)).toEqual(layers(0));
+    expect(layers(0)).toEqual(initial);
+    expect(layers(6)).toEqual(later);
   });
   it.each(ILLUSTRATIONS)("has finite still geometry on very small or narrow $label surfaces", ({ id }) => {
     for (const [width, height] of [[1, 1], [240, 150], [450, 900], [1440, 520]]) {
@@ -175,22 +184,21 @@ describe("independently registered illustrations", () => {
       expect(calls.filter(c => c[0] === "save")).toHaveLength(calls.filter(c => c[0] === "restore").length);
     }
   });
-  it.each(ILLUSTRATIONS)("clips the fallback light of $label to terminals and excludes overlapping text", ({ id }) => {
+  it.each(ILLUSTRATIONS)("lights $label through overlapping terminal and text regions in a single sky pass", ({ id }) => {
     const scene = createHanabiScene(id, 1280, 800);
     const { ctx, calls } = painter();
-    const terminals = [{ left: 40, top: 40, right: 1200, bottom: 800 }];
-    const text = [{ left: 330, top: 685, right: 800, bottom: 775 }];
     const fire = createNightFireworks("done", 1280, 800, 0, 34, {}, id);
-    paintTerminalCue(ctx, scene, 340, [], terminals, text);
-    paintTerminalCue(ctx, scene, 340, fire, [], text);
+    scene.layout.motionRects = [
+      { left: 40, top: 40, right: 1200, bottom: 800 },
+      { left: 330, top: 685, right: 800, bottom: 775 },
+    ];
+    paintNightFireworks(ctx, scene, 340, []);
     expect(calls).toHaveLength(0);
-    paintTerminalCue(ctx, scene, 340, fire, terminals, text);
-    expect(calls.filter(c => c[0] === "rect").map(c => c.slice(2))).toEqual([
-      [40, 40, 1160, 760], [0, 0, 1280, 800], [320, 675, 490, 110],
-    ]);
-    expect(calls.filter(c => c[0] === "clip").map(c => c.slice(2))).toEqual([[], ["evenodd"]]);
+    paintNightFireworks(ctx, scene, 340, fire);
+    expect(calls.filter(c => c[0] === "clip" || c[0] === "rect")).toEqual([]);
     expect(calls.filter(c => c[0] === "fillRect")).toHaveLength(11);
-    expect(calls.at(-1)?.[0]).toBe("restore");
+    expect(ctx.globalCompositeOperation).toBe("source-over");
+    expect(ctx.globalAlpha).toBe(1);
   });
   it("softens highlights once across overlapping ink without changing light themes or empty sky", () => {
     const scene = createHanabiScene("lantern-river", 1280, 800);

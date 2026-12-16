@@ -41,16 +41,16 @@ describe("shared dashboard option A", () => {
   });
 
   it("uses 208/534/208 at 958 and preserves 256/600/336 at 1200", () => {
-    expect(dashboardPanelWidths(958, 336)).toEqual({ sessionListWidth: 208, chatWidth: 534, minimapWidth: 208, compact: true });
-    expect(dashboardPanelWidths(1200, 336)).toEqual({ sessionListWidth: 256, chatWidth: 600, minimapWidth: 336, compact: false });
-    expect(dashboardPanelWidths(1120, 336).compact).toBe(false);
-    expect(dashboardPanelWidths(1119, 336).compact).toBe(true);
+    expect(dashboardPanelWidths(958, null)).toEqual({ sessionListWidth: 208, chatWidth: 534, minimapWidth: 208, compact: true });
+    expect(dashboardPanelWidths(1200, null)).toEqual({ sessionListWidth: 256, chatWidth: 600, minimapWidth: 336, compact: false });
+    expect(dashboardPanelWidths(1120, null).compact).toBe(false);
+    expect(dashboardPanelWidths(1119, null).compact).toBe(true);
   });
 
   it("derives compact widths without overwriting a saved splitter preference", () => {
     useDashboardViewStore.setState({ minimapWidth: 480 });
     const write = vi.spyOn(Storage.prototype, "setItem");
-    expect(dashboardPanelWidths(958, useDashboardViewStore.getState().minimapWidth).minimapWidth).toBe(208);
+    expect(dashboardPanelWidths(958, useDashboardViewStore.getState().minimapWidth).minimapWidth).toBe(382);
     expect(dashboardPanelWidths(1600, useDashboardViewStore.getState().minimapWidth).minimapWidth).toBe(480);
     expect(useDashboardViewStore.getState().minimapWidth).toBe(480);
     expect(write).not.toHaveBeenCalled();
@@ -68,7 +68,7 @@ describe("shared dashboard option A", () => {
   });
 
   it("keeps a collapsed list collapsed while making room for reading", () => {
-    expect(dashboardPanelWidths(958, 600, true)).toEqual({ sessionListWidth: 32, chatWidth: 710, minimapWidth: 208, compact: true });
+    expect(dashboardPanelWidths(958, 600, true)).toEqual({ sessionListWidth: 32, chatWidth: 487, minimapWidth: 431, compact: true });
   });
 
   it("keeps the legacy terminal focus ring inside the clipped host with a scoped child selector", async()=>{

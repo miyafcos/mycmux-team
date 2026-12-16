@@ -16,7 +16,7 @@ use std::io::{Read, Seek};
 use std::path::{Path, PathBuf};
 use zip::ZipArchive;
 
-use super::local_path::decode_local_file_target;
+use super::local_path::{decode_local_file_target, is_local_file_target};
 use super::{element_name, ensure_artifact_file_within_read_limit, escape_html, text_content};
 fn office_kind_label(path: &Path) -> &'static str {
     match path
@@ -820,6 +820,11 @@ fn external_media_host(target: &str) -> String {
 /// An external picture must name an absolute local file. A relative link
 /// would resolve against the process's working directory, not the document.
 fn local_media_path(target: &str) -> Option<PathBuf> {
+    // A bare OS path can name a different file from the decoded URI spelling.
+    if !target.contains("://") {
+        let path = Path::new(target);
+        return (path.is_absolute() && is_local_file_target(target)).then(|| path.to_path_buf());
+    }
     let path = PathBuf::from(decode_local_file_target(target)?);
     path.is_absolute().then_some(path)
 }
@@ -2740,6 +2745,17 @@ mod tests {
     }
 
     #[test]
+    fn external_picture_cannot_open_a_user_accessible_share() {
+        // Stop at the path check so a failure cannot query a network share.
+        for target in [
+            r"\\fileserver.example.test\share\chart.png",
+            "file://fileserver.example.test/share/chart.png",
+        ] {
+            assert!(local_media_path(target).is_none(), "{target}");
+        }
+    }
+
+    #[test]
     fn remote_media_is_rejected_before_metadata() {
         // Only inspect the path that would be passed to metadata. Even if
         // this regresses, the test must never probe a real share.
@@ -2769,6 +2785,46 @@ mod tests {
         for target in [r"C:\pictures\NUL.png", "file:///C:/AUX.png", r"C:\a:stream.png"] {
             assert!(local_media_path(target).is_none(), "{target}");
         }
+    }
+
+    #[test]
+    fn external_picture_absolute_path_keeps_a_literal_percent_escape() {
+        let dir = tempfile::tempdir().unwrap();
+        let picture = dir.path().join("chart%20final.png");
+        std::fs::write(&picture, PNG_BYTES).unwrap();
+        // Both names exist and both look like PNGs. Check which bytes the reader sees.
+        let other = [PNG_BYTES, b"other"].concat();
+        std::fs::write(dir.path().join("chart final.png"), other).unwrap();
+
+        let html = docx_preview(
+            &word_document(&format!(
+                "<w:p><w:r>{}</w:r></w:p>",
+                inline_picture("rId4", None)
+            )),
+            &relationships(&[("rId4", picture.to_str().unwrap(), true)]),
+            &[],
+        );
+
+        assert!(html.contains(&format!(
+            "<img src=\"data:image/png;base64,{}\"",
+            base64_encode(PNG_BYTES)
+        )));
+    }
+
+    #[test]
+    fn external_picture_file_uri_decodes_spaces_once() {
+        let (uri, path) = if cfg!(windows) {
+            (
+                "file:///C:/docs/chart%20final%2520.png",
+                "C:/docs/chart final%20.png",
+            )
+        } else {
+            (
+                "file:///docs/chart%20final%2520.png",
+                "/docs/chart final%20.png",
+            )
+        };
+        assert_eq!(local_media_path(uri).as_deref(), Some(Path::new(path)));
     }
 
     #[test]

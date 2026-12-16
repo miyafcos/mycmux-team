@@ -132,6 +132,33 @@ def test_bundled_bind_instructions_use_a_portable_python_launcher():
     assert "python.exe" not in instructions
 
 
+def test_dispatch_spawn_does_not_require_unpackaged_helpers():
+    skill = PACK / "session-dispatch"
+    instructions = (skill / "SKILL.md").read_text(encoding="utf-8")
+    for rule in sync.packignore_rules(skill):
+        if rule.endswith(".py"):
+            assert rule not in instructions
+
+
+def test_relay_notice_points_to_the_portable_inbox_command():
+    import runpy
+
+    scripts = PACK / "session-dispatch/scripts"
+    notice = runpy.run_path(str(scripts / "relay_box.py"))["WAKE_TEXT"]
+    assert (scripts / "dispatch_relay.py").is_file()
+    assert 'python3 -X utf8 "$HOME/.claude/skills/session-dispatch/scripts/dispatch_relay.py" inbox' in notice
+    assert "AppData" not in notice and "python.exe" not in notice
+
+
+def test_portable_bridge_ask_tests_stub_the_same_cli_lookup_as_main():
+    # Both CLI entry tests must stop before discovery, including outside a checkout.
+    path = "scripts/tests/test_ask_safety_261213.py"
+    live = b'monkeypatch.setattr(BRIDGE, "resolve_repo", lambda _: None)\n'
+    bundled = b'monkeypatch.setattr(BRIDGE, "resolve_agent_cli", lambda: None)\n'
+    assert sync.portable("mycmux-bridge", path, live * 2) == (path, bundled * 2)
+    assert sync.portable("mycmux-bridge", path, bundled) == (path, bundled)
+
+
 def test_bundled_deliverable_instructions_state_the_ledger_limits():
     instructions = (PACK / "session-dispatch/SKILL.md").read_text(encoding="utf-8")
     ledger = (PACK / "session-dispatch/scripts/dispatch_ledger.py").read_text(encoding="utf-8")

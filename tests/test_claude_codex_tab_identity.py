@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import uuid
 
 import pytest
@@ -37,8 +38,45 @@ CASES = [
 ]
 
 
+def test_pytest_isolates_the_invoking_pane_before_collection(tmp_path: Path) -> None:
+    # A launcher that inherits these three values can register a new conversation
+    # in the caller's tab even if the test provides its own Claude home.
+    shutil.copyfile(ROOT / "tests/conftest.py", tmp_path / "conftest.py")
+    (tmp_path / "test_child.py").write_text(
+        "import os\n"
+        "inherited = {key.upper() for key in os.environ}\n"
+        "def test_child():\n"
+        "    assert not inherited.intersection({'MYCMUX_PANE_SESSION_ID', 'MYCMUX_TAB_ID',\n"
+        "        'MYCMUX_SESSION_ID', 'MYCMUX_RUNTIME_DIR', 'MYCMUX_FUTURE_KEY', '__CMUX_LAUNCHER_DONE'})\n"
+        "    assert os.environ['MYCMUX_REQUIRE_PS51'] == '1'\n",
+        encoding="utf-8",
+    )
+    env = dict(
+        os.environ,
+        MYCMUX_PANE_SESSION_ID=f"pty-parent-{TAB_ID}",
+        MYCMUX_TAB_ID=TAB_ID,
+        MYCMUX_SESSION_ID=TAB_ID,
+        MYCMUX_RUNTIME_DIR=str(tmp_path / "parent-runtime"),
+        Mycmux_Future_Key="from-parent",
+        __CMUX_LAUNCHER_DONE="1",
+        MYCMUX_REQUIRE_PS51="1",
+        PYTEST_DISABLE_PLUGIN_AUTOLOAD="1",
+        PYTHONIOENCODING="utf-8",
+    )
+    env.pop("PYTEST_ADDOPTS", None)
+    result = subprocess.run(
+        [sys.executable, "-B", "-m", "pytest", "-q", "-p", "no:cacheprovider", "test_child.py"],
+        cwd=tmp_path, env=env, capture_output=True, text=True, encoding="utf-8", timeout=30,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
 def launch_arguments(shell: str, arguments: list[str], tmp_path: Path, *, pane: str = "test-pty", tab: str = TAB_ID, existing: bytes | None = None) -> tuple[list[str], Path]:
-    environment = os.environ.copy()
+    home = tmp_path / "home"
+    home.mkdir()
+    environment = {key: os.environ[key] for key in (
+        "PATH", "SystemRoot", "SystemDrive", "WINDIR", "COMSPEC", "PATHEXT", "TEMP", "TMP",
+    ) if key in os.environ}
     (tmp_path / "uuid.py").write_text('raise RuntimeError("untrusted working directory import")\n', encoding="utf-8")
     runtime = tmp_path / "runtime with spaces"
     if existing is not None:
@@ -46,6 +84,8 @@ def launch_arguments(shell: str, arguments: list[str], tmp_path: Path, *, pane: 
         mapping.parent.mkdir(parents=True)
         mapping.write_bytes(existing)
     environment.update(
+        HOME=str(home),
+        USERPROFILE=str(home),
         MYCMUX_PANE_SESSION_ID=pane,
         MYCMUX_TAB_ID=tab,
         MYCMUX_RUNTIME_DIR=str(runtime),
@@ -92,6 +132,7 @@ claude-codex @arguments
         stdin = script
     result = subprocess.run(command, input=stdin, cwd=tmp_path, env=environment, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=20)
     assert result.returncode == 0, result.stdout + result.stderr
+    assert not (home / ".mycmux").exists()
     return json.loads(result.stdout), runtime / "pane-sessions" / f"{tab}.txt"
 
 

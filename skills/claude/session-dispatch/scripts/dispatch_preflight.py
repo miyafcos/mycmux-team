@@ -93,6 +93,20 @@ def required_routes(spec):
 def preflight(cwd, *, spec=None, home=None, doctor_fn=None, ensure_fn=None):
     home = Path(home or Path.home())
     warnings = []
+    text = ""
+    if spec:
+        from time import time
+        from relay_box import RESERVATION_UNKNOWN, preflight_marker
+        import sqlite3
+        root = home / ".claude" / "dispatch" / "relay"
+        try:
+            raw = Path(spec).read_bytes()
+            text = raw.decode("utf-8-sig")
+            message = preflight_marker(root, spec, raw, time())
+        except (OSError, ValueError, sqlite3.Error):
+            message = RESERVATION_UNKNOWN
+        if message:
+            return {"ok": False, "exit_code": 4, "warnings": [message]}
     project = None
     try:
         project = prepare_project(home / ".claude.json", cwd)
@@ -116,7 +130,6 @@ def preflight(cwd, *, spec=None, home=None, doctor_fn=None, ensure_fn=None):
         routes = doctor_routes(output)
     except (OSError, subprocess.TimeoutExpired):
         code, routes = 1, {}
-    text = Path(spec).read_text(encoding="utf-8") if spec else ""
     required = required_routes(text)
     dead = sorted(name for name in required if routes.get(name) != "ok")
     if code and not dead:

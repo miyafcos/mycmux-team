@@ -1,0 +1,684 @@
+{
+  "source": "Claude Code AskUserQuestion, Haiku, 2026-12-13. One background ConPTY at 52, 65 and 80 columns, 24 rows. Each questions array is the exact source supplied to the test session. Frames from bridge read --lines 80 exclude preceding history. No transcripts.",
+  "forms": [
+    {
+      "questions": [
+        {
+          "header": "見本",
+          "question": "見本を選びます（試作）。\nC:/demo/materials/20261213/blue_sheet/edition_0123456789/PLAN.md\n\n次の段落。**太字** と `code`、青い空 🌈 です。",
+          "multiSelect": true,
+          "options": [
+            {
+              "label": "空の写真と青い海の写真を左右に並べた横長の展示用ポスター",
+              "description": "見本の左には青い空、右には青い海を配置します。日付は右下の余白に記載します。"
+            },
+            {
+              "label": "白",
+              "description": "白い紙"
+            }
+          ]
+        }
+      ],
+      "screens": {
+        "52": [
+          [
+            "────────────────────────────────────────────────────",
+            "Ask · 見本",
+            "│ 見本を選びます（試作）。",
+            "│ C:/demo/materials/20261213/blue_sheet/edition_",
+            "│ 0123456789/PLAN.md",
+            "│",
+            "│ 次の段落。**太字** と `code`、青い空 🌈 です。",
+            "❯ 1. [ ] 空の写真と青い海の写真を左右に並べた横",
+            "長の展示用ポスター",
+            "見本の左には青い空、右には青い海を配置",
+            "します。日付は右下の余白に記載します。",
+            "2. [ ] 白",
+            "白い紙",
+            "3. [ ] Type something else",
+            "Submit",
+            "space to toggle · esc to cancel"
+          ]
+        ],
+        "65": [
+          [
+            "─────────────────────────────────────────────────────────────────",
+            "Ask · 見本",
+            "│ 見本を選びます（試作）。",
+            "│ C:/demo/materials/20261213/blue_sheet/edition_0123456789/PL",
+            "│ AN.md",
+            "│",
+            "│ 次の段落。**太字** と `code`、青い空 🌈 です。",
+            "❯ 1. [ ] 空の写真と青い海の写真を左右に並べた横長の展示用ポス",
+            "ター",
+            "見本の左には青い空、右には青い海を配置します。日付は",
+            "右下の余白に記載します。",
+            "2. [ ] 白",
+            "白い紙",
+            "3. [ ] Type something else",
+            "Submit",
+            "↑/↓ to navigate · space to toggle · esc to cancel"
+          ]
+        ],
+        "80": [
+          [
+            "────────────────────────────────────────────────────────────────────────────────",
+            "Ask · 見本",
+            "│ 見本を選びます（試作）。",
+            "│ C:/demo/materials/20261213/blue_sheet/edition_0123456789/PLAN.md",
+            "│",
+            "│ 次の段落。**太字** と `code`、青い空 🌈 です。",
+            "❯ 1. [ ] 空の写真と青い海の写真を左右に並べた横長の展示用ポスター",
+            "見本の左には青い空、右には青い海を配置します。日付は右下の余白に記",
+            "載します。",
+            "2. [ ] 白",
+            "白い紙",
+            "3. [ ] Type something else",
+            "Submit",
+            "↑/↓ to navigate · space to toggle · esc to cancel"
+          ]
+        ]
+      }
+    },
+    {
+      "questions": [
+        {
+          "header": "図",
+          "question": "図を選んでください。\nhttps://example.org/pictures/collection/2026/abcdefghijk/landscape/photo.html?size=medium",
+          "multiSelect": false,
+          "options": [
+            {
+              "label": "朝の湖",
+              "description": "遠くの山と朝の日差しが湖の水面に映っています。手前の小舟も残してください。"
+            },
+            {
+              "label": "夜の海",
+              "description": "夜の見本"
+            }
+          ]
+        },
+        {
+          "header": "紙",
+          "question": "紙の種類です。\n  A. 厚い紙\n  B. 薄い紙\nどちらにしますか？",
+          "multiSelect": false,
+          "options": [
+            {
+              "label": "厚紙",
+              "description": "しっかりした紙"
+            },
+            {
+              "label": "薄紙",
+              "description": "折りやすい紙"
+            }
+          ]
+        }
+      ],
+      "screens": {
+        "52": [
+          [
+            "────────────────────────────────────────────────────",
+            "Ask  図   紙   Submit",
+            "│ 図を選んでください。",
+            "│ https://example.org/pictures/collection/2026/a",
+            "│ bcdefghijk/landscape/photo.html?size=medium",
+            "❯ 1. 朝の湖",
+            "遠くの山と朝の日差しが湖の水面に映っていま",
+            "す。手前の小舶も残してください。",
+            "2. 夜の海",
+            "夜の見本",
+            "3. Type something else",
+            "←/→ to switch · enter to select · esc to cancel"
+          ],
+          [
+            "────────────────────────────────────────────────────",
+            "Ask  図 ✔   紙   Submit",
+            "│ 紙の種類です。",
+            "│   A. 厚い紙",
+            "│   B. 薄い紙",
+            "│ どちらにしますか？",
+            "❯ 1. 厚紙",
+            "しっかりした紙",
+            "2. 薄紙",
+            "折りやすい紙",
+            "3. Type something else",
+            "←/→ to switch · enter to select · esc to cancel"
+          ]
+        ],
+        "65": [
+          [
+            "─────────────────────────────────────────────────────────────────",
+            "Ask  図   紙   Submit",
+            "│ 図を選んでください。",
+            "│ https://example.org/pictures/collection/2026/abcdefghijk/la",
+            "│ ndscape/photo.html?size=medium",
+            "❯ 1. 朝の湖",
+            "遠くの山と朝の日差しが湖の水面に映っています。手前の小舶",
+            "も残してください。",
+            "2. 夜の海",
+            "夜の見本",
+            "3. Type something else",
+            "←/→ to switch · enter to select · esc to cancel"
+          ],
+          [
+            "─────────────────────────────────────────────────────────────────",
+            "Ask  図 ✔   紙   Submit",
+            "│ 紙の種類です。",
+            "│   A. 厚い紙",
+            "│   B. 薄い紙",
+            "│ どちらにしますか？",
+            "❯ 1. 厚紙",
+            "しっかりした紙",
+            "2. 薄紙",
+            "折りやすい紙",
+            "3. Type something else",
+            "←/→ to switch · enter to select · esc to cancel"
+          ]
+        ],
+        "80": [
+          [
+            "────────────────────────────────────────────────────────────────────────────────",
+            "Ask  図   紙   Submit",
+            "│ 図を選んでください。",
+            "│ https://example.org/pictures/collection/2026/abcdefghijk/landscape/photo.h",
+            "│ tml?size=medium",
+            "❯ 1. 朝の湖",
+            "遠くの山と朝の日差しが湖の水面に映っています。手前の小舶も残してくださ",
+            "い。",
+            "2. 夜の海",
+            "夜の見本",
+            "3. Type something else",
+            "↑/↓ to navigate · ←/→ to switch · enter to select · esc to cancel"
+          ],
+          [
+            "────────────────────────────────────────────────────────────────────────────────",
+            "Ask  図 ✔   紙   Submit",
+            "│ 紙の種類です。",
+            "│   A. 厚い紙",
+            "│   B. 薄い紙",
+            "│ どちらにしますか？",
+            "❯ 1. 厚紙",
+            "しっかりした紙",
+            "2. 薄紙",
+            "折りやすい紙",
+            "3. Type something else",
+            "↑/↓ to navigate · ←/→ to switch · enter to select · esc to cancel"
+          ]
+        ]
+      },
+      "observation": "Only the first option description has a different character on screen: 小舶 for supplied 小舟. The question and option labels are unchanged."
+    },
+    {
+      "questions": [
+        {
+          "header": "空",
+          "question": "空を選びます。**青空** と `sky` の見出しを見てください。☀️\n\n雨の後に見える色は？",
+          "multiSelect": false,
+          "options": [
+            {
+              "label": "青",
+              "description": "青い紙"
+            },
+            {
+              "label": "白",
+              "description": "白い紙"
+            }
+          ]
+        },
+        {
+          "header": "月",
+          "question": "月の見本を選んでください。",
+          "multiSelect": false,
+          "options": [
+            {
+              "label": "青",
+              "description": "青い紙"
+            },
+            {
+              "label": "白",
+              "description": "白い紙"
+            }
+          ]
+        },
+        {
+          "header": "星",
+          "question": "星の見本を選んでください。",
+          "multiSelect": false,
+          "options": [
+            {
+              "label": "青",
+              "description": "青い紙"
+            },
+            {
+              "label": "白",
+              "description": "白い紙"
+            }
+          ]
+        }
+      ],
+      "screens": {
+        "52": [
+          [
+            "────────────────────────────────────────────────────",
+            "Ask  空   月   星   Submit",
+            "│ 空を選びます。**青空** と `sky`",
+            "│ の見出しを見てください。☀️",
+            "│",
+            "│ 雨の後に見える色は？",
+            "❯ 1. 青",
+            "青い紙",
+            "2. 白",
+            "白い紙",
+            "3. Type something else",
+            "←/→ to switch · enter to select · esc to cancel"
+          ],
+          [
+            "────────────────────────────────────────────────────",
+            "Ask  空 ✔   月   星   Submit",
+            "月の見本を選んでください。",
+            "❯ 1. 青",
+            "青い紙",
+            "2. 白",
+            "白い紙",
+            "3. Type something else",
+            "←/→ to switch · enter to select · esc to cancel"
+          ],
+          [
+            "────────────────────────────────────────────────────",
+            "Ask  空 ✔   月 ✔   星   Submit",
+            "星の見本を選んでください。",
+            "❯ 1. 青",
+            "青い紙",
+            "2. 白",
+            "白い紙",
+            "3. Type something else",
+            "←/→ to switch · enter to select · esc to cancel"
+          ]
+        ],
+        "65": [
+          [
+            "─────────────────────────────────────────────────────────────────",
+            "Ask  空   月   星   Submit",
+            "│ 空を選びます。**青空** と `sky` の見出しを見てください。☀️",
+            "│",
+            "│ 雨の後に見える色は？",
+            "❯ 1. 青",
+            "青い紙",
+            "2. 白",
+            "白い紙",
+            "3. Type something else",
+            "←/→ to switch · enter to select · esc to cancel"
+          ],
+          [
+            "─────────────────────────────────────────────────────────────────",
+            "Ask  空 ✔   月   星   Submit",
+            "月の見本を選んでください。",
+            "❯ 1. 青",
+            "青い紙",
+            "2. 白",
+            "白い紙",
+            "3. Type something else",
+            "←/→ to switch · enter to select · esc to cancel"
+          ],
+          [
+            "─────────────────────────────────────────────────────────────────",
+            "Ask  空 ✔   月 ✔   星   Submit",
+            "星の見本を選んでください。",
+            "❯ 1. 青",
+            "青い紙",
+            "2. 白",
+            "白い紙",
+            "3. Type something else",
+            "←/→ to switch · enter to select · esc to cancel"
+          ]
+        ],
+        "80": [
+          [
+            "────────────────────────────────────────────────────────────────────────────────",
+            "Ask  空   月   星   Submit",
+            "│ 空を選びます。**青空** と `sky` の見出しを見てください。☀️",
+            "│",
+            "│ 雨の後に見える色は？",
+            "❯ 1. 青",
+            "青い紙",
+            "2. 白",
+            "白い紙",
+            "3. Type something else",
+            "↑/↓ to navigate · ←/→ to switch · enter to select · esc to cancel"
+          ],
+          [
+            "────────────────────────────────────────────────────────────────────────────────",
+            "Ask  空 ✔   月   星   Submit",
+            "月の見本を選んでください。",
+            "❯ 1. 青",
+            "青い紙",
+            "2. 白",
+            "白い紙",
+            "3. Type something else",
+            "↑/↓ to navigate · ←/→ to switch · enter to select · esc to cancel"
+          ],
+          [
+            "────────────────────────────────────────────────────────────────────────────────",
+            "Ask  空 ✔   月 ✔   星   Submit",
+            "星の見本を選んでください。",
+            "❯ 1. 青",
+            "青い紙",
+            "2. 白",
+            "白い紙",
+            "3. Type something else",
+            "↑/↓ to navigate · ←/→ to switch · enter to select · esc to cancel"
+          ]
+        ]
+      }
+    },
+    {
+      "questions": [
+        {
+          "header": "A",
+          "question": "Pick 12? Keep 1 2 separate.\nSee C:/sample/abcdefghijklmnopqrstuvwxyz0123456789/folder/PLAN.md",
+          "multiSelect": false,
+          "options": [
+            {
+              "label": "First",
+              "description": "An example label that is deliberately long enough to wrap in a narrow pane."
+            },
+            {
+              "label": "Second",
+              "description": "Another sample"
+            }
+          ]
+        },
+        {
+          "header": "B",
+          "question": "Pick B?",
+          "multiSelect": false,
+          "options": [
+            {
+              "label": "青",
+              "description": "青い紙"
+            },
+            {
+              "label": "白",
+              "description": "白い紙"
+            }
+          ]
+        },
+        {
+          "header": "C",
+          "question": "Pick C?",
+          "multiSelect": false,
+          "options": [
+            {
+              "label": "青",
+              "description": "青い紙"
+            },
+            {
+              "label": "白",
+              "description": "白い紙"
+            }
+          ]
+        },
+        {
+          "header": "D",
+          "question": "Pick D?",
+          "multiSelect": false,
+          "options": [
+            {
+              "label": "青",
+              "description": "青い紙"
+            },
+            {
+              "label": "白",
+              "description": "白い紙"
+            }
+          ]
+        }
+      ],
+      "screens": {
+        "52": [
+          [
+            "────────────────────────────────────────────────────",
+            "Ask  A   B   C   D   Submit",
+            "│ Pick 12? Keep 1 2 separate.",
+            "│ See C:/sample/abcdefghijklmnopqrstuvwxyz012345",
+            "│ 6789/folder/PLAN.md",
+            "❯ 1. First",
+            "An example label that is deliberately long",
+            "enough to wrap in a narrow pane.",
+            "2. Second",
+            "Another sample",
+            "3. Type something else",
+            "←/→ to switch · enter to select · esc to cancel"
+          ],
+          [
+            "────────────────────────────────────────────────────",
+            "Ask  A ✔   B   C   D   Submit",
+            "Pick B?",
+            "❯ 1. 青",
+            "青い紙",
+            "2. 白",
+            "白い紙",
+            "3. Type something else",
+            "←/→ to switch · enter to select · esc to cancel"
+          ],
+          [
+            "────────────────────────────────────────────────────",
+            "Ask  A ✔   B ✔   C   D   Submit",
+            "Pick C?",
+            "❯ 1. 青",
+            "青い紙",
+            "2. 白",
+            "白い紙",
+            "3. Type something else",
+            "←/→ to switch · enter to select · esc to cancel"
+          ],
+          [
+            "────────────────────────────────────────────────────",
+            "Ask  A ✔   B ✔   C ✔   D   Submit",
+            "Pick D?",
+            "❯ 1. 青",
+            "青い紙",
+            "2. 白",
+            "白い紙",
+            "3. Type something else",
+            "←/→ to switch · enter to select · esc to cancel"
+          ]
+        ],
+        "65": [
+          [
+            "─────────────────────────────────────────────────────────────────",
+            "Ask  A   B   C   D   Submit",
+            "│ Pick 12? Keep 1 2 separate.",
+            "│ See C:/sample/abcdefghijklmnopqrstuvwxyz0123456789/folder/P",
+            "│ LAN.md",
+            "❯ 1. First",
+            "An example label that is deliberately long enough to",
+            "wrap in a narrow pane.",
+            "2. Second",
+            "Another sample",
+            "3. Type something else",
+            "←/→ to switch · enter to select · esc to cancel"
+          ],
+          [
+            "─────────────────────────────────────────────────────────────────",
+            "Ask  A ✔   B   C   D   Submit",
+            "Pick B?",
+            "❯ 1. 青",
+            "青い紙",
+            "2. 白",
+            "白い紙",
+            "3. Type something else",
+            "←/→ to switch · enter to select · esc to cancel"
+          ],
+          [
+            "─────────────────────────────────────────────────────────────────",
+            "Ask  A ✔   B ✔   C   D   Submit",
+            "Pick C?",
+            "❯ 1. 青",
+            "青い紙",
+            "2. 白",
+            "白い紙",
+            "3. Type something else",
+            "←/→ to switch · enter to select · esc to cancel"
+          ],
+          [
+            "─────────────────────────────────────────────────────────────────",
+            "Ask  A ✔   B ✔   C ✔   D   Submit",
+            "Pick D?",
+            "❯ 1. 青",
+            "青い紙",
+            "2. 白",
+            "白い紙",
+            "3. Type something else",
+            "←/→ to switch · enter to select · esc to cancel"
+          ]
+        ],
+        "80": [
+          [
+            "────────────────────────────────────────────────────────────────────────────────",
+            "Ask  A   B   C   D   Submit",
+            "│ Pick 12? Keep 1 2 separate.",
+            "│ See C:/sample/abcdefghijklmnopqrstuvwxyz0123456789/folder/PLAN.md",
+            "❯ 1. First",
+            "An example label that is deliberately long enough to wrap in a narrow",
+            "pane.",
+            "2. Second",
+            "Another sample",
+            "3. Type something else",
+            "↑/↓ to navigate · ←/→ to switch · enter to select · esc to cancel"
+          ],
+          [
+            "────────────────────────────────────────────────────────────────────────────────",
+            "Ask  A ✔   B   C   D   Submit",
+            "Pick B?",
+            "❯ 1. 青",
+            "青い紙",
+            "2. 白",
+            "白い紙",
+            "3. Type something else",
+            "↑/↓ to navigate · ←/→ to switch · enter to select · esc to cancel"
+          ],
+          [
+            "────────────────────────────────────────────────────────────────────────────────",
+            "Ask  A ✔   B ✔   C   D   Submit",
+            "Pick C?",
+            "❯ 1. 青",
+            "青い紙",
+            "2. 白",
+            "白い紙",
+            "3. Type something else",
+            "↑/↓ to navigate · ←/→ to switch · enter to select · esc to cancel"
+          ],
+          [
+            "────────────────────────────────────────────────────────────────────────────────",
+            "Ask  A ✔   B ✔   C ✔   D   Submit",
+            "Pick D?",
+            "❯ 1. 青",
+            "青い紙",
+            "2. 白",
+            "白い紙",
+            "3. Type something else",
+            "↑/↓ to navigate · ←/→ to switch · enter to select · esc to cancel"
+          ]
+        ]
+      }
+    }
+  ],
+  "reviews": {
+    "2": [
+      "────────────────────────────────────────────────────────────────────────────────",
+      "Ask  図 ✔   紙 ✔   Submit",
+      "図:  朝の湖",
+      "紙:  厚紙",
+      "❯ 1. Submit answers",
+      "2. Cancel",
+      "↑/↓ to navigate · ←/→ to switch · enter to select · esc to cancel"
+    ],
+    "3": [
+      "────────────────────────────────────────────────────────────────────────────────",
+      "Ask  空 ✔   月 ✔   星 ✔   Submit",
+      "空:  青",
+      "月:  青",
+      "星:  青",
+      "❯ 1. Submit answers",
+      "2. Cancel",
+      "↑/↓ to navigate · ←/→ to switch · enter to select · esc to cancel"
+    ],
+    "4": [
+      "────────────────────────────────────────────────────────────────────────────────",
+      "Ask  A ✔   B ✔   C ✔   D ✔   Submit",
+      "A:  First",
+      "B:  青",
+      "C:  青",
+      "D:  青",
+      "❯ 1. Submit answers",
+      "2. Cancel",
+      "↑/↓ to navigate · ←/→ to switch · enter to select · esc to cancel"
+    ]
+  },
+  "one_steps": [
+    [
+      "────────────────────────────────────────────────────────────────────────────────",
+      "Ask · 見本",
+      "│ 見本を選びます（試作）。",
+      "│ C:/demo/materials/20261213/blue_sheet/edition_0123456789/PLAN.md",
+      "│",
+      "│ 次の段落。**太字** と `code`、青い空 🌈 です。",
+      "❯ 1. [✔] 空の写真と青い海の写真を左右に並べた横長の展示用ポスター",
+      "見本の左には青い空、右には青い海を配置します。日付は右下の余白に記",
+      "載します。",
+      "2. [ ] 白",
+      "白い紙",
+      "3. [ ] Type something else",
+      "Submit",
+      "↑/↓ to navigate · space to toggle · esc to cancel"
+    ],
+    [
+      "────────────────────────────────────────────────────────────────────────────────",
+      "Ask · 見本",
+      "│ 見本を選びます（試作）。",
+      "│ C:/demo/materials/20261213/blue_sheet/edition_0123456789/PLAN.md",
+      "│",
+      "│ 次の段落。**太字** と `code`、青い空 🌈 です。",
+      "1. [✔] 空の写真と青い海の写真を左右に並べた横長の展示用ポスター",
+      "見本の左には青い空、右には青い海を配置します。日付は右下の余白に記",
+      "載します。",
+      "❯ 2. [ ] 白",
+      "白い紙",
+      "3. [ ] Type something else",
+      "Submit",
+      "↑/↓ to navigate · space to toggle · esc to cancel"
+    ],
+    [
+      "────────────────────────────────────────────────────────────────────────────────",
+      "Ask · 見本",
+      "│ 見本を選びます（試作）。",
+      "│ C:/demo/materials/20261213/blue_sheet/edition_0123456789/PLAN.md",
+      "│",
+      "│ 次の段落。**太字** と `code`、青い空 🌈 です。",
+      "1. [✔] 空の写真と青い海の写真を左右に並べた横長の展示用ポスター",
+      "見本の左には青い空、右には青い海を配置します。日付は右下の余白に記",
+      "載します。",
+      "2. [ ] 白",
+      "白い紙",
+      "❯ 3. [ ] Type something else",
+      "Submit",
+      "-- INSERT -- · ↑/↓ to navigate · ctrl+g to edit in Notepad"
+    ],
+    [
+      "────────────────────────────────────────────────────────────────────────────────",
+      "Ask · 見本",
+      "│ 見本を選びます（試作）。",
+      "│ C:/demo/materials/20261213/blue_sheet/edition_0123456789/PLAN.md",
+      "│",
+      "│ 次の段落。**太字** と `code`、青い空 🌈 です。",
+      "1. [✔] 空の写真と青い海の写真を左右に並べた横長の展示用ポスター",
+      "見本の左には青い空、右には青い海を配置します。日付は右下の余白に記",
+      "載します。",
+      "2. [ ] 白",
+      "白い紙",
+      "3. [ ] Type something else",
+      "❯    Submit",
+      "↑/↓ to navigate · enter to confirm · esc to cancel"
+    ]
+  ]
+}

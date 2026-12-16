@@ -372,12 +372,355 @@ fn shared_snapshot(f: &Fixture) -> (Vec<(String, i64, i64, i64)>, f64, i64, i64)
     (cursors, cost, tools, turns)
 }
 
+fn assert_s3_replacement_rejected(middle: &[u8], appended: &[&str]) {
+    let f = Fixture::new();
+    let path = f.write("S3.jsonl", CLAUDE_MIXED_MODELS);
+    f.index(KIND_CLAUDE, false);
+    let snapshot = || {
+        f.conn()
+            .query_row(
+                "SELECT parsed_bytes, parsed_lines, last_indexed, parse_error,
+                    (SELECT count(*) FROM turn WHERE session_id='S3'),
+                    (SELECT sum(output_tokens) FROM turn WHERE session_id='S3'),
+                    (SELECT count(*) FROM usage_occurrence WHERE source_session_id='S3'),
+                    (SELECT sum(output_tokens) FROM rollup_turn_session_day_v2 WHERE session_id='S3')
+                 FROM source_file WHERE session_id='S3'",
+                [],
+                |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, i64>(2)?,
+                        r.get::<_, Option<String>>(3)?,
+                        r.get::<_, i64>(4)?,
+                        r.get::<_, i64>(5)?,
+                        r.get::<_, i64>(6)?,
+                        r.get::<_, i64>(7)?,
+                    ))
+                },
+            )
+            .unwrap()
+    };
+    let before = snapshot();
+    assert_eq!((before.1, before.4, before.6), (3, 3, 3));
+    assert_eq!((before.5, before.7), (100_000_020, 100_000_020));
+
+    let mut bytes = std::fs::read(&path).unwrap();
+    let start = CLAUDE_MIXED_MODELS[0].len() + 1;
+    bytes.splice(
+        start..start + CLAUDE_MIXED_MODELS[1].len(),
+        middle.iter().copied(),
+    );
+    std::fs::write(&path, bytes).unwrap();
+    f.append("S3.jsonl", appended);
+    f.write("S1.jsonl", CLAUDE_SPLIT_REQUEST);
+    for _ in 0..2 {
+        let report = f.index(KIND_CLAUDE, true);
+        assert_eq!(snapshot(), before);
+        assert_eq!(report.reimport.unreadable, 1);
+        assert_eq!(report.reimport.details, ["S3.jsonl（壊れている）"]);
+        assert_eq!(report.errors, [path.to_string_lossy().into_owned()]);
+        assert_eq!(f.count("session"), 2);
+        assert_eq!(f.count("tool_event"), 1);
+    }
+    f.write("S3.jsonl", CLAUDE_MIXED_MODELS);
+    assert_eq!(f.index(KIND_CLAUDE, true).reimport.unreadable, 0);
+    assert_eq!(snapshot().4, 3);
+}
+
+#[test]
+fn full_reingest_keeps_a_previously_readable_turn_when_one_line_breaks() {
+    for byte in [b'!', 0xff] {
+        let mut middle = CLAUDE_MIXED_MODELS[1].as_bytes().to_vec();
+        middle[0] = byte;
+        assert_s3_replacement_rejected(&middle, &[]);
+    }
+}
+
+#[test]
+fn full_reingest_keeps_a_turn_replaced_with_an_empty_line() {
+    assert_s3_replacement_rejected(b"", &[]);
+}
+
+#[test]
+fn full_reingest_keeps_a_turn_replaced_with_equal_length_spaces() {
+    let spaces = vec![b' '; CLAUDE_MIXED_MODELS[1].len()];
+    assert_s3_replacement_rejected(&spaces, &[]);
+}
+
+#[test]
+fn full_reingest_keeps_a_turn_when_one_type_character_changes() {
+    let unknown = CLAUDE_MIXED_MODELS[1].replacen("assistant", "xssistant", 1);
+    assert_s3_replacement_rejected(unknown.as_bytes(), &[]);
+}
+
+#[test]
+fn full_reingest_an_appended_turn_cannot_mask_a_missing_turn() {
+    let extra = CLAUDE_UNKNOWN_MODEL[0].replace("S4", "S3");
+    assert_s3_replacement_rejected(b"\t", &[&extra]);
+}
+
+#[test]
+fn full_reingest_does_not_substitute_a_different_execution_on_the_same_line() {
+    let other = CLAUDE_MIXED_MODELS[1].replace("m2", "m4");
+    assert_s3_replacement_rejected(other.as_bytes(), &[]);
+}
+
+#[test]
+fn full_reingest_keeps_each_streamed_record_even_if_the_turn_still_exists() {
+    let f = Fixture::new();
+    f.write("S1.jsonl", CLAUDE_SPLIT_REQUEST);
+    f.index(KIND_CLAUDE, false);
+    // The two snapshots share an execution key, but only the second has a tool call.
+    f.write(
+        "S1.jsonl",
+        &[CLAUDE_SPLIT_REQUEST[0], CLAUDE_SPLIT_REQUEST[0]],
+    );
+    let report = f.index(KIND_CLAUDE, true);
+    assert_eq!(f.count("tool_event"), 1);
+    assert_eq!(report.reimport.unreadable, 1);
+}
+
+#[test]
+fn full_reingest_accepts_old_and_appended_ignored_lines() {
+    let f = Fixture::new();
+    let unknown = CLAUDE_MIXED_MODELS[1].replacen("assistant", "xssistant", 1);
+    let path = f.write("S3.jsonl", &["", CLAUDE_MIXED_MODELS[0], &unknown, " \t"]);
+    f.index(KIND_CLAUDE, false);
+    assert_eq!(f.count("turn"), 1);
+    f.append("S3.jsonl", &["", CLAUDE_MIXED_MODELS[1], "  ", &unknown]);
+    f.index(KIND_CLAUDE, false);
+    assert_eq!(f.count("turn"), 2);
+    f.append("S3.jsonl", &["", &unknown, CLAUDE_MIXED_MODELS[2], " \t"]);
+    for _ in 0..2 {
+        let report = f.index(KIND_CLAUDE, true);
+        assert!(report.errors.is_empty(), "{report:?}");
+        assert_eq!(report.reimport.unreadable, 0);
+        assert_eq!(f.count("turn"), 3);
+        assert_eq!(f.count("usage_occurrence"), 3);
+        let cursor: (u64, u64, Option<String>) = f
+            .conn()
+            .query_row(
+                "SELECT parsed_bytes, parsed_lines, parse_error FROM source_file",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(cursor, (path.metadata().unwrap().len(), 12, None));
+    }
+}
+
+#[test]
+fn full_reingest_preserves_legacy_turns_without_occurrence_positions() {
+    let f = Fixture::new();
+    f.write("S3.jsonl", CLAUDE_MIXED_MODELS);
+    f.conn()
+        .execute_batch(
+            "CREATE TRIGGER legacy BEFORE INSERT ON usage_occurrence
+             BEGIN SELECT RAISE(IGNORE); END;",
+        )
+        .unwrap();
+    f.index(KIND_CLAUDE, false);
+    assert_eq!(f.count("usage_occurrence"), 0);
+    f.conn()
+        .execute(
+            "UPDATE turn SET usage_state='legacy', execution_key=NULL",
+            [],
+        )
+        .unwrap();
+    let extra = CLAUDE_UNKNOWN_MODEL[0].replace("S4", "S3");
+    f.write(
+        "S3.jsonl",
+        &[CLAUDE_MIXED_MODELS[0], "", CLAUDE_MIXED_MODELS[2], &extra],
+    );
+    let report = f.index(KIND_CLAUDE, true);
+    let total: i64 = f
+        .conn()
+        .query_row("SELECT sum(output_tokens) FROM turn", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(total, 100_000_020);
+    assert_eq!(report.reimport.unreadable, 1);
+
+    f.write("S3.jsonl", CLAUDE_MIXED_MODELS);
+    assert_eq!(f.index(KIND_CLAUDE, true).reimport.unreadable, 0);
+}
+
+#[test]
+fn full_reingest_checks_legacy_codex_turns_alongside_newer_occurrences() {
+    let f = Fixture::new();
+    let mut lines = CODEX_TOKEN_COUNTS.to_vec();
+    lines[2] = "";
+    f.write("CX1.jsonl", &lines);
+    f.index(KIND_CODEX, false);
+    assert_eq!(f.count("usage_occurrence"), 1);
+    // A pre-v3 turn has a native key, but no usage_occurrence or execution key.
+    let ts = crate::ailog::parse_ts(Some("2026-08-04T00:00:02Z")).unwrap();
+    f.conn()
+        .execute(
+            "INSERT INTO turn(kind,session_id,seq,request_id,ts,output_tokens)
+             VALUES ('codex','CX1',1,?1,?2,100)",
+            params![format!("tc:1:{ts}:1100"), ts],
+        )
+        .unwrap();
+    let report = f.index(KIND_CODEX, true);
+    assert_eq!(f.count("turn"), 2);
+    assert_eq!(report.reimport.unreadable, 1);
+
+    f.write("CX1.jsonl", CODEX_TOKEN_COUNTS);
+    assert_eq!(f.index(KIND_CODEX, true).reimport.unreadable, 0);
+    assert_eq!(f.count("usage_occurrence"), 2);
+    assert_eq!(f.count("turn"), 2);
+}
+
+#[test]
+fn full_reingest_accepts_codex_fork_records_reassigned_to_the_parent() {
+    let f = Fixture::new();
+    f.write("CX1.jsonl", &CODEX_TOKEN_COUNTS[..3]);
+    let fork = r#"{"type":"session_meta","payload":{"id":"child","forked_from_id":"CX1"}}"#;
+    f.write(
+        "child.jsonl",
+        &[fork, CODEX_TOKEN_COUNTS[1], CODEX_TOKEN_COUNTS[2]],
+    );
+    f.index(KIND_CODEX, false);
+    assert_eq!(f.count("turn"), 1);
+    assert_eq!(f.count("usage_occurrence"), 2);
+
+    f.append("child.jsonl", &["", CODEX_TOKEN_COUNTS[3]]);
+    let report = f.index(KIND_CODEX, true);
+    assert!(report.errors.is_empty(), "{report:?}");
+    assert_eq!(f.count("turn"), 2);
+    assert_eq!(f.count("usage_occurrence"), 3);
+}
+
+#[test]
+fn full_reingest_keeps_grok_turns_when_the_completion_becomes_unknown() {
+    let f = Fixture::new();
+    f.write("G1/updates.jsonl", GROK_UPDATES);
+    f.index(KIND_GROK, false);
+    assert_eq!(f.count("turn"), 1);
+    let changed = GROK_UPDATES
+        .join("\n")
+        .replace("turn_completed", "turn_xompleted");
+    f.write("G1/updates.jsonl", &[&changed]);
+    let report = f.index(KIND_GROK, true);
+    assert_eq!(f.count("turn"), 1);
+    assert_eq!(report.reimport.unreadable, 1);
+    f.write("G1/updates.jsonl", GROK_UPDATES);
+    assert_eq!(f.index(KIND_GROK, true).reimport.unreadable, 0);
+}
+
+#[test]
+fn full_reingest_matches_grok_turns_across_both_sources_of_a_session() {
+    let f = Fixture::new();
+    f.write("a/updates.jsonl", GROK_UPDATES);
+    let other = GROK_UPDATES
+        .last()
+        .unwrap()
+        .replace("P1", "P2")
+        .replace("G1-6", "G1-7");
+    f.write("b/updates.jsonl", &[&other]);
+    f.index(KIND_GROK, false);
+    assert_eq!(f.count("session"), 1);
+    assert_eq!(f.count("turn"), 2);
+
+    let report = f.index(KIND_GROK, true);
+    assert!(report.errors.is_empty(), "{report:?}");
+    assert_eq!(f.count("source_file"), 2);
+    assert_eq!(f.count("turn"), 2);
+}
+
+#[test]
+fn full_reingest_distinguishes_an_old_skip_from_a_new_error_at_another_line() {
+    let f = Fixture::new();
+    f.write("S2.jsonl", &["{", CLAUDE_IO_SESSION[1], CLAUDE_IO_SESSION[2]]);
+    let initial = f.index(KIND_CLAUDE, true);
+    assert_eq!(initial.reimport.unreadable, 0);
+    let before = shared_snapshot(&f);
+    assert!(before.2 > 0);
+    f.write("S2.jsonl", &[CLAUDE_IO_SESSION[0], "{", CLAUDE_IO_SESSION[2]]);
+    let report = f.index(KIND_CLAUDE, true);
+    assert_eq!(shared_snapshot(&f), before);
+    assert_eq!(report.reimport.unreadable, 1);
+}
+
+#[test]
+fn full_reingest_keeps_codex_checkpoints_when_the_replacement_archive_has_a_bad_line() {
+    let f = Fixture::new();
+    let original = f.write("CX1.jsonl", CODEX_TOKEN_COUNTS);
+    f.index_with_archive(KIND_CODEX, false);
+    let snapshot = || f.conn().query_row(
+        "SELECT sf.path, sf.parsed_bytes, sf.parsed_lines, cp.source_fingerprint, cp.state_json,
+                (SELECT count(*) FROM usage_occurrence), (SELECT count(*) FROM turn)
+         FROM source_file sf JOIN usage_checkpoint cp ON cp.source_path=sf.path",
+        [], |r| Ok((
+            r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?,
+            r.get::<_, String>(3)?, r.get::<_, String>(4)?, r.get::<_, i64>(5)?, r.get::<_, i64>(6)?,
+        )),
+    ).unwrap();
+    let before = snapshot();
+    assert!(before.5 > 0 && before.6 > 0);
+    std::fs::rename(original, f.archive.join("unavailable")).unwrap();
+    let mut corrupt = CODEX_TOKEN_COUNTS.to_vec();
+    for replacement in ["{", "   "] {
+        corrupt[2] = replacement;
+        f.write_gzip(KIND_CODEX, "CX1.jsonl.gz", &corrupt);
+        let report = f.index_with_archive(KIND_CODEX, true);
+        assert_eq!(report.reimport.details, ["CX1.jsonl.gz（壊れている）"]);
+        assert_eq!(snapshot(), before);
+    }
+}
+
+#[test]
+fn full_reingest_remembers_skips_across_appends_until_a_line_is_repaired() {
+    use std::io::Write;
+
+    let f = Fixture::new();
+    let file = f.write("S2.jsonl", &[CLAUDE_IO_SESSION[0], "{"]);
+    f.index(KIND_CLAUDE, false);
+    std::fs::OpenOptions::new().append(true).open(&file).unwrap()
+        .write_all(b"\n\xff\n").unwrap();
+    f.append("S2.jsonl", &[CLAUDE_IO_SESSION[2]]);
+    f.index(KIND_CLAUDE, false);
+    assert_eq!(f.index(KIND_CLAUDE, true).reimport.unreadable, 0);
+
+    // Line 2 is now readable. Keeping line 4 invalid must not hide a later regression at 2.
+    let mut lines = vec![CLAUDE_IO_SESSION[0], CLAUDE_IO_SESSION[1], "", "{", CLAUDE_IO_SESSION[2]];
+    f.write("S2.jsonl", &lines);
+    assert_eq!(f.index(KIND_CLAUDE, true).reimport.unreadable, 0);
+    let repaired = shared_snapshot(&f);
+    assert!(repaired.2 > 0);
+    lines[1] = "{";
+    f.write("S2.jsonl", &lines);
+    assert_eq!(f.index(KIND_CLAUDE, true).reimport.unreadable, 1);
+    assert_eq!(shared_snapshot(&f), repaired);
+}
+
+#[test]
+fn full_reingest_preserves_rows_if_an_older_database_only_recorded_a_skip_count() {
+    let f = Fixture::new();
+    f.write("S2.jsonl", &[CLAUDE_IO_SESSION[0], CLAUDE_IO_SESSION[1], "{"]);
+    f.index(KIND_CLAUDE, false);
+    // Simulate a pre-upgrade database with parse_error but no recorded positions.
+    assert_eq!(f.conn().execute(
+        "UPDATE index_state SET key='legacy-unrelated' WHERE key GLOB 'skipped_lines:*'", [],
+    ).unwrap(), 1);
+    let before = shared_snapshot(&f);
+    f.write("S2.jsonl", &[CLAUDE_IO_SESSION[0], "{", CLAUDE_IO_SESSION[2]]);
+    assert_eq!(f.index(KIND_CLAUDE, true).reimport.unreadable, 1);
+    assert_eq!(shared_snapshot(&f), before);
+
+    f.write("S2.jsonl", CLAUDE_IO_SESSION);
+    assert_eq!(f.index(KIND_CLAUDE, true).reimport.unreadable, 0);
+}
+
 #[test]
 fn records_r2_shared_source_mismatch_never_commits_half_a_session() {
     use crate::ailog::index::{self, IndexOptions};
     use std::sync::{Arc, atomic::AtomicBool};
 
-    for reverse in [false, true] {
+    for (reverse, corrupt) in [false, true].into_iter().flat_map(|reverse| {
+        [None, Some("{"), Some(" ")].map(|corrupt| (reverse, corrupt))
+    }) {
         let f = Fixture::new();
         f.write("a.jsonl", &CLAUDE_IO_SESSION[..2]);
         f.write("b.jsonl", &CLAUDE_IO_SESSION[2..]);
@@ -386,7 +729,13 @@ fn records_r2_shared_source_mismatch_never_commits_half_a_session() {
         let before = shared_snapshot(&f);
         assert_eq!(before.0.len(), 2);
         assert!(before.2 > 0);
-        f.write("a.jsonl", &CLAUDE_IO_SESSION[..1]);
+        let detail = if let Some(line) = corrupt {
+            f.write("a.jsonl", &[CLAUDE_IO_SESSION[0], line]);
+            "a.jsonl（壊れている）"
+        } else {
+            f.write("a.jsonl", &CLAUDE_IO_SESSION[..1]);
+            "a.jsonl（途中で短くなった）"
+        };
         f.append("c.jsonl", &CLAUDE_SPLIT_REQUEST[1..]);
         let mut opts = IndexOptions::new(f.db.clone());
         opts.roots = vec![(KIND_CLAUDE, f.logs.clone())];
@@ -397,7 +746,7 @@ fn records_r2_shared_source_mismatch_never_commits_half_a_session() {
         )).unwrap();
         assert!(!report.cancelled);
         assert_eq!(report.reimport.unreadable, 1);
-        assert_eq!(report.reimport.details, ["a.jsonl（途中で短くなった）"]);
+        assert_eq!(report.reimport.details, [detail]);
         assert_eq!(shared_snapshot(&f), before);
         assert_eq!(f.count("session"), 2);
         assert_eq!(f.count("source_file"), 3);
@@ -1652,6 +2001,32 @@ fn storage_r2_requested_rebuild_survives_a_storage_pause() {
         assert!(hold.is_some());
         assert_eq!(crate::ailog::mirror::retry_args(hold).full, full);
     }
+}
+
+#[test]
+fn held_reimport_reports_the_resume_threshold_without_initializing_the_database() {
+    use crate::util::disk_space::{simulate, GIB, RESUME};
+
+    let f = Fixture::new();
+    simulate(&f.db, Some(GIB));
+    let ordinary = f.index(KIND_CLAUDE, false).storage_hold.unwrap();
+    assert!(serde_json::to_value(ordinary).unwrap()["reimportResumeBytes"].is_null());
+    let full = f.index(KIND_CLAUDE, true).storage_hold.unwrap();
+    let status = serde_json::to_value(full).unwrap();
+    assert_eq!(status["full"], true);
+    assert_eq!(status["freeBytes"], GIB);
+    assert_eq!(status["reimportResumeBytes"], RESUME);
+    assert!(!full.can_resume(Some(RESUME - 1)));
+    assert!(full.can_resume(Some(RESUME)));
+    assert!(!f.db.exists());
+
+    let unknown = Fixture::new();
+    simulate(&unknown.db, None);
+    let hold = unknown.index(KIND_CLAUDE, true).storage_hold.unwrap();
+    let status = serde_json::to_value(hold).unwrap();
+    assert_eq!(status["reason"], "unknown");
+    assert!(status["freeBytes"].is_null() && status["reimportResumeBytes"].is_null());
+    assert!(hold.can_resume(Some(3 * GIB)));
 }
 
 #[test]

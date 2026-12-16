@@ -979,7 +979,9 @@ function BrowserPaneImpl({
         + (format?.crlf ? sent.content.replace(/\r?\n/g, "\r\n") : sent.content);
       let result: SaveEditableArtifactResult;
       try {
-        result = await saveEditableArtifact(sourcePath, sourceKind, content, resolvedPreviewPath, sent.sourceMtimeMs ?? undefined);
+        result = await saveEditableArtifact(
+          sourcePath, sourceKind, content, resolvedPreviewPath, sent.sourceMtimeMs ?? undefined, sent.sourceRevision,
+        );
       } catch (error) {
         if ((error instanceof Error ? error.message : String(error)) !== "原本が変わった") throw error;
         if (getArtifactDraft(draftKey)?.saving !== saving) return;
@@ -1002,6 +1004,7 @@ function BrowserPaneImpl({
       const stillDirty = current.revision !== sent.revision;
       putArtifactDraft(draftKey, {
         ...current, saving: undefined, dirty: stillDirty, sourceMtimeMs: result.sourceMtimeMs ?? null,
+        sourceRevision: result.sourceRevision,
         warning: result.previewWarning ? "保存しました。プレビューを作れませんでした。" : undefined,
       });
       // Capture this tab's callbacks, even when another tab is now displayed.

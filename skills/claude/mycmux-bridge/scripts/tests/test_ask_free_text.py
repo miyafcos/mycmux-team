@@ -248,7 +248,7 @@ class Seat:
             return {"panes": [{"id": "pane", "workspaceId": "ws", "tabs": [
                 {"id": "tab-1", "sessionId": "pty-1", "type": "terminal"}]}]}
         if command == "session.state_view":
-            attention = ({"kind": "input", "attention_id": "a-1"}
+            attention = ({"kind": "input", "attention_id": "a-1", "sources": ["hook"]}
                          if self.name != "prompt" and self.attention == "input"
                          else {"kind": "none", "attention_id": None})
             return {"sessions": [{"session_id": "pty-1", "input_revision": self.revision, "view": {
@@ -271,10 +271,44 @@ class Seat:
         raise AssertionError(command)
 
 
-def run(seat, answers, observations=3):
+def fixture_target(seat):
+    """Independent pending requests for the recorded happy paths, from the unedited fixtures."""
+    ask = scan(seat.screens[seat.name])
+    if not ask:
+        return None
+    headers = [tab["label"] for tab in ask["tabs"]] or [ask.get("header")]
+    samples = [LEGACY["single"], LEGACY["tabbed_first"], LEGACY["tabbed_second"], LEGACY["preview_single"],
+               LEGACY["preview_tabbed_first"], LEGACY["preview_tabbed_second"], REAL["test_single"],
+               REAL["tabbed_q1"], REAL["tabbed_q2"], REAL["gallery_single"]]
+    if any(h in {"Fruit", "Colors", "Snack", "Shape"} for h in headers):
+        source = "narrow" if "(red)" in str(ask) or "(one)" in str(ask) or "(green)" in str(ask) else "screens"
+        samples = _REQUEST_SAMPLES[source]
+    requests = {}
+    for frame in samples:
+        candidate = scan(frame)
+        requests[candidate["header"]] = {
+            "header": candidate["header"], "question": candidate["question"],
+            "multiSelect": candidate["multi_select"],
+            "labels": [o["label"] for o in candidate["options"] if o["role"] == "option"]}
+    if not all(h in requests for h in headers):
+        return None
+    return {"tab_id": "tab-1", "epoch": 1, "input_revision": seat.revision,
+            "attention_id": "a-1" if seat.attention == "input" else None,
+            "questions": [requests[h] for h in headers]}
+
+
+_REQUEST_SAMPLES = {}
+for _name in ("narrow", "screens"):
+    _frames = json.loads((HERE / "fixtures" / ("claude_2_1_346_" + _name + "_261213.json")).read_text(
+        encoding="utf-8"))["screens"]
+    _REQUEST_SAMPLES[_name] = [_frames[key] for key in ("single", "multi", "free", "snack", "no_preview")
+                               if key in _frames]
+
+
+def run(seat, answers, observations=3, *, bound=True):
     bridge = BRIDGE.Bridge(seat.request, sleep=lambda _seconds: None, observations=observations)
     try:
-        return bridge.answer_ask("pty-1", answers)["result"], ""
+        return bridge.answer_ask("pty-1", answers, expected_target=fixture_target(seat) if bound else None)["result"], ""
     except BRIDGE.BridgeError as exc:
         return exc.kind, str(exc)
 
@@ -312,11 +346,12 @@ def test_free_text_is_trimmed_before_it_is_typed():
     assert seat.sent == ["3", "自由入力です", "enter"]
 
 
-def test_the_answer_key_matches_the_question_whatever_the_spaces():
+def test_the_answer_key_cannot_omit_spaces_inside_a_question_row():
     seat = single_seat()
     key = TS.replace(" ", "")
     assert key != TS
-    assert run(seat, {key: {"text": "自由入力です"}})[0] == "observed_delivered"
+    assert run(seat, {key: {"text": "自由入力です"}})[0] == "prompt_changed"
+    assert seat.sent == []
 
 
 @pytest.mark.parametrize("fragments, delivered", [
@@ -384,12 +419,12 @@ def test_a_review_that_shows_another_free_text_is_refused_before_any_submit_key(
 
 # --- (iii) the cursor is already on the free row -----------------------------
 
-def test_cursor_already_on_the_free_row_sends_no_digit():
+def test_cursor_already_on_the_free_row_never_appends_to_an_ambiguous_draft():
     screens = {"focused": SINGLE_FOCUSED, "typed": SINGLE_TYPED}
     flow = {("focused", "自由入力です"): "typed", ("typed", "enter"): "prompt"}
     seat = Seat(screens, "focused", flow)
-    assert run(seat, {TS: {"text": "自由入力です"}}) == ("observed_delivered", "")
-    assert seat.sent == ["自由入力です", "enter"]
+    assert run(seat, {TS: {"text": "自由入力です"}})[0] == "prompt_changed"
+    assert seat.sent == []
 
 
 # --- (iv) the typed text never shows -----------------------------------------
@@ -626,7 +661,8 @@ def test_review_does_not_supply_wrapped_whitespace_without_a_question_id():
 
     result, reason = run(seat, {Q1: {"text": text}, Q2: 1})
 
-    assert (result, seat.sent) == ("prompt_changed", ["3", text, "enter", "1"])
+    # An unbound screen cannot authorize even the digit that opens the editor.
+    assert (result, seat.sent) == ("prompt_changed", [])
     assert reason
 
 
@@ -738,14 +774,14 @@ def twin_seat():
 def test_the_same_question_on_the_next_tab_gets_no_second_answer():
     seat = twin_seat()
     kind, detail = run(seat, {Q1: 1})
-    assert kind == "prompt_changed" and detail == f"no answer supplied for on-screen question: {Q1}"
+    assert (kind, detail) == ("prompt_changed", "the pending Ask tabs differ")
     assert seat.sent == ["1"]
 
 
 def test_the_same_question_on_the_next_tab_gets_no_second_text():
     seat = twin_seat()
     kind, detail = run(seat, {Q1: {"text": FREE}})
-    assert kind == "prompt_changed" and detail.startswith("no answer supplied for on-screen question")
+    assert (kind, detail) == ("prompt_changed", "the pending Ask tabs differ")
     assert seat.sent == ["3", FREE, "enter"]  # nothing is typed or pressed for the second tab
 
 
@@ -764,7 +800,8 @@ def test_a_screen_that_reads_the_typed_row_as_a_choice_gets_no_digit():
     assert [(o["role"], o["current"]) for o in ask["options"]][2] == ("option", True)
     assert support.ask_input_active(lines) is True
     seat = Seat({"s": lines}, "s", {})
-    assert run(seat, {TS: 1})[0] == "verification_unavailable"
+    # The pending request already rules out the extra "option" before the digit guard.
+    assert run(seat, {TS: 1})[0] == "prompt_changed"
     assert seat.sent == []
 
 
@@ -895,7 +932,7 @@ def test_a_text_that_never_shows_is_given_up_on_after_the_time_and_no_enter(monk
     monkeypatch.setattr(support.time, "monotonic", lambda: clock[0])
     bridge = BRIDGE.Bridge(seat.request, sleep=sleep)
     with pytest.raises(BRIDGE.BridgeError) as stopped:
-        bridge.answer_ask("pty-1", {TS: {"text": text}})
+        bridge.answer_ask("pty-1", {TS: {"text": text}}, expected_target=fixture_target(seat))
     assert stopped.value.kind == "residue_remains"
     waited = sum(slept)
     assert 6.0 <= waited <= 6.5  # the 6 s of a short text, in steps of poll_seconds
@@ -941,7 +978,7 @@ def test_the_focus_wait_is_three_seconds_by_the_clock(monkeypatch):
     monkeypatch.setattr(support.time, "monotonic", lambda: clock[0])
     bridge = BRIDGE.Bridge(seat.request, sleep=lambda seconds: (slept.append(seconds), clock.__setitem__(0, clock[0] + seconds)))
     with pytest.raises(BRIDGE.BridgeError):
-        bridge.answer_ask("pty-1", {TS: {"text": text}})
+        bridge.answer_ask("pty-1", {TS: {"text": text}}, expected_target=fixture_target(seat))
     assert 3.0 <= sum(slept) <= 3.5
 
 

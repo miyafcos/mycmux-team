@@ -9,12 +9,12 @@ import type { AttentionCard, SessionRef } from "../../lib/attentionBridge";
 import { workorderRetrySpawn } from "../../lib/workOrderCommands";
 import {
   canOpenAdditionalChatColumn,
-  clampDashboardMinimapWidth,
   dashboardMinimapMaxWidth,
   dashboardReportInboxOpen,
   dashboardPanelWidths,
   DASHBOARD_CHAT_COLUMN_LIMIT_MAX,
   DASHBOARD_CHAT_COLUMN_LIMIT_MIN,
+  DASHBOARD_CHAT_MIN_WIDTH,
   DASHBOARD_INBOX_COLUMN_ID,
   DASHBOARD_MINIMAP_MIN_WIDTH,
   DASHBOARD_PREVIEW_COLUMN_ID,
@@ -216,13 +216,16 @@ function DashboardView({ onClose, trial }: { onClose: () => void; trial?: TrialD
     applyPreviewSaved: state.applyPreviewSaved,
     setHighlightedEventId: state.setHighlightedEventId,
     minimapWidth: state.minimapWidth,
+    minimapCollapsed: state.minimapCollapsed,
+    toggleMinimapCollapsed: state.toggleMinimapCollapsed,
     setMinimapWidth: state.setMinimapWidth,
     sessionListCollapsed: state.sessionListCollapsed,
     toggleSessionListCollapsed: state.toggleSessionListCollapsed,
   })));
   const minimapMaxWidth = dashboardMinimapMaxWidth(viewportWidth, viewState.sessionListCollapsed);
-  const { minimapWidth, sessionListWidth, compact } = dashboardPanelWidths(
-    viewportWidth, viewState.minimapWidth, viewState.sessionListCollapsed,
+  const canResizeMinimap = !viewState.minimapCollapsed && minimapMaxWidth > DASHBOARD_MINIMAP_MIN_WIDTH;
+  const { minimapWidth, sessionListWidth, compact, chatWidth } = dashboardPanelWidths(
+    viewportWidth, viewState.minimapWidth, viewState.sessionListCollapsed, viewState.minimapCollapsed,
   );
   const workspaces = useWorkspaceListStore((state) => state.workspaces);
   const peerWindowTabs = usePeerWindowTabs();
@@ -355,7 +358,7 @@ function DashboardView({ onClose, trial }: { onClose: () => void; trial?: TrialD
     const columns = chatColumnsRef.current;
     const active = columns?.querySelector<HTMLElement>("[data-dashboard-chat-column][data-active='true']");
     if (columns && active) columns.scrollLeft = active.offsetLeft;
-  }, [activeColumnTabId, viewportWidth, renderedColumnKey]);
+  }, [activeColumnTabId, viewportWidth, renderedColumnKey, chatWidth]);
   const activeColumnIsInbox = isDashboardInboxColumn(activeColumnTabId);
   const activeColumnIsPreview = isDashboardPreviewColumn(activeColumnTabId);
   const registerPreviewFocusOwner = useCallback((article: HTMLElement | null) => {
@@ -966,12 +969,16 @@ function DashboardView({ onClose, trial }: { onClose: () => void; trial?: TrialD
     viewState.focusChatColumn(tabId);
     window.requestAnimationFrame(() => document.getElementById(`dashboard-question-${sessionId}`)?.scrollIntoView({ block: "nearest" }));
   }, [viewState]);
+  useEffect(() => {
+    if (canResizeMinimap || !resizeRef.current) return;
+    resizeRef.current = null;
+    setResizingMinimap(false);
+  }, [canResizeMinimap]);
   const resizeMinimap = useCallback((width: number) => {
-    if (compact) return;
-    viewState.setMinimapWidth(clampDashboardMinimapWidth(width, viewportWidth, viewState.sessionListCollapsed));
-  }, [compact, viewState, viewportWidth]);
+    if (canResizeMinimap) viewState.setMinimapWidth(width, viewportWidth);
+  }, [canResizeMinimap, viewState.setMinimapWidth, viewportWidth]);
   const beginMinimapResize = useCallback((event: ReactPointerEvent<HTMLDivElement>) => {
-    if (compact || event.button !== 0 || !event.isPrimary) return;
+    if (!canResizeMinimap || event.button !== 0 || !event.isPrimary) return;
     event.preventDefault();
     resizeRef.current = { pointerId: event.pointerId, startX: event.clientX, startWidth: minimapWidth };
     setResizingMinimap(true);
@@ -981,7 +988,7 @@ function DashboardView({ onClose, trial }: { onClose: () => void; trial?: TrialD
       // Pointer capture is unavailable in a few embedded WebViews; pointer
       // events still reach the separator while it remains under the pointer.
     }
-  }, [compact, minimapWidth]);
+  }, [canResizeMinimap, minimapWidth]);
   const moveMinimapResize = useCallback((event: ReactPointerEvent<HTMLDivElement>) => {
     const drag = resizeRef.current;
     if (!drag || drag.pointerId !== event.pointerId) return;
@@ -998,7 +1005,7 @@ function DashboardView({ onClose, trial }: { onClose: () => void; trial?: TrialD
     }
   }, []);
   const resizeMinimapByKeyboard = useCallback((event: ReactKeyboardEvent<HTMLDivElement>) => {
-    if (compact) return;
+    if (!canResizeMinimap) return;
     const step = event.shiftKey ? 32 : 16;
     const next = event.key === "ArrowLeft" ? minimapWidth + step
       : event.key === "ArrowRight" ? minimapWidth - step
@@ -1009,7 +1016,7 @@ function DashboardView({ onClose, trial }: { onClose: () => void; trial?: TrialD
     event.preventDefault();
     event.stopPropagation();
     resizeMinimap(next);
-  }, [compact, minimapMaxWidth, minimapWidth, resizeMinimap]);
+  }, [canResizeMinimap, minimapMaxWidth, minimapWidth, resizeMinimap]);
 
   const close = useCallback(() => {
     onClose();
@@ -1175,7 +1182,8 @@ function DashboardView({ onClose, trial }: { onClose: () => void; trial?: TrialD
         return;
       }
       if (event.key === "Tab") {
-        if (!urgentCards.length) return;
+        // Allow keyboard focus to continue from the splitter to the minimap toggle.
+        if (!urgentCards.length || (target instanceof HTMLElement && target.hasAttribute("data-dashboard-resizer"))) return;
         event.preventDefault();
         event.stopPropagation();
         const index = selectedCard ? urgentCards.findIndex((card) => card.tab.id === selectedCard.tab.id) : -1;
@@ -1281,10 +1289,11 @@ function DashboardView({ onClose, trial }: { onClose: () => void; trial?: TrialD
     <div
       className="cmux-dashboard-shell"
       data-list-collapsed={viewState.sessionListCollapsed ? "true" : "false"}
+      data-minimap-collapsed={viewState.minimapCollapsed ? "true" : "false"}
       data-dashboard-compact={compact ? "true" : "false"}
       style={{
-        "--dashboard-minimap-width": compact ? "var(--cmux-dashboard-side-width)" : `${minimapWidth}px`,
-        "--dashboard-session-list-width": compact && !viewState.sessionListCollapsed ? "var(--cmux-dashboard-side-width)" : `${sessionListWidth}px`,
+        "--dashboard-minimap-width": `${minimapWidth}px`,
+        "--dashboard-session-list-width": `${sessionListWidth}px`,
       } as CSSProperties}
     >
       <DashboardSessionList
@@ -1304,7 +1313,7 @@ function DashboardView({ onClose, trial }: { onClose: () => void; trial?: TrialD
           viewState.toggleSessionListCollapsed();
         }}
       />
-      <section data-dashboard-center="true" className="cmux-dashboard-chat-pane">
+      <section data-dashboard-center="true" className="cmux-dashboard-chat-pane" style={{ minWidth: DASHBOARD_CHAT_MIN_WIDTH }}>
         {trial && trial.tabs.length > 0 && <div className="trial-dashboard-tabs" role="group" aria-label="会話のタブ">
           {activeTrialTab && <button type="button" onClick={() => trial.select()}>一覧の会話へ戻る</button>}
           {trial.tabs.map((tab, index) => <button type="button" key={tab.tabId}
@@ -1487,17 +1496,17 @@ function DashboardView({ onClose, trial }: { onClose: () => void; trial?: TrialD
         {/* インボックスは @ で配る場所なので、入力欄はここでこそ必要になる。 */}
         {!activeTrialTab && <ReplyComposer card={activeColumnCard} inputRef={composerRef} mentionTargets={cards} questionActive={Boolean(activeColumnQuestion)} />}
       </section>
-      <div
+      {!viewState.minimapCollapsed && <div
         data-dashboard-resizer="true"
         className={`cmux-dashboard-minimap-resizer${resizingMinimap ? " is-resizing" : ""}`}
         role="separator"
-        tabIndex={0}
-        aria-label="配置図の幅を変更"
-        aria-disabled={compact || undefined}
-        title={compact ? "ウィンドウを広げると配置図の幅を変えられます" : "配置図の幅を変更"}
+        tabIndex={canResizeMinimap ? 0 : -1}
+        aria-label={dashboardStrings.layoutMinimapResizeTitle}
+        aria-disabled={!canResizeMinimap || undefined}
+        title={canResizeMinimap ? dashboardStrings.layoutMinimapResizeTitle : dashboardStrings.layoutMinimapResizeBlocked}
         aria-orientation="vertical"
-        aria-valuemin={Math.min(DASHBOARD_MINIMAP_MIN_WIDTH, minimapWidth)}
-        aria-valuemax={Math.max(minimapMaxWidth, minimapWidth)}
+        aria-valuemin={DASHBOARD_MINIMAP_MIN_WIDTH}
+        aria-valuemax={minimapMaxWidth}
         aria-valuenow={minimapWidth}
         onPointerDown={beginMinimapResize}
         onPointerMove={moveMinimapResize}
@@ -1505,9 +1514,19 @@ function DashboardView({ onClose, trial }: { onClose: () => void; trial?: TrialD
         onPointerCancel={endMinimapResize}
         onLostPointerCapture={endMinimapResize}
         onKeyDown={resizeMinimapByKeyboard}
-      />
+      />}
       <aside className="cmux-dashboard-right-pane">
-        <LayoutMinimapPanel workspaces={workspaces} displayStateByTabId={minimapDisplayStateByTabId} selectedTabId={isDashboardSpecialColumn(viewState.selectedTabId) ? null : viewState.selectedTabId} openTabIds={chatColumnTabIds} activePaneSessionId={activePaneSessionId} onSelect={selectFromMinimap} onJump={jumpToTabId} />
+        <LayoutMinimapPanel
+          collapsed={viewState.minimapCollapsed}
+          onToggleCollapsed={viewState.toggleMinimapCollapsed}
+          workspaces={workspaces}
+          displayStateByTabId={minimapDisplayStateByTabId}
+          selectedTabId={isDashboardSpecialColumn(viewState.selectedTabId) ? null : viewState.selectedTabId}
+          openTabIds={chatColumnTabIds}
+          activePaneSessionId={activePaneSessionId}
+          onSelect={selectFromMinimap}
+          onJump={jumpToTabId}
+        />
       </aside>
     </div>
   </div>;

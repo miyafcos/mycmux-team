@@ -1,7 +1,6 @@
-import { artArea, disk, glow, paintSky, resting, sprite, TAU, type Illustration, type Pen } from "./hanabiArtwork";
+import { artArea, disk, glow, paintSky, sprite, TAU, type Illustration, type Pen } from "./hanabiArtwork";
 import type { HanabiScene, SceneScenery } from "./hanabiScenery";
 import { seededRandom } from "./hanabiScene";
-import { motionClearance } from "./hanabiWaterside";
 
 function cut(ctx: Pen, color: string, ...corners: number[]) {
   ctx.beginPath();
@@ -109,9 +108,7 @@ function cloudBank(ctx: Pen, scene: HanabiScene, art: SceneScenery, seconds: num
     const size = unit * (far ? 0.062 : 0.083);
     const x = left + width * (far ? 0.72 : 0.23), y = scene.height * (far ? 0.081 : 0.114);
     const drift = Math.min(far ? 24 : 43, size * 0.72);
-    // Shorten the excursion as a whole. The cloud never fades into text.
-    const room = motionClearance(scene.layout, x, y - size * 0.23, size * 1.1 + drift, size * 0.48);
-    const dx = drift * room * Math.sin(seconds * (far ? 0.086 : 0.126) + (far ? -0.94 : 0.4));
+    const dx = drift * Math.sin(seconds * (far ? 0.086 : 0.126) + (far ? -0.94 : 0.4));
     ctx.save(); ctx.translate(x + dx, y); ctx.scale(far ? -1 : 1, far ? 0.61 : 0.88);
     ctx.drawImage(image, -size * 1.02, -size * 0.64, size * 2.08, size * 0.77);
     ctx.restore();
@@ -140,10 +137,9 @@ function mill(ctx: Pen, scene: HanabiScene) {
 function sails(ctx: Pen, scene: HanabiScene, seconds: number) {
   const { x, y, size } = millSite(scene);
   if (size < 2) return;
-  const clear = motionClearance(scene.layout, x, y, size * 1.1, size * 1.1);
   ctx.save();
   ctx.translate(x, y); ctx.scale(size, size);
-  ctx.rotate(-0.46 + (clear ? seconds * Math.min(0.26, 28 / size) : 0));
+  ctx.rotate(-0.46 + seconds * Math.min(0.26, 28 / size));
   for (let i = 0; i < 4; i++) {
     ctx.fillStyle = "#67383c"; ctx.fillRect(-0.029, -1.01, 0.058, 1.04);
     cut(ctx, "#874039", 0, -1.01, 0.226, -0.89, 0.09, -0.27, 0, -0.18);
@@ -241,7 +237,7 @@ export const paperSky = {
     for (let i = 0; i < 3800; i++) ctx.fillRect(random() * w, random() * h, 0.7 + random() * 3, 0.7);
   },
   motion(ctx, scene, art, seconds) {
-    const { height: h, layout } = scene;
+    const { height: h } = scene;
     const { left, width, unit } = artArea(scene);
     cloudBank(ctx, scene, art, seconds);
     sails(ctx, scene, seconds);
@@ -252,30 +248,25 @@ export const paperSky = {
       const dy = Math.min(near ? 35 : 15, h * (near ? 0.042 : 0.016));
       const r = Math.min(near ? art.heroes[0].width * 0.285 : 24, unit * (near ? 0.052 : i === 1 ? 0.023 : 0.014));
       const y0 = h * (near ? 0.259 : i === 1 ? 0.642 : 0.627);
-      const covered = resting(scene, anchor, y0, dx, dy);
-      const t = covered ? 0 : seconds;
-      const x = anchor + Math.sin(t * (near ? 0.29 : 0.355) + i * 3) * dx;
-      const y = y0 + Math.sin(t * (0.39 + i * 0.041) + i * 2) * dy;
-      const alpha = covered ? 0.44 : motionClearance(layout, x, y, r * 1.14, r * 1.46);
-      if (alpha <= 0 || r < 2) continue;
+      if (r < 2) continue;
+      const x = anchor + Math.sin(seconds * (near ? 0.29 : 0.355) + i * 3) * dx;
+      const y = y0 + Math.sin(seconds * (0.39 + i * 0.041) + i * 2) * dy;
       const image = sprite(art, i === 1 ? "turquoise" : "vermillion", 164, 210, c => balloon(c, i === 1));
       if (!image) continue;
-      ctx.globalAlpha = alpha;
       ctx.drawImage(image, x - r * 1.12, y - r * 1.44, r * 2.24, r * 2.88);
     }
     // Wrap the whole flock only after its last wing has cleared the right edge.
     ctx.strokeStyle = "#573346"; ctx.lineCap = "round";
+    ctx.globalAlpha = 0.85; ctx.lineWidth = 1.65;
     const front = (width * 0.226 + seconds * 22 + 72) % (width + 144) - 72;
     for (let i = 0; i < 6; i++) {
       const k = i < 3 ? i : 2 - i;
       const x = left + front - 19 * Math.abs(k);
+      if (x + 6 <= 0 || x - 7 >= scene.width) continue;
       const slope = Math.max(0, 1 - Math.abs((x - left) / width - 0.486) * 4);
       const pass = slope * slope * (3 - 2 * slope);
       const y = h * 0.629 - Math.min(86, h * 0.14, width * 0.16) * pass + 9 * k + 6 * Math.sin(seconds * 0.7 + i);
-      const alpha = motionClearance(layout, x, y, 9, 6);
-      if (!alpha) continue;
       const d = 4 * Math.sin(seconds * 3.7 + i * 1.67);
-      ctx.globalAlpha = 0.85 * alpha; ctx.lineWidth = 1.65;
       ctx.beginPath(); ctx.moveTo(x - 7, y - d);
       ctx.quadraticCurveTo(x - 2, y - 1, x, y + 1); ctx.quadraticCurveTo(x + 2, y - 1, x + 6, y - d); ctx.stroke();
     }

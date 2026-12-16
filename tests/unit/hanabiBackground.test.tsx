@@ -52,6 +52,20 @@ function step(at: number) {
   const pending = [...callbacks.values()]; callbacks.clear();
   act(() => pending.forEach(callback => callback(at)));
 }
+function fullWindow() {
+  const box = { left: 0, top: 0, right: 320, bottom: 200, width: 320, height: 200 } as DOMRect;
+  vi.mocked(host.getBoundingClientRect).mockReturnValue(box);
+  host.className = "stage";
+  const measure = vi.fn(() => box);
+  const fit = (element: HTMLDivElement | null) => {
+    if (element) element.getBoundingClientRect = measure;
+  };
+  let now = 0;
+  vi.spyOn(performance, "now").mockImplementation(() => now);
+  const tick = (at: number) => { now = at; step(at); };
+  return { fit, measure, tick };
+}
+
 describe("winter scene lifetime and render budget", () => {
   it.each(HANABI_SCENES)("keeps a single loop, static reduced mode and cleanup in $id", ({id}) => {
     act(()=>root.render(<WinterNightBackground sceneId={id} fireworksEnabled />));
@@ -72,6 +86,29 @@ describe("winter scene lifetime and render budget", () => {
     act(() => root.unmount());
     expect(callbacks.size).toBe(0); expect(mocks.release).toHaveBeenCalled();
     root = createRoot(host);
+  });
+  it.each([60.1, 75])("keeps the idle cadence on a %s Hz display with rounded timestamps", hz => {
+    const paint = vi.spyOn(scenePainter, "paintWinterNight").mockImplementation(() => {});
+    act(() => root.render(<WinterNightBackground fireworksEnabled />));
+    paint.mockClear();
+    for (let i = 0; i < 2 * hz; i++) step(Math.round(i * 10000 / hz) / 10);
+    expect(paint.mock.calls.length).toBeGreaterThanOrEqual(56);
+    expect(paint.mock.calls.length).toBeLessThanOrEqual(60);
+    expect(callbacks.size).toBe(1);
+  });
+  it("drops missed idle frames after a pause without back-to-back paints", () => {
+    const paint = vi.spyOn(scenePainter, "paintWinterNight").mockImplementation(() => {});
+    let clock = 0;
+    vi.spyOn(performance, "now").mockImplementation(() => clock);
+    const tick = (at: number) => { clock = at; step(at); };
+    act(() => root.render(<WinterNightBackground fireworksEnabled />));
+    paint.mockClear();
+    tick(0); tick(50); tick(66.7);
+    expect(paint).toHaveBeenCalledTimes(2);
+    tick(500); tick(516.7); tick(525);
+    expect(paint).toHaveBeenCalledTimes(3);
+    tick(533.4);
+    expect(paint.mock.calls.map(call => call[2])).toEqual([0, 50, 500, 533.4]);
   });
   it("runs at most 60fps while a manual firework is active", () => {
     act(() => root.render(<WinterNightBackground fireworksEnabled manualCelebration={{ kind: "merge", nonce: 1 }} />));
@@ -133,7 +170,8 @@ describe("winter scene lifetime and render budget", () => {
   it("uses the newly measured conversation for both placement and ray attenuation", () => {
     vi.mocked(host.getBoundingClientRect).mockReturnValue({ width: 1280, height: 800, left: 0, top: 0, right: 1280, bottom: 800 } as DOMRect);
     let ink = { left: 600, top: 150, right: 1000, bottom: 400, width: 400, height: 250 };
-    const paint = vi.spyOn(scenePainter, "paintNightFireworks").mockImplementation(() => {});
+    const paint = vi.spyOn(scenePainter, "paintWinterNight");
+    const placement = vi.spyOn(sceneGeometry, "createNightFireworks");
     const render = (nonce?: number) => <>
       <WinterNightBackground fireworksEnabled manualCelebration={nonce ? { kind: "merge", nonce } : undefined} />
       <div className="message" ref={element => { if (element) vi.spyOn(element, "getBoundingClientRect").mockImplementation(() => ink as DOMRect); }} />
@@ -144,39 +182,81 @@ describe("winter scene lifetime and render budget", () => {
     ink = { left: 520, top: 240, right: 1050, bottom: 560, width: 530, height: 320 };
     act(() => root.render(render(1)));
     step(100);
-    expect(paint.mock.calls.at(-1)?.[1].layout.conversationRect).toEqual({ left: 520, top: 240, right: 1050, bottom: 560 });
+    expect(placement.mock.calls.at(-1)?.[5]).toBe(sharedScene.layout);
+    expect(paint.mock.calls.at(-1)?.[1]).toBe(sharedScene);
     expect(sharedScene.layout.conversationRect).toEqual({ left: 520, top: 240, right: 1050, bottom: 560 });
   });
-  it("reuses the still terminal until a layout change, repaints fireworks and clears their last frame", () => {
-    const box = { left: 0, top: 0, right: 320, bottom: 200, width: 320, height: 200 } as DOMRect;
-    vi.mocked(host.getBoundingClientRect).mockReturnValue(box);
-    host.className = "stage";
-    let now = 0;
-    vi.spyOn(performance, "now").mockImplementation(() => now);
+  it.each(["harbor-night", "harbor-dawn", "paper-sky"] as const)("copies every %s frame into a 10% terminal before, during and after a burst", sceneId => {
+    const { fit, measure, tick } = fullWindow();
+    const light = vi.spyOn(scenePainter, "paintNightFireworks");
+    const shade = vi.spyOn(scenePainter, "softenReadingHighlights");
+    const paint = vi.spyOn(scenePainter, "paintWinterNight");
     act(() => root.render(<>
-      <WinterNightBackground sceneId="harbor-dawn" terminalColor="#171535" fireworksEnabled />
-      <div data-hanabi-terminal-surface="true" ref={element => {
-        if (element) vi.spyOn(element, "getBoundingClientRect").mockReturnValue(box);
-      }} />
+      <WinterNightBackground sceneId={sceneId} terminalColor="#171535" terminalOpacity={0.1} fireworksEnabled />
+      <div data-hanabi-terminal-surface="true" ref={fit} />
     </>));
     const sky = host.querySelector("[data-hanabi-scene]");
     const copies = () => ctx.drawImage.mock.calls.filter(call => call[0] === sky).length;
+    const reads = measure.mock.calls.length;
     expect(copies()).toBe(1);
-    step(0); step(40);
-    expect(copies()).toBe(1);
+    tick(0); tick(16.7); tick(33.4);
+    expect(copies()).toBe(3);
+    expect(measure).toHaveBeenCalledTimes(reads);
+    expect(shade).toHaveBeenCalledTimes(1);
+    expect(shade.mock.invocationCallOrder[0]).toBeLessThan(paint.mock.invocationCallOrder[0]);
     act(() => { window.dispatchEvent(new Event("mycmux:workspace-visibility-change")); });
-    step(80); step(120);
-    expect(copies()).toBe(2);
-    act(() => mocks.connect.mock.calls.at(-1)![0]("done"));
-    step(160); step(200);
-    expect(copies()).toBe(4);
-    now = 8000;
-    step(240); step(280);
+    tick(66.8); tick(100.2);
     expect(copies()).toBe(5);
+    act(() => mocks.connect.mock.calls.at(-1)![0]("done"));
+    tick(116.9); tick(133.6);
+    expect(copies()).toBe(7);
+    const bursts = light.mock.calls.filter(call => call[4]);
+    expect(bursts).toHaveLength(2);
+    expect(bursts[0][4]).toEqual({ color: "#171535", opacity: 0.1 });
+    light.mockClear();
+    tick(8000); tick(8033.4);
+    expect(copies()).toBe(9);
+    expect(light).not.toHaveBeenCalled();
+    expect(shade).toHaveBeenCalledTimes(1);
     act(() => { reduced = true; motionListener?.(); });
-    expect(copies()).toBe(6);
+    expect(copies()).toBe(10);
     expect(callbacks.size).toBe(0);
   });
+
+  it("draws one unclipped launch behind text without a separate terminal canvas", () => {
+    const { fit, tick } = fullWindow();
+    act(() => root.render(<>
+      <WinterNightBackground sceneId="harbor-night" fireworksEnabled />
+      <div data-hanabi-terminal-surface="true" ref={fit} />
+      <div className="message" ref={fit} />
+    </>));
+    act(() => mocks.connect.mock.calls.at(-1)![0]("done"));
+    const light = vi.fn();
+    ctx.fillRect.mockImplementation(() => {
+      if ((ctx as unknown as CanvasRenderingContext2D).globalCompositeOperation === "lighter") light();
+    });
+    ctx.clip.mockClear();
+    tick(340);
+    expect(light).toHaveBeenCalledTimes(11);
+    expect(ctx.clip).not.toHaveBeenCalled();
+  });
+
+  it("projects summer glints once before copying the water into a maximized terminal", () => {
+    const { fit, tick } = fullWindow();
+    act(() => root.render(<>
+      <WinterNightBackground sceneId="summer-seaside" terminalColor="#171535" terminalOpacity={0.1} fireworksEnabled />
+      <div data-hanabi-terminal-surface="true" ref={fit} />
+    </>));
+    act(() => mocks.connect.mock.calls.at(-1)![0]("done"));
+    ctx.clip.mockClear(); ctx.drawImage.mockClear();
+    tick(1500);
+    const sky = host.querySelector("[data-hanabi-scene]");
+    const copy = ctx.drawImage.mock.calls.findIndex(call => call[0] === sky);
+    expect(copy).toBeGreaterThanOrEqual(0);
+    expect(ctx.clip).toHaveBeenCalledTimes(1);
+    expect(ctx.clip.mock.invocationCallOrder[0]).toBeLessThan(ctx.drawImage.mock.invocationCallOrder[copy]);
+  });
+
   it("does not acquire terminal observations when celebrations are disabled or frozen", () => {
     act(() => root.render(<WinterNightBackground fireworksEnabled={false} />));
     expect(mocks.connect).not.toHaveBeenCalled();

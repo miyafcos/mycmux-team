@@ -76,15 +76,6 @@ pub fn install(app: &AppHandle) -> tauri::Result<()> {
     )?;
     let menu = Menu::with_items(app, &[&app_menu, &edit_menu, &window_menu])?;
     app.set_menu(menu)?;
-    // A renderer that misses the quit deadline may still own a draft.
-    // Track only its dirty bit, and leave the single decision to the quit worker.
-    use tauri::{Listener, Manager};
-    let handle = app.clone();
-    app.listen("mycmux://artifact-dirty", move |event| {
-        if let Ok((label, dirty)) = serde_json::from_str::<(String, bool)>(event.payload()) {
-            handle.state::<super::quit::QuitCoordinator>().note_artifact_dirty(label, dirty);
-        }
-    });
     app.on_menu_event(|app, event| match event.id().as_ref() {
         QUIT_ITEM_ID => super::quit::begin_quit(app),
         SHOW_MAIN_ITEM_ID => crate::commands::window::show_main_window(app),

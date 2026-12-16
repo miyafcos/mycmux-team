@@ -394,7 +394,7 @@ fn parse_rollout(
         let value: Value = match serde_json::from_str(line) {
             Ok(value) => value,
             Err(_) => {
-                data.parse_errors += 1;
+                data.parse_error_lines.push(line_index as u64 + 1);
                 continue;
             }
         };
@@ -963,7 +963,7 @@ mod tests {
         );
         let session = data.sessions.get("fallback").expect("session");
         assert_eq!(data.lines, 2);
-        assert_eq!(data.parse_errors, 1);
+        assert_eq!(data.parse_error_lines, [1]);
         assert_eq!(session.user_msg_count, 1);
         assert_eq!(material.user, vec!["same prompt"]);
     }

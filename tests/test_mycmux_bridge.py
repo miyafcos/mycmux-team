@@ -510,6 +510,51 @@ MULTI_DOWN_4 = [
     for line in MULTI_DOWN_3
 ]
 
+# Each change leaves the previous frame visible for one poll before the next two reads.
+MULTI_SCREENS = [
+    frame
+    for frame in (
+        MULTI_START, MULTI_TOGGLED_1, MULTI_TOGGLED_3, MULTI_DOWN_1, MULTI_DOWN_2,
+        MULTI_DOWN_3, MULTI_DOWN_4,
+    )
+    for _ in range(3)
+]
+
+# Keep the pending request independent of the displayed choices and the caller's answers.
+FRUIT_QUESTIONS = [
+    {"header": "Fruit", "question": "Pick a fruit", "multiSelect": False, "labels": ["Apple", "Banana"]},
+]
+TABBED_QUESTIONS = [
+    {"header": "Colour", "question": "Pick a colour", "multiSelect": False, "labels": ["Red", "Green"]},
+    {"header": "Size", "question": "Pick a size", "multiSelect": False, "labels": ["Small", "Large"]},
+]
+TOPPING_QUESTIONS = [
+    {"header": "Toppings", "question": "Pick toppings", "multiSelect": True, "labels": ["Cheese", "Bacon", "Onion"]},
+]
+
+# Synthetic answers in the format of Claude Code 2.1.346's result_rows.
+RECEIPT_TITLE = "● Answered Claude's questions:"
+FRUIT_RECEIPT = [RECEIPT_TITLE, "⎿ \xa0· Pick a fruit → Banana"]
+TABBED_RECEIPT = [RECEIPT_TITLE, "⎿ \xa0· Pick a colour → Green", "· Pick a size → Large"]
+TOPPING_RECEIPT = [RECEIPT_TITLE, "⎿ \xa0· Pick toppings → Cheese, Onion"]
+
+
+def ask_target(
+    questions: list[dict[str, Any]],
+    *,
+    input_revision: int = 5,
+    attention_id: str | None = "ask-a",
+    epoch: int = 7,
+    tab_id: str = "tab-a",
+) -> dict[str, Any]:
+    return {
+        "tab_id": tab_id,
+        "epoch": epoch,
+        "input_revision": input_revision,
+        "attention_id": attention_id,
+        "questions": deepcopy(questions),
+    }
+
 
 class AskTransport(ScriptedTransport):
     def __init__(
@@ -524,17 +569,23 @@ class AskTransport(ScriptedTransport):
             states=states or [state_response(attention=attention, attention_id="ask-a")],
             screens=screens,
         )
+        # A single state is the starting point. An explicit sequence can model outside input.
+        self.auto_input_revision = len(self.states) == 1
         self.close_after_writes = close_after_writes
 
     def __call__(self, cmd: str, args: dict[str, Any]) -> Any:
-        if (
-            cmd == "session.state_view"
-            and self.close_after_writes is not None
-            and len(send_calls(self)) >= self.close_after_writes
-        ):
-            self.calls.append((cmd, deepcopy(args)))
-            return state_response(revision=12)
-        return super().__call__(cmd, args)
+        reply = super().__call__(cmd, args)
+        if cmd == "session.state_view":
+            entry, = reply["sessions"]
+            view = entry["view"]
+            if self.close_after_writes is not None and len(send_calls(self)) >= self.close_after_writes:
+                # Clearing the hook must preserve the epoch and the last accepted input revision.
+                view["attention"] = {"kind": "none", "attention_id": None, "sources": []}
+                view["session_revision"] += 1
+                entry["ui_state"] = view["activity"]
+            elif view["attention"]["kind"] == "input":
+                view["attention"].setdefault("sources", ["hook"])
+        return reply
 
 
 def test_ask_parser_rejects_unstructured_screen() -> None:
@@ -614,17 +665,11 @@ def test_strict_state_rejects_string_input_revision() -> None:
 
 
 def test_answer_ask_single_uses_one_digit_and_zero_enter_keys() -> None:
-    transport = AskTransport(
-        [SINGLE_ASK, SINGLE_ASK, ["done"], ["done"]],
-        states=[
-            state_response(attention="input", attention_id="ask-a", revision=10),
-            state_response(attention="input", attention_id="ask-a", revision=10),
-            state_response(attention="input", attention_id="ask-a", revision=11),
-            state_response(attention="input", attention_id="ask-a", revision=11),
-        ],
-    )
+    transport = AskTransport([SINGLE_ASK, SINGLE_ASK, FRUIT_RECEIPT], close_after_writes=1)
 
-    result = make_bridge(transport).answer_ask(SESSION_ID, {"Pick a fruit": 2})
+    result = make_bridge(transport).answer_ask(
+        SESSION_ID, {"Pick a fruit": 2}, expected_target=ask_target(FRUIT_QUESTIONS),
+    )
 
     assert result["result"] == "observed_delivered"
     writes = send_calls(transport)
@@ -632,62 +677,59 @@ def test_answer_ask_single_uses_one_digit_and_zero_enter_keys() -> None:
         ("2", None, False)
     ]
     assert writes[0]["expectedInputRevision"] == 5
+    assert writes[0]["expectedAttentionId"] == "ask-a"
+
+
+@pytest.mark.parametrize(
+    ("after", "close_after_writes"),
+    [
+        pytest.param([["done"]], 1, id="unrelated-output"),
+        pytest.param([[RECEIPT_TITLE, "⎿ \xa0· Pick a fruit → Apple"]], 1, id="wrong-answer"),
+        pytest.param([FRUIT_RECEIPT], None, id="still-pending"),
+        pytest.param([FRUIT_RECEIPT, FRUIT_RECEIPT, SINGLE_ASK], 1, id="question-returns"),
+    ],
+)
+def test_answer_ask_does_not_confirm_an_unverified_final_digit(
+    after: list[list[str]], close_after_writes: int | None,
+) -> None:
+    transport = AskTransport([SINGLE_ASK, SINGLE_ASK, *after], close_after_writes=close_after_writes)
+
+    with pytest.raises(BridgeError, match="final AskUserQuestion response was not verified") as error:
+        make_bridge(transport).answer_ask(
+            SESSION_ID, {"Pick a fruit": 2}, expected_target=ask_target(FRUIT_QUESTIONS),
+        )
+
+    assert (error.value.kind, error.value.ask_stage) == ("verification_unavailable", "submit")
+    assert [write["text"] for write in send_calls(transport)] == ["2"]
 
 
 def test_answer_ask_keeps_screen_bound_input_revision_when_reobservation_advances() -> None:
     transport = AskTransport(
-        [SINGLE_ASK, SINGLE_ASK, ["done"], ["done"]],
+        [SINGLE_ASK, SINGLE_ASK],
         states=[
             state_response(attention="input", attention_id="ask-a", revision=10, input_revision=5),
             state_response(attention="input", attention_id="ask-a", revision=10, input_revision=6),
-            state_response(attention="input", attention_id="ask-a", revision=11, input_revision=6),
-            state_response(attention="input", attention_id="ask-a", revision=11, input_revision=6),
         ],
     )
 
-    result = make_bridge(transport).answer_ask(SESSION_ID, {"Pick a fruit": 2})
+    # An outside write invalidates the screen, even when the visible rows are identical.
+    with pytest.raises(BridgeError, match="input revision changed outside this send") as error:
+        make_bridge(transport).answer_ask(
+            SESSION_ID, {"Pick a fruit": 2}, expected_target=ask_target(FRUIT_QUESTIONS),
+        )
 
-    assert result["result"] == "observed_delivered"
-    assert send_calls(transport)[0]["expectedInputRevision"] == 5
+    assert (error.value.kind, error.value.ask_stage) == ("prompt_changed", "none")
+    assert send_calls(transport) == []
 
 
 def test_answer_ask_advances_input_revision_after_each_accepted_write() -> None:
     transport = AskTransport(
-        [
-            TABBED_FIRST,
-            TABBED_FIRST,
-            TABBED_SECOND,
-            TABBED_SECOND,
-            REVIEW,
-            REVIEW,
-            ["done"],
-            ["done"],
-        ],
-        states=[
-            *[
-                state_response(
-                    attention="input",
-                    attention_id="ask-a",
-                    revision=10,
-                    input_revision=5 + min(index, 2),
-                )
-                for index in range(6)
-            ],
-            *[
-                state_response(
-                    attention="input",
-                    attention_id="ask-a",
-                    revision=11,
-                    input_revision=7,
-                )
-                for _ in range(6)
-            ],
-        ],
+        [TABBED_FIRST, TABBED_FIRST, TABBED_SECOND, TABBED_SECOND, REVIEW, REVIEW, TABBED_RECEIPT],
+        close_after_writes=3,
     )
 
     result = make_bridge(transport).answer_ask(
-        SESSION_ID,
-        {"Pick a colour": 2, "Pick a size": 2},
+        SESSION_ID, {"Pick a colour": 2, "Pick a size": 2}, expected_target=ask_target(TABBED_QUESTIONS),
     )
 
     assert result["result"] == "observed_delivered"
@@ -695,44 +737,26 @@ def test_answer_ask_advances_input_revision_after_each_accepted_write() -> None:
 
 
 def test_answer_ask_accepts_approval_attention() -> None:
-    transport = AskTransport(
-        [SINGLE_ASK, SINGLE_ASK, ["done"], ["done"]],
-        attention="approval",
-        states=[
-            state_response(attention="approval", attention_id="ask-a", revision=10),
-            state_response(attention="approval", attention_id="ask-a", revision=10),
-            state_response(attention="approval", attention_id="ask-a", revision=11),
-            state_response(attention="approval", attention_id="ask-a", revision=11),
-        ],
-    )
+    """Keep the original regression ID. Approval attention now blocks even a matching Ask."""
+    transport = AskTransport([SINGLE_ASK], attention="approval")
 
-    result = make_bridge(transport).answer_ask(SESSION_ID, {"Pick a fruit": 2})
+    with pytest.raises(BridgeError, match="no supported AskUserQuestion attention") as error:
+        make_bridge(transport).answer_ask(
+            SESSION_ID, {"Pick a fruit": 2}, expected_target=ask_target(FRUIT_QUESTIONS),
+        )
 
-    assert result["result"] == "observed_delivered"
-    assert [write["text"] for write in send_calls(transport)] == ["2"]
+    assert (error.value.kind, error.value.ask_stage) == ("prompt_changed", "none")
+    assert send_calls(transport) == []
 
 
 def test_answer_ask_multiple_questions_uses_digits_only() -> None:
     transport = AskTransport(
-        [
-            TABBED_FIRST,
-            TABBED_FIRST,
-            TABBED_SECOND,
-            TABBED_SECOND,
-            REVIEW,
-            REVIEW,
-            ["done"],
-            ["done"],
-        ],
-        states=[
-            *[state_response(attention="input", attention_id="ask-a", revision=10) for _ in range(6)],
-            *[state_response(attention="input", attention_id="ask-a", revision=11) for _ in range(6)],
-        ],
+        [TABBED_FIRST, TABBED_FIRST, TABBED_SECOND, TABBED_SECOND, REVIEW, REVIEW, TABBED_RECEIPT],
+        close_after_writes=3,
     )
 
     result = make_bridge(transport).answer_ask(
-        SESSION_ID,
-        {"Pick a colour": 2, "Pick a size": 2},
+        SESSION_ID, {"Pick a colour": 2, "Pick a size": 2}, expected_target=ask_target(TABBED_QUESTIONS),
     )
 
     assert result["result"] == "observed_delivered"
@@ -744,78 +768,89 @@ def test_answer_ask_multiple_questions_uses_digits_only() -> None:
     ]
 
 
-def test_answer_ask_never_resends_a_digit_while_screen_is_stale() -> None:
-    transport = AskTransport([TABBED_FIRST] * 8)
+@pytest.mark.parametrize(
+    ("pending", "reason"),
+    [
+        pytest.param(None, "cannot establish the current question tab", id="missing"),
+        pytest.param(
+            [dict(TABBED_QUESTIONS[0], labels=["Green", "Red"]), TABBED_QUESTIONS[1]],
+            "pending Ask choices differ",
+            id="reordered-options",
+        ),
+    ],
+)
+def test_answer_ask_needs_a_matching_pending_request_before_the_first_tab_digit(
+    pending: list[dict[str, Any]] | None, reason: str,
+) -> None:
+    transport = AskTransport([TABBED_FIRST])
+    target = ask_target(pending) if pending is not None else None
 
-    with pytest.raises(BridgeError, match="did not advance"):
-        make_bridge(transport, observations=5).answer_ask(
-            SESSION_ID,
-            {"Pick a colour": 2, "Pick a size": 2},
+    with pytest.raises(BridgeError, match=reason) as error:
+        make_bridge(transport).answer_ask(
+            SESSION_ID, {"Pick a colour": 2, "Pick a size": 2}, expected_target=target,
         )
 
+    assert (error.value.kind, error.value.ask_stage) == ("prompt_changed", "none")
+    assert send_calls(transport) == []
+
+
+def test_answer_ask_never_resends_a_digit_while_screen_is_stale() -> None:
+    transport = AskTransport([TABBED_FIRST])
+
+    with pytest.raises(BridgeError, match="single-choice response did not advance") as error:
+        make_bridge(transport, observations=5).answer_ask(
+            SESSION_ID, {"Pick a colour": 2, "Pick a size": 2}, expected_target=ask_target(TABBED_QUESTIONS),
+        )
+
+    assert (error.value.kind, error.value.ask_stage) == ("verification_unavailable", "next")
     assert [write["text"] for write in send_calls(transport)] == ["2"]
 
 
 def test_answer_ask_rejects_mismatched_review_without_submission() -> None:
     wrong_review = [line.replace("Green", "Red") for line in REVIEW]
-    transport = AskTransport(
-        [
-            TABBED_FIRST,
-            TABBED_FIRST,
-            TABBED_SECOND,
-            TABBED_SECOND,
-            wrong_review,
-        ]
-    )
+    transport = AskTransport([TABBED_FIRST, TABBED_FIRST, TABBED_SECOND, TABBED_SECOND, wrong_review])
 
-    with pytest.raises(BridgeError, match="review answers do not match"):
+    with pytest.raises(BridgeError, match="review answers do not match") as error:
         make_bridge(transport).answer_ask(
-            SESSION_ID,
-            {"Pick a colour": 2, "Pick a size": 2},
+            SESSION_ID, {"Pick a colour": 2, "Pick a size": 2}, expected_target=ask_target(TABBED_QUESTIONS),
         )
 
+    assert (error.value.kind, error.value.ask_stage) == ("prompt_changed", "next")
     assert [write["text"] for write in send_calls(transport)] == ["2", "2"]
 
 
 def test_resume_confirmed_multiselect_requires_its_observed_choices(tmp_path) -> None:
-    screens = []
-    for screen in (
-        MULTI_START, MULTI_TOGGLED_1, MULTI_TOGGLED_3, MULTI_DOWN_1, MULTI_DOWN_2,
-        MULTI_DOWN_3, MULTI_DOWN_4,
-    ):
-        screens.extend([screen] * 3)
-    screens.extend([REVIEW_MULTI] * 5 + [["done"]] * 2)
     transport = AskTransport(
-        screens, states=[state_response(attention="input", attention_id="ask-a", revision=10)],
-        close_after_writes=8,
+        [*MULTI_SCREENS, *([REVIEW_MULTI] * 5), TOPPING_RECEIPT], close_after_writes=8,
     )
-    transport.auto_input_revision = True
     first = make_bridge(transport)
     first.review_directory = tmp_path
     # The checked options have been observed, but the extra question prevents submission.
     with pytest.raises(BridgeError, match="review answers do not match"):
-        first.answer_ask(SESSION_ID, {"Pick toppings": [1, 3], "Unseen question": 1})
+        first.answer_ask(
+            SESSION_ID, {"Pick toppings": [1, 3], "Unseen question": 1},
+            expected_target=ask_target(TOPPING_QUESTIONS),
+        )
     assert len(send_calls(transport)) == 7
+
     resumed = make_bridge(transport)
     resumed.review_directory = tmp_path
+    target = ask_target(TOPPING_QUESTIONS, input_revision=12)
     with pytest.raises(BridgeError, match="review answers do not match"):
-        resumed.answer_ask(SESSION_ID, {"Pick toppings": ["Onion", "Bacon"]})
+        resumed.answer_ask(SESSION_ID, {"Pick toppings": ["Onion", "Bacon"]}, expected_target=target)
     assert len(send_calls(transport)) == 7
-    assert resumed.answer_ask(SESSION_ID, {"Pick toppings": ["Onion", "Cheese"]})["result"] == "observed_delivered"
-    assert len(send_calls(transport)) == 8
+    result = resumed.answer_ask(SESSION_ID, {"Pick toppings": ["Onion", "Cheese"]}, expected_target=target)
+    assert result["result"] == "observed_delivered"
+    writes = send_calls(transport)
+    assert len(writes) == 8
+    assert (writes[-1]["text"], writes[-1]["expectedInputRevision"]) == ("1", 12)
 
 
 @pytest.mark.parametrize("change", [
     "epoch-and-question", "question", "input-revision", "during-review-read",
 ])
 def test_review_does_not_save_choices_across_prompt_transition(tmp_path, change):
-    screens = []
-    for screen in (
-        MULTI_START, MULTI_TOGGLED_1, MULTI_TOGGLED_3, MULTI_DOWN_1, MULTI_DOWN_2,
-        MULTI_DOWN_3, MULTI_DOWN_4,
-    ):
-        screens.extend([screen] * 3)
-    screens.extend([REVIEW_MULTI] * 5 + [["done"]] * 2)
+    screens = [*MULTI_SCREENS, *([REVIEW_MULTI] * 5), TOPPING_RECEIPT]
 
     class ReplacedQuestion(AskTransport):
         review_read = False
@@ -841,7 +876,6 @@ def test_review_does_not_save_choices_across_prompt_transition(tmp_path, change)
         screens, states=[state_response(epoch=7, input_revision=0, attention="input", attention_id="ask-a")],
         close_after_writes=8,
     )
-    transport.auto_input_revision = True
     first = make_bridge(transport)
     first.review_directory = tmp_path
     with pytest.raises(BridgeError):
@@ -859,31 +893,40 @@ def test_review_does_not_save_choices_across_prompt_transition(tmp_path, change)
     assert (saved, outcome, len(send_calls(transport)) - 7) == (0, "prompt_changed", 0)
 
 
-@pytest.mark.parametrize("damage", ["other-tab", "boolean-anchor", "question-type", "choice-type"])
+@pytest.mark.parametrize("damage", [
+    "other-tab", "tab-id", "session-id", "boolean-anchor", "question-type", "choice-type",
+])
 def test_review_rejects_evidence_from_another_tab_or_with_wrong_types(tmp_path, damage):
     origin = AskTransport(
         [MULTI_DOWN_4] * 2 + [REVIEW_MULTI] * 3,
         states=[state_response(epoch=1, input_revision=0, attention="input", attention_id="ask-source")],
     )
-    origin.auto_input_revision = True
     first = make_bridge(origin)
     first.review_directory = tmp_path
     with pytest.raises(BridgeError, match="review answers do not match"):
-        first.answer_ask(SESSION_ID, {"Pick toppings": [1, 3], "Unseen question": 1})
+        first.answer_ask(
+            SESSION_ID, {"Pick toppings": [1, 3], "Unseen question": 1},
+            expected_target=ask_target(TOPPING_QUESTIONS, epoch=1, input_revision=0, attention_id="ask-source"),
+        )
     assert [args.get("key") for args in send_calls(origin)] == ["enter"]
     [source] = tmp_path.glob("*.json")
     record = json.loads(source.read_bytes())
     session = OTHER_SESSION_ID if damage == "other-tab" else SESSION_ID
-    if damage == "boolean-anchor":
+    if damage == "tab-id":
+        record["tab_id"] = "tab-b"
+    elif damage == "session-id":
+        record["session_id"] = OTHER_SESSION_ID
+    elif damage == "boolean-anchor":
         assert record["anchor"][:2] == [1, 1]
         record["anchor"][:2] = [True, True]
     elif damage == "question-type":
         record["anchor"][2] = 0
     elif damage == "choice-type":
-        record["choices"]["Picktoppings"]["selected"] = "Cheese"
+        # Preserve the rendered answer so that only the stored type distinguishes it.
+        record["choices"]["Pick toppings"]["selected"] = "Cheese, Onion"
 
     transport = ScriptedTransport(
-        screens=[REVIEW_MULTI] * 2 + [["done"]] * 2,
+        screens=[REVIEW_MULTI, REVIEW_MULTI, TOPPING_RECEIPT],
         states=[state_response(session_id=session, epoch=1, input_revision=1,
                                attention="input", attention_id="ask-source")],
         duplicate_label=True,
@@ -893,8 +936,12 @@ def test_review_rejects_evidence_from_another_tab_or_with_wrong_types(tmp_path, 
     resumed.review_directory = tmp_path / "resume"
     resumed.review_directory.mkdir()
     resumed._review_record_path(session).write_text(json.dumps(record), encoding="utf-8")
+    target = ask_target(
+        TOPPING_QUESTIONS, epoch=1, input_revision=1, attention_id="ask-source",
+        tab_id="tab-b" if session == OTHER_SESSION_ID else "tab-a",
+    )
     with pytest.raises(BridgeError, match="review answers do not match"):
-        resumed.answer_ask(session, {"Pick toppings": ["Onion", "Cheese"]})
+        resumed.answer_ask(session, {"Pick toppings": ["Onion", "Cheese"]}, expected_target=target)
 
     assert not send_calls(transport)
 
@@ -905,12 +952,14 @@ def record_preselected_toppings(directory, question_id):
         states=[state_response(input_revision=0, attention="input" if question_id else "none",
                                attention_id=question_id)],
     )
-    transport.auto_input_revision = True
     bridge = make_bridge(transport)
     bridge.review_directory = directory
     # This answer supplies an extra question so the first call cannot submit.
     with pytest.raises(BridgeError):
-        bridge.answer_ask(SESSION_ID, {"Pick toppings": [1, 3], "Unseen question": 1})
+        bridge.answer_ask(
+            SESSION_ID, {"Pick toppings": [1, 3], "Unseen question": 1},
+            expected_target=ask_target(TOPPING_QUESTIONS, input_revision=0, attention_id=question_id),
+        )
     return len(send_calls(transport))
 
 
@@ -920,7 +969,7 @@ def test_multiselect_without_question_id_never_saves_or_submits(tmp_path, questi
     revision = record_preselected_toppings(tmp_path, question_id)
     saved = len(list(tmp_path.glob("*.json")))
     transport = AskTransport(
-        [REVIEW_MULTI] * 2 + [["done"]] * 2,
+        [REVIEW_MULTI, REVIEW_MULTI, TOPPING_RECEIPT],
         states=[state_response(input_revision=revision, attention_id=question_id)],
         close_after_writes=1,
     )
@@ -938,23 +987,24 @@ def test_multiselect_without_question_id_never_saves_or_submits(tmp_path, questi
 
 
 def test_existing_multiselect_record_without_question_id_is_not_reused(tmp_path):
+    # Start with a real record for these exact rows. Only the question ID is missing.
+    assert record_preselected_toppings(tmp_path, "ask-toppings") == 1
+    [source] = tmp_path.glob("*.json")
+    record = json.loads(source.read_bytes())
+    assert record["anchor"][:3] == [7, 1, "ask-toppings"]
+    record["anchor"][2] = None
+    source.write_text(json.dumps(record), encoding="utf-8")
+
     transport = AskTransport(
-        [REVIEW_MULTI] * 2 + [["done"]] * 2,
+        [REVIEW_MULTI, REVIEW_MULTI, TOPPING_RECEIPT],
         states=[state_response(input_revision=1)],
         close_after_writes=1,
     )
     resumed = make_bridge(transport)
     resumed.review_directory = tmp_path
-    recorded_screen = scan_ask_question(REVIEW_MULTI, keep_answer_rows=True)
-    record = {
-        "tab_id": "tab-a", "session_id": SESSION_ID,
-        "anchor": [7, 1, None, ask_fingerprint(recorded_screen)],
-        "choices": {"Picktoppings": {"options": ["Cheese", "Bacon", "Onion"],
-                                    "selected": ["Cheese", "Onion"]}},
-    }
-    resumed._review_record_path(SESSION_ID).write_text(json.dumps(record), encoding="utf-8")
+    target = ask_target(TOPPING_QUESTIONS, input_revision=1, attention_id=None)
     with pytest.raises(BridgeError, match="review answers do not match"):
-        resumed.answer_ask(SESSION_ID, {"Pick toppings": ["Onion", "Cheese"]})
+        resumed.answer_ask(SESSION_ID, {"Pick toppings": ["Onion", "Cheese"]}, expected_target=target)
 
     assert not send_calls(transport)
 
@@ -974,62 +1024,32 @@ def test_resume_rechecks_tab_registration_after_reading_review(tmp_path, switch_
             return reply
 
     transport = TabRegistration(
-        [REVIEW_MULTI] * 2 + [["done"]] * 2,
+        [REVIEW_MULTI, REVIEW_MULTI, TOPPING_RECEIPT],
         states=[state_response(input_revision=revision, attention="input", attention_id=question_id)],
         close_after_writes=1,
     )
     resumed = make_bridge(transport)
     resumed.review_directory = tmp_path
+    target = ask_target(TOPPING_QUESTIONS, input_revision=revision, attention_id=question_id)
+    answers = {"Pick toppings": ["Onion", "Cheese"]}
     if switch_on_read:
-        with pytest.raises(BridgeError, match="tab changed"):
-            resumed.answer_ask(SESSION_ID, {"Pick toppings": ["Onion", "Cheese"]})
+        with pytest.raises(BridgeError, match="tab changed") as error:
+            resumed.answer_ask(SESSION_ID, answers, expected_target=target)
+        assert (error.value.kind, error.value.ask_stage) == ("stale_target", "none")
         assert not send_calls(transport)
     else:
-        result = resumed.answer_ask(SESSION_ID, {"Pick toppings": ["Onion", "Cheese"]})
+        result = resumed.answer_ask(SESSION_ID, answers, expected_target=target)
         assert result["result"] == "observed_delivered"
         assert [args["text"] for args in send_calls(transport)] == ["1"]
 
 
 def test_answer_ask_multiselect_uses_toggle_down_enter_review_sequence() -> None:
     transport = AskTransport(
-        [
-            MULTI_START,
-            MULTI_START,
-            MULTI_START,
-            MULTI_TOGGLED_1,
-            MULTI_TOGGLED_1,
-            MULTI_TOGGLED_1,
-            MULTI_TOGGLED_3,
-            MULTI_TOGGLED_3,
-            MULTI_TOGGLED_3,
-            MULTI_DOWN_1,
-            MULTI_DOWN_1,
-            MULTI_DOWN_1,
-            MULTI_DOWN_2,
-            MULTI_DOWN_2,
-            MULTI_DOWN_2,
-            MULTI_DOWN_3,
-            MULTI_DOWN_3,
-            MULTI_DOWN_3,
-            MULTI_DOWN_4,
-            MULTI_DOWN_4,
-            MULTI_DOWN_4,
-            REVIEW_MULTI,
-            REVIEW_MULTI,
-            # After the review digit the seat drops to attention "none"; the
-            # bridge then reads the screen and accepts closure only once the
-            # question has left it, so the next reads must not show the review.
-            ["done"],
-            ["done"],
-        ],
-        states=[state_response(attention="input", attention_id="ask-a", revision=10)],
-        close_after_writes=8,
+        [*MULTI_SCREENS, REVIEW_MULTI, REVIEW_MULTI, TOPPING_RECEIPT], close_after_writes=8,
     )
 
-    transport.auto_input_revision = True
     result = make_bridge(transport).answer_ask(
-        SESSION_ID,
-        {"Pick toppings": [1, 3]},
+        SESSION_ID, {"Pick toppings": [1, 3]}, expected_target=ask_target(TOPPING_QUESTIONS),
     )
 
     assert result["result"] == "observed_delivered"
@@ -1048,51 +1068,19 @@ def test_answer_ask_multiselect_uses_toggle_down_enter_review_sequence() -> None
 
 def test_answer_ask_multiselect_unchecks_unrequested_preselected_options() -> None:
     preselected = [line.replace("2. [ ] Bacon", "2. [✔] Bacon") for line in MULTI_START]
-    unselected = [line.replace("2. [✔] Bacon", "2. [ ] Bacon") for line in preselected]
     transport = AskTransport(
-        [
-            preselected,
-            preselected,
-            preselected,
-            unselected,
-            unselected,
-            unselected,
-            MULTI_TOGGLED_1,
-            MULTI_TOGGLED_1,
-            MULTI_TOGGLED_1,
-            MULTI_TOGGLED_3,
-            MULTI_TOGGLED_3,
-            MULTI_TOGGLED_3,
-            MULTI_DOWN_1,
-            MULTI_DOWN_1,
-            MULTI_DOWN_1,
-            MULTI_DOWN_2,
-            MULTI_DOWN_2,
-            MULTI_DOWN_2,
-            MULTI_DOWN_3,
-            MULTI_DOWN_3,
-            MULTI_DOWN_3,
-            MULTI_DOWN_4,
-            MULTI_DOWN_4,
-            MULTI_DOWN_4,
-            REVIEW_MULTI,
-            REVIEW_MULTI,
-            REVIEW_MULTI,
-            ["done"],
-            ["done"],
-        ],
-        states=[state_response(attention="input", attention_id="ask-a", revision=10)],
+        [*([preselected] * 3), *MULTI_SCREENS, *([REVIEW_MULTI] * 3), TOPPING_RECEIPT],
         close_after_writes=9,
     )
 
-    transport.auto_input_revision = True
     result = make_bridge(transport).answer_ask(
-        SESSION_ID,
-        {"Pick toppings": [1, 3]},
+        SESSION_ID, {"Pick toppings": [1, 3]}, expected_target=ask_target(TOPPING_QUESTIONS),
     )
 
     assert result["result"] == "observed_delivered"
-    assert [write["text"] for write in send_calls(transport)[:3]] == ["2", "1", "3"]
+    writes = send_calls(transport)
+    assert [write["text"] for write in writes[:3]] == ["2", "1", "3"]
+    assert [write["expectedInputRevision"] for write in writes] == list(range(5, 14))
 
 
 def test_answer_ask_does_not_send_when_screen_is_unstructured() -> None:
@@ -1974,9 +1962,13 @@ def test_ask_parser_rejects_question_scrolled_above_pane(screen: list[str]) -> N
 @pytest.mark.parametrize("width", range(24, 81))
 def test_answer_ask_single_accepts_wrapped_footer(width: int) -> None:
     screen = wrap_ask_chrome(SINGLE_ASK, width)
-    transport = AskTransport([screen, screen, ["done"], ["done"]], close_after_writes=1)
+    transport = AskTransport([screen, screen, FRUIT_RECEIPT], close_after_writes=1)
 
-    result = make_bridge(transport).answer_ask(SESSION_ID, {"Pick a fruit": 2})
+    result = make_bridge(transport).answer_ask(
+        SESSION_ID, {"Pick a fruit": 2},
+        expected_target=ask_target(FRUIT_QUESTIONS),
+        expected_fingerprint=ask_fingerprint(scan_ask_question(SINGLE_ASK)),
+    )
 
     assert result["result"] == "observed_delivered"
     writes = send_calls(transport)
@@ -1993,12 +1985,15 @@ def test_answer_ask_multiple_accepts_wrapped_footer_and_unverified_tab_model(wid
     second = wrap_ask_chrome(TABBED_SECOND, width, wrap_tabs=True)
     review = wrap_ask_chrome(REVIEW, width, wrap_tabs=True)
     transport = AskTransport(
-        [first, first, second, second, review, review, ["done"], ["done"]],
-        states=[state_response(attention="input", attention_id="ask-a", revision=10)],
+        [first, first, second, second, review, review, TABBED_RECEIPT],
         close_after_writes=3,
     )
 
-    result = make_bridge(transport).answer_ask(SESSION_ID, {"Pick a colour": 2, "Pick a size": 2})
+    result = make_bridge(transport).answer_ask(
+        SESSION_ID, {"Pick a colour": 2, "Pick a size": 2},
+        expected_target=ask_target(TABBED_QUESTIONS),
+        expected_fingerprint=ask_fingerprint(scan_ask_question(TABBED_FIRST)),
+    )
 
     assert result["result"] == "observed_delivered"
     writes = send_calls(transport)

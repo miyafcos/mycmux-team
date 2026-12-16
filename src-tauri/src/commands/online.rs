@@ -194,6 +194,12 @@ struct SavepointManifest {
 }
 
 impl SavepointManifest {
+    fn bundle_identity(&self, bundle_dir: &Path) -> Result<SavepointIdentity, String> {
+        let identity = self.identity()?;
+        identity.legacy_hybrid_transcript(bundle_dir, self.transfer.is_some())?;
+        Ok(identity)
+    }
+
     fn identity(&self) -> Result<SavepointIdentity, String> {
         let generic_id = self
             .agent_session_id
@@ -222,12 +228,39 @@ impl SavepointManifest {
                 kind: SavepointAgentKind::Codex,
                 session_id: session_id.to_string(),
             }),
-            (Some(SavepointAgentKind::ClaudeCodex), Some(session_id), None) if super::online_publish::is_hybrid_uuid(session_id) => Ok(SavepointIdentity {
-                kind: SavepointAgentKind::ClaudeCodex,
-                session_id: session_id.to_string(),
-            }),
+            (Some(SavepointAgentKind::ClaudeCodex), Some(session_id), None)
+                if self.agent_session_id.as_deref() == Some(session_id)
+                    && self.claude_session_id.is_none()
+                    && super::online_publish::is_hybrid_manifest_uuid(session_id) =>
+            {
+                Ok(SavepointIdentity {
+                    kind: SavepointAgentKind::ClaudeCodex,
+                    session_id: session_id.to_string(),
+                })
+            }
             _ => Err("Savepoint agent identity is invalid".to_string()),
         }
+    }
+}
+
+impl SavepointIdentity {
+    // The CLI copied <original id>.jsonl. A received transfer instead has a
+    // single, checksum-verified session.jsonl. Never pick another file by sort order.
+    fn legacy_hybrid_transcript(
+        &self,
+        bundle_dir: &Path,
+        received: bool,
+    ) -> Result<Option<PathBuf>, String> {
+        if self.kind != SavepointAgentKind::ClaudeCodex || self.session_id.len() != 32 {
+            return Ok(None);
+        }
+        let dir = bundle_dir.join("transcript");
+        let stem = if received { "session" } else { &self.session_id };
+        let path = dir.join(format!("{stem}.jsonl"));
+        if is_link_or_reparse_point(&dir) || is_link_or_reparse_point(&path) || !path.is_file() {
+            return Err("Savepoint transcript does not match its original session id".into());
+        }
+        Ok(Some(path))
     }
 }
 
@@ -487,7 +520,7 @@ fn is_generated_publish_artifact_name(name: &str) -> bool {
 
 fn has_valid_savepoint_manifest(directory: &Path) -> bool {
     read_json::<SavepointManifest>(&directory.join("manifest.json"))
-        .is_ok_and(|manifest| manifest.schema == SAVEPOINT_SCHEMA && manifest.identity().is_ok())
+        .is_ok_and(|manifest| manifest.schema == SAVEPOINT_SCHEMA && manifest.bundle_identity(directory).is_ok())
 }
 
 fn is_safe_path_component(value: &str) -> bool {
@@ -552,7 +585,7 @@ fn online_savepoint_entry(
     mut manifest: SavepointManifest,
     include_trash: bool,
 ) -> Result<OnlineSavepointEntry, String> {
-    let identity = manifest.identity()?;
+    let identity = manifest.bundle_identity(&bundle_dir)?;
     manifest.lifecycle = manifest.lifecycle.normalized();
     let handoff_path = bundle_dir.join("handoff.md");
     let record_kind = if manifest.lifecycle.final_checkpoint {

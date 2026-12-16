@@ -147,6 +147,12 @@ with isolated_environment():
     _dispatch_send.load_bridge.cache_clear()
 
 
+@pytest.fixture
+def dispatch_test_home():
+    # 同じプロセスで別の conftest.py を読んでも、この試験のホームを渡す。
+    return ISOLATED_HOME
+
+
 @pytest.fixture(autouse=True)
 def copied_bridge_only(request, monkeypatch, tmp_path):
     if not _inside_tests(getattr(request.node, "path", None)):

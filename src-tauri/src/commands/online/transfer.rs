@@ -670,6 +670,34 @@ mod tests {
     }
 
     #[test]
+    fn legacy_hybrid_transfer_uses_the_verified_session_payload_after_import() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        let online = home.join("savepoints");
+        let bundle = online.join("hybrid");
+        copy_fixture_bundle(&bundle);
+        let path = bundle.join("manifest.json");
+        let mut manifest: serde_json::Value = read_json(&path).unwrap();
+        let id = manifest["claude_session_id"].as_str().unwrap().replace('-', "");
+        manifest["agent_kind"] = serde_json::json!("claude-codex");
+        manifest["agent_session_id"] = serde_json::json!(id);
+        manifest["claude_session_id"] = serde_json::Value::Null;
+        write_json_atomic(&path, &manifest).unwrap();
+        let dir = bundle.join("transcript");
+        let path = dir.join(format!("{id}.jsonl"));
+        fs::rename(dir.join("session.jsonl"), &path).unwrap();
+        let contents = format!("{{\"type\":\"user\",\"sessionId\":\"{id}\"}}\n");
+        fs::write(&path, &contents).unwrap();
+        let archive = home.join("legacy.mycmux-transfer");
+        export_savepoint_transfer_at(&online, &bundle, &archive).unwrap();
+        let imported = import_savepoint_transfer_at(&online, &archive).unwrap();
+        let received = Path::new(&imported.bundle_dir);
+        assert_eq!(fs::read_to_string(received.join("transcript/session.jsonl")).unwrap(), contents);
+        let saved: SavepointManifest = read_json(&received.join("manifest.json")).unwrap();
+        assert_eq!(saved.bundle_identity(received).unwrap().session_id, id);
+    }
+
+    #[test]
     fn import_rejects_extra_archive_entries_without_creating_a_bundle() {
         let temp = tempfile::tempdir().unwrap();
         let transfer_path = temp.path().join("bad.mycmux-transfer");

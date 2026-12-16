@@ -246,7 +246,10 @@ def generate_with_powershell(script, tmp_path, scenario, diagnostic=""):
     call_log.write_bytes(b"")
     process = subprocess.run([powershell, "-NoProfile", "-NonInteractive", "-File", str(probe),
                               str(source), scenario, str(tmp_path), sys.executable, diagnostic], cwd=tmp_path,
-                             capture_output=True, encoding="utf-8", errors="replace", timeout=45)
+                             capture_output=True, encoding="utf-8", errors="replace", timeout=45,
+                             # Its own hidden console, so a code page another test left on the shared console
+                             # (Git Bash switches it to 65001) cannot change how the producer runs.
+                             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     process.mock_git_calls = len(call_log.read_bytes())
     return process
 

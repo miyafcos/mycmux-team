@@ -104,6 +104,11 @@ def is_hybrid_uuid(value: object) -> bool:
     ) is not None
 
 
+def is_hybrid_manifest_uuid(value: str) -> bool:
+    # Keep the old CLI's compact transcript stem distinct from a new head.
+    return is_hybrid_uuid(value) or re.fullmatch(r"[0-9a-fA-F]{32}", value) is not None
+
+
 def manifest_identity(manifest: dict[str, Any]) -> tuple[str, str]:
     """Return a strict, backward-compatible savepoint agent identity."""
     generic_kind = manifest.get("agent_kind")
@@ -122,7 +127,7 @@ def manifest_identity(manifest: dict[str, Any]) -> tuple[str, str]:
     ):
         return ("claude", generic_id)
     if generic_kind in ("codex", "claude-codex") and generic_id is not None and legacy_id is None:
-        if generic_kind == "claude-codex" and not is_hybrid_uuid(generic_id):
+        if generic_kind == "claude-codex" and not is_hybrid_manifest_uuid(generic_id):
             raise ValueError("Savepoint agent identity is invalid")
         return (generic_kind, generic_id)
     raise ValueError("Savepoint agent identity is invalid")

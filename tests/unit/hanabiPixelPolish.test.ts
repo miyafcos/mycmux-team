@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { paintNightFireworks, paintWinterNight, softenReadingHighlights } from "../../src/lib/hanabiCanvas";
 import { streamSpan } from "../../src/lib/hanabiRiver";
-import { createNightFireworks } from "../../src/lib/hanabiScene";
+import { createNightFireworks, nightMeteor, nightFireworkLight, starOpacity } from "../../src/lib/hanabiScene";
 import { createHanabiScene, sceneryHasWater, sceneryWaterSpan } from "../../src/lib/hanabiScenery";
 import { watersidePoint } from "../../src/lib/hanabiWaterside";
 
@@ -11,21 +11,25 @@ const sizes = [[820, 560], [820, 1152], [1440, 900], [1440, 1920], [2560, 1440],
 
 function record() {
   const dots: number[][] = [], boxes: number[][] = [], glints: number[][] = [];
-  let clipped = false;
+  const beams: number[][] = [], strokes: number[][] = [];
+  let clipped = false, end: number[] = [];
   const noop = () => {};
   const gradient = () => ({ addColorStop: noop });
   const context = {
     globalAlpha: 1,
-    drawImage: noop, stroke: noop, save: noop, restore: noop, arc: noop, fill: noop,
-    beginPath: noop, moveTo: noop, lineTo: noop, closePath: noop,
-    createLinearGradient: gradient, createRadialGradient: gradient,
+    drawImage: noop, save: noop, restore: noop, arc: noop, fill: noop,
+    beginPath: noop, moveTo: noop, closePath: noop,
+    lineTo(...args: number[]) { end = args; },
+    stroke() { strokes.push([...end, context.globalAlpha]); },
+    createLinearGradient(...args: number[]) { beams.push(args); return gradient(); },
+    createRadialGradient: gradient,
     clip() { clipped = true; },
     rect(...args: number[]) { boxes.push(args); },
     fillRect(...args: number[]) {
       if (context.globalAlpha > 0) (clipped ? glints : dots).push([...args, context.globalAlpha]);
     },
   };
-  return { ctx: context as unknown as CanvasRenderingContext2D, dots, boxes, glints };
+  return { ctx: context as unknown as CanvasRenderingContext2D, dots, boxes, glints, beams, strokes };
 }
 
 describe("pixel scenery at landscape and portrait sizes", () => {
@@ -98,18 +102,60 @@ describe("pixel scenery at landscape and portrait sizes", () => {
 });
 
 describe("motion over a reading surface", () => {
-  it.each(scenes)("holds %s still under a maximized terminal and restores motion when uncovered", id => {
-    const full = { left: 0, top: 0, right: 1280, bottom: 800 };
-    const scene = createHanabiScene(id, full.right, full.bottom, 42, { motionRects: [full] });
+  const full = { left: 0, top: 0, right: 1280, bottom: 800 };
+
+  it.each(scenes)("animates %s identically under a full terminal and in open sky unless motion is reduced", id => {
+    const scene = createHanabiScene(id, full.right, full.bottom, 42);
     const draw = (t: number, reduced = false) => {
-      const { ctx, dots } = record();
+      const { ctx, dots, beams } = record();
       paintWinterNight(ctx, scene, t, {} as HTMLCanvasElement, [], reduced);
-      return dots;
+      return { dots, beams };
     };
-    expect(draw(1)).toEqual(draw(3500));
-    scene.layout.motionRects = [];
-    expect(draw(1)).not.toEqual(draw(3500));
+    const start = draw(1), later = draw(3500);
+    expect(later).not.toEqual(start);
+    scene.layout.motionRects = [full];
+    expect(draw(1)).toEqual(start);
+    expect(draw(3500)).toEqual(later);
     expect(draw(1, true)).toEqual(draw(3500, true));
+  });
+
+  it("keeps harbor stars, the meteor and the full lighthouse sweep moving behind overlapping text", () => {
+    const scene = createHanabiScene("harbor-night", 1280, 800, 42, { sidebarWidth: 240 });
+    scene.layout.conversationRect = full;
+    scene.layout.motionRects = [full, { ...full, left: 300 }];
+    const star = scene.stars.find(s => s.cross && s.y <= 0.42 * scene.height)!;
+    const draw = (t: number) => {
+      const { ctx, beams, strokes, dots } = record();
+      paintWinterNight(ctx, scene, t, {} as HTMLCanvasElement, [], false);
+      const meteor = nightMeteor(scene, t)!;
+      expect(strokes).toEqual([[meteor.x, meteor.y, meteor.alpha]]);
+      expect(dots).toContainEqual([star.x - 4, star.y, 9, 1, starOpacity(star, t) / star.alpha - 0.67]);
+      expect(beams).toHaveLength(1);
+      const [x, , endX, endY] = beams[0];
+      expect(x - endX).toBeCloseTo(scene.width * 0.36);
+      return endY;
+    };
+    expect(draw(24_200)).not.toBe(draw(24_600));
+  });
+
+  it("keeps moving sparks at half light in messages and full light on the terminal", () => {
+    const scene = createHanabiScene("harbor-night", 1280, 800, 42, { conversationRect: full, motionRects: [full] });
+    const [burst] = createNightFireworks("done", 1280, 800, 0, 42);
+    const draw = (progress: number, terminal: boolean) => {
+      const { ctx, dots, strokes, boxes } = record();
+      const at = burst.launchMs + burst.duration * progress;
+      paintNightFireworks(ctx, scene, at, [burst], terminal ? { color: "#171535", opacity: 0.1 } : undefined);
+      expect(boxes).toEqual([]);
+      return { dots, strokes };
+    };
+    const sky = draw(0.25, false), terminal = draw(0.25, true);
+    expect(sky.strokes[0][2]).toBe(0.5);
+    expect(terminal.strokes[0][2]).toBe(1);
+    const late = draw(0.9, true).dots;
+    expect(late.length).toBeGreaterThan(0);
+    expect(late.length).toBeLessThan(burst.rays.length);
+    expect(late.every(dot => dot[4] <= nightFireworkLight(burst, 0.9).alpha)).toBe(true);
+    expect(draw(0.9, false).dots).toEqual(late.map(([x, y, w, h, alpha]) => [x, y, w, h, alpha / 2]));
   });
 
   it("covers neighbouring samples when a terminal is cropped at a fractional boundary", () => {

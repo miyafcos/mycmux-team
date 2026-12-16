@@ -4,7 +4,7 @@ use std::borrow::Cow;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::commands::artifact::artifact_path_from_uri;
+use crate::commands::artifact::{artifact_path_from_uri, has_local_prefix};
 use crate::pty::path_norm::posix_drive_to_windows;
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -123,9 +123,8 @@ fn local_path_candidate_cut_prefixes(candidate: &str) -> Vec<&str> {
 /// awareness into the word-boundary cutter itself.
 fn candidate_root_component_exists(candidate: &str) -> bool {
     let Some(path) = local_path_candidate_to_path(candidate) else {
-        // Nothing to convert (e.g. blank after trim) — let the normal scan
-        // decide; it will find nothing to iterate either.
-        return true;
+        // Empty or non-local: stop before the root stat and the prefix scan.
+        return false;
     };
     let root: PathBuf = path.components().take(3).collect();
     if root.as_os_str().is_empty() {
@@ -185,7 +184,7 @@ fn local_path_candidate_to_path(value: &str) -> Option<PathBuf> {
             path = &path[1..];
         }
     }
-    Some(PathBuf::from(posix_drive_to_windows(path)))
+    has_local_prefix(path).then(|| PathBuf::from(posix_drive_to_windows(path)))
 }
 
 #[tauri::command(async)]
@@ -552,6 +551,20 @@ mod tests {
     }
 
     #[test]
+    fn automatic_link_probes_never_resolve_a_shared_document() {
+        for candidate in [
+            r"\\fileserver.example.test\share\doc.html",
+            "//fileserver.example.test/share/doc.html",
+            "file:////fileserver.example.test/share/doc.html",
+        ] {
+            assert!(
+                local_path_candidate_to_path(candidate).is_none(),
+                "{candidate}"
+            );
+        }
+    }
+
+    #[test]
     fn utf8_slice_regression_local_path_candidate_survives_multibyte_prefixes() {
         // Terminal link candidates can begin with multibyte prose. The old
         // file-scheme check sliced byte 7 even when it was inside a character.
@@ -592,6 +605,18 @@ mod tests {
                     is_dir: true,
                 }),
             ]
+        );
+    }
+
+    #[test]
+    fn explicit_unc_file_actions_preserve_the_selected_document() {
+        let uri = r"\\fileserver.example.test\share\annual report.html";
+        let path = artifact_path_from_uri(uri).unwrap();
+        // Inspect both shell arguments without starting Explorer or probing the share.
+        assert_eq!(windows_shell_path(&path), uri);
+        assert_eq!(
+            windows_explorer_command_line(&path, false),
+            format!(r#"/select,"{uri}""#)
         );
     }
 

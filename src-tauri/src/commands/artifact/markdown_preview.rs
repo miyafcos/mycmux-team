@@ -530,7 +530,11 @@ enum Target {
 }
 
 fn resolve_targets(body: &NodeRef, source_path: Option<&Path>) {
-    let base_dir = source_path.map(dunce::simplified).and_then(Path::parent);
+    // Opening a shared document does not authorize its relative images or links.
+    let base_dir = source_path
+        .map(dunce::simplified)
+        .and_then(Path::parent)
+        .filter(|dir| super::local_path::is_local_file_target(&dir.to_string_lossy()));
     let elements: Vec<NodeRef> = body
         .descendants()
         .filter(|node| node.as_element().is_some())
@@ -1536,6 +1540,15 @@ mod tests {
         assert!(html.contains("data-mycmux-local-src=\"C:\\x\\y.png\""));
         assert!(html.contains("data-mycmux-local-src=\"C:\\x\\z.png\""));
         assert!(html.contains("data-mycmux-local-src=\"C:\\x\\w.png\""));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_shared_document_does_not_turn_a_relative_image_into_a_network_request() {
+        let source = Path::new(r"\\fileserver.example.test\share\doc.md");
+        let html = markdown_to_static_html("![chart](images/chart.png)", Some(source));
+        assert!(!html.contains("data-mycmux-local-src"));
+        assert!(!html.contains("fileserver.example.test"));
     }
 
     #[test]

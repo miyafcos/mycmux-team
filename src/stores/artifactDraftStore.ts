@@ -13,6 +13,7 @@ export interface ArtifactDraft {
   owner: string;
   sourcePath: string;
   sourceMtimeMs: number | null;
+  sourceRevision?: number;
   content: string;
   dirty: boolean;
   revision: number;
@@ -28,17 +29,6 @@ export function artifactDraftKey(owner: string, path: string): string {
 }
 
 const useDrafts = create<ReadonlyMap<string, ArtifactDraft>>(() => new Map());
-
-export function observeArtifactDirty(listener: (dirty: boolean) => void) {
-  let previous = hasDirtyArtifactDrafts();
-  listener(previous);
-  return useDrafts.subscribe(() => {
-    const dirty = hasDirtyArtifactDrafts();
-    if (dirty === previous) return;
-    previous = dirty;
-    listener(dirty);
-  });
-}
 
 export function useArtifactDraft(key: string) {
   return useDrafts(state => state.get(key));
@@ -72,6 +62,7 @@ export function beginArtifactEdit(key: string, owner: string, source: EditableAr
   const raw = source.sourceKind === "markdown" ? source.rawContent ?? "" : undefined;
   putArtifactDraft(key, {
     owner, sourcePath: source.sourcePath, sourceMtimeMs: source.sourceMtimeMs ?? null,
+    sourceRevision: source.sourceRevision,
     content: raw === undefined ? source.content : raw.replace(/^\uFEFF/, "").replace(/\r\n/g, "\n"),
     markdownFormat: raw === undefined ? undefined : { crlf: raw.includes("\r\n"), bom: raw.startsWith("\uFEFF") },
     dirty: false, revision: 0,
@@ -111,6 +102,7 @@ export function pendingArtifactDiscard(owners?: readonly string[], approved?: Ar
   const revisions = new Set(pending.map(draft => draft.editId ?? draft));
   return {
     files,
+    revisions,
     accept: () => {
       for (const draft of useDrafts.getState().values()) {
         if (needsApproval(draft, owners, approved) && !revisions.has(draft.editId ?? draft)) return false;

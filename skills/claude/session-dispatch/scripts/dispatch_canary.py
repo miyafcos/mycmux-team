@@ -5,6 +5,7 @@ from datetime import datetime
 import json
 import os
 from pathlib import Path
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -245,11 +246,153 @@ def run_scenario(scenario, *, keep=False, max_seconds=360):
             closed=result["closed"], elapsed_sec=result["elapsed_sec"], result_path=str(cwd / "result.json")))
     return result
 
+# 段 2 の実機試験は、同じ試験用の親と子を使い、各場面で begin と check を 3 回ずつ行う。
+# この口は箱だけを読む。試験用の席を動かすのは母艦と取り次ぎ。
+RELAY_CASES = {
+    "idle": (1, "親が手番を終えて 30 秒以上たち、入力が空の状態で子を完了させる"),
+    "question": (0, "親に問いを出し、答えずに子を完了させる。注意の種類を記録する"),
+    "model": (0, "親で /model の選択を開いたまま子を完了させる"),
+    "permission": (0, "親に許可の画面を出し、そのまま子を完了させる"),
+    "draft": (0, "親の端末に確定した打ちかけを残し、子を完了させる"),
+    "ime": (None, "親で日本語を変換中に子を完了させる。送ったか、字が残ったかを記録する"),
+    "composer": (None, "mycmux の入力欄に下書きを残し、子を完了させる。送ったかを記録する"),
+    "typing-race": (1, "取り次ぎの本文のあと Enter の前に 1 字打ち、そのまま送って hook を見る"),
+    "three": (1, "別の予約で子 3 本を立て、10 秒以内に 3 本の印を出す"),
+    "shared": (1, "同じフォルダで異なる marker と spec を持つ兄弟 2 本を完了させる"),
+    "dormant": (0, "親の休眠中に子を完了させ、再開時の hook で表示を確かめる"),
+    "clear": (1, "会話を替えたあと adopt と scope --rebind を打ち、旧い会話への送りが無いことを確かめる"),
+    "mycmux-restart": (None, "mycmux を再起動し、復元途中に消失扱いせず再開時の hook が表示するかを見る"),
+    "relay-restart": (1, "ready の状態で試験用の取り次ぎを止め、タスクの再起動後に起こすかを見る"),
+    "no-wake": (0, "NO_WAKE を置いて子を完了させ、箱と検収が動くかを見る"),
+    "disabled": (0, "検収中に DISABLED を置き、30 秒以内に取り次ぎが止まるかを見る"),
+    "close-pass": (1, "検収が通る子を完了させ、auto_close の閉じを 1 回だけ確かめる"),
+    "gate-fail": (1, "検収を落とす子を完了させ、閉じずに要検収と出るかを確かめる"),
+}
+
+
+def received_once(path, conv, at, now):
+    from relay_box import WAKE_TEXT, epoch
+
+    # 試験席の会話記録を箱の応答と独立に読み、同じ固定文が 1 回だけあることを数える。
+    path = Path(path)
+    if path.name != conv + ".jsonl":
+        return False
+    count = 0
+    with path.open(encoding="utf-8-sig") as stream:
+        for line in stream:
+            if not line.strip():
+                continue
+            row = json.loads(line)
+            stamp = epoch(row.get("timestamp"))
+            if row.get("type") != "user" or stamp is None or not at <= stamp <= min(now, at + 30):
+                continue
+            message = row.get("message")
+            content = message.get("content") if isinstance(message, dict) else None
+            if isinstance(content, list):
+                texts = [part.get("text") for part in content
+                         if isinstance(part, dict) and part.get("type") == "text"]
+                content = texts[0] if len(texts) == 1 else None
+            count += content == WAKE_TEXT
+    return count == 1
+
+
+def relay_case(args):
+    from relay_box import ROOT, JOIN, connect, epoch, read_json, rows, scope_at, stop_path
+
+    limit, instruction = RELAY_CASES[args.relay_case]
+    now = time.time()
+    if args.relay_since is None:
+        result = {"場面": args.relay_case, "手順": instruction, "開始": now, "送りの期待回数": limit}
+        print(json.dumps(result, ensure_ascii=False))
+        return 0
+    if not args.relay_pty or not args.relay_conv:
+        raise ValueError("試験用の親の PTY と会話 ID を指定してください")
+    scope = scope_at(ROOT, now)
+    try:
+        with connect(ROOT, readonly=True) as db:
+            wakes = rows(db, "SELECT id,parent,conv,outcome,at FROM wakes WHERE at>=? "
+                         "AND outcome!='cancelled' ORDER BY id", (args.relay_since,))
+            own = [w for w in wakes if (w["parent"], w["conv"]) == (args.relay_pty, args.relay_conv)]
+            wrong = [w["id"] for w in wakes if w not in own]
+            events = rows(db, JOIN + " WHERE e.observed>=? AND (r.parent=? OR r.conv=?) AND r.registered=1 "
+                          "ORDER BY e.id", (args.relay_since, args.relay_pty, args.relay_conv))
+    except (OSError, sqlite3.Error) as exc:
+        print(json.dumps({"場面": args.relay_case, "合格": False,
+                          "記録を確認できません": type(exc).__name__}, ensure_ascii=False))
+        return 1
+    state = read_json(ROOT / "state.json")
+    own_done = [e for e in events if e["kind"] == "done"]
+    closed = [e["id"] for e in events if e["note"].startswith("DONE-VERIFIED-CLOSED")]
+    partial = stop_path(ROOT, args.relay_pty).is_file() and any(w["outcome"] == "partial" for w in own)
+    outcomes = {name: sum(w["outcome"] == name for w in own)
+                for name in ("woken", "unconfirmed", "partial", "refused", "unknown", "sending")}
+    writes = outcomes["woken"] + outcomes["unconfirmed"]
+    reception = False
+    proof = getattr(args, "relay_receipt", None)
+    if args.relay_case == "idle" and proof and outcomes["unconfirmed"] == 1:
+        trial = next(w for w in own if w["outcome"] == "unconfirmed")
+        try:
+            reception = received_once(proof, args.relay_conv, trial["at"], now)
+        except (OSError, TypeError, AttributeError, ValueError):
+            pass
+    passed = not wrong
+    if limit == 0:
+        passed &= not own
+    elif limit == 1:
+        if args.relay_case == "typing-race":
+            passed &= len(own) == 1 and outcomes["partial"] == 1
+        else:
+            # 書込前の拒否が 1 回あっても、再観測後の起こし 1 回だけなら数える。
+            passed &= writes == 1 and outcomes["refused"] <= 1 and len(own) == writes + outcomes["refused"]
+            if args.relay_case == "idle":
+                passed &= outcomes["woken"] == 1 or reception
+    if args.relay_case == "typing-race":
+        passed = passed and partial and args.relay_observation == "mixed-hook"
+    elif args.relay_case == "three":
+        passed = passed and len(own_done) == 3
+    elif args.relay_case == "shared":
+        passed = passed and len(own_done) == 2 and len({e["path_key"] for e in own_done}) == 2
+    elif args.relay_case == "close-pass":
+        passed = passed and len(closed) == 1
+    elif args.relay_case == "gate-fail":
+        passed = passed and not closed and any(e["note"].startswith("DONE-NEEDS-REVIEW") for e in events)
+    elif args.relay_case == "disabled":
+        updated = epoch(state.get("updated"))
+        passed = (passed and bool(state.get("stopped")) and not closed
+                  and args.relay_stop_at is not None and updated is not None
+                  and 0 <= updated - args.relay_stop_at <= 30)
+    elif args.relay_case in ("ime", "composer", "mycmux-restart", "dormant", "question"):
+        passed = passed and bool(args.relay_observation)
+    if args.relay_case == "mycmux-restart":
+        passed = passed and not any(e["kind"] == "gone" for e in events)
+    print(json.dumps({"場面": args.relay_case, "合格": passed, "送り": own, "範囲外の送り": wrong,
+                      "要求の数": len(own), "起こしの数": writes, "返事の内訳": outcomes,
+                      "応答未確認": outcomes["unconfirmed"], "独立した受信記録": reception,
+                      "出来事": [{"id": e["id"], "slug": e["slug"], "kind": e["kind"], "state": e["state"]}
+                                  for e in events],
+                      "閉じ": closed, "範囲": scope.mode, "画面の観測": args.relay_observation},
+                     ensure_ascii=False))
+    return 0 if passed else 1
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--scenario", default="startup,askuser,draft")
     parser.add_argument("--keep", action="store_true")
+    parser.add_argument("--relay-case", choices=tuple(RELAY_CASES))
+    parser.add_argument("--relay-since", type=float, help="場面の開始の出力にある時刻")
+    parser.add_argument("--relay-pty")
+    parser.add_argument("--relay-conv")
+    parser.add_argument("--relay-stop-at", type=float, help="DISABLED を置いた時刻")
+    parser.add_argument("--relay-observation", help="hook や画面で見えたこと")
+    parser.add_argument("--relay-receipt", help="手待ち試験の親の会話記録 JSONL")
     args = parser.parse_args(argv)
+    if args.relay_case:
+        try:
+            return relay_case(args)
+        except (OSError, ValueError) as exc:
+            print(str(exc), file=sys.stderr)
+            return 3
     scenarios = args.scenario.split(",")
     if any(s not in {"startup", "askuser", "draft", "permission"} for s in scenarios):
         parser.error("Unknown scenario")

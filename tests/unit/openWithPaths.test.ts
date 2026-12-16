@@ -46,6 +46,17 @@ describe("open with routing", () => {
     expect(deps.showWorkspace).toHaveBeenCalledTimes(2);
   });
 
+  it("passes the selected UNC document unchanged to the active preview", async () => {
+    const { deps } = harness();
+    const path = "\\\\fileserver.example.test\\share\\doc.html";
+    const preview = { sourcePath: path, previewPath: path, sourceKind: "html" as const };
+    deps.preview = vi.fn(async () => preview);
+    await openPathsInMainWindow([path], deps);
+    expect(deps.preview).toHaveBeenCalledWith("active-session", path);
+    expect(deps.openPreview).toHaveBeenCalledWith("visible", "active", preview);
+    expect(deps.reportError).not.toHaveBeenCalled();
+  });
+
   it("ignores a detached window", async () => {
     const { deps } = harness(false);
     await openPathsInMainWindow(["C:\\work\\note.md"], deps);

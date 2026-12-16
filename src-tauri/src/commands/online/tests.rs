@@ -456,7 +456,7 @@
     }
 
     #[test]
-    fn records_r3_online_manifest_requires_the_same_hybrid_uuid_as_publish() {
+    fn hybrid_manifest_reads_both_uuid_spellings_without_normalizing() {
         let cases: serde_json::Value = serde_json::from_str(include_str!(
             "../../../../tests/fixtures/savepoint-heads.json"
         )).unwrap();
@@ -467,7 +467,8 @@
         manifest.agent_kind = Some(SavepointAgentKind::ClaudeCodex);
         manifest.claude_session_id = None;
         let valid = cases["first"].as_str().unwrap();
-        for id in [valid.to_owned(), valid.to_ascii_uppercase()] {
+        let compact = cases["legacy_hybrid_uuid"].as_str().unwrap();
+        for id in [valid.to_owned(), valid.to_ascii_uppercase(), compact.to_owned(), compact.to_ascii_uppercase()] {
             manifest.agent_session_id = Some(id.clone());
             assert_eq!(manifest.identity().unwrap().session_id, id);
         }
@@ -475,6 +476,64 @@
             manifest.agent_session_id = Some(id.as_str().unwrap().to_owned());
             assert!(manifest.identity().is_err(), "{id}");
         }
+    }
+
+    #[test]
+    fn legacy_hybrid_savepoint_survives_trash_restore_and_joins_the_matching_transcript() {
+        let temp = tempdir().unwrap();
+        let home = temp.path();
+        let online = home.join("online");
+        let bundle = online.join("alice_claude-codex_24680000");
+        let config = home.join("savepoint.json");
+        fs::write(&config, serde_json::json!({ "local_dir": online }).to_string()).unwrap();
+        copy_fixture_bundle(&bundle);
+        let path = bundle.join("manifest.json");
+        let mut manifest: serde_json::Value = read_json(&path).unwrap();
+        let id = manifest["claude_session_id"].as_str().unwrap().replace('-', "");
+        manifest["agent_kind"] = serde_json::json!("claude-codex");
+        manifest["agent_session_id"] = serde_json::json!(id);
+        manifest["claude_session_id"] = serde_json::Value::Null;
+        manifest["cwd"] = serde_json::json!(home);
+        write_json_atomic(&path, &manifest).unwrap();
+
+        let list = || list_online_savepoints_from_config(&config, home).unwrap();
+        let join = || join_savepoint_full_in_roots(&bundle, &config, home, &home.join("native"), &[]);
+        // A hyphenated file for the same UUID is a different source on disk.
+        assert!(list().is_empty());
+        assert!(join().is_err());
+        let transcript = format!("transcript/{id}.jsonl");
+        let contents = format!("{{\"type\":\"user\",\"sessionId\":\"{id}\"}}\n");
+        fs::write(bundle.join(&transcript), &contents).unwrap();
+        let active = list();
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].agent_session_id, id);
+        let trashed = trash_online_savepoint_at(
+            &online, &bundle, "2026-12-15T00:00:00Z", SavepointTrashReason::Manual,
+        ).unwrap();
+        assert!(list().is_empty());
+        let trash = list_trashed_online_savepoints_from_config(&config, home).unwrap();
+        assert_eq!(trash.len(), 1);
+        assert_eq!(trash[0].agent_session_id, id);
+        let trash_id = trash[0].trash_id.as_deref().unwrap();
+        let expected = trashed.join(&transcript);
+        let other = trashed.join("transcript/other.jsonl");
+        fs::rename(&expected, &other).unwrap();
+        assert!(list_trashed_online_savepoints_from_config(&config, home).unwrap().is_empty());
+        assert!(restore_online_savepoint_at(&online, &trashed, trash_id).is_err());
+        fs::rename(&other, &expected).unwrap();
+        let restored = restore_online_savepoint_at(&online, &trashed, trash_id).unwrap();
+        assert_eq!(restored, fs::canonicalize(&bundle).unwrap());
+        assert_eq!(list()[0].agent_session_id, id);
+        assert_eq!(fs::read_to_string(restored.join(&transcript)).unwrap(), contents);
+        assert!(list_trashed_online_savepoints_from_config(&config, home).unwrap().is_empty());
+
+        let joined = join().unwrap();
+        assert_eq!(joined.agent_kind, SavepointAgentKind::ClaudeCodex);
+        let resumed = joined.resume_session_id.unwrap();
+        let copied = joined.agent_kind.transcript_root(home)
+            .join(sanitize_project_dir(&joined.resolved_cwd))
+            .join(format!("{resumed}.jsonl"));
+        assert_eq!(fs::read_to_string(copied).unwrap(), contents);
     }
 
     #[test]

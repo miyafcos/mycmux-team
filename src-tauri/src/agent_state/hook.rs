@@ -14,7 +14,7 @@ use crate::session_state::{
 };
 
 use super::*;
-use crate::commands::session_mapping;
+use crate::commands::session_mapping::{self, HookMappingKind};
 use super::hook_source::{self, HookSource};
 #[path = "hook_identity.rs"]
 mod hook_identity;
@@ -423,8 +423,19 @@ struct CapabilityRecord {
     rate: TokenBucket,
     last_mapping_event: Option<String>,
     last_mapping_session: Option<String>,
+    // Both the provisional value and a confirmed kind belong to one launch
+    // and verified process. A /clear within that process keeps this evidence.
+    mapping_kind: Option<(HookSource, HookMappingKind)>,
     claude_sessions: crate::claude_launch::HookConversations,
     observed_sessions: HashSet<String>,
+}
+
+impl CapabilityRecord {
+    fn mapping_kind_for(&self, source: HookSource) -> Option<HookMappingKind> {
+        self.mapping_kind
+            .filter(|(owner, _)| *owner == source)
+            .map(|(_, kind)| kind)
+    }
 }
 
 struct Worker {
@@ -645,6 +656,7 @@ impl Worker {
                 rate: TokenBucket::new(40, 20),
                 last_mapping_event: None,
                 last_mapping_session: None,
+                mapping_kind: None,
                 claude_sessions: Default::default(),
                 observed_sessions: HashSet::new(),
             },
@@ -799,7 +811,7 @@ impl Worker {
                     return HookWireResponse::success(id, json!({"accepted": false, "child_observation": true}));
                 }
                 if let Err(reason) = self.sync_mapping(
-                    hook_cap, &mapping_session_id, &mapping_event_id, NormalizedState::TurnActive, true,
+                    hook_cap, source, &mapping_session_id, &mapping_event_id, NormalizedState::TurnActive, true,
                 ) {
                     return self.reject(id, reason, reason == "queue_dropped");
                 }
@@ -812,6 +824,9 @@ impl Worker {
                 return HookWireResponse::success(id, json!({"accepted": true}));
             }
         };
+        // Claude can report a subagent's tool from the root process. It can
+        // change attention, but cannot confirm or overwrite the root's kind.
+        let updates_identity = parsed.agent_id.is_none() || record.launch.provider() != Provider::Claude;
         // Only a provider event from the verified root can identify its own reply.
         let reply_event = (parsed.agent_id.is_none() && event_kind == NormalizedState::TurnEnded
             && !mapping_event_id.starts_with("hook:")).then_some(mapping_event_id.as_str());
@@ -853,9 +868,13 @@ impl Worker {
         };
         match result {
             Ok(PersistedReconcileOutcome::Accepted(reserved)) => {
-                let mapping_result = self.sync_mapping(
-                    hook_cap, &mapping_session_id, &mapping_event_id, event_kind, true,
-                );
+                let mapping_result = if updates_identity {
+                    self.sync_mapping(
+                        hook_cap, source, &mapping_session_id, &mapping_event_id, event_kind, true,
+                    )
+                } else {
+                    Ok(())
+                };
                 let record = self.capabilities.get(hook_cap).expect("validated capability");
                 // Use sync_mapping's session guard for attention too: a delayed
                 // terminal event from a previously observed session is ledger-only.
@@ -903,7 +922,7 @@ impl Worker {
                 if let Err(reason) = mapping_result {
                     return self.reject(id, reason, reason == "queue_dropped");
                 }
-                if is_current_session {
+                if updates_identity && is_current_session {
                     self.remember_verified_identity(hook_cap, &mapping_session_id, source_pid, source_started_at, source_epoch, reply_event, true, false);
                 }
                 self.metrics.accepted.fetch_add(1, Ordering::Relaxed);
@@ -919,7 +938,12 @@ impl Worker {
                 reason: RejectionReason::Duplicate,
                 ..
             }) => {
-                if let Err(reason) = self.sync_mapping(hook_cap, &mapping_session_id, &mapping_event_id, event_kind, false) {
+                if !updates_identity {
+                    return HookWireResponse::success(id, json!({ "deduplicated": true }));
+                }
+                if let Err(reason) = self.sync_mapping(
+                    hook_cap, source, &mapping_session_id, &mapping_event_id, event_kind, false,
+                ) {
                     return self.reject(id, reason, reason == "queue_dropped");
                 }
                 if self.capabilities.get(hook_cap).is_some_and(|record| record.last_mapping_session.as_deref() == Some(mapping_session_id.as_str())) {
@@ -950,11 +974,14 @@ impl Worker {
         let pty = record.launch.terminal_session_id().as_str();
         let provider = record.launch.provider().as_str();
         let requested = manager.requested_conversation(pty);
-        let mappings = self.mapping_dir.as_ref().map(|directory|
-            session_mapping::read_session_mapping_files_for_ids(directory, [pty]));
-        let mapping = mappings.as_ref().and_then(|values| values.get(pty));
-        let kind = hook_identity::verified_identity_kind(provider, requested.as_ref().map(|value| value.0.as_str()), session_id,
-            mapping.and_then(|value| value.agent_kind.as_deref().map(|kind| (kind, value.session_id.as_str())))).to_string();
+        // Use the result committed by sync_mapping. Rereading the file here
+        // would let a concurrent launcher change the identity saved to disk.
+        let mapping = record.mapping_kind_for(HookSource::OwnAgent { pid, started_at })
+            .map(HookMappingKind::as_str)
+            .zip(record.last_mapping_session.as_deref());
+        let kind = hook_identity::verified_identity_kind(
+            provider, requested.as_ref().map(|value| value.0.as_str()), session_id, mapping,
+        ).to_string();
         let Some(session_epoch) = source_epoch else { return; };
         let identity = crate::pty::manager::TrustedAgentIdentity {
             session_epoch,
@@ -976,7 +1003,15 @@ impl Worker {
         manager.remember_hook_identity(pty, identity, reply_event);
     }
 
-    fn sync_mapping(&mut self, cap: &str, session_id: &str, event_id: &str, state: NormalizedState, accepted: bool) -> Result<(), &'static str> {
+    fn sync_mapping(
+        &mut self,
+        cap: &str,
+        source: HookSource,
+        session_id: &str,
+        event_id: &str,
+        state: NormalizedState,
+        accepted: bool,
+    ) -> Result<(), &'static str> {
         let record = self.capabilities.get_mut(cap).ok_or("unauthorized")?;
         if record.state != CapabilityState::Active { return Ok(()); }
         if !accepted && record.last_mapping_event.as_deref() != Some(event_id) { return Ok(()); }
@@ -995,9 +1030,23 @@ impl Worker {
             && record.last_mapping_session.as_deref() != Some(session_id) { return Ok(()); }
         record.last_mapping_event = Some(event_id.to_string());
         if let Some(dir) = &self.mapping_dir {
-            session_mapping::write_hook_session_mapping(
-                dir, record.launch.terminal_session_id().as_str(), record.launch.provider().as_str(), session_id,
+            let pty = record.launch.terminal_session_id().as_str();
+            let provider = record.launch.provider();
+            let previous = record.mapping_kind_for(source);
+            // An explicit resume knows the variant even if the file is missing.
+            // A previous request on this PTY cannot identify a different session.
+            let requested = match (provider, previous) {
+                (Provider::Claude, None | Some(HookMappingKind::ClaudeFallback)) => self.session_manager
+                    .as_ref()
+                    .and_then(|manager| manager.requested_conversation(pty))
+                    .filter(|(_, id)| id == session_id)
+                    .and_then(|(kind, _)| HookMappingKind::from_claude_kind(&kind)),
+                _ => None,
+            };
+            let kind = session_mapping::write_hook_session_mapping(
+                dir, pty, provider.as_str(), session_id, requested.or(previous),
             )?;
+            record.mapping_kind = Some((source, kind));
         }
         record.observed_sessions.insert(session_id.to_string());
         record.last_mapping_session = Some(session_id.to_string());
@@ -1880,6 +1929,197 @@ mod tests {
         assert_eq!(worker.handle(5, &codex.hook_cap, "hook.observe", body("turn_active", "cross-provider"), 5).reason, Some("wrong_provider"));
         assert!(worker.reconciler.canonical_for(&codex_launch).is_none());
         assert_eq!(session_mapping::read_session_mapping_files_for_ids(dir.path(), ["terminal-a"])["terminal-a"].agent_kind.as_deref(), Some("claude-codex"));
+    }
+
+    fn claude_mapping_worker(dir: &std::path::Path) -> (Worker, Arc<crate::pty::manager::SessionManager>) {
+        let manager = Arc::new(crate::pty::manager::SessionManager::new());
+        manager.install_fixture_owner(
+            "terminal-a", 1, Duration::ZERO, crate::pty::monitor::new_metadata_store(),
+        );
+        let mut worker = worker();
+        worker.mapping_dir = Some(dir.to_path_buf());
+        worker.session_manager = Some(manager.clone());
+        (worker, manager)
+    }
+
+    #[test]
+    fn resumed_claude_kind_accepts_late_registration_for_the_same_conversation() {
+        const PTY: &str = "terminal-a";
+        const SESSION: &str = "12345678-1234-4234-8234-123456789abc";
+        for retry in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let _home = crate::unit_test_dirs::fixture_home(&dir);
+            let path = dir.path().join("terminal-a.txt");
+            let (mut worker, manager) = claude_mapping_worker(dir.path());
+            let grant = issue(&mut worker, PTY, Provider::Claude);
+            let mut start = body("session_start", "resume");
+            start["source"] = json!("resume");
+            start["provider_session_id"] = json!(SESSION);
+            assert!(worker.handle(1, &grant.hook_cap, "hook.observe", start, 1).ok);
+            assert_eq!(fs::read_to_string(&path).unwrap(), format!("claude:{SESSION}\n"));
+
+            let mut own = body("turn_active", "own");
+            own["provider_session_id"] = json!(SESSION);
+            if retry {
+                // Reading back the hook's own default must not confirm it.
+                assert!(worker.handle(2, &grant.hook_cap, "hook.observe", own.clone(), 2).ok);
+            }
+            // The --resume picker has now told the launcher which conversation it opened.
+            fs::write(&path, format!("claude-codex:{SESSION}\n")).unwrap();
+            let response = worker.handle(3, &grant.hook_cap, "hook.observe", own, 3);
+            assert!(response.ok);
+            if retry {
+                assert_eq!(response.result.unwrap()["deduplicated"], true);
+            }
+            // Workspace save takes its kind and id from this live identity.
+            let saved = manager.trusted_agent_identity(PTY).unwrap();
+            assert_eq!(saved.kind, "claude-codex");
+            assert_eq!(saved.session_id, SESSION);
+            assert_eq!(fs::read_to_string(&path).unwrap(), format!("claude-codex:{SESSION}\n"));
+
+            fs::write(&path, "claude:child\n").unwrap();
+            let mut clear = body("session_start", "clear");
+            clear["source"] = json!("clear");
+            clear["provider_session_id"] = json!("next");
+            assert!(worker.handle(4, &grant.hook_cap, "hook.observe", clear, 4).ok);
+            assert_eq!(fs::read_to_string(&path).unwrap(), "claude-codex:next\n");
+            assert_eq!(manager.trusted_agent_identity(PTY).unwrap().kind, "claude-codex");
+        }
+    }
+
+    #[test]
+    fn resumed_claude_kind_does_not_adopt_a_child_registration() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("terminal-a.txt");
+        let _home = crate::unit_test_dirs::fixture_home(&dir);
+        let (mut worker, manager) = claude_mapping_worker(dir.path());
+        worker.source_verifier = Arc::new(|_, _, pid| match pid {
+            1 => HookSource::OwnAgent { pid, started_at: 1 },
+            _ => HookSource::Child,
+        });
+        let grant = issue(&mut worker, "terminal-a", Provider::Claude);
+        let mut start = body("session_start", "resume");
+        start["source"] = json!("resume");
+        assert!(worker.handle(1, &grant.hook_cap, "hook.observe", start, 1).ok);
+
+        fs::write(&path, "claude-codex:child\n").unwrap();
+        let mut child = body("turn_active", "child");
+        child["provider_session_id"] = json!("child");
+        child["sender_pid"] = json!(2);
+        let response = worker.handle(2, &grant.hook_cap, "hook.observe", child, 2);
+        assert_eq!(response.result.unwrap()["child_observation"], true);
+        let own = body("turn_active", "root");
+        assert!(worker.handle(3, &grant.hook_cap, "hook.observe", own, 3).ok);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "claude:provider-session-a\n");
+
+        // A tool notification from the root process can still belong to a
+        // subagent. It must neither promote nor erase a pending registration.
+        fs::write(&path, "claude-codex:provider-session-a\n").unwrap();
+        let mut tool = body("attention_required", "tool");
+        tool["agent_id"] = json!("helper");
+        for id in [4, 5] {
+            assert!(worker.handle(id, &grant.hook_cap, "hook.observe", tool.clone(), id).ok);
+            assert_eq!(manager.trusted_agent_identity("terminal-a").unwrap().kind, "claude");
+            assert_eq!(fs::read_to_string(&path).unwrap(), "claude-codex:provider-session-a\n");
+        }
+        let mut next = body("turn_active", "resume");
+        next["provider_turn_id"] = json!("turn-b");
+        assert!(worker.handle(6, &grant.hook_cap, "hook.observe", next, 6).ok);
+        assert_eq!(manager.trusted_agent_identity("terminal-a").unwrap().kind, "claude-codex");
+    }
+
+    #[test]
+    fn requested_claude_kind_is_authoritative_even_before_the_mapping_exists() {
+        for (kind, foreign) in [("claude", "claude-codex"), ("claude-codex", "claude")] {
+            let dir = tempfile::tempdir().unwrap();
+            let _home = crate::unit_test_dirs::fixture_home(&dir);
+            let path = dir.path().join("terminal-a.txt");
+            let (mut worker, manager) = claude_mapping_worker(dir.path());
+            manager.remember_requested_conversation("terminal-a", kind, "provider-session-a");
+            let grant = issue(&mut worker, "terminal-a", Provider::Claude);
+            let mut start = body("session_start", "resume");
+            start["source"] = json!("resume");
+            assert!(worker.handle(1, &grant.hook_cap, "hook.observe", start, 1).ok);
+            assert_eq!(manager.trusted_agent_identity("terminal-a").unwrap().kind, kind);
+            assert_eq!(fs::read_to_string(&path).unwrap(), format!("{kind}:provider-session-a\n"));
+
+            fs::write(&path, format!("{foreign}:provider-session-a\n")).unwrap();
+            assert!(worker.handle(2, &grant.hook_cap, "hook.observe", body("turn_active", "own"), 2).ok);
+            assert_eq!(fs::read_to_string(&path).unwrap(), format!("{kind}:provider-session-a\n"));
+        }
+    }
+
+    #[test]
+    fn verified_claude_kind_survives_a_nested_registration_and_clear() {
+        const TAB: &str = "12345678-1234-4234-8234-123456789abc";
+        const OTHER: &str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+        const NEXT: &str = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+        let pty = format!("pty-workspace-pane-{TAB}");
+        for (kind, foreign) in [("claude", "claude-codex"), ("claude-codex", "claude")] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join(format!("{TAB}.txt"));
+            let mut worker = worker();
+            worker.mapping_dir = Some(dir.path().to_path_buf());
+            fs::write(&path, format!("{kind}:{TAB}\n")).unwrap();
+            let grant = issue(&mut worker, &pty, Provider::Claude);
+            let mut start = body("session_start", "start");
+            start["source"] = json!("startup");
+            start["provider_session_id"] = json!(TAB);
+            assert!(worker.handle(1, &grant.hook_cap, "hook.observe", start, 1).ok);
+
+            // An external launcher writes directly under the stable tab key.
+            // Reading that replacement invalidates the file's hook provenance.
+            fs::write(&path, format!("{foreign}:{OTHER}\n")).unwrap();
+            let mappings = session_mapping::read_session_mapping_files_for_ids(dir.path(), [TAB]);
+            assert!(!mappings[TAB].hook_confirmed);
+            let mut own = body("turn_active", "own");
+            own["provider_session_id"] = json!(TAB);
+            assert!(worker.handle(2, &grant.hook_cap, "hook.observe", own.clone(), 2).ok);
+            assert_eq!(fs::read_to_string(&path).unwrap(), format!("{kind}:{TAB}\n"));
+
+            // The id can already be correct when a duplicate retries the write.
+            fs::write(&path, format!("{foreign}:{TAB}\n")).unwrap();
+            assert!(worker.handle(3, &grant.hook_cap, "hook.observe", own, 3).ok);
+            assert_eq!(fs::read_to_string(&path).unwrap(), format!("{kind}:{TAB}\n"));
+
+            fs::write(&path, format!("{foreign}:{OTHER}\n")).unwrap();
+            let mut clear = body("session_start", "clear");
+            clear["source"] = json!("clear");
+            clear["provider_session_id"] = json!(NEXT);
+            assert!(worker.handle(4, &grant.hook_cap, "hook.observe", clear, 4).ok);
+            assert_eq!(fs::read_to_string(&path).unwrap(), format!("{kind}:{NEXT}\n"));
+            let mappings = session_mapping::read_session_mapping_files_for_ids(dir.path(), [&pty]);
+            assert!(mappings[&pty].hook_confirmed);
+        }
+    }
+
+    #[test]
+    fn verified_claude_kind_stops_at_a_new_launch_or_process() {
+        for new_launch in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("terminal-a.txt");
+            let mut worker = worker();
+            worker.mapping_dir = Some(dir.path().to_path_buf());
+            fs::write(&path, "claude:provider-session-a\n").unwrap();
+            let mut grant = issue(&mut worker, "terminal-a", Provider::Claude);
+            let mut start = body("session_start", "first");
+            start["source"] = json!("startup");
+            assert!(worker.handle(1, &grant.hook_cap, "hook.observe", start, 1).ok);
+            assert_eq!(fs::read_to_string(&path).unwrap(), "claude:provider-session-a\n");
+
+            fs::write(&path, "claude-codex:second\n").unwrap();
+            if new_launch {
+                grant = issue(&mut worker, "terminal-a", Provider::Claude);
+            } else {
+                // A recycled PID belongs to a different process.
+                worker.source_verifier = Arc::new(|_, _, pid| HookSource::OwnAgent { pid, started_at: 2 });
+            }
+            let mut next = body("session_start", "second");
+            next["source"] = json!("resume");
+            next["provider_session_id"] = json!("second");
+            assert!(worker.handle(2, &grant.hook_cap, "hook.observe", next, 2).ok);
+            assert_eq!(fs::read_to_string(&path).unwrap(), "claude-codex:second\n");
+        }
     }
 
     #[test]

@@ -9,11 +9,14 @@ use crate::util::atomic_write::AtomicWrite;
 use crate::util::task::run_blocking;
 use chrono::Local;
 use kuchikiki::{NodeData, NodeRef};
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock, Mutex};
 use zip::{ZipArchive, ZipWriter};
 
+pub(crate) use local_path::has_local_prefix;
 pub(crate) use path_resolve::artifact_path_from_uri;
 use markdown::html_fragment_to_markdown;
 use markdown_preview::markdown_to_static_html;
@@ -45,6 +48,7 @@ pub struct EditableArtifactSource {
     pub content: String,
     pub raw_content: Option<String>,
     pub source_mtime_ms: Option<u64>,
+    pub source_revision: u64,
 }
 
 #[derive(serde::Serialize)]
@@ -55,6 +59,7 @@ pub struct SaveEditableArtifactResult {
     pub backup_path: String,
     pub preview_path: String,
     pub source_mtime_ms: Option<u64>,
+    pub source_revision: u64,
 }
 
 const MAX_ARTIFACT_FILE_BYTES: u64 = 20 * 1024 * 1024;
@@ -167,41 +172,39 @@ pub(crate) fn artifact_source_kind(path: &Path) -> Option<&'static str> {
 
 // Paths supplied by the editor or inbox are already OS paths. Never decode
 // them a second time, or a literal percent escape could change the target.
-fn require_local_artifact_path(path: &Path) -> Result<(), String> {
-    if !local_path::is_local_file_target(&path.to_string_lossy()) {
-        return Err("Artifact path must be local".to_string());
+fn require_artifact_path(path: &Path, allow_external: bool) -> Result<(), String> {
+    if local_path::is_local_file_target(&path.to_string_lossy())
+        || allow_external && local_path::document_share(path).is_some()
+    {
+        return Ok(());
     }
-    Ok(())
+    Err("Artifact path must be local".to_string())
 }
 
-// Windows can expand an accepted WSL share to a verbatim UNC name.
-// That spelling is only an identity for hashing, never a file access path.
 fn checked_artifact_source<'a>(path: &'a Path, canonical: &'a Path) -> Result<&'a Path, String> {
-    require_local_artifact_path(path)?;
     #[cfg(windows)]
-    {
-        let original = path.to_string_lossy();
-        let resolved = canonical.to_string_lossy();
-        if local_path::starts_with_two_separators(&original)
-            && !original.starts_with(r"\\?\")
-            && resolved.get(..8).is_some_and(|prefix| prefix.eq_ignore_ascii_case(r"\\?\UNC\"))
-        {
-            let host = resolved[8..].split(['/', '\\']).next().unwrap_or_default();
-            if !host.eq_ignore_ascii_case("wsl$") && !host.eq_ignore_ascii_case("wsl.localhost") {
-                return Err("Artifact path must be local".to_string());
-            }
-            let share = format!(r"\\{}", &resolved[8..]);
-            require_local_artifact_path(Path::new(&share))?;
-            return Ok(path);
+    if let Some(share) = local_path::document_share(path) {
+        if !local_path::same_document_share(share, canonical) {
+            return Err("Artifact path must be local".to_string());
         }
+        return Ok(path);
     }
-    require_local_artifact_path(canonical)?;
+    require_artifact_path(path, false)?;
+    require_artifact_path(canonical, false)?;
     Ok(canonical)
 }
 
-fn validate_editable_artifact_path(source_path: &str) -> Result<(PathBuf, String), String> {
+#[derive(Debug)]
+struct EditableArtifactPath {
+    path: PathBuf,
+    kind: String,
+    // A canonical WSL name can identify a file even when it cannot be opened.
+    identity: PathBuf,
+}
+
+fn validate_editable_artifact_path(source_path: &str) -> Result<EditableArtifactPath, String> {
     let path = PathBuf::from(source_path);
-    require_local_artifact_path(&path)?;
+    require_artifact_path(&path, true)?;
     if !path.is_absolute() {
         return Err("Editable artifact path must be absolute".to_string());
     }
@@ -225,7 +228,37 @@ fn validate_editable_artifact_path(source_path: &str) -> Result<(PathBuf, String
     // need it (too long, reserved name), so nothing that used to open stops.
     let canonical = dunce::canonicalize(&path)
         .map_err(|error| format!("Failed to canonicalize editable artifact: {error}"))?;
-    Ok((checked_artifact_source(&path, &canonical)?.to_path_buf(), kind.to_string()))
+    Ok(EditableArtifactPath {
+        path: checked_artifact_source(&path, &canonical)?.to_path_buf(),
+        kind: kind.to_string(),
+        identity: save_identity(canonical),
+    })
+}
+
+// Use the same key for ordinary and verbatim UNC spellings. Only the two
+// WSL host aliases share a server name. Keep the Linux path case-sensitive.
+fn save_identity(canonical: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        use std::path::{Component, Prefix};
+        let mut parts = canonical.components();
+        if let Some(Component::Prefix(prefix)) = parts.next() {
+            if let Prefix::UNC(server, share) | Prefix::VerbatimUNC(server, share) = prefix.kind() {
+                let mut key = std::ffi::OsString::from(r"\\");
+                if server.to_str().is_some_and(local_path::is_wsl_host) {
+                    key.push(r"wsl$\");
+                    key.push(share);
+                } else {
+                    key.push(server.to_ascii_lowercase());
+                    key.push(r"\");
+                    key.push(share.to_ascii_lowercase());
+                }
+                key.push(parts.as_path());
+                return key.into();
+            }
+        }
+    }
+    canonical
 }
 
 fn is_editable_word_artifact(path: &Path) -> bool {
@@ -320,8 +353,42 @@ pub async fn preview_artifact_uri_for_session_v2(
     .await
 }
 
+// Drafts live in separate windows for the lifetime of this process. Keep one
+// counter per save target, even between saves on a coarse or missing clock.
+// Looking at a preview alone must not add a path to this table.
+type SaveGate = Arc<Mutex<u64>>;
+static SAVE_GATES: LazyLock<Mutex<HashMap<PathBuf, SaveGate>>> = LazyLock::new(Default::default);
+
+fn save_gate(identity: PathBuf) -> SaveGate {
+    SAVE_GATES
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .entry(identity)
+        .or_default()
+        .clone()
+}
+
+fn observed_revision(identity: &Path) -> u64 {
+    // Never wait for a file while holding the table lock.
+    let gate = SAVE_GATES
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .get(identity)
+        .cloned();
+    let Some(gate) = gate else { return 0 };
+    let revision = gate.lock().unwrap_or_else(|error| error.into_inner());
+    *revision
+}
+
 fn read_editable_artifact_inner(source_path: String) -> Result<EditableArtifactSource, String> {
-    let (path, source_kind) = validate_editable_artifact_path(&source_path)?;
+    let EditableArtifactPath {
+        path,
+        kind: source_kind,
+        identity,
+    } = validate_editable_artifact_path(&source_path)?;
+    // A save racing this read must never label old content with its new revision.
+    let source_revision = observed_revision(&identity);
+    let source_mtime_ms = file_mtime_ms(&path);
     let mut raw_content = None;
     let content = match source_kind.as_str() {
         "markdown" => {
@@ -353,7 +420,8 @@ fn read_editable_artifact_inner(source_path: String) -> Result<EditableArtifactS
         source_kind,
         content,
         raw_content,
-        source_mtime_ms: file_mtime_ms(&path),
+        source_mtime_ms,
+        source_revision,
     })
 }
 
@@ -365,7 +433,11 @@ pub async fn read_editable_artifact(source_path: String) -> Result<EditableArtif
     .await
 }
 
-fn backup_path_for(path: &Path) -> Result<PathBuf, String> {
+fn write_backup(
+    path: &Path,
+    original: &[u8],
+    timestamp: impl std::fmt::Display,
+) -> Result<PathBuf, String> {
     let file_name = path
         .file_name()
         .and_then(|file_name| file_name.to_str())
@@ -373,16 +445,26 @@ fn backup_path_for(path: &Path) -> Result<PathBuf, String> {
     let parent = path
         .parent()
         .ok_or_else(|| "Editable artifact parent directory not found".to_string())?;
-    let timestamp = Local::now().format("%Y%m%d-%H%M%S");
-    let candidate = parent.join(format!("{file_name}.bak-{timestamp}"));
-    if !candidate.exists() {
+    let base = format!("{file_name}.bak-{timestamp}");
+    for index in 1..100 {
+        let candidate = if index == 1 {
+            parent.join(&base)
+        } else {
+            parent.join(format!("{base}-{index}"))
+        };
+        let mut file = match File::options()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(format!("Failed to create artifact backup: {error}")),
+        };
+        file.write_all(original)
+            .and_then(|()| file.sync_all())
+            .map_err(|error| format!("Failed to write artifact backup: {error}"))?;
         return Ok(candidate);
-    }
-    for index in 2..100 {
-        let candidate = parent.join(format!("{file_name}.bak-{timestamp}-{index}"));
-        if !candidate.exists() {
-            return Ok(candidate);
-        }
     }
     Err("Failed to allocate backup path".to_string())
 }
@@ -448,6 +530,7 @@ pub enum MarkdownInput {
 #[derive(Default)]
 struct SaveOptions {
     expected_mtime_ms: Option<u64>,
+    expected_source_revision: Option<u64>,
     markdown_input: Option<MarkdownInput>,
     preview_path: Option<String>,
 }
@@ -480,7 +563,11 @@ fn save_editable_artifact_inner(
     content: String,
     options: SaveOptions,
 ) -> Result<SaveEditableArtifactResult, String> {
-    let (path, actual_kind) = validate_editable_artifact_path(&source_path)?;
+    let EditableArtifactPath {
+        path,
+        kind: actual_kind,
+        identity,
+    } = validate_editable_artifact_path(&source_path)?;
     if actual_kind == "text" {
         return Err("Plain text files open read-only: saving would rewrite the file in UTF-8 even when it was read as Shift_JIS.".to_string());
     }
@@ -488,15 +575,25 @@ fn save_editable_artifact_inner(
         return Err("Editable artifact source kind does not match file extension".to_string());
     }
 
+    // All windows share this gate, including confirmed overwrites. The revision
+    // covers our own saves. The mtime check still catches changes from outside.
+    let gate = save_gate(identity);
+    let mut revision = gate.lock().unwrap_or_else(|error| error.into_inner());
     ensure_artifact_file_within_read_limit(&path, "save")?;
-    if options.expected_mtime_ms.is_some() && options.expected_mtime_ms != file_mtime_ms(&path) {
+    if options
+        .expected_source_revision
+        .is_some_and(|expected| expected != *revision)
+        || options
+            .expected_mtime_ms
+            .is_some_and(|expected| file_mtime_ms(&path) != Some(expected))
+    {
         return Err("原本が変わった".into());
     }
-    let original = std::fs::read(&path)
-        .map_err(|error| format!("Failed to read original artifact before save: {error}"))?;
-    let backup_path = backup_path_for(&path)?;
-    std::fs::write(&backup_path, original)
-        .map_err(|error| format!("Failed to create artifact backup: {error}"))?;
+    let backup_path = {
+        let original = std::fs::read(&path)
+            .map_err(|error| format!("Failed to read original artifact before save: {error}"))?;
+        write_backup(&path, &original, Local::now().format("%Y%m%d-%H%M%S"))?
+    };
 
     if actual_kind == "office" {
         let original_xml = read_zip_text_entry(&path, "word/document.xml")?;
@@ -514,6 +611,8 @@ fn save_editable_artifact_inner(
         };
         write_atomic(&path, next_content.as_bytes())?;
     }
+    *revision += 1;
+    let source_mtime_ms = file_mtime_ms(&path);
     // The source and backup have already been committed. A preview failure
     // must not invite another save of the same revision and another backup.
     let preview = if actual_kind == "html" {
@@ -530,7 +629,8 @@ fn save_editable_artifact_inner(
         source_path: path.to_string_lossy().to_string(),
         backup_path: backup_path.to_string_lossy().to_string(),
         preview_path,
-        source_mtime_ms: file_mtime_ms(&path),
+        source_mtime_ms,
+        source_revision: *revision,
     })
 }
 
@@ -543,6 +643,7 @@ pub async fn save_editable_artifact(
     markdown_input: Option<MarkdownInput>,
     preview_path: Option<String>,
     expected_mtime_ms: Option<u64>,
+    expected_source_revision: Option<u64>,
 ) -> Result<SaveEditableArtifactResult, String> {
     run_blocking("save_editable_artifact", move || {
         save_editable_artifact_inner(
@@ -553,11 +654,15 @@ pub async fn save_editable_artifact(
                 markdown_input,
                 preview_path,
                 expected_mtime_ms,
+                expected_source_revision,
             },
         )
     })
     .await
 }
+
+#[cfg(test)]
+mod save_tests;
 
 #[cfg(test)]
 mod tests {
@@ -857,8 +962,9 @@ mod tests {
 
         let info = preview_info_for_artifact("session-1", &markdown_path, true).unwrap();
         assert!(Path::new(&info.preview_path).starts_with(dir.path()), "preview output escaped its explicit fixture root: {}", info.preview_path);
-        let (validated, _) = validate_editable_artifact_path(&markdown_path.to_string_lossy())
-            .expect("the file is editable");
+        let validated = validate_editable_artifact_path(&markdown_path.to_string_lossy())
+            .expect("the file is editable")
+            .path;
 
         assert!(!info.source_path.starts_with(r"\\?\"), "{}", info.source_path);
         assert!(
@@ -1167,10 +1273,12 @@ mod tests {
     }
 
     #[test]
-    fn editor_merge_rejects_remote_preview_and_editor_paths_before_lookup() {
+    fn preview_and_editor_reject_unsupported_paths_before_lookup() {
         for remote in [
-            r"\\host\share\a.md",
-            "//host/share/a.html",
+            #[cfg(not(windows))]
+            r"\\fileserver.example.test\share\a.md",
+            #[cfg(not(windows))]
+            "//fileserver.example.test/share/a.html",
             "file://host/share/a.docx",
             r"\\?\UNC\host\share\a.pdf",
             r"\\.\C:\docs\a.md",
@@ -1404,7 +1512,74 @@ mod tests {
         ).unwrap();
         assert_eq!(std::fs::read_to_string(path).unwrap(), "after");
         assert_eq!(std::fs::read_to_string(&saved.backup_path).unwrap(), "before");
-        assert_eq!(serde_json::to_value(saved).unwrap()["previewWarning"], true);
+        let result = serde_json::to_value(saved).unwrap();
+        assert_eq!(result["previewWarning"], true);
+        assert_eq!(result["sourceRevision"], 1);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn explicit_unc_html_is_resolved_without_searching_the_share() {
+        let path = r"\\fileserver.example.test\share\report%20final.html";
+        assert_eq!(artifact_path_from_uri(path).unwrap(), Path::new(path));
+        let normalized = "//fileserver.example.test/share/report%20final.html";
+        assert_eq!(artifact_path_from_uri(normalized).unwrap(), Path::new(path));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn explicit_unc_html_passes_only_the_external_preview_gate() {
+        // An invalid session stops the preview before any filesystem access.
+        let path = Path::new(r"\\fileserver.example.test\share\doc.html");
+        assert_eq!(
+            preview_path_for_artifact("../invalid", path, true).unwrap_err(),
+            "Invalid session id"
+        );
+        assert_eq!(
+            preview_path_for_artifact("../invalid", path, false).unwrap_err(),
+            "Artifact path must be local"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn explicit_unc_html_keeps_the_selected_source_after_canonicalization() {
+        let canonical = Path::new(r"\\?\UNC\fileserver.example.test\share\doc.html");
+        for path in [
+            Path::new(r"\\fileserver.example.test\share\doc.html"),
+            Path::new("//fileserver.example.test/share/doc.html"),
+        ] {
+            assert_eq!(checked_artifact_source(path, canonical).unwrap(), path);
+            assert_eq!(artifact_source_kind(path), Some("html"));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_selected_share_cannot_redirect_the_editor_to_another_share_or_a_device() {
+        let selected = Path::new(r"\\fileserver.example.test\share\doc.html");
+        for resolved in [
+            r"\\?\UNC\other.example.test\share\doc.html",
+            r"\\fileserver.example.test\other\doc.html",
+            r"\\?\UNC\fileserver.example.test\share\NUL.html",
+            r"\\?\UNC\fileserver.example.test\share\doc:stream.html",
+        ] {
+            assert!(checked_artifact_source(selected, Path::new(resolved)).is_err());
+        }
+        for unsafe_path in [
+            r"\\fileserver.example.test\pipe\doc.html",
+            r"\\fileserver.example.test\share:stream\doc.html",
+            r"\\fileserver.example.test\share\doc:stream.html",
+            r"\\fileserver.example.test\share\AUX.html",
+            r"\\?\UNC\fileserver.example.test\share\doc.html",
+            "//?/UNC/fileserver.example.test/share/doc.html",
+            "//./pipe/doc.html",
+        ] {
+            assert!(
+                require_artifact_path(Path::new(unsafe_path), true).is_err(),
+                "{unsafe_path}"
+            );
+        }
     }
 
     #[cfg(windows)]

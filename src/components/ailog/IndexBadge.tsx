@@ -1,4 +1,4 @@
-import { formatCount, mirrorWarningLabel, type StorageVolume } from "../../lib/ailog";
+import { formatCount, mirrorWarningLabel, reimportSpaceMessage, type StorageVolume } from "../../lib/ailog";
 import { jobDisplayError, useAilogJobStore } from "../../stores/useAilogJobStore";
 import { Chip } from "./ui";
 
@@ -42,7 +42,7 @@ export function IndexBadge() {
     }
     if (hold) {
       details.push(finished ? `前回の取り込みは${position(finished)}です。` : "まだ取り込みが完了していません。");
-      details.push(space(hold, hold.reason === "low"));
+      details.push(reimportSpaceMessage(hold) ?? space(hold, hold.reason === "low"));
     }
     if (history || hold) details.push("新しい会話は反映まで検索や集計に出ません。");
     if (mirrorWarning) {

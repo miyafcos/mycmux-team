@@ -376,7 +376,8 @@ pub struct ChunkData {
     pub lines: u64,
     /// Bytes consumed, counting only complete newline-terminated lines.
     pub consumed_bytes: u64,
-    pub parse_errors: u64,
+    /// One-based physical lines within this chunk, including invalid UTF-8.
+    pub parse_error_lines: Vec<u64>,
 }
 
 /// Parse an RFC 3339 / ISO 8601 timestamp into unix milliseconds.

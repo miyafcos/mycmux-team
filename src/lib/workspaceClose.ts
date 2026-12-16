@@ -1,6 +1,7 @@
 import {
   confirmArtifactDiscard, discardArtifactDrafts, hasDirtyArtifactDrafts, unsavedArtifactDraftError, type ArtifactDiscardConsent,
 } from "../stores/artifactDraftStore";
+import { useToastStore } from "../stores/toastStore";
 import {
   agentWireTrialBoot, cancelTrialClose, confirmTrialClose, finalizeTrialClose,
   captureTrialCloseOwners, prepareTrialClose, requireCompleteTrialClose, stoppedTrialCloseOwners, wireTabs,
@@ -28,7 +29,7 @@ export interface WorkspaceCloseResult {
 export async function closeWorkspaceAfterConfirmation(
   workspaceId: string,
   prepared?: TrialCloseResult,
-  approvedDrafts?: ArtifactDiscardConsent | "cli",
+  approvedDrafts: ArtifactDiscardConsent | "cli" = new Set(),
 ): Promise<WorkspaceCloseResult> {
   const stores = await import("../stores/workspaceStore");
   const owners = stores.useWorkspaceListStore.getState().getWorkspace(workspaceId)?.panes.flatMap(pane => pane.tabs.map(tab => tab.id)) ?? [];
@@ -37,7 +38,7 @@ export async function closeWorkspaceAfterConfirmation(
   } else if (hasDirtyArtifactDrafts(owners, approvedDrafts) && !await confirmArtifactDiscard(owners, approvedDrafts)) {
     return { closed: false, name: null, paneCount: 0, tabCount: 0, killedSessionIds: [], undoRecorded: 0 };
   }
-  if (agentWireTrialBoot()) return closeTrialWorkspace(workspaceId, prepared);
+  if (agentWireTrialBoot()) return closeTrialWorkspace(workspaceId, prepared, approvedDrafts);
   const [{ pushClosedWorkspace }, { evictTerminalCache }, ipc, { tabHasPty }] = await Promise.all([
     import("../stores/closedPaneStore"),
     import("../components/terminal/XTermWrapper"),
@@ -101,7 +102,7 @@ export async function prepareTrialWorkspaceClose(workspaceId: string, automatic 
 }
 
 async function closeTrialWorkspace(
-  workspaceId: string, prepared?: TrialCloseResult,
+  workspaceId: string, prepared: TrialCloseResult | undefined, approvedDrafts: ArtifactDiscardConsent | "cli",
 ): Promise<WorkspaceCloseResult> {
   const [stores, { pushClosedWorkspace, withClosedPaneOrder }, { evictTerminalCache }, ipc] = await Promise.all([
     import("../stores/workspaceStore"),
@@ -131,17 +132,37 @@ async function closeTrialWorkspace(
   });
   const live = useWorkspaceListStore.getState().getWorkspace(workspaceId);
   const stopped = stoppedTrialCloseOwners(receipt, live ? [live] : [], owners);
+  const tabIds = live ? wireTabs([live], scope).map(tab => tab.id) : [];
+  const approved: ArtifactDiscardConsent = approvedDrafts === "cli" ? new Set() : approvedDrafts;
+  // A new edit can leave the tab, session and dirty flag unchanged. Check the
+  // live drafts before either the whole workspace or individual tabs go away.
+  const keptEdits = hasDirtyArtifactDrafts(tabIds, approved);
   const complete = receipt.phase === "complete" && live && stopped.length === receipt.targets.length
-    && wireTabs([live], scope).length === stopped.length;
+    && tabIds.length === stopped.length;
   const killedSessionIds: string[] = [];
-  if (!complete) {
+  if (!complete || keptEdits) {
     if (receipt.phase === "partial" || receipt.phase === "complete") {
       for (const { workspace, pane, tab, epoch } of stopped) {
-        if (epoch !== null) evictTerminalCache(tab.sessionId);
+        // A complete receipt also marks documents stopped. Only a terminal
+        // with a confirmed epoch needs removing if the workspace must stay.
+        if (keptEdits && (epoch === null || hasDirtyArtifactDrafts([tab.id], approved))) continue;
+        if (epoch !== null) {
+          evictTerminalCache(tab.sessionId);
+          killedSessionIds.push(tab.sessionId);
+        }
         usePaneMetadataStore.getState().removeMetadata(tab.sessionId);
         useWorkspaceLayoutStore.getState().removeTabFromPane(workspace.id, pane.id, tab.id);
       }
+      const remaining = useWorkspaceListStore.getState().getWorkspace(workspaceId);
       await cancelTrialClose(plan.operation);
+      if (keptEdits) {
+        if (approvedDrafts === "cli") throw new Error(unsavedArtifactDraftError);
+        useToastStore.getState().pushToast("終了を待つ間に編集された資料があるため、ワークスペースを残しました。", "warning");
+        return {
+          closed: false, name: workspace.name, paneCount: (live?.panes.length ?? 0) - (remaining?.panes.length ?? 0),
+          tabCount: killedSessionIds.length, killedSessionIds, undoRecorded: 0,
+        };
+      }
     }
     requireCompleteTrialClose(receipt);
     throw new Error("trial_close_targets_changed");
@@ -154,7 +175,7 @@ async function closeTrialWorkspace(
     killedSessionIds.push(tab.sessionId);
   }
   useWorkspaceListStore.getState().removeWorkspace(workspaceId);
-  discardArtifactDrafts(live.panes.flatMap(pane => pane.tabs.map(tab => tab.id)));
+  discardArtifactDrafts(tabIds);
   await finalizeTrialClose(plan.operation);
   await ipc.removeWorkspaceScrollback(workspaceId, killedSessionIds).catch(() => {});
   return {

@@ -1,0 +1,692 @@
+{
+  "source": "Claude Code 2.1.346, 2026-12-13. 80-column probe, pane.read via bridge. Question frames and answer echoes only. Steps are [before, key or text, after]. compact_multi keeps the supplied 52-column frame and footer with substitute sample text.",
+  "traces": [
+    {
+      "note": "A single digit delivers the choice.",
+      "steps": [
+        ["single", "2", "single_done"]
+      ]
+    },
+    {
+      "note": "Digits toggle in place. Space and Enter on a choice toggle it too. Down crosses the editor to Submit. Enter there closes the only question.",
+      "steps": [
+        ["multi", "3", "multi_gold"],
+        ["multi_gold", "space", "multi_red_gold"],
+        ["multi_red_gold", "enter", "multi_gold"],
+        ["multi_gold", "3", "multi"],
+        ["multi", "2", "multi_blue"],
+        ["multi_blue", "4", "multi_blue_gray"],
+        ["multi_blue_gray", "down", "multi_at2"],
+        ["multi_at2", "down", "multi_at3"],
+        ["multi_at3", "down", "multi_at4"],
+        ["multi_at4", "down", "multi_at5"],
+        ["multi_at5", "down", "multi_submit"],
+        ["multi_submit", "enter", "multi_done"]
+      ]
+    },
+    {
+      "note": "Tab / Right go forward, Left goes back. Unanswered review is not safe to submit. A choice advances, multi-select ticks the tab immediately. Next leads to review, 1 sends it.",
+      "steps": [
+        ["tab1", "tab", "tab2_skipped"],
+        ["tab2_skipped", "right", "review_empty"],
+        ["review_empty", "left", "tab2_skipped"],
+        ["tab2_skipped", "left", "tab1"],
+        ["tab1", "3", "tab2"],
+        ["tab2", "1", "tab2_red"],
+        ["tab2_red", "3", "tab2_red_gold"],
+        ["tab2_red_gold", "down", "tab2_at2"],
+        ["tab2_at2", "down", "tab2_at3"],
+        ["tab2_at3", "down", "tab2_at4"],
+        ["tab2_at4", "down", "tab2_at5"],
+        ["tab2_at5", "down", "tab2_next"],
+        ["tab2_next", "enter", "review"],
+        ["review", "left", "tab2_red_gold"],
+        ["tab2_red_gold", "left", "tab1_selected"],
+        ["tab1_selected", "right", "tab2_red_gold"],
+        ["tab2_red_gold", "tab", "review"],
+        ["review", "1", "tabs_done"]
+      ]
+    },
+    {
+      "note": "preview was rejected by the tool (InputValidationError). Retried with just labels and descriptions.",
+      "steps": [
+        ["no_preview", "1", "shape_done"]
+      ]
+    },
+    {
+      "note": "The last digit focuses the editor. The draft replaces the placeholder. Enter sends the typed text.",
+      "steps": [
+        ["free", "4", "free_focused"],
+        ["free_focused", "Peach", "free_typed"],
+        ["free_typed", "enter", "free_done"]
+      ]
+    },
+    {
+      "note": "42 lines plus the question. The top was lost. Up wraps to the free row. Down returned submit_unconfirmed with no visible change, so no retry. Up then 2 on this disposable test only.",
+      "steps": [
+        ["cropped", "up", "cropped_free"],
+        ["cropped_free", "down", "cropped_free"],
+        ["cropped_free", "up", "cropped_third"],
+        ["cropped_third", "2", "cropped_done"]
+      ]
+    }
+  ],
+  "answer_ask": [
+    {
+      "screen": "single",
+      "answers": {
+        "Pick a fruit?": 1
+      },
+      "received": {
+        "Pick a fruit?": "Apple"
+      },
+      "result_rows": [
+        "● Answered Claude's questions:",
+        "⎿  · Pick a fruit? → Apple"
+      ]
+    },
+    {
+      "screen": "multi",
+      "answers": {
+        "Pick colors?": [
+          2,
+          4
+        ]
+      },
+      "received": {
+        "Pick colors?": "Blue, Gray"
+      },
+      "result_rows": [
+        "● Answered Claude's questions:",
+        "⎿  · Pick colors? → Blue, Gray"
+      ]
+    },
+    {
+      "screen": "tab1",
+      "answers": {
+        "Pick a fruit?": 3,
+        "Pick colors?": [
+          1,
+          3
+        ]
+      },
+      "received": {
+        "Pick a fruit?": "Plum",
+        "Pick colors?": "Red, Gold"
+      },
+      "result_rows": [
+        "● Answered Claude's questions:",
+        "⎿  · Pick a fruit? → Plum",
+        "· Pick colors? → Red, Gold"
+      ]
+    },
+    {
+      "screen": "no_preview",
+      "answers": {
+        "Which shape?": 2
+      },
+      "received": {
+        "Which shape?": "Square"
+      },
+      "result_rows": [
+        "● Answered Claude's questions:",
+        "⎿  · Which shape? → Square"
+      ]
+    },
+    {
+      "screen": "free",
+      "answers": {
+        "Pick a snack?": {
+          "text": "Berry"
+        }
+      },
+      "received": {
+        "Pick a snack?": "Berry"
+      },
+      "result_rows": [
+        "● Answered Claude's questions:",
+        "⎿  · Pick a snack? → Berry"
+      ]
+    }
+  ],
+  "screens": {
+    "single": [
+      "────────────────────────────────────────────────────────────────────────────────",
+      "Ask · Fruit",
+      "Pick a fruit?",
+      "❯ 1. Apple",
+      "red",
+      "2. Pear",
+      "green",
+      "3. Plum",
+      "purple",
+      "4. Type something else",
+      "↑/↓ to navigate · enter to select · esc to cancel"
+    ],
+    "single_done": [
+      "● Answered Claude's questions:",
+      "⎿  · Pick a fruit? → Pear"
+    ],
+    "multi": [
+      "────────────────────────────────────────────────────────────────────────────────",
+      "Ask · Colors",
+      "Pick colors?",
+      "❯ 1. [ ] Red",
+      "warm",
+      "2. [ ] Blue",
+      "cool",
+      "3. [ ] Gold",
+      "bright",
+      "4. [ ] Gray",
+      "soft",
+      "5. [ ] Type something else",
+      "Submit",
+      "↑/↓ to navigate · space to toggle · esc to cancel"
+    ],
+    "multi_gold": [
+      "────────────────────────────────────────────────────────────────────────────────",
+      "Ask · Colors",
+      "Pick colors?",
+      "❯ 1. [ ] Red",
+      "warm",
+      "2. [ ] Blue",
+      "cool",
+      "3. [✔] Gold",
+      "bright",
+      "4. [ ] Gray",
+      "soft",
+      "5. [ ] Type something else",
+      "Submit",
+      "↑/↓ to navigate · space to toggle · esc to cancel"
+    ],
+    "multi_red_gold": [
+      "────────────────────────────────────────────────────────────────────────────────",
+      "Ask · Colors",
+      "Pick colors?",
+      "❯ 1. [✔] Red",
+      "warm",
+      "2. [ ] Blue",
+      "cool",
+      "3. [✔] Gold",
+      "bright",
+      "4. [ ] Gray",
+      "soft",
+      "5. [ ] Type something else",
+      "Submit",
+      "↑/↓ to navigate · space to toggle · esc to cancel"
+    ],
+    "multi_blue": [
+      "────────────────────────────────────────────────────────────────────────────────",
+      "Ask · Colors",
+      "Pick colors?",
+      "❯ 1. [ ] Red",
+      "warm",
+      "2. [✔] Blue",
+      "cool",
+      "3. [ ] Gold",
+      "bright",
+      "4. [ ] Gray",
+      "soft",
+      "5. [ ] Type something else",
+      "Submit",
+      "↑/↓ to navigate · space to toggle · esc to cancel"
+    ],
+    "multi_blue_gray": [
+      "────────────────────────────────────────────────────────────────────────────────",
+      "Ask · Colors",
+      "Pick colors?",
+      "❯ 1. [ ] Red",
+      "warm",
+      "2. [✔] Blue",
+      "cool",
+      "3. [ ] Gold",
+      "bright",
+      "4. [✔] Gray",
+      "soft",
+      "5. [ ] Type something else",
+      "Submit",
+      "↑/↓ to navigate · space to toggle · esc to cancel"
+    ],
+    "multi_at2": [
+      "────────────────────────────────────────────────────────────────────────────────",
+      "Ask · Colors",
+      "Pick colors?",
+      "1. [ ] Red",
+      "warm",
+      "❯ 2. [✔] Blue",
+      "cool",
+      "3. [ ] Gold",
+      "bright",
+      "4. [✔] Gray",
+      "soft",
+      "5. [ ] Type something else",
+      "Submit",
+      "↑/↓ to navigate · space to toggle · esc to cancel"
+    ],
+    "multi_at3": [
+      "────────────────────────────────────────────────────────────────────────────────",
+      "Ask · Colors",
+      "Pick colors?",
+      "1. [ ] Red",
+      "warm",
+      "2. [✔] Blue",
+      "cool",
+      "❯ 3. [ ] Gold",
+      "bright",
+      "4. [✔] Gray",
+      "soft",
+      "5. [ ] Type something else",
+      "Submit",
+      "↑/↓ to navigate · space to toggle · esc to cancel"
+    ],
+    "multi_at4": [
+      "────────────────────────────────────────────────────────────────────────────────",
+      "Ask · Colors",
+      "Pick colors?",
+      "1. [ ] Red",
+      "warm",
+      "2. [✔] Blue",
+      "cool",
+      "3. [ ] Gold",
+      "bright",
+      "❯ 4. [✔] Gray",
+      "soft",
+      "5. [ ] Type something else",
+      "Submit",
+      "↑/↓ to navigate · space to toggle · esc to cancel"
+    ],
+    "multi_at5": [
+      "────────────────────────────────────────────────────────────────────────────────",
+      "Ask · Colors",
+      "Pick colors?",
+      "1. [ ] Red",
+      "warm",
+      "2. [✔] Blue",
+      "cool",
+      "3. [ ] Gold",
+      "bright",
+      "4. [✔] Gray",
+      "soft",
+      "❯ 5. [ ] Type something else",
+      "Submit",
+      "-- INSERT -- · ↑/↓ to navigate · ctrl+g to edit in Notepad"
+    ],
+    "multi_submit": [
+      "────────────────────────────────────────────────────────────────────────────────",
+      "Ask · Colors",
+      "Pick colors?",
+      "1. [ ] Red",
+      "warm",
+      "2. [✔] Blue",
+      "cool",
+      "3. [ ] Gold",
+      "bright",
+      "4. [✔] Gray",
+      "soft",
+      "5. [ ] Type something else",
+      "❯    Submit",
+      "↑/↓ to navigate · enter to confirm · esc to cancel"
+    ],
+    "multi_done": [
+      "● Answered Claude's questions:",
+      "⎿  · Pick colors? → Blue, Gray"
+    ],
+    "tab1": [
+      "────────────────────────────────────────────────────────────────────────────────",
+      "Ask  Fruit   Colors   Submit",
+      "Pick a fruit?",
+      "❯ 1. Apple",
+      "red",
+      "2. Pear",
+      "green",
+      "3. Plum",
+      "purple",
+      "4. Type something else",
+      "↑/↓ to navigate · ←/→ to switch · enter to select · esc to cancel"
+    ],
+    "tab2_skipped": [
+      "────────────────────────────────────────────────────────────────────────────────",
+      "Ask  Fruit   Colors   Submit",
+      "Pick colors?",
+      "❯ 1. [ ] Red",
+      "warm",
+      "2. [ ] Blue",
+      "cool",
+      "3. [ ] Gold",
+      "bright",
+      "4. [ ] Gray",
+      "soft",
+      "5. [ ] Type something else",
+      "Next",
+      "↑/↓ to navigate · ←/→ to switch · space to toggle · esc to cancel"
+    ],
+    "review_empty": [
+      "────────────────────────────────────────────────────────────────────────────────",
+      "Ask  Fruit   Colors   Submit",
+      "Fruit:   Not answered",
+      "Colors:  Not answered",
+      "❯ 1. Submit answers",
+      "2. Cancel",
+      "↑/↓ to navigate · ←/→ to switch · enter to select · esc to cancel"
+    ],
+    "tab2": [
+      "────────────────────────────────────────────────────────────────────────────────",
+      "Ask  Fruit ✔   Colors   Submit",
+      "Pick colors?",
+      "❯ 1. [ ] Red",
+      "warm",
+      "2. [ ] Blue",
+      "cool",
+      "3. [ ] Gold",
+      "bright",
+      "4. [ ] Gray",
+      "soft",
+      "5. [ ] Type something else",
+      "Next",
+      "↑/↓ to navigate · ←/→ to switch · space to toggle · esc to cancel"
+    ],
+    "tab2_red": [
+      "────────────────────────────────────────────────────────────────────────────────",
+      "Ask  Fruit ✔   Colors ✔   Submit",
+      "Pick colors?",
+      "❯ 1. [✔] Red",
+      "warm",
+      "2. [ ] Blue",
+      "cool",
+      "3. [ ] Gold",
+      "bright",
+      "4. [ ] Gray",
+      "soft",
+      "5. [ ] Type something else",
+      "Next",
+      "↑/↓ to navigate · ←/→ to switch · space to toggle · esc to cancel"
+    ],
+    "tab2_red_gold": [
+      "────────────────────────────────────────────────────────────────────────────────",
+      "Ask  Fruit ✔   Colors ✔   Submit",
+      "Pick colors?",
+      "❯ 1. [✔] Red",
+      "warm",
+      "2. [ ] Blue",
+      "cool",
+      "3. [✔] Gold",
+      "bright",
+      "4. [ ] Gray",
+      "soft",
+      "5. [ ] Type something else",
+      "Next",
+      "↑/↓ to navigate · ←/→ to switch · space to toggle · esc to cancel"
+    ],
+    "tab2_at2": [
+      "────────────────────────────────────────────────────────────────────────────────",
+      "Ask  Fruit ✔   Colors ✔   Submit",
+      "Pick colors?",
+      "1. [✔] Red",
+      "warm",
+      "❯ 2. [ ] Blue",
+      "cool",
+      "3. [✔] Gold",
+      "bright",
+      "4. [ ] Gray",
+      "soft",
+      "5. [ ] Type something else",
+      "Next",
+      "↑/↓ to navigate · ←/→ to switch · space to toggle · esc to cancel"
+    ],
+    "tab2_at3": [
+      "────────────────────────────────────────────────────────────────────────────────",
+      "Ask  Fruit ✔   Colors ✔   Submit",
+      "Pick colors?",
+      "1. [✔] Red",
+      "warm",
+      "2. [ ] Blue",
+      "cool",
+      "❯ 3. [✔] Gold",
+      "bright",
+      "4. [ ] Gray",
+      "soft",
+      "5. [ ] Type something else",
+      "Next",
+      "↑/↓ to navigate · ←/→ to switch · space to toggle · esc to cancel"
+    ],
+    "tab2_at4": [
+      "────────────────────────────────────────────────────────────────────────────────",
+      "Ask  Fruit ✔   Colors ✔   Submit",
+      "Pick colors?",
+      "1. [✔] Red",
+      "warm",
+      "2. [ ] Blue",
+      "cool",
+      "3. [✔] Gold",
+      "bright",
+      "❯ 4. [ ] Gray",
+      "soft",
+      "5. [ ] Type something else",
+      "Next",
+      "↑/↓ to navigate · ←/→ to switch · space to toggle · esc to cancel"
+    ],
+    "tab2_at5": [
+      "────────────────────────────────────────────────────────────────────────────────",
+      "Ask  Fruit ✔   Colors ✔   Submit",
+      "Pick colors?",
+      "1. [✔] Red",
+      "warm",
+      "2. [ ] Blue",
+      "cool",
+      "3. [✔] Gold",
+      "bright",
+      "4. [ ] Gray",
+      "soft",
+      "❯ 5. [ ] Type something else",
+      "Next",
+      "-- INSERT -- · ↑/↓ to navigate · ctrl+g to edit in Notepad"
+    ],
+    "tab2_next": [
+      "────────────────────────────────────────────────────────────────────────────────",
+      "Ask  Fruit ✔   Colors ✔   Submit",
+      "Pick colors?",
+      "1. [✔] Red",
+      "warm",
+      "2. [ ] Blue",
+      "cool",
+      "3. [✔] Gold",
+      "bright",
+      "4. [ ] Gray",
+      "soft",
+      "5. [ ] Type something else",
+      "❯    Next",
+      "↑/↓ to navigate · enter to confirm · esc to cancel"
+    ],
+    "review": [
+      "────────────────────────────────────────────────────────────────────────────────",
+      "Ask  Fruit ✔   Colors ✔   Submit",
+      "Fruit:   Plum",
+      "Colors:  Red, Gold",
+      "❯ 1. Submit answers",
+      "2. Cancel",
+      "↑/↓ to navigate · ←/→ to switch · enter to select · esc to cancel"
+    ],
+    "tab1_selected": [
+      "────────────────────────────────────────────────────────────────────────────────",
+      "Ask  Fruit ✔   Colors ✔   Submit",
+      "Pick a fruit?",
+      "1. Apple",
+      "red",
+      "2. Pear",
+      "green",
+      "❯ 3. Plum ✔",
+      "purple",
+      "4. Type something else",
+      "↑/↓ to navigate · ←/→ to switch · enter to select · esc to cancel"
+    ],
+    "tabs_done": [
+      "● Answered Claude's questions:",
+      "⎿  · Pick a fruit? → Plum",
+      "· Pick colors? → Red, Gold"
+    ],
+    "no_preview": [
+      "────────────────────────────────────────────────────────────────────────────────",
+      "Ask · Shape",
+      "Which shape?",
+      "❯ 1. Circle",
+      "round",
+      "2. Square",
+      "flat",
+      "3. Type something else",
+      "↑/↓ to navigate · enter to select · esc to cancel"
+    ],
+    "shape_done": [
+      "● Answered Claude's questions:",
+      "⎿  · Which shape? → Circle"
+    ],
+    "free": [
+      "● D: Circle",
+      "────────────────────────────────────────────────────────────────────────────────",
+      "Ask · Snack",
+      "Pick a snack?",
+      "❯ 1. Apple",
+      "red",
+      "2. Pear",
+      "green",
+      "3. Plum",
+      "purple",
+      "4. Type something else",
+      "↑/↓ to navigate · enter to select · esc to cancel"
+    ],
+    "free_focused": [
+      "● D: Circle",
+      "────────────────────────────────────────────────────────────────────────────────",
+      "Ask · Snack",
+      "Pick a snack?",
+      "1. Apple",
+      "red",
+      "2. Pear",
+      "green",
+      "3. Plum",
+      "purple",
+      "❯ 4. Type something else",
+      "-- INSERT -- · ↑/↓ to navigate · enter to submit · ctrl+g to edit in Notepad"
+    ],
+    "free_typed": [
+      "● D: Circle",
+      "────────────────────────────────────────────────────────────────────────────────",
+      "Ask · Snack",
+      "Pick a snack?",
+      "1. Apple",
+      "red",
+      "2. Pear",
+      "green",
+      "3. Plum",
+      "purple",
+      "❯ 4. Peach",
+      "-- INSERT -- · ↑/↓ to navigate · enter to submit · ctrl+g to edit in Notepad"
+    ],
+    "free_done": [
+      "● Answered Claude's questions:",
+      "⎿  · Pick a snack? → Peach"
+    ],
+    "cropped": [
+      "│ Row 29",
+      "│ Row 30",
+      "│ Row 31",
+      "│ Row 32",
+      "│ Row 33",
+      "│ Row 34",
+      "│ Row 35",
+      "│ Row 36",
+      "│ Row 37",
+      "│ Row 38",
+      "│ Row 39",
+      "│ Row 40",
+      "│ Row 41",
+      "│ Row 42",
+      "│ Pick a fruit?",
+      "❯ 1. Apple",
+      "red",
+      "2. Pear",
+      "green",
+      "3. Plum",
+      "purple",
+      "4. Type something else",
+      "↑ 31 more lines",
+      "↑/↓ to navigate · enter to select · esc to cancel"
+    ],
+    "cropped_free": [
+      "│ Row 29",
+      "│ Row 30",
+      "│ Row 31",
+      "│ Row 32",
+      "│ Row 33",
+      "│ Row 34",
+      "│ Row 35",
+      "│ Row 36",
+      "│ Row 37",
+      "│ Row 38",
+      "│ Row 39",
+      "│ Row 40",
+      "│ Row 41",
+      "│ Row 42",
+      "│ Pick a fruit?",
+      "1. Apple",
+      "red",
+      "2. Pear",
+      "green",
+      "3. Plum",
+      "purple",
+      "❯ 4. Type something else",
+      "↑ 31 more lines",
+      "-- INSERT -- · ↑/↓ to navigate · enter to submit · ctrl+g to edit in Notepad"
+    ],
+    "cropped_third": [
+      "│ Row 29",
+      "│ Row 30",
+      "│ Row 31",
+      "│ Row 32",
+      "│ Row 33",
+      "│ Row 34",
+      "│ Row 35",
+      "│ Row 36",
+      "│ Row 37",
+      "│ Row 38",
+      "│ Row 39",
+      "│ Row 40",
+      "│ Row 41",
+      "│ Row 42",
+      "│ Pick a fruit?",
+      "1. Apple",
+      "red",
+      "2. Pear",
+      "green",
+      "❯ 3. Plum",
+      "purple",
+      "4. Type something else",
+      "↑ 31 more lines",
+      "↑/↓ to navigate · enter to select · esc to cancel"
+    ],
+    "cropped_done": [
+      "● Answered Claude's questions:",
+      "⎿  · Row 01 Row 02 Row 03 Row 04 Row 05 Row 06 Row 07 Row 08 Row 09 Row 10 Row",
+      "11 Row 12 Row 13 Row 14 Row 15 Row 16 Row 17 Row 18 Row 19 Row 20 Row 21",
+      "Row 22 Row 23 Row 24 Row 25 Row 26 Row 27 Row 28 Row 29 Row 30 Row 31 Row",
+      "32 Row 33 Row 34 Row 35 Row 36 Row 37 Row 38 Row 39 Row 40 Row 41 Row 42",
+      "Pick a fruit? → Pear"
+    ],
+    "compact_multi": [
+      "────────────────────────────────────────────────────",
+      "Ask · 色",
+      "│ 次の絵に使いたい色を",
+      "│ すべて選んでください。",
+      "❯ 1. [✔] 赤",
+      "あたたかい色",
+      "2. [ ] 青",
+      "すずしい色",
+      "3. [ ] 金",
+      "明るい色",
+      "4. [ ] 灰",
+      "やわらかい色",
+      "5. [ ] Type something else",
+      "Submit",
+      "space to toggle · esc to cancel"
+    ]
+  }
+}

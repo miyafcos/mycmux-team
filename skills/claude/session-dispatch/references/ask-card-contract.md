@@ -67,6 +67,7 @@ python ~/.claude/ops/ops_common.py enqueue --kind ask \
 3. enqueue が exit 2 (検証拒否) の場合: 理由コードを読み、**カードを直して再投入するか、可逆と判断して続行**する。
    人間に生ログを読ませる形に逃げない
 4. 黙って止まるのは契約違反 (silent blocker)。判断が要るなら ask、要らないなら続行、の二択
+5. ほかの AI (Codex など) を使うかを聞くカード (`~/.claude/references/model-routing-current.md` の頭の節) は、既定の案を付けず、問いの終わりの「？」の前に「(答えは利用者の原文と日時つきで)」を入れる。原文と日時つきで届いた利用者の答えだけを答えとして扱い (2 の例外)、却下・原文と日時の無い答え・直して出し直しても拒まれるときは、可逆と判断して続行せず (3 の例外)、その段を未実施と書いて DONE.md の「未解決・要判断」に残す
 
 ## 母艦・人間側の振る舞い
 
@@ -97,3 +98,4 @@ python ~/.claude/ops/ops_common.py enqueue --kind ask \
   (send で「ask-card-contract 違反: <理由>。カードを直して再投入せよ」)
 - 却下は `dismiss <id> --reason <child_should_decide|insufficient_info|bad_options|duplicate|not_blocking|already_resolved>`。
   理由分類は契約改善の入力になる
+- ほかの AI (Codex など) を使うかを聞くカード (先方に出す物の別系統の確かめの段など・`~/.claude/references/model-routing-current.md` の頭の節) には、代わりに答えない (台帳の J12 と同じく、母艦の代答は利用者の答えではない)。利用者の答えは、選択肢の文 (利用者の言葉が選択肢の文と違うときは、その言葉のまま) の前に「利用者 <月/日 時:分> の答え:」を付けて返す (例「利用者 12/11 14:05 の答え: 使う」。子はこの形の答えだけを名指しとして扱う)。却下 (dismiss) は子に何も届かないので、利用者の答えが子に届いていないカードを却下したときは、上の差し戻しと同じ send で、子に「利用者の答えは無い (却下)」と送る (出来の悪いカードの差し戻しのときは、上の差し戻しの文だけを送る)

@@ -1179,10 +1179,9 @@ async function spawnPane(args: SocketArgs) {
     throw new Error(`unsupported pane.spawn direction: ${directionArg}`);
   }
 
-  // Snapshot straight from the store, not from the `workspace` read above: the
-  // handoff round-trip earlier in this function gives other socket clients a
-  // window to add or remove panes.
-  const beforePaneIds = new Set(
+  // Take the snapshot immediately before each split. Loading web presets can
+  // yield to another pane creation, just like the earlier handoff read.
+  const snapshotPaneIds = () => new Set(
     (useWorkspaceListStore.getState().getWorkspace(workspaceId)?.panes ?? [])
       .map((pane) => pane.id),
   );
@@ -1208,6 +1207,7 @@ async function spawnPane(args: SocketArgs) {
       focusRevision: useUiStore.getState().focusRevision,
     };
     const layout = useWorkspaceLayoutStore.getState();
+    const beforePaneIds = snapshotPaneIds();
     layout.addPaneToWorkspace(workspaceId, anchorPane.id, directionArg);
     const created = useWorkspaceListStore.getState().getWorkspace(workspaceId)?.panes
       .find((pane) => !beforePaneIds.has(pane.id));
@@ -1215,12 +1215,26 @@ async function spawnPane(args: SocketArgs) {
       useUiStore.setState(foregroundUi);
       throw new Error("pane.spawn could not create a pane for the web tab");
     }
-    layout.addWebTabToPane(workspaceId, created.id, {
-      presetId,
-      label: plan.paneOptions.label ?? preset.label,
-    });
-    useUiStore.setState(foregroundUi);
-    return { paneId: created.id, presetId, launchSpec: spawnLaunchSpec(args, plan) };
+    // The split already has a launcher tab. Report only the web tab we add.
+    const beforeTabIds = new Set(created.tabs.map((tab) => tab.id));
+    try {
+      layout.addWebTabToPane(workspaceId, created.id, {
+        presetId,
+        label: plan.paneOptions.label ?? preset.label,
+      });
+      const updated = useWorkspaceListStore.getState().getWorkspace(workspaceId)?.panes
+        .find((pane) => pane.id === created.id);
+      const added = updated?.tabs.filter((tab) => !beforeTabIds.has(tab.id)) ?? [];
+      if (added.length !== 1 || added[0].type !== "web") {
+        throw new Error("pane.spawn could not identify the new web tab");
+      }
+      return { paneId: created.id, tabId: added[0].id, presetId, launchSpec: spawnLaunchSpec(args, plan) };
+    } catch (error) {
+      layout.removePaneFromWorkspace(workspaceId, created.id);
+      throw error;
+    } finally {
+      useUiStore.setState(foregroundUi);
+    }
   }
 
   // A workspace whose only pane is an unused launcher menu is not in use yet:
@@ -1286,6 +1300,7 @@ async function spawnPane(args: SocketArgs) {
   const workspaceMounted = useWorkspaceListStore.getState().activeWorkspaceId === workspaceId
     || useSavepointDragStore.getState().item?.sourceWorkspaceId === workspaceId
     || workspace.panes.some((pane) => pane.tabs.some((tab) => liveTerms.has(tab.sessionId)));
+  const beforePaneIds = snapshotPaneIds();
   useWorkspaceLayoutStore.getState().addPaneToWorkspaceWithOptions(
     workspaceId,
     anchorPane.id,
@@ -1315,12 +1330,12 @@ async function spawnPane(args: SocketArgs) {
     throw new Error("pane.spawn could not identify the new pane");
   }
   const newPane = newPanes[0];
+  const newTab = newPane.tabs.find((tab) => tab.sessionId === newPane.sessionId);
+  if (!newTab || !isRestorableTab(newTab)) {
+    rollbackNewPanes();
+    throw new Error("pane.spawn created a non-restorable tab");
+  }
   if (!workspaceMounted) {
-    const newTab = newPane.tabs.find((tab) => tab.sessionId === newPane.sessionId);
-    if (!newTab || !isRestorableTab(newTab)) {
-      rollbackNewPanes();
-      throw new Error("pane.spawn created a non-restorable tab");
-    }
     try {
       // The UI later attaches with this same sessionId; the backend reuses the
       // existing PTY under its per-session create lock.
@@ -1338,6 +1353,7 @@ async function spawnPane(args: SocketArgs) {
   return {
     workspaceId,
     paneId: newPane.id,
+    tabId: newTab.id,
     sessionId: newPane.sessionId,
     mode: plan.mode,
     launchSpec: spawnLaunchSpec(args, plan),

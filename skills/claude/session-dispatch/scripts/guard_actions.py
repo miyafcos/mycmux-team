@@ -307,6 +307,87 @@ class Actions:
         bridge.guard_writes = writes
         return bridge
 
+    def answer_verified_ask(self, session):
+        state, lines = self.validate_screen(session)
+        ask = scan_ask_question(lines)
+        if not ask or any(o["current"] and o["role"] == "typeSomething" for o in ask["options"]):
+            return self.escalate(session, "ask_dialog", "Free-text option needs a human")
+        module = load_bridge()
+        support = getattr(module, "_support", None)
+        if not self.dispatch or not all(callable(getattr(support, key, None)) for key in (
+                "read_ask_transcript", "bind_ask_questions", "ask_action_problem", "review_selection")):
+            return self.escalate(session, "ask_dialog", "Ask verification unavailable")
+
+        # Resolve only the ledger's child, never the newest file in its project.
+        from dispatch_guard import transcript_path
+        tabs = [t for t in self.bridge.list_tabs()["sessions"] if t["session_id"] == session]
+        if (len(tabs) != 1 or tabs[0].get("agent_kind") != "claude"
+                or self.dispatch.get("tab_session_id") != session):
+            raise RuntimeError("Ask child identity changed")
+        tab = tabs[0]
+        path = transcript_path(self.dispatch, tab)
+        if not path or (tab.get("claude_session_id") and path.stem != tab["claude_session_id"]):
+            raise RuntimeError("Ask transcript unavailable")
+        item = support.read_ask_transcript(path)
+        if item["state"] != "pending":
+            raise RuntimeError("Ask is not pending")
+        view = state["view"]
+        attention = view["attention"]
+        target = dict(tab_id=tab["tab"]["id"], epoch=view["session_epoch"], input_revision=state["input_revision"],
+                      attention_id=attention["attention_id"], sources=attention.get("sources"),
+                      tool_id=item["id"], questions=item["questions"], transcript=str(path))
+        if support.ask_action_problem(lines, target):
+            raise RuntimeError("Cannot bind the Ask frame")
+        bound = support.scan_ask_question(lines, keep_answer_rows=True, _evidence=True)
+        support.bind_ask_questions(bound, item["questions"])
+        top = support.frame_start(lines, bound)
+        if top is None or (not target["attention_id"] and any(row.strip() for row in lines[:top])):
+            raise RuntimeError("Unverified background history")
+
+        # The guard may submit only its own verified sequence, even across cycles.
+        fingerprint = support.ask_fingerprint(ask)
+        key = support.ask_fingerprint([session, target["tab_id"], target["epoch"], item["id"]])
+        step = self.root / "ask-steps" / (key + ".json")
+        anchor = support.ask_fingerprint([target["attention_id"], item["questions"]])
+        history = []
+        if step.exists():
+            saved = read_json(step)
+            if (not isinstance(saved, dict) or saved.get("anchor") != anchor
+                    or saved.get("revision") != target["input_revision"] or saved.get("next") != fingerprint):
+                raise RuntimeError("Unconfirmed or changed Ask step")
+            history = saved["choices"]
+        if ask["kind"] == "review":
+            answers = bound["review_answers"]
+            if len(history) != len(answers) or len(answers) != len(item["questions"]):
+                raise RuntimeError("Missing guard answer history")
+            for source, (label, answer), proof in zip(item["questions"], answers.items(), history):
+                rows = bound.get("review_answer_rows", {}).get(label, [answer])
+                numbers, value = support.review_selection(rows, source)
+                if not numbers or proof != support.ask_fingerprint([numbers, value]):
+                    raise RuntimeError("Guard answer history differs")
+        else:
+            pos = bound["_bound_position"]
+            if pos != len(history):
+                raise RuntimeError("Missing guard answer history")
+            option = next(o for o in bound["options"] if o["role"] == "option")
+            index = option["index"]
+            answers = {item["questions"][pos]["question"]: [index] if ask["multi_select"] else index}
+            history.append(support.ask_fingerprint([[index], option["label"]]))
+            self.audit("guard:ask-choice", question=ask["question"], selected=option["label"])
+
+        bridge = self.audited_bridge()
+        atomic_json(step, {"blocked": True})
+        try:
+            return bridge.answer_ask(session, answers, expected_fingerprint=fingerprint, expected_target=target)
+        except module.BridgeError as exc:
+            if (ask["kind"] == "tabbed" and exc.ask_stage == "next" and exc.advanced_fingerprint
+                    and type(exc.advanced_input_revision) is int
+                    and exc.advanced_input_revision > target["input_revision"]):
+                atomic_json(step, dict(anchor=anchor, choices=history, revision=exc.advanced_input_revision,
+                                       next=exc.advanced_fingerprint))
+                return {"observed": True, "result": "advanced"}
+            raise
+
     def send_text(self, session, text):
         state, lines = self.validate_screen(session)
         if input_body(current_input_line(lines)) != "":
@@ -467,23 +548,14 @@ class Actions:
             elif action == "answer_digit":
                 result = self.answer_digit(session, verdict.params["digit"])
             elif action == "answer_ask":
-                _, lines = self.validate_screen(session)
-                ask = scan_ask_question(lines)
-                if not ask:
-                    raise RuntimeError("Question no longer parses")
-                if any(option["current"] and option["role"] == "typeSomething"
-                       for option in ask["options"]):
-                    result = self.escalate(session, "ask_dialog",
-                                           "Free-text option needs a human")
-                elif ask["kind"] == "review":
-                    result = self.answer_digit(session, 1)
-                else:
-                    option = next(o for o in ask["options"] if o["role"] == "option")
-                    self.audit("guard:ask-choice", question=ask["question"], selected=option["label"])
-                    if ask["multi_select"]:
-                        result = self.audited_bridge().answer_ask(session, {ask["question"]: [option["index"]]})
-                    else:
-                        result = self.answer_digit(session, option["index"])
+                try:
+                    result = self.answer_verified_ask(session)
+                except ledger.LedgerStateChanged:
+                    raise
+                except (RuntimeError, OSError, ValueError, KeyError, TypeError, AttributeError,
+                        ImportError, IndexError, StopIteration) as exc:
+                    self.audit("guard:ask-unverified", reason=type(exc).__name__)
+                    result = self.escalate(session, "ask_dialog", "Ask needs human verification")
             elif action == "deny_permission":
                 result = self.answer_digit(session, verdict.params["digit"])
                 self.expected_observation = None

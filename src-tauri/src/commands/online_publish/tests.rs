@@ -970,7 +970,7 @@
     }
 
     #[test]
-    fn records_r2_hybrid_uuid_accepts_only_canonical_grouping() {
+    fn hybrid_publish_requires_canonical_grouping_but_recognizes_legacy_heads() {
         let cases: Value = serde_json::from_str(include_str!(
             "../../../../tests/fixtures/savepoint-heads.json"
         )).unwrap();
@@ -981,10 +981,46 @@
             })).is_some()
         };
         let valid = cases["first"].as_str().unwrap();
+        let compact = cases["legacy_hybrid_uuid"].as_str().unwrap();
         assert!(accepted(valid) && accepted(&valid.to_ascii_uppercase()));
+        assert!(accepted(compact) && accepted(&compact.to_ascii_uppercase()));
+        assert!(is_hybrid_uuid(valid) && !is_hybrid_uuid(compact));
         for value in cases["invalid_hybrid_uuids"].as_array().unwrap() {
-            assert!(!accepted(value.as_str().unwrap()), "{value}");
+            let id = value.as_str().unwrap();
+            assert!(!accepted(id) && !is_hybrid_uuid(id), "{value}");
         }
+    }
+
+    #[test]
+    fn legacy_hybrid_head_is_not_overwritten_by_a_canonical_publish() {
+        let f = setup_fixture();
+        let kind = SavepointAgentKind::ClaudeCodex;
+        let root = kind.transcript_root(&f.home);
+        let project = root.join(sanitize_project_dir(&f.cwd));
+        fs::create_dir_all(&project).unwrap();
+        let compact = f.session_id.replace('-', "");
+        for id in [&compact, &f.session_id] {
+            write_transcript(&project.join(format!("{id}.jsonl")), &f.cwd);
+        }
+        let publish = |id: &str| publish_savepoint_impl(
+            &f.config_path, &f.home, &root, kind, &f.cwd, Some(id), None, None,
+            PublishMode::Current, Utc::now(), &mut |_| {},
+        );
+        assert!(publish(&compact).unwrap_err().contains("exact UUID"));
+        let short = f.online_dir.join(format!("yamada_claude-codex_{}", &compact[..8]));
+        fs::create_dir_all(short.join("transcript")).unwrap();
+        let original = serde_json::json!({"agent_kind":"claude-codex", "agent_session_id":compact});
+        fs::write(short.join("manifest.json"), original.to_string()).unwrap();
+        let source = short.join("transcript").join(format!("{compact}.jsonl"));
+        fs::write(&source, "original\n").unwrap();
+        let result = publish(&f.session_id).unwrap();
+        let new_head = Path::new(&result.bundle_dir);
+        assert_ne!(new_head, short);
+        let saved: Value = read_json(&new_head.join("manifest.json")).unwrap();
+        assert_eq!(saved["agent_session_id"], f.session_id);
+        assert!(new_head.join(format!("transcript/{}.jsonl", f.session_id)).is_file());
+        assert_eq!(read_json::<Value>(&short.join("manifest.json")).unwrap(), original);
+        assert_eq!(fs::read_to_string(source).unwrap(), "original\n");
     }
 
     #[test]

@@ -123,6 +123,36 @@ describe("editor R2 control API", () => {
     } finally { drafts.discardArtifactDrafts(["target"]); answer.mockRestore(); }
   });
 
+  it.each([false, true])("0912-008 skips a new draft while pane.close_tabs waits for a terminal (force=%s)", async force => {
+    const drafts = await import("../../src/stores/artifactDraftStore");
+    const dialogs = await import("../../src/lib/appConfirmation");
+    const answer = vi.spyOn(dialogs, "confirm").mockResolvedValue(false);
+    const layout = workspace("browser");
+    layout.panes[0].tabs.push({ id: "stop", sessionId: "pty-stop", type: "terminal", agentId: "shell" });
+    useWorkspaceListStore.setState({ workspaces: [layout] });
+    let finish!: () => void;
+    mocks.kill.mockReturnValueOnce(new Promise<void>(resolve => { finish = resolve; }));
+    const draft = {
+      owner: "target", sourcePath: "note.md", sourceMtimeMs: null, content: "typed during egress",
+      dirty: true, revision: 1, editId: Symbol(),
+    };
+    try {
+      const closing = handleSocketCommand("pane.close_tabs", { tabIds: ["target", "stop"], force });
+      await vi.waitFor(() => expect(mocks.kill).toHaveBeenCalledExactlyOnceWith("pty-stop"));
+      drafts.putArtifactDraft("late", draft);
+      finish();
+      expect(await closing).toMatchObject({ closed: ["stop"], skipped: ["target"] });
+      expect(answer).not.toHaveBeenCalled();
+      expect(drafts.getArtifactDraft("late")).toBe(draft);
+      expect(useWorkspaceListStore.getState().workspaces[0].panes[0].tabs.map(tab => tab.id)).toEqual(["target", "keeper"]);
+      expect(mocks.evict).toHaveBeenCalledExactlyOnceWith("pty-stop");
+    } finally {
+      finish();
+      drafts.discardArtifactDraft("late");
+      answer.mockRestore();
+    }
+  });
+
   it("honors force for the whole pane when there is no actual draft", async () => {
     const { closePaneOperation } = await import("../../src/lib/paneCloseOperation");
     const ws = workspace("browser", true);

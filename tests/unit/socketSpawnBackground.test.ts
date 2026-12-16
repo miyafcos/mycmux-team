@@ -154,6 +154,20 @@ describe("spawn launch environment ownership", () => {
   });
 });
 
+describe("pane.spawn split response", () => {
+  it.each(["foreground", "background"])("returns the new tab id in the %s workspace", async (workspaceId) => {
+    const parent = useWorkspaceListStore.getState().getWorkspace(workspaceId)!.panes[0];
+    const result = await spawn({ workspaceId, anchorSessionId: parent.sessionId });
+    const panes = useWorkspaceListStore.getState().getWorkspace(workspaceId)!.panes;
+    const child = panes.find((pane) => pane.id !== parent.id)!;
+    const tab = child.tabs.find((candidate) => candidate.sessionId === child.sessionId)!;
+    expect(result).toMatchObject({ paneId: child.id, tabId: tab.id, sessionId: tab.sessionId });
+    if (workspaceId === "background") {
+      expect(ipc.createSession.mock.calls[0][7]).toMatchObject({ MYCMUX_TAB_ID: tab.id });
+    }
+  });
+});
+
 describe("background pane PTY startup", () => {
   it("starts invisibly in the backend without touching another renderer or ACKing", async () => {
     const result = await spawn() as { sessionId: string };

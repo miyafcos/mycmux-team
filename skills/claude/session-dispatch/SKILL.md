@@ -22,13 +22,13 @@ metadata:
 | 依頼の型 | 振り先 |
 |---|---|
 | Q&A・相談・判断・母艦も書いてよい仕事 (想定 30 分以内・利用者とやり取りしながら決まる文書・書式の体裁・日本語大量 Write。delegation.md)・skill/Git/MCP 操作 | 母艦のまま (2 段目以上は 段ごとの点検の決まりに従う) |
-| Codex の席に出す仕事 (想定 30 分超の制作・並べられる量産・長い調べ物。delegation.md) で、下の行に当たらない物 | codex 委譲 |
-| 素材投入型 (パス束+検収/照合/修正反映) で現行作業と独立 | 新ペイン claude 1本 |
+| 協働の指定 (`MYCMUX_COLLAB`。親から引き継いだ指定を含む) に codex があるか、利用者の今の指示で Codex を名指しした仕事で、下の行に当たらない物 (どちらも無ければ Codex に出さず、ほかの行に当たればその振り先、当たらなければ新ペイン claude・2026-12-11 `model-routing-current.md` の頭の節) | codex 委譲 |
+| 素材投入型 (パスの一覧+検収/照合/修正反映) で現行作業と独立 | 新ペイン claude 1本 |
 | 一括・複数単位の重い依頼 (章・学年・科目・工程・検証観点) | **分割設計** (references/decompose-guide.md) → 新ペイン並列 (席の数に上限は置かない)。納品物・作問・量産は分割案3〜5行を提示して GO / 内部作業は全自動+事後報告 |
 | 母艦が重い (compact 接近・長大化) ときに来た新規の重依頼 | 新ペインへ。母艦は司令塔に徹する (母艦は案件・製品ごとに 1 本・会話を替えるときの付け替えは references/dispatch-guide.md) |
 | 「どこまでやったっけ」系で、この先に重作業が続く | 母艦で現状整理 → 作業本体を spec 化して新ペイン |
 | 軽い読み調査・その場の検証 | 母艦直 (サブエージェント・ペインにしない) |
-| 素材大量の走査・分類・抽出 (MCP 不要) | codex ペイン (`gpt-6.2-sol` max を明示起動 `spawn-tab --no-activate -- powershell -NoLogo -NoExit -Command "codex --model gpt-6.2-sol -c model_reasoning_effort=max -c features.fast_mode=false"`。素の `spawn --target codex` は config.toml の既定で立ち、gpt-6.2-sol / max になるとは限らないので、委譲では使わない) |
+| 素材大量の走査・分類・抽出 (MCP 不要) | 指定に codex が無く利用者の Codex の名指しも無いときは新ペイン claude (並列可)。どちらかあるときは codex ペイン (`gpt-6.3-astra` max を明示起動 `spawn-tab --no-activate -- powershell -NoLogo -NoExit -Command "codex --model gpt-6.3-astra -c model_reasoning_effort=max -c features.fast_mode=false"`。素の `spawn --target codex` は config.toml の既定で立ち、gpt-6.3-astra / max になるとは限らないので、委譲では使わない) |
 | MCP 必須素材・日本語プロースの fan-out | Agent tool で model を明示 (実装・下書き = `'sonnet'` / レビュー・判断 = `'opus'` / 軽い検索・抽出 = `'haiku'`・2026-10-09〜。無指定は agent-model-guard hook が遮断) |
 
 非 mycmux セッション (cron 等) では spawn 不可 → Agent tool / Workflow で代替する。
@@ -52,9 +52,9 @@ metadata:
 1. **spec 作成**: `~/.claude/dispatch/<YYMMDD>-<slug>/spec.md` を references/spec-template.md の型で書く。
    必須4点 (境界/完了条件/接続先/判断者) + DONE 契約 + **ask カード契約 (references/ask-card-contract.md)**。
    effort・モデルは `--prompt-file` の spawn では CLI から渡らず、子は既定の設定で立つ。spec の実行指定は記録として書き、実際の effort は子のヘッダーで確かめる (spec に深さを書いても思考量は変わらない)
-2. **spawn**: 
+2. **spawn**:
    `python <resolved-mycmux-agent-cli> spawn --target claude --prompt-file <spec> --label <slug> --cwd <作業フォルダ> --no-activate`
-   — 既定は裏ペイン。`--split` は利用者の指定 or AskUserQuestion 承認後のみ足す。spawn / spawn-tab はどちらも `--no-activate` を付け、`--activate` は付けない (前面を奪うと戻せない)。`~/.codex/hooks.json` が、作業に進んだ最後の Codex の席より新しいときは、量の席の前に 1 席で hook の信頼を通す (references/dispatch-guide.md「Codex の hook の信頼の画面」)。
+   — 既定は裏ペイン。この CLI は親の協働の指定を子へ渡さない (mycmux の対応待ち) ので、spec の頭の「協働の指定」に親の指定 (`MYCMUX_COLLAB` の値をそのまま。無ければ「指定なし」) と、利用者の名指しがあれば原文と日時を写す。子はそれを自分の指定として扱う (利用者が「子では使わない」と言った便は「指定なし」・2026-12-11 `model-routing-current.md` の頭の節)。`--split` は利用者の指定 or AskUserQuestion 承認後のみ足す。spawn / spawn-tab はどちらも `--no-activate` を付け、`--activate` は付けない (前面を奪うと戻せない)。`~/.codex/hooks.json` が、作業に進んだ最後の Codex の席より新しいときは、量の席の前に 1 席で hook の信頼を通す (references/dispatch-guide.md「Codex の hook の信頼の画面」)。
    応答 JSON を台帳に記録
 3. **台帳記録**: `scripts/dispatch_ledger.py append --slug <YYMMDD-名前> --status open --json '<spawn応答+dir/cwd>'`
    (手書き `>>` 追記は禁止 — パス中の `\` で行が壊れる。slug は日付必須・キーは snake)
@@ -67,7 +67,7 @@ metadata:
 3b. **watcher 起動 (自律完遂型は必須)**: spawn 直後に
    `python ~/.claude/skills/session-dispatch/scripts/dispatch_watch.py --slug <slug>` を
    **バックグラウンド実行** (Bash run_in_background)。DONE 検知→spec の機械検収→PASS なら
-   close-tab+台帳更新まで watcher が勝手にやる (閉じは台帳の `close` と同じ道を通り、台帳に入ってから `DONE-VERIFIED-CLOSED`)。FAIL・TIMEOUT・TAB-GONE・`TAB-CLOSED-LEDGER-PENDING` (閉じたが台帳に入っていない・`--retry-ledger` で反映だけやり直す) は exit 非0 で通知が返る。終了値の一覧 (親のすること): `DONE-VERIFIED-CLOSE-UNKNOWN` (1・保留の印が残る・タブが一覧に残っていないかを確かめる)・`DONE-VERIFIED-CLOSE-UNCONFIRMED` (1・台帳と一覧を見て手で `close`)・`DONE-VERIFIED-STATE-CHANGED` (1・便の今の状態を確かめ、要れば見張りを張り直す)・`DONE-SETTLED-ELSEWHERE` (closed 系 0・lost 2)・`DONE-VERIFIED-ALREADY-CLOSED` (0)。詳細は `references/dispatch-guide.md` の watcher の節。STALL (ログ停止 45 分) では終了せず、台帳に記録して監視を続ける (`--legacy-stall-exit` 指定時だけ exit 2)
+   close-tab+台帳更新まで watcher が勝手にやる (閉じは台帳の `close` と同じ道を通り、台帳に入ってから `DONE-VERIFIED-CLOSED`)。FAIL・TIMEOUT・TAB-GONE・`TAB-CLOSED-LEDGER-PENDING` (閉じたが台帳に入っていない・`--retry-ledger` で反映だけやり直す) は exit 非0 で通知が返る。終了値の一覧 (親のすること): `DONE-VERIFIED-CLOSE-UNKNOWN` (1・保留のフラグが残る・タブが一覧に残っていないかを確かめる)・`DONE-VERIFIED-CLOSE-UNCONFIRMED` (1・台帳と一覧を見て手で `close`)・`DONE-VERIFIED-STATE-CHANGED` (1・便の今の状態を確かめ、要れば watcher を起動し直す)・`DONE-SETTLED-ELSEWHERE` (closed 系 0・lost 2)・`DONE-VERIFIED-ALREADY-CLOSED` (0)。詳細は `references/dispatch-guide.md` の watcher の節。STALL (ログ停止 45 分) では終了せず、台帳に記録して監視を続ける (`--legacy-stall-exit` 指定時だけ exit 2)
 3c. **複数の子をまとめて待つ・様子を見る**: DONE.md を grep したり待ちのスクリプトをその場で書いたりせず、`python -X utf8 ~/.claude/skills/session-dispatch/scripts/seat_watch.py wait --seat <slug> [--seat ...] [--watch "<ready の glob>"] --state <自分の dispatch フォルダ>/watch_state.json` を run_in_background で 1 回呼ぶ (どれかの DONE の節か ready が動いたら終了 0 で起きる)。今の様子は同じ引数の `status` (席ごと 1 行)。
    state が無い初回は、先に同じ引数で `status` を 1 回回して DONE=YES の席を先に回収し、それから wait を呼ぶ (wait は呼んだ後の変化でしか起きない。status も state を保存するので、続けて呼ぶ wait はそこが基準になる)。
    同じ `--state` の wait は 1 本だけ動かす (張り直す前に前の待ちを止める)。【期限付き: 常駐の取り次ぎ (別設計) に移るまで】この wait が空きメモリ不足で Claude Code に止められたら、前景で空きメモリを測り、前の待ちを止めて 0 本を確かめたうえで空きが 2.0GB 以上なら、聞かずにこの 1 本だけ張り直して事後に報告する。2.0GB 未満は伺う。重い検査・描画・push・heavy_lock を持つ処理は対象外で、止められたら伺う。取り次ぎへ移した便から、この注記を外す。
@@ -84,7 +84,7 @@ metadata:
    `--mark-delivered`、届いていなければ入力欄の本文を消してから `--resend`)。**カード単体で答えられない
    低品質カードは利用者に出さず子へ契約違反を差し戻す**。却下は `dismiss <id> --reason <分類>`
 5. **片付け**: `DONE-VERIFIED-CLOSED`・`DONE-VERIFIED-TAB-GONE` の席は片付け済み。親検収を通した席や対話終了後の横タブは
-   `python3 -X utf8 "$HOME/.claude/skills/session-dispatch/scripts/dispatch_ledger.py" close --slug <slug> --tab-session-id <当該便の tab_session_id>` で閉じる。タブが一覧になければ3秒あけて2回確認する。応答の `tab_closed` は、この呼び出しでタブの閉鎖を確認できたかを示す。別の台帳で見張った場合は、見張りと同じ `DISPATCH_LEDGER` を環境に置くか、サブコマンドの前に `--ledger <その台帳>` を付ける (`dispatch_status.py` も同じ順。空の指定は誤りで止まる)。`close` が `timed out`・`unknown` で止まったら、そのタブは再送も別の便への引き継ぎもできない (一覧から消えるまで待つか、確かめて `update --set close_unknown_tab=` で解く)。
+   `python3 -X utf8 "$HOME/.claude/skills/session-dispatch/scripts/dispatch_ledger.py" close --slug <slug> --tab-session-id <当該便の tab_session_id>` で閉じる。タブが一覧になければ3秒あけて2回確認する。応答の `tab_closed` は、この呼び出しでタブの閉鎖を確認できたかを示す。別の台帳で監視した場合は、watcher と同じ `DISPATCH_LEDGER` を環境に置くか、サブコマンドの前に `--ledger <その台帳>` を付ける (`dispatch_status.py` も同じ順。空の指定は誤りで止まる)。`close` が `timed out`・`unknown` で止まったら、そのタブは再送も別の便への引き継ぎもできない (一覧から消えるまで待つか、確かめて `update --set close_unknown_tab=` で解く)。
    画面で閉じた席や再起動の復元後も一覧に戻らない席は `python3 -X utf8 "$HOME/.claude/skills/session-dispatch/scripts/dispatch_ledger.py" reconcile` で下見する。
    下見の `registry_problem` に理由が出たら適用を見送る。使える一覧なら `candidate_count`・`needs_review_count`・`candidates_fingerprint` を見る。
    **`--apply` は起動・復元が済んだ既定の mycmux でのみ実行する。** 台本は別の `--profile`、空の一覧、呼び出し元のタブが欠けた一覧で止める (`close` も同じ。mycmux の中で自分の席を決められないときはタブを閉じる要求を出さない)。適用時は3秒あけた2回の一覧で不在を確かめる。
@@ -108,13 +108,13 @@ metadata:
 - 状態は常に外部化 (spec / DONE / 成果物ファイル)。「子の画面を見ないと分からない」状態を作らない
 - **子は人間に生ログを読ませない**。走行中の判断は ask カード (契約=references/ask-card-contract.md)、
   それ以外は DONE の「要判断」。**黙って止まるのは契約違反** — idle なのに DONE も ask も無い子 (silent blocker)
-  を見つけたら、人間向けカードを親が代作せず、子へ「ask を発行するか自分で判断して続行せよ」を send する
+  を見つけたら、人間向けカードを親が代作せず、子へ「ask を発行するか自分で判断して続行せよ」を send する (ほかの AI を使うかを聞く段 (先方に出す物の別系統の確かめ) は、自分で判断させず ask を出させる・2026-12-11)
 - 委譲契約の正本は `~/cmux-for-linux-dev-master/docs/agent-integration.md`。矛盾したらそちらが勝つ
 
 ## guard が停止している送りの完結 (v0.90.7)
 Enter が通らないときに人へ Enter を頼まない。`dispatch_send.py` が `guard.alive: false`・`stale_staged_draft` を返したときに自分で直す範囲・旧版での回り道・判断カードの epoch の扱いは、`references/dispatch-guide.md` の同じ名前の節 (2026-12-05 に文言そのまま移した)。
 
-## 見張り (dispatch_guard.py) — 2026-09-16 から停止中
-- 常駐の見張りは `~/.claude/dispatch/guard/DISABLED` がある間は動かない (ensure / run / once は何もせず終わる)。席の一覧は `/seats` で見る。STALL の子と `guard_pending: true` の送信は見張りが拾わないので、references/dispatch-guide.md の「STALL 時の介入」に沿って親が扱う。
+## 監視 (dispatch_guard.py) — 2026-09-16 から停止中
+- 常駐の監視は `~/.claude/dispatch/guard/DISABLED` がある間は動かない (ensure / run / once は何もせず終わる)。席の一覧は `/seats` で見る。STALL の子と `guard_pending: true` の送信は監視が拾わないので、references/dispatch-guide.md の「STALL 時の介入」に沿って親が扱う。
 - spawn 前に `python -X utf8 ~/.claude/skills/session-dispatch/scripts/dispatch_preflight.py run --cwd <cwd> --spec <spec.md> --json` を実行する。exit 3 は必要な認証経路の不通で spawn を止める。settings.json は変更しない。
 - 人が書いた本文は送らない。send の返却値・台帳の lost / blocked・canary 試験は references/dispatch-guide.md。

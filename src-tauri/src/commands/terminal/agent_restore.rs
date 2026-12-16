@@ -243,6 +243,122 @@ fn claude_session_exists_in_projects_dir(
     find_claude_session_file(projects_dir, cwd, session_id).is_some()
 }
 
+/// A wrapper maps to the same hook provider as Claude Code. Only correct a
+/// saved wrapper when its exact conversation exists exclusively in Claude's
+/// store. An unavailable or custom store cannot establish that distinction.
+pub(crate) struct ClaudeRestoreProjects {
+    plain: PathBuf,
+    wrapper: PathBuf,
+    slim: Option<PathBuf>,
+}
+
+impl ClaudeRestoreProjects {
+    pub(crate) fn current() -> Option<Self> {
+        let production = !crate::test_profile::is_active();
+        if production
+            && ["CLAUDE_CONFIG_DIR", "CLAUDE_CODEX_HOME"]
+                .iter()
+                .any(|key| std::env::var_os(key).is_some_and(|value| !value.is_empty()))
+        {
+            return None;
+        }
+        Self::from_dirs(
+            crate::test_profile::agent_projects_dir("claude")?,
+            crate::test_profile::agent_projects_dir("claude-codex")?,
+            production,
+        )
+    }
+
+    pub(crate) fn from_dirs(plain: PathBuf, wrapper: PathBuf, include_slim: bool) -> Option<Self> {
+        // The external launcher can select either config or config-slim.
+        // A test profile has just one synthetic tree per provider.
+        let slim = if include_slim {
+            let base = wrapper.parent()?.parent()?;
+            Some(base.join("config-slim").join("projects"))
+        } else {
+            None
+        };
+        Some(Self {
+            plain,
+            wrapper,
+            slim,
+        })
+    }
+
+    pub(crate) fn only_in_plain(
+        &self,
+        session_id: &str,
+        cwd: Option<&str>,
+        launch_env: Option<&HashMap<String, String>>,
+    ) -> bool {
+        // Respect explicit dispatch (including shell-only tabs) and do not
+        // probe alternate paths supplied by a saved workspace.
+        const OVERRIDES: &[&str] = &[
+            "CLAUDE_CONFIG_DIR",
+            "CLAUDE_CODEX_HOME",
+            "HOME",
+            "USERPROFILE",
+            "MYCMUX_LAUNCH_TARGET",
+            "MYCMUX_HANDOFF",
+        ];
+        let overridden = launch_env.is_some_and(|env| {
+            env.iter().any(|(key, value)| {
+                !value.is_empty() && OVERRIDES.iter().any(|name| key.eq_ignore_ascii_case(name))
+            })
+        });
+        if overridden || !is_uuid_like(session_id) {
+            return false;
+        }
+        let filename = format!("{session_id}.jsonl");
+        let wrappers = || std::iter::once(&self.wrapper).chain(self.slim.iter());
+        // A normal wrapper resume should need only the cwd lookup.
+        if let Some(cwd) = cwd {
+            let key = claude_project_key(cwd);
+            if wrappers().any(|root| root.join(&key).join(&filename).is_file()) {
+                return false;
+            }
+        }
+        let Some(plain) = find_claude_session_file(&self.plain, cwd, session_id) else {
+            return false;
+        };
+        if !plain
+            .symlink_metadata()
+            .is_ok_and(|meta| meta.is_file() && meta.len() > 0)
+        {
+            return false;
+        }
+        wrappers().all(|root| matches!(wrapper_transcript_absent(root, &filename), Ok(true)))
+    }
+}
+
+/// A failed lookup is not evidence of absence. Even an empty file in another
+/// project or an unresolved link is reason enough to keep the saved wrapper.
+fn wrapper_transcript_absent(root: &Path, filename: &str) -> std::io::Result<bool> {
+    use std::io::ErrorKind;
+    match root.symlink_metadata() {
+        Ok(meta) if meta.is_dir() => {}
+        Ok(_) => return Ok(false),
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(true),
+        Err(error) => return Err(error),
+    }
+    for entry in std::fs::read_dir(root)? {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        if kind.is_symlink() {
+            return Ok(false);
+        }
+        if !kind.is_dir() {
+            continue;
+        }
+        match entry.path().join(filename).symlink_metadata() {
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+            Ok(_) => return Ok(false),
+        }
+    }
+    Ok(true)
+}
+
 /// Grok stores one directory per session under a percent-encoded cwd key:
 /// `~/.grok/sessions/C%3A%5CUsers%5C.../<session-id>/chat_history.jsonl`.
 /// The cwd key is not worth reproducing byte for byte (encoding of drive letters
@@ -742,6 +858,63 @@ mod tests {
         assert!(candidates
             .iter()
             .any(|path| codex_session_file_matches(path, session_id)));
+    }
+
+    #[test]
+    fn saved_claude_kind_checks_both_wrapper_profiles_and_other_projects() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = "11111111-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+        let filename = format!("{id}.jsonl");
+        let cwd = "/work/current";
+        for config in ["config", "config-slim"] {
+            let base = dir.path().join(config);
+            let plain = base.join("plain/projects");
+            let wrapper = base.join("wrapper/config/projects");
+            let projects = ClaudeRestoreProjects::from_dirs(plain.clone(), wrapper, true).unwrap();
+            let actual = base.join("wrapper").join(config).join("projects/other");
+            let original = plain.join(claude_project_key(cwd));
+            std::fs::create_dir_all(&original).unwrap();
+            std::fs::create_dir_all(&actual).unwrap();
+            assert!(!projects.only_in_plain(id, Some(cwd), None), "neither");
+            std::fs::write(actual.join(&filename), "{}\n").unwrap();
+            assert!(!projects.only_in_plain(id, Some(cwd), None), "{config} only");
+            std::fs::write(original.join(&filename), "{}\n").unwrap();
+            assert!(!projects.only_in_plain(id, Some(cwd), None), "also in {config}");
+        }
+    }
+
+    #[test]
+    fn saved_claude_kind_needs_positive_evidence_and_a_searchable_wrapper_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = "11111111-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+        let plain = dir.path().join("plain/projects");
+        let project = plain.join("moved");
+        let wrapper = dir.path().join("wrapper/projects");
+        let projects = ClaudeRestoreProjects::from_dirs(plain, wrapper.clone(), false).unwrap();
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(project.join("invalid.jsonl"), "{}\n").unwrap();
+        assert!(!projects.only_in_plain("invalid", None, None));
+        assert!(!projects.only_in_plain("../invalid", None, None));
+        let file = project.join(format!("{id}.jsonl"));
+        std::fs::write(&file, "").unwrap();
+        assert!(!projects.only_in_plain(id, None, None));
+        std::fs::write(&file, "{}\n").unwrap();
+        assert!(projects.only_in_plain(id, None, None));
+        for key in [
+            "Claude_Config_Dir",
+            "CLAUDE_CODEX_HOME",
+            "HOME",
+            "UserProfile",
+            "MYCMUX_HANDOFF",
+        ] {
+            let env = HashMap::from([(key.to_string(), "custom".to_string())]);
+            assert!(!projects.only_in_plain(id, None, Some(&env)), "{key}");
+        }
+        // A non-directory at the root makes the result unknown, even if
+        // metadata on plain Claude's transcript was readable.
+        std::fs::create_dir_all(wrapper.parent().unwrap()).unwrap();
+        std::fs::write(wrapper, "unavailable").unwrap();
+        assert!(!projects.only_in_plain(id, None, None));
     }
 
     #[test]

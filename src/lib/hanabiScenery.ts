@@ -2,7 +2,7 @@ import type { HanabiSceneId } from "../types/theme";
 import { illustrationFor, isIllustration, normalizeHanabiSceneId, type IllustrationId } from "./hanabiScenes";
 import { artSky, createIllustration, type Illustration } from "./hanabiArtwork";
 import { createRiverScene, paintRiverStill, paintDawnSky, paintDawnWater, streamSpan, paintValleyFloor } from "./hanabiRiver";
-import { createWatersideMotion, interpolateBanks, motionClearance, paintWatersideMotion, type WatersideMotion } from "./hanabiWaterside";
+import { createWatersideMotion, interpolateBanks, paintWatersideMotion, type WatersideMotion } from "./hanabiWaterside";
 import { createWinterNightScene, seededRandom, WINTER_NIGHT_SEED, type NightSceneLayout, type WinterNightScene } from "./hanabiScene";
 
 export interface SceneMark { x: number; y: number; size: number; color: string; alpha: number; glyph: "/" | "\\" | "*" | "-" }
@@ -762,18 +762,16 @@ export function paintSceneryStill(ctx: CanvasRenderingContext2D, scene: HanabiSc
 export function paintSceneryLife(ctx: CanvasRenderingContext2D, scene: HanabiScene, time: number) {
   const art = scene.scenery;
   if (!art) return;
-  const { width: w, height: h, pixel: p, layout } = scene;
+  const { width: w, height: h, pixel: p } = scene;
   if (art.flow) {
     paintWatersideMotion(ctx, scene, art.flow, time);
     return;
   }
   const seconds = time / 1000;
   for (let i = 0; i < art.water.length; i += 7) {
-    const wave = art.water[i], x = wave.x + wave.width / 2;
-    const a = motionClearance(layout, x, wave.y, wave.width, p);
-    if (!a) continue;
+    const wave = art.water[i];
     const t = seconds * 0.95 + wave.phase;
-    ctx.globalAlpha = a * (0.19 + 0.1 * Math.sin(t));
+    ctx.globalAlpha = 0.19 + 0.1 * Math.sin(t);
     ctx.fillStyle = wave.phase > 5.4 ? "#fac28c" : "#8abdd1";
     ctx.fillRect(wave.x + Math.round(Math.sin(t) * p), wave.y, wave.width, Math.max(1, p - 1));
   }
@@ -781,11 +779,7 @@ export function paintSceneryLife(ctx: CanvasRenderingContext2D, scene: HanabiSce
     const tower = art.heroes[1];
     const x = tower.x, y = tower.y - tower.height + p * 3;
     const sweep = Math.sin(time / 9000) * h * 0.025;
-    let reach = w * 0.36;
-    for (const r of layout.motionRects ?? []) {
-      if (r.left > x || r.top > y + h * 0.1 || r.bottom < y - h * 0.1) continue;
-      reach = Math.min(reach, x - r.right - 12);
-    }
+    const reach = w * 0.36;
     if (reach > p * 4) {
       const spread = Math.min(h * 0.063, reach * 0.16);
       const beam = ctx.createLinearGradient(x, y, x - reach, y + sweep);
@@ -795,11 +789,9 @@ export function paintSceneryLife(ctx: CanvasRenderingContext2D, scene: HanabiSce
     }
     for (const boat of art.boats) {
       const cx = boat.x + 4 * p;
-      const a = motionClearance(layout, cx, boat.y + p * 5, p * 6, p * 10);
-      if (a === 0) continue;
       for (let i = 0; i < 5; i++) {
         const s = seconds * 1.22 + i * 0.91 + boat.x;
-        ctx.globalAlpha = a * (0.49 - i * 0.075) * (0.77 + Math.sin(s) * 0.23);
+        ctx.globalAlpha = (0.49 - i * 0.075) * (0.77 + Math.sin(s) * 0.23);
         ctx.fillStyle = "#ffd49b";
         ctx.fillRect(cx + Math.round(p * (Math.sin(s) - 1)), boat.y + p * (4 + 2 * i), p * (1 + i % 3), p);
       }
@@ -808,14 +800,12 @@ export function paintSceneryLife(ctx: CanvasRenderingContext2D, scene: HanabiSce
   if (art.id === "onsen-autumn") for (const b of art.buildings) {
     const origin = b.y - b.height - p * 6;
     const height = Math.min(p * 29, h * 0.104);
-    const free = motionClearance(layout, b.x + b.width * 0.6, origin - height / 2, p * 10, height / 2 + p * 16);
-    if (!free) continue;
     for (let puff = 0; puff < 4; puff++) {
       const phase = (time / 11800 + puff / 4 + (b.x % 31) / 31) % 1;
       const x = b.x + b.width * 0.6 + Math.sin(phase * 6 + puff) * p * 2 + phase * p * 5;
       const y = origin - phase * height;
       for (let step = 0; step < 7; step++) {
-        ctx.globalAlpha = free * Math.sin(phase * Math.PI) * (0.22 - step * 0.019);
+        ctx.globalAlpha = Math.sin(phase * Math.PI) * (0.22 - step * 0.019);
         ctx.fillStyle = "#e0c8cc";
         ctx.fillRect(Math.round(x + Math.sin(step * 0.78 + phase * 3) * p * 2),
           Math.round(y - step * p * 2), p * (1 + phase * 2.5), p * 2);
@@ -825,7 +815,7 @@ export function paintSceneryLife(ctx: CanvasRenderingContext2D, scene: HanabiSce
   if (art.id === "sakura-night") for (const petal of scene.snow) {
     const x = (petal.x + seconds * (4 + petal.layer) + Math.sin(seconds * 0.37 + petal.phase) * 13 + w) % w;
     const y = (petal.y + seconds * petal.speed * 0.69) % h;
-    const a = motionClearance(layout, x, y, p * 2, p * 2) * Math.max(0, Math.min(1, y / 24, (h - y) / 24, (w - x) / 24));
+    const a = Math.max(0, Math.min(1, y / 24, (h - y) / 24, (w - x) / 24));
     if (!a) continue;
     const turn = Math.cos(seconds * 1.57 + petal.phase), unit = Math.max(1, Math.round(p * (0.4 + 0.17 * petal.layer)));
     ctx.fillStyle = petal.layer ? "#f4bad0" : "#ffe1e0";

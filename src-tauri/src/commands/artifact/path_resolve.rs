@@ -10,13 +10,13 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 
-use super::local_path::{decode_local_file_target, is_local_file_target};
+use super::local_path::{decode_local_file_target, document_share, is_local_file_target};
 use super::markdown_preview::markdown_to_static_html;
 use super::office::office_to_static_html;
 use super::text_preview::text_to_static_html;
 use super::{
     artifact_source_kind, ensure_artifact_file_within_read_limit, is_allowed_artifact_path,
-    is_allowed_external_artifact_path, is_previewable_artifact, require_local_artifact_path,
+    is_allowed_external_artifact_path, is_previewable_artifact, require_artifact_path,
     sidetab_session_dir,
 };
 fn hex_digit(byte: u8) -> Option<u8> {
@@ -180,6 +180,11 @@ pub(crate) fn artifact_path_from_uri(uri: &str) -> Result<PathBuf, String> {
     let value = uri
         .trim()
         .trim_end_matches(['.', ',', ';', ':', ')', ']', '}', '+', '＋']);
+    // Only a literal share path is an explicit selection. Do not decode a URI
+    // into one, guess at a different server, or walk a share to repair spaces.
+    if document_share(Path::new(value)).is_some() {
+        return Ok(artifact_path_from_decoded_uri(value));
+    }
     let decoded = decode_local_file_target(value)
         .ok_or_else(|| "Artifact path must be local".to_string())?;
     let primary = artifact_path_from_decoded_uri(&decoded);
@@ -276,9 +281,9 @@ pub(super) fn preview_path_for_artifact(
     allow_external: bool,
 ) -> Result<String, String> {
     // The session check below canonicalizes both paths and may access the disk.
-    require_local_artifact_path(path)?;
+    require_artifact_path(path, allow_external)?;
     let session_dir = sidetab_session_dir(session_id)?;
-    require_local_artifact_path(&session_dir)?;
+    require_artifact_path(&session_dir, false)?;
     let is_session_artifact = is_allowed_artifact_path(&session_dir, path);
     let is_external_artifact = allow_external && is_allowed_external_artifact_path(path);
     if (!is_session_artifact && !is_external_artifact) || !is_previewable_artifact(path) {

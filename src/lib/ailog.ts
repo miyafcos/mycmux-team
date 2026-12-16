@@ -684,8 +684,28 @@ export interface IndexStatus {
   mirrorVolume?: StorageVolume | null;
   mirrorPending?: number;
   mirrorVerified?: number;
-  indexHold?: (StorageVolume & { reason: "low" | "unknown"; lastFinishedAt: number | null }) | null;
+  indexHold?: (StorageVolume & {
+    reason: "low" | "unknown";
+    lastFinishedAt: number | null;
+    full?: boolean;
+    reimportResumeBytes?: number | null;
+  }) | null;
   historyHold?: (StorageVolume & { reason: "low" | "unknown" | "recovering" | "unavailable"; sources: number; firstPendingAt: number }) | null;
+}
+
+/** Match the preflight error's decimal GB and round required space upward. */
+export function reimportSpaceMessage(hold: IndexStatus["indexHold"]): string | null {
+  if (hold?.reason !== "low") return null;
+  const { drive, freeBytes, reimportResumeBytes } = hold;
+  if (reimportResumeBytes == null) {
+    return hold.full ? "全記録の取り込み直しに必要な空き容量を確かめられません。" : null;
+  }
+  const disk = drive ? `${drive} ドライブ` : "保存先のディスク";
+  const gb = (bytes: number) => (Math.ceil(bytes / 100_000_000) / 10).toFixed(1);
+  const missing = freeBytes != null && freeBytes < reimportResumeBytes
+    ? `あと ${gb(reimportResumeBytes - freeBytes)} GB の空きが必要です。` : "";
+  const current = freeBytes == null ? "" : `現在の空き容量は約 ${(freeBytes / 1_000_000_000).toFixed(1)} GB です。`;
+  return `全記録の取り込み直しは、${disk}の空きが ${gb(reimportResumeBytes)} GB 以上になると自動で再開します。${missing}${current}`;
 }
 
 /** Why the full-text mirror paused. AI log indexing continues independently. */

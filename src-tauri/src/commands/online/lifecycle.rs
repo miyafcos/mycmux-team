@@ -103,7 +103,7 @@ fn read_valid_manifest_for_operation(
             manifest_path.display()
         )
     })?;
-    if manifest.schema != SAVEPOINT_SCHEMA || manifest.identity().is_err() {
+    if manifest.schema != SAVEPOINT_SCHEMA || manifest.bundle_identity(bundle_dir).is_err() {
         return Err(format!(
             "Invalid savepoint manifest: {}",
             manifest_path.display()

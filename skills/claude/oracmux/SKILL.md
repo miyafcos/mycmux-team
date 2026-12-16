@@ -95,7 +95,7 @@ ChatGPT が送信を飲み、**Gemini は Flash・Grok は ファスト** に変
    judge 欄を母艦が埋め、HTML (`quick_html`) のパスと run フォルダを独立行バッククォートで報告する
 
 ## 鉄則
-- **送る前のガード (`guard.json`) は、語では止めない** (2026-11-10 利用者「そのガード不要です」)。「社外秘」「NDA」などの印がある素材も、そのまま送ってよい (止める語の一覧 `markers_*` は空)。今も止まるのは、引き継ぎ書が 20 万字を超えたときと、止めるフォルダ (`deny_roots`・今は空) の下のファイルを渡したとき (exit 5・`--allow-markers` では越えられない)。秘密の値 (鍵・トークン・認証) と個人情報は、今までどおり入れない。`guard.json` の `markers_*` のキーは、消さずに空のまま置く (キーを消すとコードの既定の 10 語に戻り、`guard.json` を消すと全部の送り出しが止まる)
+- **送る前のガード (`guard.json`) は、語では止めない** (2026-11-10 利用者「そのガード不要です」)。「社外秘」「NDA」などのマークがある素材も、そのまま送ってよい (止める語の一覧 `markers_*` は空)。今も止まるのは、引き継ぎ書が 20 万字を超えたときと、止めるフォルダ (`deny_roots`・今は空) の下のファイルを渡したとき (exit 5・`--allow-markers` では越えられない)。秘密の値 (鍵・トークン・認証) と個人情報は、今までどおり入れない。`guard.json` の `markers_*` のキーは、消さずに空のまま置く (キーを消すとコードの既定の 10 語に戻り、`guard.json` を消すと全部の送り出しが止まる)
 - **1 consult = Web 1 ターン消費** (ChatGPT Pro は週次枠・Grok は Chat/Build 共有プール)。大量バッチに使わない。PING 以外の再試行は原因を直してから
 - **裏ペインは残す** (利用者が見るため)。閉じるのは `--close-tab` を付けたときだけ。フォーカスは奪わない (`web.open background`)
 - **`--tab <tabId>` は Web ペインの ID** (`mycmux_agent_cli.py web-list` の `tabId`・ask の meta.json `tab_id`)。mycmux-bridge の PTY `session_id` や pane / workspace の ID を渡さない

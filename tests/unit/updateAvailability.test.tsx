@@ -8,6 +8,7 @@ const mocks = vi.hoisted(() => ({
   downloadAndInstall: vi.fn(),
   relaunch: vi.fn(),
   invoke: vi.fn(),
+  prepareDrafts: vi.fn(),
   close: vi.fn(),
 }));
 vi.mock("@tauri-apps/plugin-updater", () => ({ check: mocks.check }));
@@ -33,7 +34,7 @@ let root: Root;
 let stops: Array<() => void>;
 
 const label = "v1.1.0 に更新できます";
-const warning = "更新すると mycmux を再起動します。タブは開き直されますが、動いている作業は止まります。";
+const warning = "更新すると mycmux を再起動します。タブは開き直されますが、動いている作業は止まります。保存していない資料の変更がある場合は、破棄するかどうかを確認します。";
 const failure = "更新できませんでした。時間をおいてもう一度押してください。";
 
 function update() {
@@ -88,11 +89,16 @@ beforeEach(async () => {
   vi.spyOn(console, "warn").mockImplementation(() => {});
   mocks.check.mockResolvedValue(update());
   let pending: { version: string; currentVersion: string } | null = null;
+  mocks.prepareDrafts.mockImplementation(approved => ({ attempt: approved ? 2 : 1, dirty: false }));
   mocks.invoke.mockImplementation(async (command, args) => {
     if (command !== "update_restart_pending") return null;
-    if (!pending && args?.installVersion) {
+    const request = args?.request;
+    if (request?.kind === "checkDrafts" || request?.kind === "prepareRestart") {
+      return mocks.prepareDrafts(request.approvedAttempt);
+    }
+    if (!pending && request?.kind === "install") {
       await mocks.downloadAndInstall();
-      pending = { version: args.installVersion, currentVersion: "1.0.0" };
+      pending = { version: request.version, currentVersion: "1.0.0" };
     }
     return pending;
   });
@@ -168,6 +174,112 @@ describe("update mark and confirmation", () => {
     expect(host.querySelector('[role="dialog"]')).toBeNull();
     expect(mark()).not.toBeNull();
     expect(mocks.downloadAndInstall).not.toHaveBeenCalled();
+  });
+
+  it("0912-010 waits for explicit discard in every window before installing", async () => {
+    mocks.prepareDrafts.mockResolvedValueOnce({ attempt: 7, dirty: true });
+    await discover();
+    const task = updater.installAvailableUpdate();
+    await act(async () => {});
+    expect(mocks.downloadAndInstall).not.toHaveBeenCalled();
+    expect(mocks.relaunch).not.toHaveBeenCalled();
+    const dialog = document.querySelector<HTMLElement>('[role="dialog"]');
+    expect(dialog?.textContent).toContain("すべてのウィンドウ");
+    expect(document.activeElement?.textContent).toBe("戻って保存する");
+    dialog?.querySelectorAll("button")[1].click();
+    expect(await task).toMatchObject({ phase: "ready", updateInstalled: true });
+    expect(mocks.invoke).toHaveBeenCalledWith("update_restart_pending", {
+      request: { kind: "install", version: "1.1.0", approvedAttempt: 7 },
+    });
+    expect(mocks.prepareDrafts.mock.calls).toEqual([[undefined], [7]]);
+    expect(mocks.relaunch).toHaveBeenCalledOnce();
+  });
+
+  it("0912-010 returns to save without installing, then asks again on the next click", async () => {
+    mocks.prepareDrafts.mockResolvedValue({ attempt: 3, dirty: true });
+    await discover();
+    for (let click = 0; click < 2; click++) {
+      const task = updater.installAvailableUpdate();
+      await act(async () => {});
+      document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+      expect(await task).toMatchObject({ skipped: true, updateInstalled: false });
+      expect(availability.getState().state).toBe("available");
+    }
+    expect(mocks.prepareDrafts).toHaveBeenCalledTimes(2);
+    expect(mocks.downloadAndInstall).not.toHaveBeenCalled();
+    expect(mocks.relaunch).not.toHaveBeenCalled();
+  });
+
+  it("0912-010 refuses a missing window response and allows a fresh check", async () => {
+    mocks.prepareDrafts.mockRejectedValueOnce("update_drafts_unconfirmed");
+    await discover();
+    expect(await updater.installAvailableUpdate()).toMatchObject({ phase: "error", updateInstalled: false });
+    expect(availability.getState().message).toContain("資料");
+    expect(mocks.downloadAndInstall).not.toHaveBeenCalled();
+    expect(mocks.relaunch).not.toHaveBeenCalled();
+    expect(await updater.installAvailableUpdate()).toMatchObject({ phase: "ready" });
+  });
+
+  it("0912-010 stops before install when download-time edits invalidate the approval", async () => {
+    mocks.downloadAndInstall.mockRejectedValueOnce("update_drafts_changed");
+    await discover();
+    expect(await updater.installAvailableUpdate()).toMatchObject({ phase: "error", updateInstalled: false });
+    expect(availability.getState().message).toContain("更新を見送りました");
+    expect(mocks.prepareDrafts).toHaveBeenCalledOnce();
+    expect(mocks.relaunch).not.toHaveBeenCalled();
+    expect(await updater.installAvailableUpdate()).toMatchObject({ phase: "ready", updateInstalled: true });
+  });
+
+  it("0912-010 never relaunches on an expired reply and releases only that hold", async () => {
+    await discover();
+    mocks.prepareDrafts.mockResolvedValueOnce({ attempt: 41, dirty: false }).mockImplementationOnce(() => {
+      vi.setSystemTime(Date.now() + 31_000);
+      return { attempt: 43, dirty: false };
+    });
+    expect(await updater.installAvailableUpdate()).toMatchObject({ phase: "error", updateInstalled: true });
+    expect(mocks.relaunch).not.toHaveBeenCalled();
+    expect(mocks.invoke).toHaveBeenCalledWith("update_restart_pending", {
+      request: { kind: "releaseRestart", attempt: 43 },
+    });
+  });
+
+  it("0912-010 rechecks after install and asks before a pending restart without reinstalling", async () => {
+    mocks.prepareDrafts.mockResolvedValueOnce({ attempt: 1, dirty: false })
+      .mockRejectedValueOnce("update_drafts_changed")
+      .mockResolvedValueOnce({ attempt: 4, dirty: true });
+    await discover();
+    expect(await updater.installAvailableUpdate()).toMatchObject({ phase: "error", updateInstalled: true });
+    expect(availability.getState().message).toContain("資料");
+    expect(mocks.relaunch).not.toHaveBeenCalled();
+    const retry = updater.installAvailableUpdate();
+    await act(async () => {});
+    expect(document.querySelector('[role="dialog"]')?.textContent).toContain("再起動");
+    document.querySelector<HTMLButtonElement>('[role="dialog"] button')?.click();
+    expect(await retry).toMatchObject({ skipped: true, updateInstalled: true });
+    expect(mocks.downloadAndInstall).toHaveBeenCalledOnce();
+    expect(mocks.relaunch).not.toHaveBeenCalled();
+    expect(await updater.installAvailableUpdate()).toMatchObject({ phase: "ready" });
+    expect(mocks.downloadAndInstall).toHaveBeenCalledOnce();
+    expect(mocks.relaunch).toHaveBeenCalledOnce();
+  });
+
+  it("0912-010 releases the restart hold on failure or a change of leader", async () => {
+    await discover();
+    mocks.relaunch.mockRejectedValueOnce(new Error("restart failed"));
+    expect(await updater.installAvailableUpdate()).toMatchObject({ phase: "error", updateInstalled: true });
+    expect(mocks.invoke).toHaveBeenCalledWith("update_restart_pending", {
+      request: { kind: "releaseRestart", attempt: 2 },
+    });
+    mocks.prepareDrafts.mockResolvedValueOnce({ attempt: 3, dirty: false })
+      .mockImplementationOnce(() => {
+        context.setWindowRole(false);
+        return { attempt: 4, dirty: false };
+      });
+    expect(await updater.installAvailableUpdate()).toMatchObject({ skipped: true, updateInstalled: true });
+    expect(mocks.invoke).toHaveBeenCalledWith("update_restart_pending", {
+      request: { kind: "releaseRestart", attempt: 4 },
+    });
+    expect(mocks.relaunch).toHaveBeenCalledOnce();
   });
 
   it("downloads once for repeated confirmation and relaunches only after download finishes", async () => {
@@ -594,7 +706,9 @@ describe("update scheduling and confirmation regressions", () => {
       checking.resolve({ ...update(), version: "1.2.0", close: newClose });
       await refresh;
     });
-    expect(mocks.invoke).toHaveBeenCalledWith("update_restart_pending", { installVersion: "1.2.0" });
+    expect(mocks.invoke).toHaveBeenCalledWith("update_restart_pending", {
+      request: { kind: "install", version: "1.2.0", approvedAttempt: 1 },
+    });
     expect(newClose).not.toHaveBeenCalled();
     expect(mocks.downloadAndInstall).toHaveBeenCalledOnce();
     expect(oldUpdate.close).toHaveBeenCalledOnce();

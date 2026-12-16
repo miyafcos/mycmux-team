@@ -1,7 +1,6 @@
-import { artArea, disk, glow, paintSky, resting, sprite, TAU, type Illustration, type Pen } from "./hanabiArtwork";
+import { artArea, disk, glow, paintSky, sprite, TAU, type Illustration, type Pen } from "./hanabiArtwork";
 import type { HanabiScene, SceneScenery } from "./hanabiScenery";
 import { seededRandom } from "./hanabiScene";
-import { motionClearance } from "./hanabiWaterside";
 
 function fan(ctx: Pen, random: () => number, x: number, y: number, length: number, ink: string) {
   ctx.strokeStyle = ink; ctx.lineCap = "round";
@@ -103,16 +102,12 @@ function swimmer(ctx: Pen, scene: HanabiScene, art: SceneScenery, i: number, sec
   if (radius < 1) return;
 
   const kick = Math.min(radius * 0.16, 6);
-  const covered = resting(scene, x0, y0, dx, dy + kick);
-  const t = covered ? 0 : seconds;
-  const phase = t * (1.12 + i * 0.14) + i * 1.8;
-  const current = t * (0.31 + i * 0.027) + i * 2.1;
+  const phase = seconds * (1.12 + i * 0.14) + i * 1.8;
+  const current = seconds * (0.31 + i * 0.027) + i * 2.1;
   // A short push as the rim closes, then a longer glide while it relaxes.
   const pulse = Math.sin(phase) * (1 + 0.36 * Math.cos(phase));
   const x = x0 + dx * Math.sin(current);
-  const y = y0 + dy * Math.cos(t * (0.36 + i * 0.034) + i * 1.2) + kick * Math.cos(phase);
-  const alpha = covered ? 0.54 : motionClearance(scene.layout, x, y + radius * 0.32, radius * 1.5, radius * 2.16);
-  if (!alpha) return;
+  const y = y0 + dy * Math.cos(seconds * (0.36 + i * 0.034) + i * 1.2) + kick * Math.cos(phase);
   const image = sprite(art, pink ? "pearl" : "aqua", 260, 242, c => {
     c.translate(20, 48);
     glow(c, 110, 74, 120, pink ? "#ff9acc2c" : "#64fffa28");
@@ -120,7 +115,7 @@ function swimmer(ctx: Pen, scene: HanabiScene, art: SceneScenery, i: number, sec
   });
   if (!image) return;
   const a = radius * (1 - 0.09 * pulse), b = radius * (1 + 0.115 * pulse);
-  ctx.globalAlpha = alpha * (near ? 1 : 0.76);
+  ctx.globalAlpha = near ? 1 : 0.76;
   ctx.save();
   ctx.translate(x, y);
   ctx.rotate(0.087 * Math.cos(current));
@@ -130,8 +125,7 @@ function swimmer(ctx: Pen, scene: HanabiScene, art: SceneScenery, i: number, sec
 }
 
 function waterLight(ctx: Pen, width: number, height: number, random: () => number) {
-  // Concentrate the ripples near the surface. Only short, isolated reflections
-  // move; the broad shafts of light never flash under a reading surface.
+  // Bake the broad shafts into the still and animate the short reflections.
   const unit = Math.min(width, height);
   const rays = ctx.createLinearGradient(0, 0, 0, height * 0.68);
   rays.addColorStop(0, "#c0fffc15"); rays.addColorStop(0.3, "#9debff07"); rays.addColorStop(1, "#75faf700");
@@ -218,19 +212,17 @@ export const jellyfishSea = {
     reef(ctx, scene, art, random);
   },
   motion(ctx, scene, art, seconds) {
-    const { width: w, height: h, layout } = scene;
+    const { width: w, height: h } = scene;
     // Distant bells drift in a gentler current, behind the two close ones.
     for (let i = 3; i >= 0; i--) swimmer(ctx, scene, art, i, seconds);
     // In shallow windows keep bubbles in proportion to the depth they cross.
     const scale = Math.max(0.65, Math.min(1, h / 800));
+    ctx.globalAlpha = 0.56;
+    ctx.lineWidth = 0.8; ctx.strokeStyle = "#87e6ea";
     for (let i = 0; i < 14; i++) {
       const y = h + 12 - ((i * 0.382 * h + seconds * (11 + i % 5 * 2) * scale) % (h + 24));
       const x = w * (0.055 + 0.89 * (i * 0.618 % 1)) + 10 * scale * Math.sin(i + seconds * 0.8);
       const r = (1.45 + i % 4) * scale;
-      const visible = motionClearance(layout, x, y, r + 1, r + 1);
-      if (!visible) continue;
-      ctx.globalAlpha = visible * 0.56;
-      ctx.lineWidth = 0.8; ctx.strokeStyle = "#87e6ea";
       ctx.beginPath(); ctx.arc(x, y, r, 0, TAU); ctx.stroke();
       disk(ctx, x - r * 0.44, y - r * 0.48, 0.8 * scale, "#f3fff5");
     }
@@ -239,9 +231,7 @@ export const jellyfishSea = {
       const x = w * (i + 0.5) / 13 + 12 * Math.sin(phase);
       const y = h * (0.012 + 0.058 * (i * 0.618 % 1)) + 1.6 * Math.cos(phase);
       const size = 8 + (i % 4) * 5;
-      const visible = motionClearance(layout, x, y, size, 2);
-      if (!visible) continue;
-      ctx.globalAlpha = visible * (0.18 + 0.14 * Math.cos(phase * 1.76));
+      ctx.globalAlpha = 0.18 + 0.14 * Math.cos(phase * 1.76);
       ctx.fillStyle = "#c8fff9";
       ctx.beginPath(); ctx.ellipse(x, y, size, 0.96, -0.026, 0, TAU); ctx.fill();
     }

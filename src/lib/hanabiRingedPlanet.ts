@@ -1,5 +1,4 @@
 import { artArea, disk, glow, paintSky, TAU, type Illustration, type Pen } from "./hanabiArtwork";
-import { motionClearance } from "./hanabiWaterside";
 import type { HanabiScene, SceneScenery } from "./hanabiScenery";
 import { seededRandom } from "./hanabiScene";
 
@@ -187,17 +186,12 @@ export const ringedPlanet = {
     const mark = 0.56 * Math.sin(seconds * 28 / Math.max(48, arc.a, arc.b) - 0.38);
     const px = arc.x + arc.a * Math.sin(mark), py = arc.y - arc.b * Math.cos(mark);
     const pointer = Math.min(6, unit * 0.006);
-    ctx.globalAlpha = motionClearance(scene.layout, px, py, 12, 12);
-    if (ctx.globalAlpha) {
-      disk(ctx, px, py, pointer * 1.8, c.moon);
-      ellipse(ctx, px, py, pointer * 1.8, pointer * 1.8, 0, c.gold);
-      disk(ctx, px, py, pointer, c.star);
-    }
+    disk(ctx, px, py, pointer * 1.8, c.moon);
+    ellipse(ctx, px, py, pointer * 1.8, pointer * 1.8, 0, c.gold);
+    disk(ctx, px, py, pointer, c.star);
     for (const star of scene.stars) {
       if (star.size <= 1.3) continue;
-      const alpha = motionClearance(scene.layout, star.x, star.y, 7, 9);
-      if (!alpha) continue;
-      ctx.globalAlpha = alpha * (0.23 + 0.21 * Math.cos(star.phase + seconds * star.speed));
+      ctx.globalAlpha = 0.23 + 0.21 * Math.cos(star.phase + seconds * star.speed);
       ctx.fillStyle = c.star;
       ctx.fillRect(star.x - 6, star.y - 0.6, 12, 1.2);
       ctx.fillRect(star.x - 0.6, star.y - 8, 1.2, 16);
@@ -212,8 +206,7 @@ export const ringedPlanet = {
       const x = (near ? cx : mx) + dx * Math.cos(angle) - dy * Math.sin(angle);
       const y = (near ? cy : my) + dx * Math.sin(angle) + dy * Math.cos(angle);
       const size = Math.min(8, unit * (near ? 0.009 : 0.0053));
-      const alpha = motionClearance(scene.layout, x, y, size * 2, size * 2);
-      ctx.globalAlpha = near && dy < 0 ? alpha * Math.max(0, Math.min(1, (Math.hypot(dx, dy) - r) / 18)) : alpha;
+      ctx.globalAlpha = near && dy < 0 ? Math.max(0, Math.min(1, (Math.hypot(dx, dy) - r) / 18)) : 1;
       if (!ctx.globalAlpha) continue;
       disk(ctx, x, y, size * 1.42, c.moon);
       disk(ctx, x, y, size, near ? "#bdf5dd" : "#ffde88");
@@ -228,8 +221,7 @@ export const ringedPlanet = {
       const y = o.y + o.a * sin * Math.cos(angle) + o.b * cos * Math.sin(angle);
       const size = Math.min(8, unit * (0.0045 + (i % 3) * 0.0021));
       const tail = Math.min(o.a * 0.22, 25);
-      const alpha = motionClearance(scene.layout, x, y, tail + size, tail + size)
-        * chartVisibility(x - cx, y - cy, r, tail + size);
+      const alpha = chartVisibility(x - cx, y - cy, r, tail + size);
       if (!alpha) continue;
       const color = c.planets[i % 2];
       ctx.globalAlpha = alpha;

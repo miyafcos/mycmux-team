@@ -356,6 +356,25 @@ describe("AI log panel single-view flow", () => {
     expect(confirm).not.toHaveBeenCalled();
   });
 
+  it("shows the held reimport shortfall in the panel without a stale error or retry button", () => {
+    const status = {
+      ...idleIndex, lastError: "stale failure",
+      indexHold: {
+        reason: "low" as const, lastFinishedAt: 1, freeBytes: 2 ** 30,
+        reimportResumeBytes: 4 * 2 ** 30,
+      },
+    };
+    useAilogJobStore.setState((s) => ({ index: { ...s.index, autoStarted: true, full: false, status } }));
+    const items = collect(harness.render());
+    const html = items.filter((item) => item.props?.role === "status")
+      .map((item) => renderToStaticMarkup(createElement("div", item.props))).join("");
+    expect(html).toContain("全記録の取り込み直し");
+    expect(html).toContain("あと 3.3 GB");
+    expect(html).toContain("4.3 GB");
+    expect(html).not.toContain("stale failure");
+    expect(items.some((item) => item.props?.role === "alert" || item.props?.children === "再試行")).toBe(false);
+  });
+
   it("records_r3_leads_with_space_failures_and_confirms_full_retries", async () => {
     await useAilogJobStore.getState().startIndex(true);
     const start = vi.mocked(ailogIndexStart);

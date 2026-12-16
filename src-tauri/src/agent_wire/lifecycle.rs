@@ -170,6 +170,7 @@ pub(crate) fn reserve_trial_update(app: &AppHandle, label: &str) -> Result<Optio
 
 pub(crate) async fn install_update(
     app: &AppHandle, label: &str, updater: &Updater, candidate: Update, version: &str,
+    approved_attempt: u32,
 ) -> Result<(), String> {
     let bytes = candidate.download(|_, _| {}, || {}).await.map_err(|_| "update_install_failed")?;
     let _lease = reserve_trial_update(app, label)?;
@@ -178,6 +179,10 @@ pub(crate) async fn install_update(
         current.version.to_string() == version && current.signature == candidate.signature
             && current.download_url == candidate.download_url
     }).ok_or("update_version_changed")?;
+    if state.window_registry.leader().as_deref() != Some(label) {
+        return Err("update_unavailable".into());
+    }
+    let _drafts = crate::commands::quit::prepare_update(app, Some(approved_attempt)).await?;
     if state.window_registry.leader().as_deref() != Some(label) {
         return Err("update_unavailable".into());
     }

@@ -274,6 +274,7 @@ def portable(name: str, rel: str, data: bytes, source_user: str | None = None) -
             signature = (
                 "def _mycmux_json(\n"
                 "    source: str, *command: str, fixture: str | None = None, timeout: float | None = None,\n"
+                "    hidden: bool = False,\n"
                 ") -> Any:\n"
                 "    timeout = timeout or _MYCMUX_TIMEOUT\n"
             )
@@ -294,6 +295,10 @@ def portable(name: str, rel: str, data: bytes, source_user: str | None = None) -
             text = replace_once(text, '    path = repo / "scripts" / "mycmux_agent_cli.py"', '    path = repo  # already resolved CLI file')
             text = text.replace("repo = resolve_repo(args.repo)", "repo = resolve_agent_cli()")
             text = text.replace('    parser.add_argument("--repo", help="Fallback mycmux source checkout")\n', "")
+        elif name == "mycmux-bridge" and rel == "scripts/tests/test_ask_safety_261213.py":
+            # The portable bridge resolves a CLI file without taking a checkout argument.
+            text = replace_once(text, 'monkeypatch.setattr(BRIDGE, "resolve_repo", lambda _: None)',
+                                'monkeypatch.setattr(BRIDGE, "resolve_agent_cli", lambda: None)')
         elif name == "oracmux" and rel == "scripts/oracmux_lib/paths.py":
             text = re.sub(r'^DEFAULT_MYCMUX_CLI = .*\n', lambda _: RESOLVER, text, flags=re.M)
             text = replace_once(text, '    return Path(value) if value else SCRIPTS_DIR / "guard.json"',
@@ -419,6 +424,11 @@ def main(argv: list[str] | None = None) -> int:
             live = args.home.expanduser() / ".claude" / "skills" / name
             source, dest = (live, PACK / name) if args.from_live else (PACK / name, live)
             if not source.is_dir():
+                if args.from_live:
+                    # Pack-maintained skills (mycmux-collab) may not be installed live;
+                    # keep the bundled copy, as --check does.
+                    print(f"SKIP live {name}: not installed; bundled copy kept")
+                    continue
                 raise ValueError(f"source missing: {source}")
             incoming = live_view(source, name, args.home.expanduser().name) if args.from_live else files(source)
             extra = set(files(dest)) - set(incoming)

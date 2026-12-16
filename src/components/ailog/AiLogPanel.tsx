@@ -3,7 +3,7 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react
 import { useShallow } from "zustand/react/shallow";
 
 import { OverlayShell } from "../common/OverlayShell";
-import { shiftDayInput, toDayInput, type UsageBucket } from "../../lib/ailog";
+import { reimportSpaceMessage, shiftDayInput, toDayInput, type UsageBucket } from "../../lib/ailog";
 import { useAilogAutoIndex } from "../../hooks/useAilogAutoIndex";
 import { useAilogStore } from "../../stores/ailogStore";
 import { jobDisplayError, useAilogJobStore } from "../../stores/useAilogJobStore";
@@ -127,6 +127,7 @@ export function AiLogPanel({ open, visible, closing = false, embedded = false, o
   const noData = Boolean(store.overview) && (store.overview?.totals.sessions ?? 0) === 0;
   // A scheduled retry of a held reimport still has a user-requested result.
   const showResult = !index.autoStarted || !!index.status?.reimport;
+  const heldReimport = reimportSpaceMessage(index.status?.indexHold);
   const indexError = showResult && !index.status?.indexHold ? jobDisplayError(index) : null;
   const reimportSkipped = indexError && indexError === index.status?.lastError ? index.status.reimportSkipped ?? 0 : 0;
   const reimport = indexError && indexError === index.status?.lastError ? index.status.reimport : null;
@@ -157,7 +158,9 @@ export function AiLogPanel({ open, visible, closing = false, embedded = false, o
     </header>
     <div style={{ flex: 1, minHeight: 0, overflowY: "auto", overflowX: "hidden" }}><div style={{ display: "flex", flexDirection: "column", gap: 12, padding: "12px 16px 20px", minWidth: 0 }}>
       <RangeBar preset={store.preset} customFrom={store.customFrom} customTo={store.customTo} onPreset={store.setPreset} onCustomRange={store.setCustomRange} overview={store.overview} usageRhythm={store.usageRhythm} onRefresh={activeLoad} loading={visibleBusy} excludeSynthetic={store.excludeSynthetic} onExcludeSynthetic={store.setExcludeSynthetic} includeSidechain={store.includeSidechain} onIncludeSidechain={store.setIncludeSidechain} usdJpyRate={store.usdJpyRate} onUsdJpyRate={store.setUsdJpyRate} />
-      {reimport && (reimport.missing > 0 || reimport.unreadable > 0) ? (
+      {heldReimport ? (
+        <div role="status" style={noteStyle}>{heldReimport}</div>
+      ) : reimport && (reimport.missing > 0 || reimport.unreadable > 0) ? (
         <div role="status" style={{ fontSize: "var(--cmux-font-size-xs)", overflowWrap: "anywhere" }}>
           {reimport.missing > 0 && <div>元の記録が見つからない {reimport.missing} 件の会話は、前のまま残しました。</div>}
           {reimport.unreadable > 0 && <div>読めなかった {reimport.unreadable} 件の会話は、前のまま残しました。</div>}

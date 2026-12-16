@@ -24,12 +24,6 @@ export function artArea(scene: WinterNightScene) {
   return { left, width, unit: Math.min(scene.height, width * 0.72) };
 }
 
-/** A motif that never leaves a text surface stays visible as a still. */
-export function resting(scene: WinterNightScene, x: number, y: number, dx: number, dy: number) {
-  return scene.layout.motionRects?.some(rect => rect.left <= x - dx && rect.right >= x + dx &&
-    rect.top <= y - dy && rect.bottom >= y + dy);
-}
-
 export function createIllustration(base: WinterNightScene, design: Illustration & { id: IllustrationId },
   lanes: SceneryLane[], baseline: number): HanabiScene {
   const { width: w, height: h } = base;

@@ -50,13 +50,81 @@ describe("dashboard minimap width store", () => {
 
     window.localStorage.setItem(DASHBOARD_MINIMAP_STORAGE_KEY, "not-a-number");
     const malformed = await loadStore();
-    expect(malformed.useDashboardViewStore.getState().minimapWidth).toBe(malformed.DASHBOARD_MINIMAP_DEFAULT_WIDTH);
+    expect(malformed.useDashboardViewStore.getState().minimapWidth).toBeNull();
+    expect(malformed.dashboardPanelWidths(1200, null).minimapWidth).toBe(malformed.DASHBOARD_MINIMAP_DEFAULT_WIDTH);
   });
 
-  it("keeps 520px for reading before applying the 45 percent maximum", async () => {
-    const { dashboardMinimapMaxWidth } = await loadStore();
-    expect(dashboardMinimapMaxWidth(1200)).toBe(416);
-    expect(dashboardMinimapMaxWidth(1000)).toBe(240);
+  it("reserves 360px even at the compact limit and caps the minimap at 45 percent", async () => {
+    const { dashboardMinimapMaxWidth, dashboardPanelWidths } = await loadStore();
+    expect(dashboardMinimapMaxWidth(1200)).toBe(540);
+    expect(dashboardMinimapMaxWidth(1000)).toBe(424);
+    expect(dashboardMinimapMaxWidth(784)).toBe(208);
+    expect(dashboardMinimapMaxWidth(785)).toBe(209);
+    for (const width of [600, 784, 785, 958, 1024, 1120, 1200, 1600]) {
+      const max = dashboardMinimapMaxWidth(width);
+      const layout = dashboardPanelWidths(width, 2000);
+      expect(layout.minimapWidth).toBe(max);
+      expect(layout.chatWidth).toBeGreaterThanOrEqual(360);
+      expect(layout.sessionListWidth + layout.chatWidth + 8 + max).toBe(Math.max(width, 784));
+    }
+  });
+
+  it("distinguishes automatic compact sizing from an explicit width after reload", async () => {
+    const { dashboardPanelWidths, useDashboardViewStore } = await loadStore();
+    const width = 958;
+    expect(dashboardPanelWidths(width, useDashboardViewStore.getState().minimapWidth).minimapWidth).toBe(208);
+    useDashboardViewStore.getState().setMinimapWidth(336, width);
+    const restored = await loadStore();
+    expect(dashboardPanelWidths(width, restored.useDashboardViewStore.getState().minimapWidth).minimapWidth).toBe(336);
+    restored.useDashboardViewStore.getState().setMinimapWidth(215, width);
+    expect((await loadStore()).useDashboardViewStore.getState().minimapWidth).toBe(215);
+  });
+});
+
+describe("compact minimap collapse preferences and geometry", () => {
+  it("restores the right rail independently of the list and preferred width", async () => {
+    const {
+      DASHBOARD_MINIMAP_COLLAPSED_STORAGE_KEY, DASHBOARD_MINIMAP_STORAGE_KEY,
+      DASHBOARD_SESSION_LIST_COLLAPSED_STORAGE_KEY, useDashboardViewStore,
+    } = await loadStore();
+    expect(DASHBOARD_MINIMAP_COLLAPSED_STORAGE_KEY).toBe("mycmux:dashboard-minimap-collapsed");
+    expect(useDashboardViewStore.getState().minimapCollapsed).toBe(false);
+    useDashboardViewStore.getState().setMinimapWidth(400);
+    useDashboardViewStore.getState().toggleMinimapCollapsed();
+    expect(localStorage.getItem(DASHBOARD_MINIMAP_COLLAPSED_STORAGE_KEY)).toBe("true");
+    expect(localStorage.getItem(DASHBOARD_SESSION_LIST_COLLAPSED_STORAGE_KEY)).toBeNull();
+    const restored = (await loadStore()).useDashboardViewStore;
+    expect(restored.getState()).toMatchObject({ minimapCollapsed: true, sessionListCollapsed: false, minimapWidth: 400 });
+    restored.getState().toggleSessionListCollapsed();
+    restored.getState().toggleMinimapCollapsed();
+    expect(localStorage.getItem(DASHBOARD_MINIMAP_COLLAPSED_STORAGE_KEY)).toBe("false");
+    expect(localStorage.getItem(DASHBOARD_MINIMAP_STORAGE_KEY)).toBe("400");
+    expect((await loadStore()).useDashboardViewStore.getState()).toMatchObject({
+      minimapCollapsed: false, sessionListCollapsed: true, minimapWidth: 400,
+    });
+  });
+
+  it("opens on malformed storage and still toggles when saving is unavailable", async () => {
+    localStorage.setItem("mycmux:dashboard-minimap-collapsed", "invalid");
+    const { useDashboardViewStore } = await loadStore();
+    expect(useDashboardViewStore.getState().minimapCollapsed).toBe(false);
+    const write = vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => { throw new Error("restricted"); });
+    try {
+      useDashboardViewStore.getState().toggleMinimapCollapsed();
+      expect(useDashboardViewStore.getState().minimapCollapsed).toBe(true);
+    } finally { write.mockRestore(); }
+  });
+
+  it("accounts for both 32px rails and removes the handle only with the right rail", async () => {
+    const { dashboardPanelWidths } = await loadStore();
+    expect(dashboardPanelWidths(900, 300)).toEqual({ sessionListWidth: 208, minimapWidth: 300, chatWidth: 384, compact: true });
+    expect(dashboardPanelWidths(900, 300, true)).toEqual({ sessionListWidth: 32, minimapWidth: 300, chatWidth: 560, compact: false });
+    expect(dashboardPanelWidths(900, 300, false, true)).toEqual({ sessionListWidth: 256, minimapWidth: 32, chatWidth: 612, compact: false });
+    expect(dashboardPanelWidths(900, 300, true, true)).toEqual({ sessionListWidth: 32, minimapWidth: 32, chatWidth: 836, compact: false });
+    expect(dashboardPanelWidths(808, 500, false, true).compact).toBe(false);
+    expect(dashboardPanelWidths(807, 500, false, true).compact).toBe(true);
+    expect(dashboardPanelWidths(584, 500, true, true).compact).toBe(false);
+    expect(dashboardPanelWidths(583, 500, true, true).compact).toBe(true);
   });
 });
 
@@ -88,8 +156,10 @@ describe("dashboard session list collapsed store", () => {
 
   it("subtracts the collapsed list width when computing minimap max", async () => {
     const { dashboardMinimapMaxWidth } = await loadStore();
-    expect(dashboardMinimapMaxWidth(1000)).toBe(240);
-    expect(dashboardMinimapMaxWidth(1000, true)).toBe(440);
+    expect(dashboardMinimapMaxWidth(1000)).toBe(424);
+    expect(dashboardMinimapMaxWidth(1000, true)).toBe(450);
+    expect(dashboardMinimapMaxWidth(608, true)).toBe(208);
+    expect(dashboardMinimapMaxWidth(609, true)).toBe(209);
     expect(dashboardMinimapMaxWidth(1200, true)).toBe(540);
   });
 });

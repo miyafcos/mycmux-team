@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { createHanabiScene, sceneryHasWater } from "../../src/lib/hanabiScenery";
-import { motionClearance, paintWatersideMotion, routeCovered, watersidePoint } from "../../src/lib/hanabiWaterside";
+import { paintWatersideMotion, watersidePoint } from "../../src/lib/hanabiWaterside";
 import { paintNightFireworks, paintWinterNight } from "../../src/lib/hanabiCanvas";
 import { createNightFireworks } from "../../src/lib/hanabiScene";
 
@@ -70,30 +70,40 @@ describe("local waterside motion", () => {
       }
     }
   });
-  it("fades over 28px before the 10px quiet margin and respects every region", () => {
+  it("keeps the same firefly light across message and composer edges with or without measured regions", () => {
+    const scene = createHanabiScene("firefly-marsh", 1280, 800);
+    const flow = scene.scenery!.flow!;
     const rect = { left: 300, right: 600, top: 400, bottom: 700 };
     const other = { left: 700, right: 1000, top: 500, bottom: 760 };
-    for (const layout of [{ conversationRect: rect, inputRect: other }, { motionRects: [rect, other] }]) {
-      expect([242, 256, 270, 271].map(x => motionClearance(layout, x, 460, 20, 20))).toEqual([1, 0.5, 0, 0]);
-      expect(motionClearance(layout, 730, 622, 20, 20)).toBe(0);
+    const path = { ...flow.paths[0], y: 622, dx: 0, dy: 0 };
+    scene.layout.conversationRect = rect;
+    scene.layout.inputRect = other;
+    for (const regions of [undefined, [rect, other]]) {
+      scene.layout.motionRects = regions;
+      for (const x of [242, 256, 270, 300, 450, 730]) {
+        const { ctx, calls } = recorder();
+        paintWatersideMotion(ctx, scene, { ...flow, paths: [{ ...path, x }] }, 1000);
+        expect(calls.at(-1)?.[4]).toBe(watersidePoint(flow.id, path, 1).alpha);
+      }
     }
   });
-  it.each(ids)("never moves ink under a full terminal in %s and resumes in open space", id => {
-    const scene = createHanabiScene(id, 1280, 800, undefined, { motionRects: [full] });
+  it.each(ids)("moves %s at the same speed and brightness under a full terminal", id => {
+    const scene = createHanabiScene(id, 1280, 800);
     const flow = scene.scenery!.flow!;
-    expect(flow.paths.some(p => routeCovered(id, p, full))).toBe(true);
     const draw = (at: number) => {
       const { calls, ctx } = recorder();
       paintWatersideMotion(ctx, scene, flow, at);
       expect(ctx.globalAlpha).toBe(1);
       return calls;
     };
-    expect(draw(0)).toEqual(draw(7850));
-    expect(draw(0).every(call => call[4] <= 0.2)).toBe(true);
-    scene.layout.motionRects = [];
-    expect(draw(0)).not.toEqual(draw(7850));
+    const start = draw(0), later = draw(7850);
+    expect(start).not.toEqual(later);
+    expect(start.some(call => call[4] > 0.2)).toBe(true);
+    scene.layout.motionRects = [full];
+    expect(draw(0)).toEqual(start);
+    expect(draw(7850)).toEqual(later);
   });
-  it.each(ids)("uses open sky for the completion cue in %s and preserves a covered terminal cue", id => {
+  it.each(ids)("prefers open sky in %s but paints the full launch through overlapping text and terminals", id => {
     const right = { ...full, left: 485 };
     const layout = { sidebarWidth: 100, motionRects: [right] };
     const scene = createHanabiScene(id, 1280, 800, undefined, layout);
@@ -110,17 +120,15 @@ describe("local waterside motion", () => {
     scene.layout.motionRects = [right, { ...right, top: 220 }];
     const canvas = ctx as unknown as CanvasRenderingContext2D;
     paintNightFireworks(canvas, scene, 300, [covered]);
-    expect(ctx.clip.mock.calls).toEqual([["evenodd"], ["evenodd"]]);
-    expect(ctx.save).toHaveBeenCalledTimes(1);
-    expect(ctx.restore).toHaveBeenCalledTimes(1);
-    expect(ctx.rect).toHaveBeenCalledWith(475, -10, 815, 820);
+    expect(ctx.clip).not.toHaveBeenCalled();
+    expect(ctx.rect).not.toHaveBeenCalled();
     expect(strokes).toHaveLength(11);
+    const sky = [...strokes];
     strokes.length = 0;
-    paintNightFireworks(canvas, scene, 300, [covered], { opacity: 0.25, color: "#131a20" });
-    expect(ctx.clip).toHaveBeenCalledTimes(2);
-    const values = strokes.flatMap(color => color.match(/\d+/g)!.map(Number));
-    expect(Math.max(...values)).toBeGreaterThan(0);
-    expect(Math.max(...values)).toBeLessThanOrEqual(13);
+    paintNightFireworks(canvas, scene, 300, [covered], { opacity: 0, color: "#131a20" });
+    expect(strokes).toEqual(sky);
+    expect(ctx.clip).not.toHaveBeenCalled();
+    expect(Math.max(...strokes.flatMap(color => color.match(/\d+/g)!.map(Number)))).toBeGreaterThan(100);
   });
   it.each(ids)("freezes %s and omits the meteor even at 24.4 seconds", id => {
     const scene = createHanabiScene(id, 1280, 800);

@@ -314,7 +314,7 @@ def test_off_by_seconds_spawn_ts_attaches_to_the_real_run_via_tab_session_id(tmp
 
     open 行は spawn_ts キーを持たず、後続行は open 行の ts を名乗る。10 秒ずれた
     closed を書くと load_result は当たり先を見つけられず、警告も出さずに別の便を
-    作っていた。結果、本物の便は open のまま見張りに lost にされ、幽霊便だけが
+    作っていた。結果、本物の便は open のまま監視に lost にされ、幽霊便だけが
     closed になった。tab session id が一致するなら、ずれた spawn_ts より
     そちらを信じる。
     """

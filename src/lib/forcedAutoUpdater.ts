@@ -3,6 +3,7 @@ import { relaunch } from "@tauri-apps/plugin-process";
 import { check, type Update } from "@tauri-apps/plugin-updater";
 import { updateStrings } from "../components/layout/updateStrings";
 import { useUpdateAvailabilityStore } from "../stores/updateAvailabilityStore";
+import { confirm } from "./appConfirmation";
 import { hasWindowRole } from "./windowContext";
 import { TRIAL_STOP_UNCONFIRMED, trialStopUnconfirmedMessage } from "./agentWireLifecycle";
 import { agentWireTrialBoot, trialUpdateFixture } from "./agentWireProduct";
@@ -173,6 +174,32 @@ export function runUpdateCheck(options: RunUpdateCheckOptions = {}): Promise<Upd
   return checkForUpdateAvailability(options);
 }
 
+interface UpdateDraftCheck {
+  attempt: number;
+  dirty: boolean;
+}
+
+// Only the window that owns an edit knows its identity. The leader gets a
+// single answer for this click, never the paths or contents of other windows.
+async function checkUpdateDrafts(approvedAttempt?: number): Promise<UpdateDraftCheck> {
+  const request = approvedAttempt === undefined ? { kind: "checkDrafts" } : { kind: "prepareRestart", approvedAttempt };
+  const check = await invoke<UpdateDraftCheck>("update_restart_pending", { request });
+  if (!check || !Number.isSafeInteger(check.attempt) || check.attempt <= 0 || typeof check.dirty !== "boolean") {
+    throw new Error("update_drafts_unconfirmed");
+  }
+  return check;
+}
+
+async function approveUpdateDrafts(restartOnly: boolean): Promise<number | null> {
+  const { attempt, dirty } = await checkUpdateDrafts();
+  if (!hasWindowRole()) return null;
+  if (dirty && !await confirm(updateStrings.discardQuestion(restartOnly), {
+    title: "資料の編集", kind: "warning", cancelLabel: "戻って保存する",
+    okLabel: restartOnly ? "破棄して再起動" : "破棄して更新",
+  })) return null;
+  return attempt;
+}
+
 export async function installAvailableUpdate(): Promise<UpdateCheckResult> {
   if (installTask) return await installTask;
   installTask = (async (): Promise<UpdateCheckResult> => {
@@ -183,7 +210,8 @@ export async function installAvailableUpdate(): Promise<UpdateCheckResult> {
     try {
       const pending = await readInstalledUpdate();
       if (!hasWindowRole()) return skipped("manual", updateStrings.unavailable);
-      if (!pending) {
+      if (pending) version = pending.version;
+      else {
         let fixtureVersion: string | undefined;
         if (import.meta.env.VITE_E2E === "1") fixtureVersion = agentWireTrialBoot()?.fixtureUpdateVersion;
         if (import.meta.env.VITE_E2E === "1" && fixtureVersion) version = fixtureVersion;
@@ -191,23 +219,54 @@ export async function installAvailableUpdate(): Promise<UpdateCheckResult> {
           if (!availableUpdate) return skipped("manual", updateStrings.unavailable);
           version = String(availableUpdate.version);
         }
+      }
+      const approvedAttempt = await approveUpdateDrafts(!!pending);
+      if (approvedAttempt === null || !hasWindowRole()) {
+        return { phase: "skipped", skipped: true, updateInstalled: !!pending, version };
+      }
+      if (!pending) {
         useUpdateAvailabilityStore.setState({ state: "installing", message: "" });
         setStatus({ phase: "downloading", source: "manual", version, message: updateStrings.downloading(version) });
-        installedUpdate = await invoke<RestartPending>("update_restart_pending", { installVersion: version });
+        installedUpdate = await invoke<RestartPending>("update_restart_pending", {
+          request: { kind: "install", version, approvedAttempt },
+        });
       }
       if (!installedUpdate) throw new Error("update_install_failed");
       version = installedUpdate.version;
-      if (!hasWindowRole()) return { ...skipped("manual", updateStrings.unavailable), updateInstalled: true, version };
-      useUpdateAvailabilityStore.setState({ state: "restarting", version,
-        currentVersion: installedUpdate.currentVersion, message: "" });
-      setStatus({ phase: "ready", source: "manual", version, message: updateStrings.restarting(version) });
-      await relaunch();
-      return { phase: "ready", updateInstalled: true, version };
+      const lostRole = (): UpdateCheckResult => {
+        useUpdateAvailabilityStore.setState({ state: "error", version, message: updateStrings.restartPending(version) });
+        return { ...skipped("manual", updateStrings.unavailable), updateInstalled: true, version };
+      };
+      if (!hasWindowRole()) return lostRole();
+      // The native install can return without restarting. A retry or a new
+      // leader must also obtain a fresh hold before calling the process plugin.
+      const requestedAt = Date.now();
+      const restart = await checkUpdateDrafts(approvedAttempt);
+      try {
+        if (!hasWindowRole()) return lostRole();
+        if (restart.dirty) throw new Error("update_drafts_changed");
+        // Discard a stalled IPC reply before the native orphan timeout (30s).
+        if (Date.now() - requestedAt >= 15_000) throw new Error("update_drafts_unconfirmed");
+        useUpdateAvailabilityStore.setState({ state: "restarting", version,
+          currentVersion: installedUpdate.currentVersion, message: "" });
+        setStatus({ phase: "ready", source: "manual", version, message: updateStrings.restarting(version) });
+        await relaunch();
+        return { phase: "ready", updateInstalled: true, version };
+      } finally {
+        await invoke<void>("update_restart_pending", {
+          request: { kind: "releaseRestart", attempt: restart.attempt },
+        }).catch(() => {});
+      }
     } catch (error) {
       const updateInstalled = installedUpdate !== null;
       console.warn(updateInstalled ? "[updater] Update restart failed" : "[updater] Update installation failed");
       let message = updateInstalled ? updateStrings.restartPending(version) : updateStrings.installError;
-      if ((error instanceof Error ? error.message : error) === TRIAL_STOP_UNCONFIRMED) {
+      const reason = error instanceof Error ? error.message : error;
+      if (reason === "update_drafts_unconfirmed" || reason === "update_drafts_changed") {
+        const notice = reason === "update_drafts_changed"
+          ? updateStrings.draftsChanged(updateInstalled) : updateStrings.draftsUnconfirmed;
+        message = updateInstalled ? `v${version} の更新は完了しました。${notice}` : notice;
+      } else if (reason === TRIAL_STOP_UNCONFIRMED) {
         message = updateInstalled ? `v${version} の更新は完了しました。${trialStopUnconfirmedMessage}` : trialStopUnconfirmedMessage;
       }
       useUpdateAvailabilityStore.setState({ state: "error", message });

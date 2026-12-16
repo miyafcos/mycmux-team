@@ -48,6 +48,48 @@ it("storage_r2 keeps one short chip and puts the measured volume and position in
   } finally { root.unmount(); }
 });
 
+it("shows the full reimport threshold and rounds even a one-byte shortfall up", () => {
+  const el = document.createElement("div");
+  const root = createRoot(el);
+  const reimportResumeBytes = 6 * 2 ** 30;
+  try {
+    for (const [freeBytes, missing] of [[2 ** 30, "5.4"], [reimportResumeBytes - 1, "0.1"]] as const) {
+      const status = {
+        running: false, filesDone: 0, filesTotal: 0, sessions: 0, lastFinishedAt: 0,
+        lastError: null, mirrorWarningCode: null,
+        indexHold: { reason: "low" as const, lastFinishedAt: null, drive: "D", freeBytes, reimportResumeBytes },
+      };
+      useAilogJobStore.setState((s) => ({ index: { ...s.index, status } }));
+      flushSync(() => root.render(<IndexBadge />));
+      const title = el.querySelector("span")!.title;
+      expect(title).toContain("全記録の取り込み直し");
+      expect(title).toContain("D ドライブ");
+      expect(title).toContain("6.5 GB");
+      expect(title).toContain(`あと ${missing} GB`);
+      expect(title).not.toContain("空きを 4 GB");
+    }
+  } finally { root.unmount(); }
+});
+
+it("does not promise a 4 GB restart when a full reimport cannot measure its requirement", () => {
+  const el = document.createElement("div");
+  const root = createRoot(el);
+  try {
+    for (const reason of ["low", "unknown"] as const) {
+      const status = {
+        running: false, filesDone: 0, filesTotal: 0, sessions: 0, lastFinishedAt: 0,
+        lastError: null, mirrorWarningCode: null,
+        indexHold: { reason, full: true, lastFinishedAt: null, reimportResumeBytes: null },
+      };
+      useAilogJobStore.setState((s) => ({ index: { ...s.index, status } }));
+      flushSync(() => root.render(<IndexBadge />));
+      const title = el.querySelector("span")!.title;
+      expect(title).toContain("確かめられません");
+      expect(title).not.toMatch(/あと |4 GB|自動で再開/);
+    }
+  } finally { root.unmount(); }
+});
+
 it("storage_r2 explains an unreadable volume without exposing internal retry details", () => {
   const status = {
     running: false, filesDone: 0, filesTotal: 0, sessions: 0, lastFinishedAt: 0,

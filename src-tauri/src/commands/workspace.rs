@@ -1,6 +1,6 @@
 use tauri::{AppHandle, Manager};
 
-use crate::commands::terminal::can_restore_agent_session;
+use crate::commands::terminal::{can_restore_agent_session, ClaudeRestoreProjects};
 use crate::db::storage::{self, PaneConfig, PaneTabConfig, PersistentData, PersistentDataEnvelope};
 use crate::window_registry::{WindowRegistry, MAIN_WINDOW_LABEL};
 
@@ -288,7 +288,12 @@ fn agent_id_for_kind(kind: Option<&str>) -> Option<&'static str> {
     }
 }
 
-fn sanitize_tab_agent_session(tab: &mut PaneTabConfig, pane_cwd: Option<&str>) {
+fn sanitize_tab_agent_session(
+    tab: &mut PaneTabConfig,
+    pane_cwd: Option<&str>,
+    pane_env: Option<&std::collections::HashMap<String, String>>,
+    projects: Option<&ClaudeRestoreProjects>,
+) {
     let kind = infer_agent_kind(
         &tab.agent_id,
         tab.agent_kind.as_deref(),
@@ -304,6 +309,20 @@ fn sanitize_tab_agent_session(tab: &mut PaneTabConfig, pane_cwd: Option<&str>) {
     };
     let cwd = tab.cwd.as_deref().or(pane_cwd);
     if can_restore_agent_session(&kind, &session_id, cwd) {
+        // Repair the saved tab before the renderer deduplicates sessions and
+        // builds its resume request. Never relabel an explicit live launch.
+        let kind = if kind == "claude-codex"
+            && tab.r#type.as_deref().is_none_or(|ty| ty == "terminal")
+            && tab.lifecycle.is_none()
+            && projects.is_some_and(|roots| {
+                roots.only_in_plain(&session_id, cwd, tab.launch_env.as_ref().or(pane_env))
+            })
+        {
+            tab.claude_session_id = Some(session_id.clone());
+            "claude".to_string()
+        } else {
+            kind
+        };
         if let Some(agent_id) = agent_id_for_kind(Some(kind.as_str())) {
             tab.agent_id = agent_id.to_string();
         }
@@ -334,11 +353,10 @@ fn sync_pane_from_active_tab(pane: &mut PaneConfig) {
     pane.launch_env = active.launch_env.clone();
 }
 
-fn sanitize_pane_agent_sessions(pane: &mut PaneConfig) {
-    let pane_cwd = pane.cwd.clone();
+fn sanitize_pane_agent_sessions(pane: &mut PaneConfig, projects: Option<&ClaudeRestoreProjects>) {
     if let Some(tabs) = pane.tabs.as_mut() {
         for tab in tabs {
-            sanitize_tab_agent_session(tab, pane_cwd.as_deref());
+            sanitize_tab_agent_session(tab, pane.cwd.as_deref(), pane.launch_env.as_ref(), projects);
         }
         sync_pane_from_active_tab(pane);
         return;
@@ -385,9 +403,10 @@ fn canonicalize_live_agent_sessions(data: &mut PersistentData, mut identity: imp
 }
 
 fn sanitize_agent_sessions(data: &mut PersistentData) {
+    let projects = ClaudeRestoreProjects::current();
     for workspace in &mut data.workspaces {
         for pane in &mut workspace.panes {
-            sanitize_pane_agent_sessions(pane);
+            sanitize_pane_agent_sessions(pane, projects.as_ref());
         }
     }
 }
@@ -663,10 +682,88 @@ mod tests {
     }
 
     #[test]
+    fn saved_claude_kind_repairs_the_tab_and_its_active_pane_before_resume() {
+        let dir = tempfile::tempdir().unwrap();
+        let plain = dir.path().join("plain/projects");
+        let wrapper = dir.path().join("wrapper/config/projects");
+        let roots = ClaudeRestoreProjects::from_dirs(plain.clone(), wrapper.clone(), true).unwrap();
+        let original = "11111111-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+        let other = "22222222-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+        for (root, id) in [(plain, original), (wrapper, other)] {
+            let project = root.join("previous-project");
+            std::fs::create_dir_all(&project).unwrap();
+            std::fs::write(project.join(format!("{id}.jsonl")), "{}\n").unwrap();
+        }
+        // Reproduce what a mistaken live identity persisted for both rows.
+        // A genuine wrapper in the same pane must keep its own identity.
+        let mut pane: PaneConfig = serde_json::from_value(serde_json::json!({
+            "agent_id": "shell-starter", "agent_kind": "claude-codex",
+            "agent_session_id": original, "active_tab_id": original, "cwd": "/moved",
+            "tabs": [
+                { "agent_id": "shell-starter", "tab_id": other, "agent_kind": "claude-codex",
+                  "agent_session_id": other },
+                { "agent_id": "shell-starter", "tab_id": original, "session_id": "pty-original",
+                  "type": "terminal", "agent_kind": "claude-codex", "agent_session_id": original,
+                  "label": "existing", "launch_env": { "KEEP": "value" } }
+            ]
+        })).unwrap();
+        sanitize_pane_agent_sessions(&mut pane, Some(&roots));
+
+        let tabs = pane.tabs.as_ref().unwrap();
+        let tab = &tabs[1];
+        assert_eq!(tab.agent_id, "claude-code");
+        assert_eq!(tab.agent_kind.as_deref(), Some("claude"));
+        assert_eq!(tab.agent_session_id.as_deref(), Some(original));
+        assert_eq!(tab.claude_session_id.as_deref(), Some(original));
+        assert_eq!(tab.session_id.as_deref(), Some("pty-original"));
+        assert_eq!(tab.label.as_deref(), Some("existing"));
+        assert_eq!(tab.launch_env.as_ref().unwrap()["KEEP"], "value");
+        assert_eq!(pane.agent_id, tab.agent_id);
+        assert_eq!(pane.agent_kind, tab.agent_kind);
+        assert_eq!(pane.agent_session_id, tab.agent_session_id);
+        assert_eq!(pane.claude_session_id, tab.claude_session_id);
+        assert_eq!(pane.launch_env, tab.launch_env);
+        assert_eq!(tabs[0].agent_id, "shell-starter");
+        assert_eq!(tabs[0].agent_kind.as_deref(), Some("claude-codex"));
+        assert_eq!(tabs[0].agent_session_id.as_deref(), Some(other));
+        assert!(tabs[0].claude_session_id.is_none());
+    }
+
+    #[test]
+    fn saved_claude_kind_skips_declared_web_and_custom_launches() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = "11111111-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+        let plain = dir.path().join("plain/projects");
+        std::fs::create_dir_all(plain.join("project")).unwrap();
+        std::fs::write(plain.join("project").join(format!("{id}.jsonl")), "{}\n").unwrap();
+        let roots = ClaudeRestoreProjects::from_dirs(plain, dir.path().join("wrapper"), false).unwrap();
+        let mut pane: PaneConfig = serde_json::from_value(serde_json::json!({
+            "agent_id": "shell-starter", "launch_env": { "CLAUDE_CODEX_HOME": "custom" },
+            "tabs": [
+                { "agent_id": "shell-starter", "agent_kind": "claude-codex", "agent_session_id": id },
+                { "agent_id": "shell-starter", "agent_kind": "claude-codex", "agent_session_id": id,
+                  "type": "web", "launch_env": { "KEEP": "value" } },
+                { "agent_id": "shell-starter", "agent_kind": "claude-codex", "agent_session_id": id,
+                  "lifecycle": "declared", "launch_env": { "KEEP": "value" } },
+                { "agent_id": "shell-starter", "agent_kind": "claude-codex", "agent_session_id": id,
+                  "lifecycle": "future", "launch_env": { "KEEP": "value" } },
+                { "agent_id": "shell-starter", "agent_kind": "claude-codex", "agent_session_id": id,
+                  "launch_env": { "MYCMUX_LAUNCH_TARGET": "shell" } }
+            ]
+        })).unwrap();
+        sanitize_pane_agent_sessions(&mut pane, Some(&roots));
+        for tab in pane.tabs.unwrap() {
+            assert_eq!(tab.agent_kind.as_deref(), Some("claude-codex"));
+            assert_eq!(tab.agent_session_id.as_deref(), Some(id));
+            assert!(tab.claude_session_id.is_none());
+        }
+    }
+
+    #[test]
     fn sanitize_pane_agent_sessions_keeps_unrestorable_session_identity() {
         let mut pane = pane_with_session();
 
-        sanitize_pane_agent_sessions(&mut pane);
+        sanitize_pane_agent_sessions(&mut pane, None);
 
         assert_eq!(pane.agent_id, "codex");
         assert_eq!(pane.agent_kind.as_deref(), Some("codex"));

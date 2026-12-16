@@ -1,6 +1,6 @@
 import {
   confirmArtifactDiscard, dashboardDraftOwner, discardArtifactDrafts, hasDirtyArtifactDrafts,
-  observeArtifactDirty, unsavedMoveNotice, type ArtifactDiscardConsent,
+  pendingArtifactDiscard, unsavedMoveNotice, type ArtifactDiscardConsent,
 } from "../../stores/artifactDraftStore";
 import { persistenceStrings } from "../../lib/persistenceStrings";
 import {
@@ -2647,6 +2647,7 @@ export function useWorkspacePersist() {
     // commands/quit.rs.
     let restoreQuitInput: (() => void) | undefined;
     let quitSealing = false;
+    let updateSnapshot: { attempt: number; edits: ArtifactDiscardConsent } | undefined;
     const activeQuit = (attempt: number) => !disposed && quitting.current && quitAttempt === attempt;
     const unlistenPrepareQuit = listen<QuitEvent>(QUIT_PREPARE_EVENT, ({ payload }) => {
       const { attempt, phase } = payload;
@@ -2664,6 +2665,16 @@ export function useWorkspacePersist() {
         markDirty();
         return;
       }
+      if (phase === "check-update") {
+        if (attempt <= quitAttempt) return;
+        quitAttempt = attempt;
+        // Snapshot identities locally. Only presenting this attempt back after
+        // approval can cover those edits. Downloads do not hold input.
+        updateSnapshot = { attempt, edits: pendingArtifactDiscard().revisions };
+        void quitPrepared(attempt, false, false, false, updateSnapshot.edits.size !== 0)
+          .catch(error => console.warn("[updater] Failed to report draft state:", error));
+        return;
+      }
       const sealing = phase === "seal";
       if (sealing) {
         if (!activeQuit(attempt) || quitSealing) return;
@@ -2677,6 +2688,18 @@ export function useWorkspacePersist() {
       }
       const deadline = performance.now() + QUIT_PREPARE_BUDGET_MS;
       const settled = stopNewLayoutOperations();
+      if (phase === "apply-update") {
+        restoreQuitInput ??= blockQuitInput();
+        const approved = updateSnapshot?.attempt === payload.approvedAttempt ? updateSnapshot?.edits : undefined;
+        // A newly opened window has no snapshot. Every dirty editor there
+        // needs its own review, including the dashboard's tabless preview.
+        void settled.then(() => {
+          if (activeQuit(attempt)) {
+            return quitPrepared(attempt, false, false, false, hasDirtyArtifactDrafts(undefined, approved));
+          }
+        }).catch(error => console.warn("[updater] Failed to verify draft state:", error));
+        return;
+      }
       if (!sealing) refusePendingAccountManagementRequests();
       void (async () => {
         let fragmentPublished = false;
@@ -2715,9 +2738,10 @@ export function useWorkspacePersist() {
           console.warn("[quit] Failed to prepare this window:", error);
         } finally {
           clearTimeout(timer);
-          if (activeQuit(attempt)) {
+          if (activeQuit(attempt) && restoreQuitInput) {
             if (!sealing) quitFragmentPublished.current = fragmentPublished;
-            await quitPrepared(attempt, fragmentPublished, sealing, expired || performance.now() >= deadline);
+            await quitPrepared(attempt, fragmentPublished, sealing, expired || performance.now() >= deadline,
+              hasDirtyArtifactDrafts());
           }
         }
       })().catch((error) => console.warn("[quit] Failed to acknowledge preparation:", error));
@@ -2852,10 +2876,6 @@ export function useWorkspacePersist() {
       ) markDirty();
     });
 
-    // macOS Quit bypasses the window close event. Send only the dirty bit.
-    const stopArtifactDirty = IS_MAC ? observeArtifactDirty(dirty => {
-      void emit("mycmux://artifact-dirty", [windowLabel(), dirty]).catch(error => console.warn("[quit] artifact state", error));
-    }) : undefined;
     const handleBeforeUnload = () => {
       if (dirty && isPersistenceWriteAllowed()) {
         // Flush synchronously on unload — debounce timer won't fire in time.
@@ -2892,7 +2912,7 @@ export function useWorkspacePersist() {
         event.preventDefault();
         return;
       }
-      if (closing || closePromptOpen) {
+      if (closing || closePromptOpen || windowClosing || trialWindowSaveInProgress) {
         event.preventDefault();
         return;
       }
@@ -3034,7 +3054,6 @@ export function useWorkspacePersist() {
       void unlistenSaveQuit.then((stop) => stop()).catch(() => {});
       if (debounceTimer) clearTimeout(debounceTimer);
       clearSaveRetry();
-      stopArtifactDirty?.();
       window.removeEventListener("beforeunload", handleBeforeUnload);
       unlistenCloseRequested.then((f) => f()).catch(() => {});
     };
@@ -3443,7 +3462,13 @@ export async function prepareTrialWindowClose(): Promise<TrialCloseResult | unde
   return plan;
 }
 
-async function finishTrialWindowClose(plan: TrialCloseResult): Promise<void> {
+function keepWindowForNewEdits(approved: ArtifactDiscardConsent): boolean {
+  if (!hasDirtyArtifactDrafts(undefined, approved)) return false;
+  useToastStore.getState().pushToast("終了を待つ間に編集された資料があるため、ウィンドウを閉じませんでした。", "warning");
+  return true;
+}
+
+async function finishTrialWindowClose(plan: TrialCloseResult, approved: ArtifactDiscardConsent): Promise<boolean> {
   const scope = { kind: "window" } as const;
   const snapshot = useWorkspaceListStore.getState().workspaces;
   const owners = captureTrialCloseOwners(snapshot);
@@ -3452,20 +3477,24 @@ async function finishTrialWindowClose(plan: TrialCloseResult): Promise<void> {
   const stopped = stoppedTrialCloseOwners(receipt, current, owners);
   const complete = receipt.phase === "complete" && stopped.length === receipt.targets.length
     && wireTabs(current, scope).length === stopped.length;
-  if (!complete) {
+  const keptEdits = keepWindowForNewEdits(approved);
+  if (!complete || keptEdits) {
     if (receipt.phase === "partial" || receipt.phase === "complete") {
       for (const { workspace, pane, tab, epoch } of stopped) {
+        // A detached dashboard needs its hosting tab even for a tabless draft.
+        if (keptEdits && (epoch === null || hasDirtyArtifactDrafts([tab.id, dashboardDraftOwner], approved))) continue;
         useWorkspaceLayoutStore.getState().removeTabFromPane(workspace.id, pane.id, tab.id);
         if (epoch !== null) evictTerminalCache(tab.sessionId);
         focusController.clearSession(tab.sessionId);
         usePaneMetadataStore.getState().removeMetadata(tab.sessionId);
       }
-      await cancelTrialClose(plan.operation);
+      if (keptEdits) return false;
     }
     requireCompleteTrialClose(receipt);
     throw new Error("trial_close_targets_changed");
   }
   await waitForWindowClose(setWindowCloseIntent(true, true), "destroy window");
+  return true;
 }
 
 async function saveTrialPublication(fragment: WindowFragment, signature: string): Promise<void> {
@@ -3483,7 +3512,7 @@ export async function saveTrialRecoveredLayout(): Promise<void> {
   await saveTrialPublication(fragment, closeSaveSignature(fragment.workspaces));
 }
 
-export async function closePreparedTrialWindow(plan: TrialCloseResult, approvedDrafts?: ArtifactDiscardConsent): Promise<void> {
+export async function closePreparedTrialWindow(plan: TrialCloseResult, approvedDrafts: ArtifactDiscardConsent = new Set()): Promise<void> {
   if (windowClosing || trialWindowSaveInProgress) throw new Error("trial_window_close_busy");
   if (hasDirtyArtifactDrafts(undefined, approvedDrafts) && !await confirmArtifactDiscard(undefined, approvedDrafts)) {
     await cancelTrialClose(plan.operation).catch(() => {});
@@ -3493,6 +3522,8 @@ export async function closePreparedTrialWindow(plan: TrialCloseResult, approvedD
   if (!finish) throw new Error("trial_window_close_busy");
   trialWindowSaveInProgress = true;
   setAppShellClosing(true);
+  const restoreInput = blockQuitInput();
+  let destroyed = false;
   try {
     const signature = trialWindowPublications.get(plan);
     if (!signature) throw new Error("trial_close_save_unconfirmed");
@@ -3501,17 +3532,22 @@ export async function closePreparedTrialWindow(plan: TrialCloseResult, approvedD
     const before = buildWindowFragment();
     if (closeSaveSignature(before.workspaces) !== signature) throw new Error("trial_close_targets_changed");
     await saveTrialPublication(before, signature);
+    if (keepWindowForNewEdits(approvedDrafts)) return;
     windowClosing = true;
-    await finishTrialWindowClose(plan);
-  } catch (error) {
-    await cancelTrialClose(plan.operation).catch(() => {});
-    throw error;
+    destroyed = await finishTrialWindowClose(plan, approvedDrafts);
   } finally {
+    restoreInput();
+    if (!destroyed) await waitForWindowClose(cancelTrialClose(plan.operation), "cancel trial close").catch(() => {});
     trialWindowSaveInProgress = false;
     setAppShellClosing(false);
     windowClosing = false;
     finish();
   }
+}
+
+async function clearWindowCloseIntent(): Promise<void> {
+  await waitForWindowClose(setWindowCloseIntent(false), "clear close intent").catch(() => {});
+  setAppShellClosing(false);
 }
 
 /** The caller confirms the window. Recheck any draft edited since then. */
@@ -3522,11 +3558,13 @@ export async function closeWindowWorkspacesAndDestroy(approvedDrafts?: ArtifactD
   }
   if (agentWireTrialBoot()) throw new Error("trial_window_close_unconfirmed");
   if (windowClosing) return false;
+  approvedDrafts ??= new Set();
   if (hasDirtyArtifactDrafts(undefined, approvedDrafts) && !await confirmArtifactDiscard(undefined, approvedDrafts)) return false;
   const finish = beginLayoutOperation();
   if (!finish) return false;
   windowClosing = true;
   setAppShellClosing(true);
+  const restoreInput = blockQuitInput();
   try {
     await continueWindowCloseAfterTimeout(windowSaveInFlight, "pending save", undefined);
     await continueWindowCloseAfterTimeout(windowPublishInFlight, "pending publish", undefined);
@@ -3552,6 +3590,12 @@ export async function closeWindowWorkspacesAndDestroy(approvedDrafts?: ArtifactD
     const failed = kills.find((result) => result.status === "rejected"
       && !(result.reason instanceof WindowCloseTimeoutError));
     if (failed?.status === "rejected") throw failed.reason;
+    // Queued editor events can still arrive after input was blocked. Check
+    // every owner, including the dashboard, on both success and timeout.
+    if (keepWindowForNewEdits(approvedDrafts)) {
+      await clearWindowCloseIntent();
+      return false;
+    }
     for (const sessionId of sessions) {
       evictTerminalCache(sessionId);
       focusController.clearSession(sessionId);
@@ -3567,12 +3611,10 @@ export async function closeWindowWorkspacesAndDestroy(approvedDrafts?: ArtifactD
   } catch (error) {
     // A timed-out destroy may still finish later. Keep its explicit-close
     // intent so the registry does not misclassify it as a crash and rescue it.
-    if (!(error instanceof WindowCloseTimeoutError)) {
-      await waitForWindowClose(setWindowCloseIntent(false), "clear close intent").catch(() => {});
-      setAppShellClosing(false);
-    }
+    if (!(error instanceof WindowCloseTimeoutError)) await clearWindowCloseIntent();
     throw error;
   } finally {
+    restoreInput();
     windowClosing = false;
     finish();
   }

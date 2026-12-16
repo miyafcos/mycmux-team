@@ -117,7 +117,7 @@ def test_template_path_gate_is_fail_closed(tmp_path, exists):
 
 
 # --- 2026-12-07 配布前点検 2 回目 (SK-r2-04 / 08 / 13 / 14) --------------------------
-# 見張りの自動の閉じは、台帳の close と同じ道 (持ち主・母艦・自分の席・接続先・鍵・応答の確かめ) を通る。
+# 監視の自動の閉じは、台帳の close と同じ道 (持ち主・母艦・自分の席・接続先・鍵・応答の確かめ) を通る。
 
 SLUG = "260813-foo"
 LIST = ("panes", "--all")
@@ -407,7 +407,7 @@ def test_a_status_change_while_the_gate_runs_stops_the_verdict_write_but_not_the
 
 
 def _parent_changes_the_run_after_the_watcher_selects_it(monkeypatch, ledger, **change):
-    """見張りが便を選んだあと、DONE を扱う前に、親が台帳の状態を変える。"""
+    """監視が便を選んだあと、DONE を扱う前に、親が台帳の状態を変える。"""
     real_select = dispatch_watch.select_dispatch
 
     def select(*args, **kwargs):
@@ -448,7 +448,7 @@ def test_sk_r3_06_a_run_the_parent_settled_before_done_is_not_written_back_to_do
     assert dispatch_watch.main(["--slug", SLUG]) == code
     output = capsys.readouterr().out
     assert "DONE-SETTLED-ELSEWHERE" in output and f"already {status!r}" in output
-    assert ledger.read_bytes() == settled  # 見張りは何も書かない
+    assert ledger.read_bytes() == settled  # 監視は何も書かない
     assert [row.get("status") for row in ledger_rows(ledger)][-1] == status
     assert calls == [] and not (dispatch_dir / "VERDICT.md").exists()
 
@@ -489,7 +489,7 @@ def test_sk_r3_07_the_manual_close_does_not_compare_a_status(
     replies, calls = mycmux
     ledger, _ = watch_case(tmp_path, monkeypatch)
     dispatch_ledger.update_record(ledger, slug=SLUG, tab_session_id="tab-new", status="running")
-    reply = dispatch_ledger.close_run(ledger, SLUG, "tab-new")  # 見張りの観測値なし = 手の close と同じ
+    reply = dispatch_ledger.close_run(ledger, SLUG, "tab-new")  # 監視の観測値なし = 手の close と同じ
     assert reply["wrote"] is True and reply["tab_closed"] is True and calls.count(CLOSE) == 1
 
 

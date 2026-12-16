@@ -105,6 +105,7 @@ import type { LiveSessionBrief } from "../../src/lib/livebrief";
 import {
   DASHBOARD_CHAT_COLUMN_LIMIT_DEFAULT,
   DASHBOARD_INBOX_COLUMN_ID,
+  DASHBOARD_MINIMAP_COLLAPSED_STORAGE_KEY,
   DASHBOARD_MINIMAP_DEFAULT_WIDTH,
   DASHBOARD_MINIMAP_MIN_WIDTH,
   DASHBOARD_MINIMAP_STORAGE_KEY,
@@ -343,7 +344,8 @@ afterEach(async () => {
     chatColumnLimit: DASHBOARD_CHAT_COLUMN_LIMIT_DEFAULT,
     pinnedChatColumnTabIds: [],
     previewColumn: null,
-    minimapWidth: DASHBOARD_MINIMAP_DEFAULT_WIDTH,
+    minimapWidth: null,
+    minimapCollapsed: false,
     sessionListCollapsed: false,
   });
   useWorkspaceListStore.setState({ workspaces: [], activeWorkspaceId: null });
@@ -1443,23 +1445,70 @@ describe("DashboardView Q1 chat columns", () => {
 
 describe("DashboardView minimap resize", () => {
 
-  it.each([[958,400],[1100,336]])("does not change the saved compact width at viewport %s / saved %s", async (width,saved) => {
+  it.each([[958, 400, 382], [1100, 336, 495]])("resizes a compact minimap by pointer and keyboard at %s with saved width %s", async (width, saved, max) => {
     setViewportWidth(width);
-    const item=tab("compact-locked","compact-locked-session","Fictional compact review");
-    seedDashboard({workspace:workspace([item]),selectedTabId:item.id});
-    useDashboardViewStore.setState({minimapWidth:saved});
+    const item = tab("compact-resize", "s-compact-resize", "Compact resize");
+    seedDashboard({ workspace: workspace([item]), selectedTabId: item.id });
+    useDashboardViewStore.setState({ minimapWidth: saved });
     await renderDashboard();
-    const resizer=container.querySelector<HTMLElement>("[data-dashboard-resizer='true']")!;
-    expect(resizer.getAttribute("aria-disabled")).toBe("true");
-    expect(resizer.title).toBe("ウィンドウを広げると配置図の幅を変えられます");
-    expect(resizer.getAttribute("aria-valuenow")).toBe("208");
-    for(const key of ["ArrowLeft","ArrowRight","Home","End"]){
-      await act(async()=>resizer.dispatchEvent(new KeyboardEvent("keydown",{key,bubbles:true,cancelable:true})));
-      expect(useDashboardViewStore.getState().minimapWidth).toBe(saved);
-    }
-    await act(async()=>{dispatchPointer(resizer,"pointerdown",31,650);dispatchPointer(resizer,"pointermove",31,450);dispatchPointer(resizer,"pointerup",31,450);});
-    expect(useDashboardViewStore.getState().minimapWidth).toBe(saved);
+    const shell = container.querySelector<HTMLElement>(".cmux-dashboard-shell")!;
+    const resizer = shell.querySelector<HTMLElement>("[data-dashboard-resizer]")!;
+    const start = Math.min(saved, max);
+    expect(shell.dataset.dashboardCompact).toBe("true");
+    expect(resizer.hasAttribute("aria-disabled")).toBe(false);
+    expect(resizer.title).toBe("配置図の幅を変更");
+    expect(resizer.getAttribute("aria-valuenow")).toBe(String(start));
+    expect(resizer.getAttribute("aria-valuemax")).toBe(String(max));
+    await act(async () => dispatchPointer(resizer, "pointerdown", 31, 650));
+    await act(async () => dispatchPointer(resizer, "pointermove", 31, 680));
+    expect(shell.style.getPropertyValue("--dashboard-minimap-width")).toBe(`${start - 30}px`);
+    expect(resizer.classList.contains("is-resizing")).toBe(true);
+    await act(async () => dispatchPointer(resizer, "pointerup", 31, 680));
     expect(resizer.classList.contains("is-resizing")).toBe(false);
+    for (const [key, expected] of [["ArrowLeft", start - 14], ["Home", 208], ["End", max], ["ArrowRight", max - 16]] as const) {
+      await act(async () => resizer.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true })));
+      expect(resizer.getAttribute("aria-valuenow")).toBe(String(expected));
+      expect(shell.style.getPropertyValue("--dashboard-minimap-width")).toBe(`${expected}px`);
+      expect(window.localStorage.getItem(DASHBOARD_MINIMAP_STORAGE_KEY)).toBe(String(expected));
+    }
+    expect(useDashboardViewStore.getState().selectedTabId).toBe(item.id);
+  });
+
+  it("disables resizing only when the measured dashboard has no room to move", async () => {
+    const item = tab("narrow", "s-narrow", "Narrow");
+    seedDashboard({ workspace: workspace([item]), selectedTabId: item.id });
+    useDashboardViewStore.getState().setMinimapWidth(400);
+    await renderDashboard();
+    const view = container.querySelector<HTMLElement>(".cmux-dashboard-view")!;
+    const resizer = view.querySelector<HTMLElement>("[data-dashboard-resizer]")!;
+    const resizeHost = async (width: number) => {
+      view.getBoundingClientRect = () => new DOMRect(0, 0, width, 600);
+      await act(async () => window.dispatchEvent(new Event("resize")));
+    };
+    await resizeHost(784);
+    expect(resizer.getAttribute("aria-disabled")).toBe("true");
+    expect(resizer.title).toBe("配置図の幅を変えるには、ウィンドウを広げてください");
+    expect(resizer.getAttribute("aria-valuemin")).toBe("208");
+    expect(resizer.getAttribute("aria-valuemax")).toBe("208");
+    await act(async () => {
+      dispatchPointer(resizer, "pointerdown", 17, 650);
+      dispatchPointer(resizer, "pointermove", 17, 600);
+      resizer.dispatchEvent(new KeyboardEvent("keydown", { key: "Home", bubbles: true }));
+    });
+    expect(resizer.classList.contains("is-resizing")).toBe(false);
+    expect(window.localStorage.getItem(DASHBOARD_MINIMAP_STORAGE_KEY)).toBe("400");
+    await resizeHost(785);
+    expect(resizer.hasAttribute("aria-disabled")).toBe(false);
+    expect(resizer.getAttribute("aria-valuenow")).toBe("209");
+    await act(async () => resizer.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowLeft", bubbles: true })));
+    expect(window.localStorage.getItem(DASHBOARD_MINIMAP_STORAGE_KEY)).toBe("400");
+    await resizeHost(1200);
+    expect(resizer.getAttribute("aria-valuenow")).toBe("400");
+    await resizeHost(785);
+    await act(async () => resizer.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true })));
+    expect(resizer.getAttribute("aria-valuenow")).toBe("208");
+    await act(async () => resizer.dispatchEvent(new KeyboardEvent("keydown", { key: "End", bubbles: true })));
+    expect(window.localStorage.getItem(DASHBOARD_MINIMAP_STORAGE_KEY)).toBe("209");
   });
 
   it.each([".cmux-dashboard-column-options",".cmux-dashboard-chat-history",".cmux-dashboard-chat-details",".cmux-dashboard-toolfold"])("lets Escape close the dashboard from a closed %s summary", async selector=>{
@@ -1540,9 +1589,11 @@ describe("DashboardView minimap resize", () => {
     await renderDashboard();
     const resizer = container.querySelector<HTMLElement>("[data-dashboard-resizer='true']")!;
     expect(Number(resizer.getAttribute("aria-valuenow"))).toBe(208);
-    expect(Number(resizer.getAttribute("aria-valuemin"))).toBeLessThanOrEqual(208);
-    expect(Number(resizer.getAttribute("aria-valuemax"))).toBeGreaterThanOrEqual(208);
-    expect(useDashboardViewStore.getState().minimapWidth).toBe(336);
+    expect(Number(resizer.getAttribute("aria-valuemin"))).toBe(208);
+    expect(Number(resizer.getAttribute("aria-valuemax"))).toBe(382);
+    expect(useDashboardViewStore.getState().minimapWidth).toBeNull();
+    await act(async () => resizer.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowLeft", bubbles: true })));
+    expect(resizer.getAttribute("aria-valuenow")).toBe("224");
   });
 
   it("keeps a restored wide preference within the accessible range without rewriting it", async () => {
@@ -1552,8 +1603,8 @@ describe("DashboardView minimap resize", () => {
     useDashboardViewStore.setState({ minimapWidth: 1000 });
     await renderDashboard();
     const resizer = container.querySelector<HTMLElement>("[data-dashboard-resizer='true']")!;
-    expect(Number(resizer.getAttribute("aria-valuenow"))).toBe(1000);
-    expect(Number(resizer.getAttribute("aria-valuemax"))).toBeGreaterThanOrEqual(1000);
+    expect(Number(resizer.getAttribute("aria-valuenow"))).toBe(900);
+    expect(Number(resizer.getAttribute("aria-valuemax"))).toBe(900);
     expect(useDashboardViewStore.getState().minimapWidth).toBe(1000);
   });
 
@@ -1707,6 +1758,107 @@ describe("DashboardView multi-open columns", () => {
     const five = container.querySelector<HTMLElement>(".cmux-dashboard-chat-columns");
     expect(five?.dataset.visibleColumns).toBe("5");
     expect(five?.style.getPropertyValue("--dashboard-chat-columns")).toBe("5");
+  });
+});
+
+describe("DashboardView compact minimap and independent side panels", () => {
+  it("mirrors the list button and keeps native keyboard activation and focus", async () => {
+    setViewportWidth(900);
+    const item = tab("tab-map", "s-map", "Toggle map");
+    seedDashboard({ workspace: workspace([item]), selectedTabId: item.id });
+    useDashboardViewStore.getState().setMinimapWidth(300);
+    const close = vi.fn();
+    await renderDashboard(close);
+    const shell = container.querySelector<HTMLElement>(".cmux-dashboard-shell")!;
+    const list = shell.querySelector<HTMLButtonElement>("[data-session-list-toggle]")!;
+    const toggle = shell.querySelector<HTMLButtonElement>(".cmux-dashboard-layout-heading [data-minimap-toggle]")!;
+    expect(toggle).not.toBeNull();
+    expect(toggle.className).toBe(list.className);
+    expect(toggle.title).toBe("配置図を閉じる");
+    expect(toggle.getAttribute("aria-label")).toBe(toggle.title);
+    expect(toggle.getAttribute("aria-pressed")).toBe("false");
+    expect(toggle.getAttribute("aria-expanded")).toBe("true");
+    expect(shell.dataset.dashboardCompact).toBe("true");
+
+    // jsdom does not synthesize the browser's click after an unhandled key.
+    toggle.focus();
+    const activate = async (key: string) => {
+      const event = new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true });
+      await act(async () => toggle.dispatchEvent(event));
+      expect(event.defaultPrevented).toBe(false);
+      await act(async () => toggle.click());
+      expect(document.activeElement).toBe(toggle);
+    };
+    await activate("Enter");
+    expect(toggle.title).toBe("配置図を開く");
+    expect(toggle.getAttribute("aria-label")).toBe(toggle.title);
+    expect(toggle.getAttribute("aria-pressed")).toBe("true");
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+    expect(shell.dataset.minimapCollapsed).toBe("true");
+    expect(shell.dataset.dashboardCompact).toBe("false");
+    expect(shell.style.getPropertyValue("--dashboard-minimap-width")).toBe("32px");
+    expect(shell.style.getPropertyValue("--dashboard-session-list-width")).toBe("256px");
+    expect(shell.querySelector("[data-dashboard-resizer], .cmux-minimap-stack, .cmux-minimap-footer")).toBeNull();
+    expect(localStorage.getItem(DASHBOARD_MINIMAP_COLLAPSED_STORAGE_KEY)).toBe("true");
+    expect(localStorage.getItem(DASHBOARD_MINIMAP_STORAGE_KEY)).toBe("300");
+    await act(async () => list.click());
+    expect(shell.style.getPropertyValue("--dashboard-session-list-width")).toBe("32px");
+    expect(shell.style.getPropertyValue("--dashboard-minimap-width")).toBe("32px");
+    toggle.focus();
+    await activate(" ");
+    expect(shell.style.getPropertyValue("--dashboard-minimap-width")).toBe("300px");
+    expect(shell.querySelector("[data-dashboard-resizer]")?.getAttribute("aria-valuenow")).toBe("300");
+    expect(shell.querySelector("[data-minimap-tab='tab-map']")).not.toBeNull();
+    expect(localStorage.getItem(DASHBOARD_MINIMAP_COLLAPSED_STORAGE_KEY)).toBe("false");
+    expect(useDashboardViewStore.getState()).toMatchObject({ selectedTabId: item.id, sessionListCollapsed: true });
+    expect(close).not.toHaveBeenCalled();
+  });
+
+  it("lets Tab reach the toggle from the splitter even with urgent tabs and follows the active chat", async () => {
+    setViewportWidth(958);
+    const first = tab("first-map", "first-map-session", "First");
+    const second = tab("second-map", "second-map-session", "Second");
+    seedDashboard({
+      workspace: workspace([first, second]), selectedTabId: second.id,
+      chatColumnTabIds: [first.id, second.id], activeChatColumn: 1,
+      attention: { [first.sessionId]: inputAttention(first.sessionId, 1) },
+    });
+    useSessionAttentionStore.setState({
+      statusSignalsBySession: { [first.sessionId]: {
+        activity: "idle", health: "fresh", lastMonitorAt: NOW, lastEvidenceAt: NOW,
+        lastOutputAt: NOW, processStartedAt: NOW - 1000,
+      } },
+    });
+    await renderDashboard();
+    expect(container.querySelector("[data-attention-nav]")?.getAttribute("aria-label")).toContain("1件");
+    const handle = container.querySelector<HTMLElement>("[data-dashboard-resizer]")!;
+    const next = new KeyboardEvent("keydown", { key: "Tab", bubbles: true, cancelable: true });
+    await act(async () => handle.dispatchEvent(next));
+    expect(next.defaultPrevented).toBe(false);
+    const columns = container.querySelector<HTMLElement>(".cmux-dashboard-chat-columns")!;
+    const active = columns.querySelector<HTMLElement>("[data-dashboard-chat-column='second-map']")!;
+    columns.scrollLeft = 534;
+    Object.defineProperty(active, "offsetLeft", { configurable: true, value: 670 });
+    await act(async () => container.querySelector<HTMLButtonElement>("[data-minimap-toggle]")!.click());
+    expect(columns.scrollLeft).toBe(670);
+    expect(useDashboardViewStore.getState().selectedTabId).toBe(second.id);
+  });
+
+  it("drops an unfinished drag when collapsed and restores only the previous width", async () => {
+    const item = tab("tab-rail", "s-rail", "Minimap rail");
+    seedDashboard({ workspace: workspace([item]), selectedTabId: item.id });
+    await renderDashboard();
+    const handle = container.querySelector<HTMLElement>("[data-dashboard-resizer]")!;
+    const toggle = container.querySelector<HTMLButtonElement>("[data-minimap-toggle]")!;
+    await act(async () => dispatchPointer(handle, "pointerdown", 3, 600));
+    await act(async () => dispatchPointer(handle, "pointermove", 3, 560));
+    await act(async () => toggle.click());
+    expect(container.querySelector("[data-dashboard-resizer]")).toBeNull();
+    await act(async () => toggle.click());
+    const restored = container.querySelector<HTMLElement>("[data-dashboard-resizer]")!;
+    expect(restored.classList.contains("is-resizing")).toBe(false);
+    await act(async () => dispatchPointer(restored, "pointermove", 3, 500));
+    expect(restored.getAttribute("aria-valuenow")).toBe("376");
   });
 });
 

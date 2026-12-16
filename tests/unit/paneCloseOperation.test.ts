@@ -221,6 +221,87 @@ describe("C1-C3 close transaction", () => {
     expect(mocks.kill.mock.calls.map(call => call[0])).toEqual(["pty-0-0", "pty-0-1", "pty-0-1"]);
   });
 
+  it.each(["new", "revised", "same edit"] as const)(
+    "0912-008 protects a %s draft after a delayed whole-place stop", async change => {
+      const drafts = await import("../../src/stores/artifactDraftStore");
+      const dialogs = await import("../../src/lib/appConfirmation");
+      const answer = vi.spyOn(dialogs, "confirm").mockResolvedValue(true);
+      const layout = fixture(2, 2);
+      const document = layout.panes[0].tabs[0];
+      document.type = "browser";
+      document.isDirty = change !== "new";
+      replace(layout);
+      const key = drafts.artifactDraftKey(document.id, "D:/note.md");
+      const first = {
+        owner: document.id, sourcePath: "D:/note.md", sourceMtimeMs: 1, revision: 1,
+        dirty: true, content: "shown at confirmation", editId: Symbol(),
+      };
+      const kill = deferred();
+      mocks.kill.mockReturnValueOnce(kill.promise);
+      try {
+        if (change !== "new") drafts.putArtifactDraft(key, first);
+        const closing = closePaneOperation({ kind: "pane", workspaceId: "w", paneId: "p0" }, "ui");
+        await vi.waitFor(() => expect(mocks.kill).toHaveBeenCalledExactlyOnceWith("pty-0-1"));
+        expect(answer).toHaveBeenCalledTimes(change === "new" ? 0 : 1);
+        const late = {
+          ...first, editId: change === "same edit" ? first.editId : Symbol(),
+          content: change === "same edit" ? "deferred snapshot" : "typed during stop",
+        };
+        drafts.putArtifactDraft(key, late);
+        kill.resolve();
+        const result = await closing;
+        if (change === "same edit") {
+          expect(result.closedTabIds).toEqual(["t0-0", "t0-1"]);
+          expect(retained()).toBe(false);
+          expect(drafts.getArtifactDraft(key)).toBeUndefined();
+        } else {
+          expect(result.closedTabIds).toEqual(["t0-1"]);
+          const pane = useWorkspaceListStore.getState().getWorkspace("w")!.panes[0];
+          expect(pane.tabs.map(tab => tab.id)).toEqual(["t0-0"]);
+          expect(pane.activeTabId).toBe("t0-0");
+          expect(drafts.getArtifactDraft(key)).toBe(late);
+          expect(useUiStore.getState().activePaneId).toBe("pty-0-0");
+          expect(mocks.toast).toHaveBeenCalledWith(expect.stringContaining("資料"), "warning");
+          expect(await closePaneOperation(target, "ui")).toMatchObject({ status: "closed" });
+          expect(answer).toHaveBeenCalledTimes(change === "new" ? 1 : 2);
+          expect(drafts.getArtifactDraft(key)).toBeUndefined();
+        }
+      } finally {
+        kill.resolve();
+        drafts.discardArtifactDraft(key);
+        answer.mockRestore();
+      }
+    },
+  );
+
+  it("0912-008 does not authorize edits made while the discard question itself was open", async () => {
+    const drafts = await import("../../src/stores/artifactDraftStore");
+    const dialogs = await import("../../src/lib/appConfirmation");
+    const layout = fixture(2, 2);
+    layout.panes[0].tabs[0].type = "browser";
+    replace(layout);
+    const first = {
+      owner: "t0-0", sourcePath: "note.md", sourceMtimeMs: 1, revision: 1,
+      dirty: true, content: "before", editId: Symbol(),
+    };
+    const late = { ...first, content: "after", revision: 2, editId: Symbol() };
+    drafts.putArtifactDraft("note", first);
+    const answer = vi.spyOn(dialogs, "confirm").mockImplementationOnce(async () => {
+      drafts.putArtifactDraft("note", late);
+      return true;
+    });
+    try {
+      const result = await closePaneOperation({ kind: "pane", workspaceId: "w", paneId: "p0" }, "ui");
+      expect(result.status).toBe("cancelled");
+      expect(mocks.kill).not.toHaveBeenCalled();
+      expect(retained()).toBe(true);
+      expect(drafts.getArtifactDraft("note")).toBe(late);
+    } finally {
+      answer.mockRestore();
+      drafts.discardArtifactDraft("note");
+    }
+  });
+
   it("keeps a newly-added tab during a delayed whole-pane close", async () => {
     const kill = deferred(); mocks.kill.mockReturnValueOnce(kill.promise);
     const closing = closePaneOperation({ kind: "pane", workspaceId: "w", paneId: "p0" }, "ui");

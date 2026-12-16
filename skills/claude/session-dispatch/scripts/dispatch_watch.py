@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import locale
+from contextlib import nullcontext
 import os
 import re
 import subprocess
@@ -98,7 +99,11 @@ def select_dispatch(
 
 
 def parse_gate(spec_path: Path) -> Gate | None:
-    lines = spec_path.read_text(encoding="utf-8-sig").splitlines()
+    return parse_gate_text(spec_path.read_text(encoding="utf-8-sig"))
+
+
+def parse_gate_text(text: str) -> Gate | None:
+    lines = text.splitlines()
     start = next((i for i, line in enumerate(lines) if HEADING_RE.match(line)), None)
     if start is None:
         return None
@@ -128,12 +133,12 @@ def parse_gate(spec_path: Path) -> Gate | None:
     return Gate(commands, auto_close) if commands else None
 
 
-def run_gate(gate: Gate, cwd: Path) -> list[CommandResult]:
+def run_gate(gate: Gate, cwd: Path, *, runner=None) -> list[CommandResult]:
     results: list[CommandResult] = []
     output_encoding = locale.getpreferredencoding(False)
     for command in gate.commands:
         try:
-            proc = subprocess.run(
+            proc = (runner or subprocess.run)(
                 ["powershell", "-NoProfile", "-Command", command],
                 cwd=cwd,
                 capture_output=True,
@@ -142,6 +147,7 @@ def run_gate(gate: Gate, cwd: Path) -> list[CommandResult]:
                 errors="replace",
                 timeout=120,
                 check=False,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
             output = (proc.stdout or "") + (proc.stderr or "")
             results.append(CommandResult(command, proc.returncode, output))
@@ -165,7 +171,8 @@ def run_gate(gate: Gate, cwd: Path) -> list[CommandResult]:
 def current_run(ledger: Path, record: Dispatch) -> Dispatch | None:
     """この便の今の行 (台帳を読み直す)。"""
     current = [d for d in load_dispatches(ledger)
-               if d.slug == record.slug and d.tab_session_id == record.tab_session_id]
+               if d.slug == record.slug and d.spawn_ts == record.spawn_ts
+               and d.tab_session_id == record.tab_session_id]
     return current[-1] if current else None
 
 
@@ -175,16 +182,16 @@ def observed_status(ledger: Path, record: Dispatch) -> str:
     return current.status if current is not None else record.status
 
 
-def close_tab(dispatch: Dispatch, ledger: Path, observed: str | None = None) -> dict:
+def close_tab(dispatch: Dispatch, ledger: Path, observed: str | None = None, **kwargs) -> dict:
     """この便のタブを、台帳の close と同じ道で閉じて closed の行を追記する (応答の `closed` が真のときだけ成功)。
 
     持ち主の再確認 (別の便や母艦に引き継がれたタブ・自席・別プロファイルは閉じない)・台帳の鍵・要求の
     時間の上限・応答の確かめは dispatch_ledger の close が行う。検収の結果 (verify) は同じ closed の行に入る。
-    observed (見張りが観測した状態) が今の状態と違えば、要求も追記もしない (SK-r3-07)。
+    observed (監視が観測した状態) が今の状態と違えば、要求も追記もしない (SK-r3-07)。
     """
     return dispatch_ledger.close_run(
         ledger, dispatch.slug, str(dispatch.tab_session_id), extra_fields={"verify": "auto-pass"},
-        expect_status=observed,
+        expect_status=observed, **kwargs,
     )
 
 
@@ -208,7 +215,16 @@ def write_verdict(
         if not result.passed:
             snippet = result.output[:400].replace("```", "` ` `")
             lines.extend(["- Failure output:", "", "```text", snippet, "```"])
-    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    write_verdict_text(path, "\n".join(lines) + "\n")
+
+
+def write_verdict_text(path: Path, text: str) -> None:
+    if path.name == "VERDICT.md":
+        # 3b の判定は、読み手が開いている場合も従来と同じ書き方で更新する。
+        path.write_text(text, encoding="utf-8")
+    else:
+        from relay_box import atomic_text
+        atomic_text(path, text)
 
 
 def finish(
@@ -221,9 +237,10 @@ def finish(
     ledger_fields: dict[str, object] | None = None,
     *,
     expect_status: str | None = None,
+    verdict_path: Path | None = None,
 ) -> int:
     timestamp = local_timestamp()
-    write_verdict(dispatch_dir / "VERDICT.md", label, timestamp, results or [])
+    write_verdict(verdict_path or dispatch_dir / "VERDICT.md", label, timestamp, results or [])
     if ledger_fields is not None:
         fields = dict(ledger_fields)
         status = fields.pop("status", None)
@@ -252,11 +269,21 @@ def _short(error: object) -> str:
 
 def close_and_finish(
     record: Dispatch, dispatch_dir: Path, ledger: Path, slug: str,
-    results: list[CommandResult], observed: str,
+    results: list[CommandResult], observed: str, *, verdict_path: Path | None = None,
+    before_close=None, check_context=None,
 ) -> int:
     """機械検収が通った便を台帳の close の道で閉じる。台帳に入ってから DONE-VERIFIED-CLOSED を書く。"""
+    def finish_here(label, code, fields=None, **kwargs):
+        return finish(record, dispatch_dir, ledger, label, code, results, fields,
+                      verdict_path=verdict_path, **kwargs)
+
     try:
-        reply = close_tab(record, ledger, observed)
+        with (check_context() if check_context else nullcontext()):
+            if before_close is None:
+                reply = close_tab(record, ledger, observed)
+            else:
+                reply = close_tab(record, ledger, observed, spawn_ts=record.spawn_ts,
+                                  before_close=before_close, list_timeout=10)
     except dispatch_ledger.CloseAfterTabError as exc:
         # タブは閉じたが、台帳への反映が成り立たなかった。成功の判定は書かず、反映だけをやり直せるようにする。
         # どの便の反映かを構造のある形で残す (やり直しは、この記録と今の対象が全部一致するときだけ進む)
@@ -266,13 +293,13 @@ def close_and_finish(
         )
         pending = {"slug": record.slug, "spawn_ts": record.spawn_ts,
                    "tab_session_id": str(record.tab_session_id), "ledger": str(ledger)}
-        write_verdict(dispatch_dir / "VERDICT.md", label, local_timestamp(), results, pending)
+        write_verdict(verdict_path or dispatch_dir / "VERDICT.md", label, local_timestamp(), results, pending)
         print(f"VERDICT {label}", flush=True)
         return 4
     except dispatch_ledger.CloseUnknownError as exc:
         # 要求は出したが結果が分からない。台帳には close_unknown_tab が記録済み (再送も引き継ぎも断られる)
         label = f"DONE-VERIFIED-CLOSE-UNKNOWN slug={slug} (close-tab timed out; the tab may still close: {_short(exc)})"
-        return finish(record, dispatch_dir, ledger, label, 1, results)
+        return finish_here(label, 1)
     except dispatch_ledger.LedgerStateChanged as exc:
         # 検収の間に親が状態を変えた。古い検収結果で閉じない (要求 0・追記 0)。今の状態は親が扱う
         label = (
@@ -280,7 +307,7 @@ def close_and_finish(
             f"no close-tab request, nothing written: {_short(exc)})"
         )
         print(f"LEDGER-STATE-CHANGED: {exc}", flush=True)
-        return finish(record, dispatch_dir, ledger, label, 1, results)
+        return finish_here(label, 1)
     except (OSError, ValueError) as exc:
         close_error = str(exc) or "close failed"
         label = f"DONE-VERIFIED-CLOSE-FAILED slug={slug} (close-tab FAILED: {_short(close_error)})"
@@ -289,7 +316,7 @@ def close_and_finish(
             "verify": "auto-pass",
             "close_error": close_error[:400],
         }
-        return finish(record, dispatch_dir, ledger, label, 1, results, ledger_row, expect_status=observed)
+        return finish_here(label, 1, ledger_row, expect_status=observed)
     if reply.get("reason") == "already-closed":
         if reply.get("close_tab_error"):
             # 要求の最中に別の書き手が台帳を closed にした。要求の結果は分からず (保留の行を要求の前に書いてある)、
@@ -300,20 +327,20 @@ def close_and_finish(
                 "and a pending mark may remain in the ledger: "
                 f"{_short(reply['close_tab_error'])})"
             )
-            return finish(record, dispatch_dir, ledger, label, 1, results)
+            return finish_here(label, 1)
         label = f"DONE-VERIFIED-ALREADY-CLOSED slug={slug} (someone else closed it)"
-        return finish(record, dispatch_dir, ledger, label, 0, results)
+        return finish_here(label, 0)
     if reply.get("tab_closed") is True:
-        return finish(record, dispatch_dir, ledger, f"DONE-VERIFIED-CLOSED slug={slug}", 0, results)
+        return finish_here(f"DONE-VERIFIED-CLOSED slug={slug}", 0)
     if reply.get("reason") == "tab-gone":
         # 一覧に 2 回とも載らず、物理の閉じる要求は出していない。台帳だけを整理した (SK-r3-08)
         label = (
             f"DONE-VERIFIED-TAB-GONE slug={slug} (the tab was absent from two listings; no close-tab request "
             "was sent; only the ledger was tidied)"
         )
-        return finish(record, dispatch_dir, ledger, label, 0, results)
+        return finish_here(label, 0)
     label = f"DONE-VERIFIED-CLOSE-UNCONFIRMED slug={slug} (the close reply did not confirm a closed tab: {_short(reply)})"
-    return finish(record, dispatch_dir, ledger, label, 1, results)
+    return finish_here(label, 1)
 
 
 def _same_file(first: str, second: str) -> bool:
@@ -323,13 +350,13 @@ def _same_file(first: str, second: str) -> bool:
         return False
 
 
-def read_pending_record(dispatch_dir: Path) -> dict[str, str] | None:
+def read_pending_record(dispatch_dir: Path, *, verdict_path: Path | None = None) -> dict[str, str] | None:
     """VERDICT.md の「反映が済んでいない便」の記録 (slug・spawn_ts・tab_session_id・台帳) を読む。
 
     記録が無い・欠けている・判定の行が PENDING でも反映済みでもないときは None。
     """
     try:
-        text = (dispatch_dir / "VERDICT.md").read_text(encoding="utf-8")
+        text = (verdict_path or dispatch_dir / "VERDICT.md").read_text(encoding="utf-8")
     except OSError:
         return None
     lines = text.splitlines()
@@ -368,10 +395,10 @@ def rewrite_verdict_after_retry(path: Path, label: str, timestamp: str) -> None:
         f"- Ledger reflected at: {timestamp}",
         kept if kept is not None else f"- Pending since: {original}",
     ]
-    path.write_text("\n".join(out) + "\n", encoding="utf-8")
+    write_verdict_text(path, "\n".join(out) + "\n")
 
 
-def retry_ledger(ledger: Path, slug: str, spawn_ts: str | None) -> int:
+def retry_ledger(ledger: Path, slug: str, spawn_ts: str | None, *, verdict_path: Path | None = None) -> int:
     """TAB-CLOSED-LEDGER-PENDING のあと、台帳への反映だけをやり直す。閉じる要求は出さない。
 
     便は VERDICT.md の記録 (slug・spawn_ts・tab_session_id・台帳) から解く。今の対象を選ぶのではない。
@@ -382,7 +409,7 @@ def retry_ledger(ledger: Path, slug: str, spawn_ts: str | None) -> int:
     matched: list[tuple[Dispatch, Path]] = []
     for dispatch in dispatches:
         dispatch_dir = Path(str(dispatch.get("dir")))
-        pending = read_pending_record(dispatch_dir) if dispatch_dir.is_dir() else None
+        pending = read_pending_record(dispatch_dir, verdict_path=verdict_path) if (verdict_path or dispatch_dir.is_dir()) else None
         if pending is None:
             continue
         if (pending["slug"], pending["spawn_ts"], pending["tab_session_id"]) != (
@@ -414,9 +441,54 @@ def retry_ledger(ledger: Path, slug: str, spawn_ts: str | None) -> int:
         except ValueError as exc:
             print(f"LEDGER-RETRY-FAILED: {exc}", flush=True)
             return 4
-    rewrite_verdict_after_retry(dispatch_dir / "VERDICT.md", label, local_timestamp())
+    rewrite_verdict_after_retry(verdict_path or dispatch_dir / "VERDICT.md", label, local_timestamp())
     print(f"VERDICT {label}", flush=True)
     return 0
+
+
+_PARSE_GATE = object()
+
+
+def verify_done(record, ledger, cwd, spec_path, *, verdict_path=None, gate=_PARSE_GATE,
+                dry_run=False, runner=None, check_result=None, before_close=None, check_context=None):
+    """印を見たあとの検収。取り次ぎでは便の spec と判定のパスを明示する。"""
+    dispatch_dir = Path(record.get("dir"))
+    slug = record.slug
+    current = current_run(ledger, record)
+    if current is not None and current.status in dispatch_ledger.INACTIVE_STATUSES:
+        label = (
+            f"DONE-SETTLED-ELSEWHERE slug={slug} (the run is already {current.status!r} in the ledger; "
+            "nothing written, no close-tab request)"
+        )
+        if verdict_path is not None:
+            write_verdict(verdict_path, label, local_timestamp(), [])
+        print(f"VERDICT {label}", flush=True)
+        return 2 if current.status == dispatch_ledger.STATUS_LOST else 0
+    observed = current.status if current is not None else record.status
+
+    def finish_here(label, code, results, verify):
+        return finish(record, dispatch_dir, ledger, label, code, results,
+                      {"status": "done", "verify": verify},
+                      expect_status=observed, verdict_path=verdict_path)
+
+    if gate is _PARSE_GATE:
+        gate = parse_gate(spec_path)
+    results = [] if gate is None else (
+        run_gate(gate, cwd, runner=runner) if runner else run_gate(gate, cwd)
+    )
+    if check_result is not None:
+        check_result()
+    if gate is None:
+        return finish_here(f"DONE-NEEDS-REVIEW (no machine gate) slug={slug}", 1, results, "auto-fail")
+    failed = [result.command for result in results if not result.passed]
+    if failed:
+        joined = "; ".join(failed)
+        return finish_here(f"DONE-NEEDS-REVIEW slug={slug} failed={joined}", 1, results, "auto-fail")
+    if not gate.auto_close or dry_run:
+        return finish_here(f"DONE-VERIFIED-KEEP slug={slug}", 0, results, "auto-pass")
+    return close_and_finish(record, dispatch_dir, ledger, slug, results, observed,
+                            verdict_path=verdict_path, before_close=before_close,
+                            check_context=check_context)
 
 
 def positive_number(value: str) -> float:
@@ -491,34 +563,7 @@ def main(argv: list[str] | None = None) -> int:
     while True:
         elapsed_min = (time.monotonic() - start) / 60.0
         if done_path.is_file():
-            # DONE を扱う前に便を読み直す。親が既に閉じた・lost にした便は何も書かずに終える (SK-r3-06)。
-            # 台帳へ書く自動の更新は、ここで採った状態が今も同じなら (SK-r2-05)
-            current = current_run(ledger, record)
-            if current is not None and current.status in dispatch_ledger.INACTIVE_STATUSES:
-                label = (
-                    f"DONE-SETTLED-ELSEWHERE slug={args.slug} (the run is already {current.status!r} in the ledger; "
-                    "nothing written, no close-tab request)"
-                )
-                print(f"VERDICT {label}", flush=True)
-                return 2 if current.status == dispatch_ledger.STATUS_LOST else 0
-            observed = current.status if current is not None else record.status
-            if gate is None:
-                label = f"DONE-NEEDS-REVIEW (no machine gate) slug={args.slug}"
-                row = {"status": "done", "verify": "auto-fail"}
-                return finish(record, dispatch_dir, ledger, label, 1, ledger_fields=row, expect_status=observed)
-            results = run_gate(gate, cwd)
-            failed = [result.command for result in results if not result.passed]
-            if failed:
-                joined = "; ".join(failed)
-                label = f"DONE-NEEDS-REVIEW slug={args.slug} failed={joined}"
-                row = {"status": "done", "verify": "auto-fail"}
-                return finish(record, dispatch_dir, ledger, label, 1, results, row, expect_status=observed)
-            if not gate.auto_close or args.dry_run:
-                label = f"DONE-VERIFIED-KEEP slug={args.slug}"
-                row = {"status": "done", "verify": "auto-pass"}
-                return finish(record, dispatch_dir, ledger, label, 0, results, row, expect_status=observed)
-            # close-tab は、この dispatch の行が持つ tab_session_id を、台帳の close と同じ道で閉じる
-            return close_and_finish(record, dispatch_dir, ledger, args.slug, results, observed)
+            return verify_done(record, ledger, cwd, spec_path, gate=gate, dry_run=args.dry_run)
 
         activity = dispatch_activity(record, ledger=ledger)
         log_age = activity.age_min if activity.state in ("RUNNING", "STALL") else -1.0

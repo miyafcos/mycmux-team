@@ -1363,11 +1363,10 @@ def test_sk_r1_08_more_than_the_default_cap_needs_both_explicit_options(ledger, 
     assert code == 0 and reply["written_count"] == total
 
 
-def test_sk_r1_09_the_conftest_fixes_home_and_cli_before_any_skill_module_is_imported():
-    import conftest  # noqa: PLC0415
-    assert Path.home() == conftest.ISOLATED_HOME
-    assert ledger_cli.DEFAULT_LEDGER == conftest.ISOLATED_HOME / ".claude" / "dispatch" / "ledger.jsonl"
-    assert (conftest.ISOLATED_HOME / ".mycmux" / "bin" / "mycmux_agent_cli.py").is_file()
+def test_sk_r1_09_the_conftest_fixes_home_and_cli_before_any_skill_module_is_imported(dispatch_test_home):
+    assert Path.home() == dispatch_test_home
+    assert ledger_cli.DEFAULT_LEDGER == dispatch_test_home / ".claude" / "dispatch" / "ledger.jsonl"
+    assert (dispatch_test_home / ".mycmux" / "bin" / "mycmux_agent_cli.py").is_file()
 
 
 def test_sk_r1_10_the_ledger_cli_honours_dispatch_ledger_like_the_watcher(ledger, monkeypatch, tmp_path, capsys):

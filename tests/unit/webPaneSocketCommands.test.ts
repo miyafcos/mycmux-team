@@ -137,7 +137,7 @@ describe("web socket commands", () => {
     ]);
   });
 
-  it("still builds a web tab when pane.spawn splits for one", async () => {
+  it("returns the new web tab id when pane.spawn splits for one", async () => {
     // The split route is the one target: "web" is allowed on, so it has to keep
     // working after spawn_tab started refusing the same target.
     const result = await handleSocketCommand("pane.spawn", {
@@ -145,7 +145,7 @@ describe("web socket commands", () => {
       preset: "chatgpt",
       anchorSessionId: anchor.sessionId,
       direction: "right",
-    }) as { paneId: string; presetId: string };
+    }) as { paneId: string; tabId: string; presetId: string };
 
     expect(result.presetId).toBe("chatgpt");
     const panes = useWorkspaceListStore.getState().getWorkspace("active")!.panes;
@@ -157,6 +157,22 @@ describe("web socket commands", () => {
     const web = created.tabs.find((tab) => tab.type === "web")!;
     expect(web).toMatchObject({ type: "web", presetId: "chatgpt" });
     expect(created.activeTabId).toBe(web.id);
+    expect(result.tabId).toBe(web.id);
+  });
+
+  it("rejects a split that never added its web tab and restores the operator's pane", async () => {
+    const { useWorkspaceLayoutStore } = await import("../../src/stores/workspaceLayoutStore");
+    const add = vi.spyOn(useWorkspaceLayoutStore.getState(), "addWebTabToPane").mockImplementationOnce(() => {});
+    try {
+      await expect(handleSocketCommand("pane.spawn", {
+        target: "web", preset: "chatgpt", anchorSessionId: anchor.sessionId,
+      })).rejects.toThrow("could not identify the new web tab");
+      const panes = useWorkspaceListStore.getState().getWorkspace("active")!.panes;
+      expect(panes.map((pane) => pane.id)).toEqual(["active-pane"]);
+      expect(useUiStore.getState().activePaneId).toBe(anchor.sessionId);
+    } finally {
+      add.mockRestore();
+    }
   });
 
   it("refuses a web target on pane.spawn_tab instead of opening a shell", async () => {

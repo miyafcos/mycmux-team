@@ -34,6 +34,26 @@ def port_file() -> Path:
     return runtime_dir() / "mycmux.port"
 
 
+def record_spawn_parent(result: dict[str, Any]) -> None:
+    """Note which tab opened a spawned tab, so viewers can fold it under its opener.
+
+    Best effort: a failed note never fails the spawn. The caller's own tab is
+    the opener; callers that strip MYCMUX_TAB_ID (the phone server) record none.
+    """
+    parent = os.environ.get("MYCMUX_TAB_ID", "").strip()
+    child = str(result.get("tab_id") or result.get("tabId") or "").strip()
+    if not parent or not child or parent == child or result.get("ok") is False:
+        return
+    row = {"ts": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+           "tab_id": child, "parent_tab_id": parent}
+    # ponytail: append-only, ~100 bytes per spawn; rotate if it ever passes a few MB.
+    try:
+        with (runtime_dir() / "spawn_parents.jsonl").open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(row, ensure_ascii=False) + "\n")
+    except (OSError, ValueError):  # ValueError: an id that UTF-8 cannot encode
+        pass
+
+
 def token_file() -> Path:
     return runtime_dir() / "mycmux.token"
 
@@ -1670,6 +1690,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if namespace.subcommand in ("spawn", "spawn-tab") and isinstance(result, dict):
         # Record where the agent landed so ledgers can audit placement.
         result = {**result, "placement": "pane" if cmd == "pane.spawn" else "tab"}
+        record_spawn_parent(result)
     if namespace.subcommand == "usage" and namespace.brief:
         lines = result.get("lines") if isinstance(result, dict) else None
         if not isinstance(lines, list) or any(not isinstance(line, str) for line in lines):

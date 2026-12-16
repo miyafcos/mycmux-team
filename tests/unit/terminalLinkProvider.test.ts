@@ -175,6 +175,72 @@ describe("terminal local file path links", () => {
     vi.useRealTimers();
   });
 
+  it("offers a shared HTML document without probing the share on render or hover", async () => {
+    vi.useFakeTimers();
+    mockedResolveLocalPathLinks.mockResolvedValue([]);
+    const path = "\\\\fileserver.example.test\\share\\report 2026.html";
+    const harness = createLinkProviderHarness('open "' + path + '"', () => "C:\\work");
+    try {
+      harness.render();
+      await vi.advanceTimersByTimeAsync(250);
+      const links = await harness.provideLinks();
+      expect(mockedResolveLocalPathLinks).not.toHaveBeenCalled();
+      expect(links?.map(link => link.text)).toEqual([path]);
+      expect(isArtifactPreviewUri(path)).toBe(true);
+      expect(harness.onActivate).not.toHaveBeenCalled();
+      const click = {} as MouseEvent;
+      links![0].activate(click, path);
+      expect(harness.onActivate).toHaveBeenCalledWith(path, click);
+    } finally { harness.dispose(); }
+  });
+
+  it.each([
+    String.raw`\\a\docs\logo.png`,
+    String.raw`\\a\docs`,
+  ])("links only the shared document after %s without probing either path", async (first) => {
+    const second = String.raw`\\b\docs\report 2026.html`;
+    const line = `${first} ${second}`;
+    const harness = createLinkProviderHarness(line, () => "C:\\work");
+    try {
+      const links = await harness.provideLinks();
+      expect(mockedResolveLocalPathLinks).not.toHaveBeenCalled();
+      expect(links?.map(link => link.text)).toEqual([second]);
+      expect(links![0].range).toEqual({
+        start: { x: first.length + 2, y: 1 }, end: { x: line.length, y: 1 },
+      });
+      const click = {} as MouseEvent;
+      links![0].activate(click, links![0].text);
+      expect(harness.onActivate).toHaveBeenCalledWith(second, click);
+    } finally { harness.dispose(); }
+  });
+
+  it("keeps spaces in unquoted share and file names for one or two documents", async () => {
+    const first = String.raw`\\a\team docs\first draft.md`;
+    const second = String.raw`\\b\other docs\report 2026.html`;
+    for (const paths of [[first], [first, second]]) {
+      const harness = createLinkProviderHarness(paths.join(" "), () => "C:\\work");
+      try {
+        const links = await harness.provideLinks();
+        expect(mockedResolveLocalPathLinks).not.toHaveBeenCalled();
+        expect(links?.map(link => link.text)).toEqual(paths);
+      } finally { harness.dispose(); }
+    }
+  });
+
+  it("does not offer a UNC document link for device paths or unrelated extensions", async () => {
+    for (const text of [
+      "\\\\?\\UNC\\fileserver.example.test\\share\\doc.html",
+      "\\\\.\\pipe\\doc.html",
+      "\\\\fileserver.example.test\\share\\doc.html.exe",
+      "file://fileserver.example.test/share/doc.html",
+    ]) {
+      const harness = createLinkProviderHarness(text);
+      try {
+        expect(await harness.provideLinks()).toBeUndefined();
+      } finally { harness.dispose(); }
+    }
+  });
+
   it("matches drive-letter paths with arbitrary extensions", () => {
     const links = findLocalFilePathLinks(
       String.raw`files: C:\Users\example\AppData\Local\report.pdf C:/Users/example/data.csv C:\tmp\note.txt C:\tmp\image.png`,

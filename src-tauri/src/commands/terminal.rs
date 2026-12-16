@@ -21,7 +21,7 @@ use crate::pty::monitor::PtyMetadata;
 use crate::util::ids::is_uuid_like;
 use crate::AppState;
 
-pub(crate) use agent_restore::can_restore_agent_session;
+pub(crate) use agent_restore::{can_restore_agent_session, ClaudeRestoreProjects};
 use agent_session_guard::{owner_conversation, requested_conversation, Conversation, LaunchClaim, Owner};
 use agent_restore::{ensure_claude_project_trusted, last_claude_effort};
 

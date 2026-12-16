@@ -1,4 +1,6 @@
-import { discardArtifactDrafts, hasDirtyArtifactDrafts } from "../stores/artifactDraftStore";
+import {
+  discardArtifactDrafts, hasDirtyArtifactDrafts, pendingArtifactDiscard, type ArtifactDiscardConsent,
+} from "../stores/artifactDraftStore";
 import type { Workspace } from "../types";
 import {
   trialClosePresentation,
@@ -99,8 +101,16 @@ function showFailure(op: CloseOperation, pending: boolean): void {
   });
 }
 
-function hasUnsavedDocument(tab: PaneCloseOwner["tab"]): boolean {
-  return tabNeedsCloseConfirmation(tab) || hasDirtyArtifactDrafts([tab.id]);
+async function approveDocumentDiscards(owners: readonly PaneCloseOwner[], approved: ArtifactDiscardConsent) {
+  for (const { tab } of owners) {
+    if (!tabNeedsCloseConfirmation(tab) && !hasDirtyArtifactDrafts([tab.id])) continue;
+    const pending = pendingArtifactDiscard([tab.id], approved);
+    if (!await confirm(`「${getTabDisplayLabel(tab)}」の未保存の変更を破棄してタブを閉じますか？`) || !pending.accept()) {
+      return false;
+    }
+  }
+  // An earlier tab could have changed while a later question was open.
+  return !hasDirtyArtifactDrafts(owners.map(({ tab }) => tab.id), approved);
 }
 
 function automationRefusal(op: CloseOperation, owners: readonly PaneCloseOwner[]): PaneCloseResult | undefined {
@@ -116,16 +126,16 @@ function automationRefusal(op: CloseOperation, owners: readonly PaneCloseOwner[]
 async function execute(op: CloseOperation): Promise<PaneCloseResult> {
   let plan = readPlan(op.target, op);
   if (!plan.ok) return { status: "refused", reason: plan.reason };
+  const approved: ArtifactDiscardConsent = new Set();
   while (true) {
+    approved.clear();
     op.owners = plan.owners;
     const refusal = automationRefusal(op, plan.owners);
     if (refusal) return refusal;
     const before = fingerprint(plan);
     if (op.source === "ui") {
       if (!await confirmPaneClose(plan.panes, op.target.kind === "tab" ? "tab" : "pane", { targetKind: op.target.kind })) return { status: "cancelled" };
-      for (const { tab } of plan.owners) {
-        if (hasUnsavedDocument(tab) && !await confirm(`「${getTabDisplayLabel(tab)}」の未保存の変更を破棄してタブを閉じますか？`)) return { status: "cancelled" };
-      }
+      if (!await approveDocumentDiscards(plan.owners, approved)) return { status: "cancelled" };
     }
     const current = readPlan(op.target, op);
     if (!current.ok) return { status: "refused", reason: current.reason };
@@ -148,18 +158,28 @@ async function execute(op: CloseOperation): Promise<PaneCloseResult> {
     showFailure(op, false);
     return { status: "failed", error: failure.reason };
   }
-  return commitStoppedLayout(op, plan);
+  return commitStoppedLayout(op, plan, approved);
 }
 
 function commitStoppedLayout(
-  op: CloseOperation, plan: Extract<ReturnType<typeof preflightPaneClose>, { ok: true }>, preserveDraft = false, recordUndo = true,
+  op: CloseOperation, plan: Extract<ReturnType<typeof preflightPaneClose>, { ok: true }>,
+  approved: ArtifactDiscardConsent, preserveDraft = false, recordUndo = true,
 ): PaneCloseResult {
   // No await from here through the layout commit: never remove a newly spawned
   // or moved replacement because it reused a tab/pane id while kills were pending.
   const live = useWorkspaceListStore.getState().workspaces;
   const currentOwners = live.flatMap(workspace => workspace.panes.flatMap(pane => pane.tabs.map(tab => ({ workspace, pane, tab }))));
-  const closing = currentOwners.filter(owner => plan.owners.some(original =>
+  const matched = currentOwners.filter(owner => plan.owners.some(original =>
     original.tab.id === owner.tab.id && original.tab.sessionId === owner.tab.sessionId));
+  // Keep the entire tab (including all of its drafts) when a new edit
+  // arrived during termination. CLI callers never authorize any edit.
+  const closing = matched.filter(({ tab }) => !hasDirtyArtifactDrafts([tab.id], approved));
+  const keptEdits = closing.length !== matched.length;
+  if (keptEdits && op.target.kind !== "tabs" && closing.length === 0) {
+    if (op.toastId) useToastStore.getState().dismissToast(op.toastId);
+    if (op.source === "ui") notifyKeptEdits();
+    return { status: "refused", reason: "unsaved_artifact_draft", closedTabIds: [] };
+  }
   const closedTabIds = closing.map(owner => owner.tab.id);
   const layout = useWorkspaceLayoutStore.getState();
   let summary: MutationSummary | undefined;
@@ -210,7 +230,12 @@ function commitStoppedLayout(
     terminatedSessions.delete(owner.tab.sessionId);
   }
   if (op.toastId) useToastStore.getState().dismissToast(op.toastId);
+  if (keptEdits && op.source === "ui") notifyKeptEdits();
   return { status: "closed", closedTabIds, summary };
+}
+
+function notifyKeptEdits(): void {
+  useToastStore.getState().pushToast("終了を待つ間に編集された資料のタブを残しました。", "warning");
 }
 
 function recordTab({ workspace, pane, tab }: PaneCloseOwner): void {
@@ -245,6 +270,7 @@ async function executeTrial(op: CloseOperation): Promise<PaneCloseResult> {
   const tabs = () => wireTabs(useWorkspaceListStore.getState().workspaces, scope);
   const prepared = await prepareTrialClose(scope, tabs(), op.source === "cli");
   let confirmed = false;
+  const approved: ArtifactDiscardConsent = new Set();
   try {
     const before = fingerprint(plan);
     if (op.source === "ui") {
@@ -253,11 +279,7 @@ async function executeTrial(op: CloseOperation): Promise<PaneCloseResult> {
         : { panes: plan.panes, targetLabels: undefined };
       if (!await confirmPaneClose(presentation.panes, target.kind === "tab" ? "tab" : "pane",
         { targetKind: target.kind, targetLabels: presentation.targetLabels })) return { status: "cancelled" };
-      for (const { tab } of plan.owners) {
-        if (hasUnsavedDocument(tab) && !await confirm(`「${getTabDisplayLabel(tab)}」の未保存の変更を破棄してタブを閉じますか？`)) {
-          return { status: "cancelled" };
-        }
-      }
+      if (!await approveDocumentDiscards(plan.owners, approved)) return { status: "cancelled" };
     }
     const current = readPlan(op.target, op);
     if (!current.ok || fingerprint(current) !== before) return { status: "refused", reason: "busy" };
@@ -272,7 +294,7 @@ async function executeTrial(op: CloseOperation): Promise<PaneCloseResult> {
     const complete = receipt.phase === "complete" && stopped.length === receipt.targets.length;
     const terminal = receipt.phase === "partial" || receipt.phase === "complete";
     const next = terminal && stopped.length > 0
-      ? withClosedPaneOrder(receipt.normalCloseOrder, () => commitStoppedLayout(op, { ...plan, owners: stopped }, true, complete))
+      ? withClosedPaneOrder(receipt.normalCloseOrder, () => commitStoppedLayout(op, { ...plan, owners: stopped }, approved, true, complete))
       : undefined;
     if (complete) {
       await finalizeTrialClose(prepared.operation);

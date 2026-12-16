@@ -59,6 +59,29 @@ describe("legacy detached shell uses the real shared window close", () => {
     expect(useWorkspaceListStore.getState().workspaces).toEqual([]);
     expect(usePaneMetadataStore.getState().metadata["pty-tab"]).toBeUndefined(); expect(mocks.evict).toHaveBeenCalledExactlyOnceWith("pty-tab");
   });
+  it("013 keeps a detached window when its dashboard receives an edit during the stop", async () => {
+    const { dashboardDraftOwner, discardArtifactDraft, getArtifactDraft, putArtifactDraft } =
+      await import("../../src/stores/artifactDraftStore");
+    let done!: () => void;
+    mocks.kill.mockReturnValueOnce(new Promise<void>(resolve => { done = resolve; }));
+    await act(async () => closeButton().click());
+    await vi.waitFor(() => expect(mocks.kill).toHaveBeenCalledWith("pty-tab"));
+    const blocked = document.body.hasAttribute("inert");
+    const draft = { owner: dashboardDraftOwner, sourcePath: "notes.md", sourceMtimeMs: 1,
+      content: "new text", dirty: true, revision: 1, editId: Symbol() };
+    try {
+      putArtifactDraft("detached-preview", draft);
+      await act(async () => done());
+      await vi.waitFor(() => expect(closeButton().disabled).toBe(false));
+      expect(getArtifactDraft("detached-preview")).toBe(draft);
+      expect(mocks.destroy).not.toHaveBeenCalled();
+      expect(useWorkspaceListStore.getState().workspaces).toEqual([workspace]);
+      expect(blocked).toBe(true);
+      expect(document.body.hasAttribute("inert")).toBe(false);
+    } finally {
+      discardArtifactDraft("detached-preview");
+    }
+  });
   it("cancellation has no termination or window side effects", async () => {
     mocks.confirm.mockResolvedValueOnce(false);
     await act(async () => closeButton().click());

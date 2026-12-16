@@ -168,8 +168,13 @@ def live_state(
 ) -> str:
     if dispatch.closed:
         return "CLOSED"
-    directory = dispatch.get("dir")
-    if directory and (Path(str(directory)) / "DONE.md").is_file():
+    try:
+        marked = bool(dispatch_ledger.done_markers(dispatch))
+        if not marked and dispatch_ledger.fallback_for_missing_named_marker(dispatch):
+            return "DONE(要検収)"
+    except (OSError, ValueError):
+        marked = False
+    if marked:
         return "DONE(要検収)" if dispatch.status in dispatch_ledger.ACTIVE_STATUSES else "DONE"
     return dispatch_activity(dispatch, pin=pin, ledger=ledger).label()
 

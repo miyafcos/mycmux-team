@@ -22,6 +22,15 @@ describe("folderAwareAssetUrl", () => {
     expect(decode(new URL("MacBefore/S2.png", winConvert(path)).href)).toBe("MacBefore/S2.png");
   });
 
+  it("keeps the selected UNC HTML without using its share as a base for images", () => {
+    const selected = "\\\\fileserver.example.test\\share\\doc.html";
+    for (const path of [selected, selected.replace(/\\/g, "/")]) {
+      const url = folderAwareAssetUrl(path, winConvert);
+      expect(decode(url)).toBe(path);
+      expect(decode(new URL("images/chart.png", url).href)).toBe("images/chart.png");
+    }
+  });
+
   it("keeps the folder on macOS", () => {
     const url = folderAwareAssetUrl("/Users/x/r/index.html", macConvert);
     expect(url).toBe("asset://localhost/%2FUsers/x/r/index.html");

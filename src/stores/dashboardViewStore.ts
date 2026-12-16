@@ -8,29 +8,35 @@ import { useToastStore } from "./toastStore";
 export type DashboardStateFilter = "needsHuman" | "running" | "noUpdate" | "done";
 
 export const DASHBOARD_MINIMAP_DEFAULT_WIDTH = 336;
-export const DASHBOARD_MINIMAP_MIN_WIDTH = 240;
+export const DASHBOARD_COMPACT_SIDE_WIDTH = 208;
+export const DASHBOARD_MINIMAP_MIN_WIDTH = DASHBOARD_COMPACT_SIDE_WIDTH;
 export const DASHBOARD_MINIMAP_MAX_VIEWPORT_RATIO = 0.45;
 export const DASHBOARD_SESSION_LIST_WIDTH = 256;
 export const DASHBOARD_SESSION_LIST_COLLAPSED_WIDTH = 32;
+export const DASHBOARD_MINIMAP_COLLAPSED_WIDTH = DASHBOARD_SESSION_LIST_COLLAPSED_WIDTH;
 export const DASHBOARD_MINIMAP_RESIZER_WIDTH = 8;
 export const DASHBOARD_CHAT_MIN_WIDTH = 360;
 export const DASHBOARD_CHAT_READING_MIN_WIDTH = 520;
-export const DASHBOARD_COMPACT_SIDE_WIDTH = 208;
 
-/** Derived presentation only: never write responsive widths to preferences. */
-export function dashboardPanelWidths(width: number, preferredMinimapWidth: number, collapsed = false) {
-  const preferredList = dashboardSessionListWidth(collapsed);
-  const preferredMap = Number.isFinite(preferredMinimapWidth)
-    ? Math.max(DASHBOARD_MINIMAP_MIN_WIDTH, Math.round(preferredMinimapWidth))
-    : DASHBOARD_MINIMAP_DEFAULT_WIDTH;
-  const compact = width > 0 && width - preferredList - preferredMap
-    - DASHBOARD_MINIMAP_RESIZER_WIDTH < DASHBOARD_CHAT_READING_MIN_WIDTH;
-  const sessionListWidth = compact && !collapsed ? DASHBOARD_COMPACT_SIDE_WIDTH : preferredList;
-  const minimapWidth = compact ? DASHBOARD_COMPACT_SIDE_WIDTH : preferredMap;
-  return { sessionListWidth, minimapWidth, compact,
-    chatWidth: Math.max(0, width - sessionListWidth - minimapWidth - DASHBOARD_MINIMAP_RESIZER_WIDTH) };
+/** Null means automatic sizing. Never save a width derived from a smaller host. */
+export function dashboardPanelWidths(
+  width: number, preferredMinimapWidth: number | null, sessionListCollapsed = false, minimapCollapsed = false,
+) {
+  const automatic = preferredMinimapWidth === null || !Number.isFinite(preferredMinimapWidth);
+  const preferredMap = minimapCollapsed ? DASHBOARD_MINIMAP_COLLAPSED_WIDTH
+    : automatic ? DASHBOARD_MINIMAP_DEFAULT_WIDTH
+      : clampDashboardMinimapWidth(preferredMinimapWidth, width, sessionListCollapsed);
+  const handleWidth = minimapCollapsed ? 0 : DASHBOARD_MINIMAP_RESIZER_WIDTH;
+  const compact = width > 0 && width - dashboardSessionListWidth(sessionListCollapsed) - preferredMap
+    - handleWidth < DASHBOARD_CHAT_READING_MIN_WIDTH;
+  const sessionListWidth = dashboardSessionListWidth(sessionListCollapsed, compact);
+  const minimapWidth = compact && automatic && !minimapCollapsed ? DASHBOARD_COMPACT_SIDE_WIDTH : preferredMap;
+  const chatWidth = Math.max(DASHBOARD_CHAT_MIN_WIDTH, width - sessionListWidth - minimapWidth - handleWidth);
+  return { sessionListWidth, minimapWidth, compact, chatWidth };
 }
+
 export const DASHBOARD_MINIMAP_STORAGE_KEY = "mycmux:dashboard-minimap-width";
+export const DASHBOARD_MINIMAP_COLLAPSED_STORAGE_KEY = "mycmux:dashboard-minimap-collapsed";
 export const DASHBOARD_SESSION_LIST_COLLAPSED_STORAGE_KEY = "mycmux:dashboard-session-list-collapsed";
 export const DASHBOARD_CHAT_COLUMN_LIMIT_MIN = 1;
 export const DASHBOARD_CHAT_COLUMN_LIMIT_MAX = 5;
@@ -77,16 +83,19 @@ function viewportWidth(): number {
   return typeof window === "undefined" ? 0 : window.innerWidth;
 }
 
-export function dashboardSessionListWidth(collapsed = false): number {
-  return collapsed ? DASHBOARD_SESSION_LIST_COLLAPSED_WIDTH : DASHBOARD_SESSION_LIST_WIDTH;
+export function dashboardSessionListWidth(collapsed = false, compact = false): number {
+  if (collapsed) return DASHBOARD_SESSION_LIST_COLLAPSED_WIDTH;
+  return compact ? DASHBOARD_COMPACT_SIDE_WIDTH : DASHBOARD_SESSION_LIST_WIDTH;
 }
 
 export function dashboardMinimapMaxWidth(width = viewportWidth(), collapsed = false): number {
   const ratioMaximum = Math.floor(width * DASHBOARD_MINIMAP_MAX_VIEWPORT_RATIO);
+  // A wider map can switch the list to compact. Use its width at the limit
+  // so dragging through the 520px reading threshold never locks the handle.
   const readableChatMaximum = Math.floor(width
-    - dashboardSessionListWidth(collapsed)
+    - dashboardSessionListWidth(collapsed, true)
     - DASHBOARD_MINIMAP_RESIZER_WIDTH
-    - DASHBOARD_CHAT_READING_MIN_WIDTH);
+    - DASHBOARD_CHAT_MIN_WIDTH);
   return Math.max(DASHBOARD_MINIMAP_MIN_WIDTH, Math.min(ratioMaximum, readableChatMaximum));
 }
 
@@ -103,9 +112,9 @@ export function clampDashboardChatColumnLimit(value: number): number {
   );
 }
 
-function readStoredSessionListCollapsed(): boolean {
+function readStoredPanelCollapsed(key: string): boolean {
   try {
-    return window.localStorage.getItem(DASHBOARD_SESSION_LIST_COLLAPSED_STORAGE_KEY) === "true";
+    return window.localStorage.getItem(key) === "true";
   } catch {
     return false;
   }
@@ -113,23 +122,22 @@ function readStoredSessionListCollapsed(): boolean {
 
 let dashboardPreferencesPersistent = true;
 
-function persistSessionListCollapsed(collapsed: boolean): void {
+function persistPanelCollapsed(key: string, collapsed: boolean): void {
   if (!dashboardPreferencesPersistent) return;
   try {
-    window.localStorage.setItem(DASHBOARD_SESSION_LIST_COLLAPSED_STORAGE_KEY, collapsed ? "true" : "false");
+    window.localStorage.setItem(key, collapsed ? "true" : "false");
   } catch {
     // Client-local dashboard preferences are best-effort in restricted WebViews.
   }
 }
 
-function readStoredMinimapWidth(): number {
+function readStoredMinimapWidth(): number | null {
   try {
     const stored = window.localStorage.getItem(DASHBOARD_MINIMAP_STORAGE_KEY);
-    return stored === null
-      ? DASHBOARD_MINIMAP_DEFAULT_WIDTH
-      : Number.isFinite(Number(stored)) ? Math.max(DASHBOARD_MINIMAP_MIN_WIDTH, Math.round(Number(stored))) : DASHBOARD_MINIMAP_DEFAULT_WIDTH;
+    if (!stored?.trim() || !Number.isFinite(Number(stored))) return null;
+    return Math.max(DASHBOARD_MINIMAP_MIN_WIDTH, Math.round(Number(stored)));
   } catch {
-    return DASHBOARD_MINIMAP_DEFAULT_WIDTH;
+    return null;
   }
 }
 
@@ -469,7 +477,8 @@ interface DashboardViewState {
   previewColumn: DashboardPreviewColumn | null;
   highlightedEventId: string | null;
   highlightedEventRequest: number;
-  minimapWidth: number;
+  minimapWidth: number | null;
+  minimapCollapsed: boolean;
   sessionListCollapsed: boolean;
   toggle: () => void;
   openView: () => void;
@@ -492,7 +501,8 @@ interface DashboardViewState {
   setActiveChatColumn: (index: number) => void;
   removeChatColumn: (index: number) => void;
   setHighlightedEventId: (eventId: string | null) => void;
-  setMinimapWidth: (width: number) => void;
+  setMinimapWidth: (width: number, hostWidth?: number) => void;
+  toggleMinimapCollapsed: () => void;
   toggleSessionListCollapsed: () => void;
   userTurnRequests: Record<string, DashboardUserTurnRequest>;
   userTurnRequestSeq: number;
@@ -528,7 +538,8 @@ export const useDashboardViewStore = create<DashboardViewState>((set, get) => ({
   highlightedEventId: null,
   highlightedEventRequest: 0,
   minimapWidth: readStoredMinimapWidth(),
-  sessionListCollapsed: readStoredSessionListCollapsed(),
+  minimapCollapsed: readStoredPanelCollapsed(DASHBOARD_MINIMAP_COLLAPSED_STORAGE_KEY),
+  sessionListCollapsed: readStoredPanelCollapsed(DASHBOARD_SESSION_LIST_COLLAPSED_STORAGE_KEY),
   userTurnRequests: {},
   userTurnRequestSeq: 0,
   toggle: () => set((state) => ({ open: !state.open, ...(state.open ? { pendingDashboardRequest: null } : {}) })),
@@ -711,14 +722,23 @@ export const useDashboardViewStore = create<DashboardViewState>((set, get) => ({
     highlightedEventId,
     highlightedEventRequest: state.highlightedEventRequest + 1,
   })),
-  setMinimapWidth: (width) => {
-    const minimapWidth = clampDashboardMinimapWidth(width, viewportWidth(), get().sessionListCollapsed);
+  setMinimapWidth: (width, hostWidth = viewportWidth()) => {
+    const { minimapWidth: preferred, sessionListCollapsed, minimapCollapsed } = get();
+    if (minimapCollapsed) return;
+    const minimapWidth = clampDashboardMinimapWidth(width, hostWidth, sessionListCollapsed);
+    // A key or drag against the stop must not overwrite a wider saved preference.
+    if (minimapWidth === dashboardPanelWidths(hostWidth, preferred, sessionListCollapsed).minimapWidth) return;
     persistMinimapWidth(minimapWidth);
     set({ minimapWidth });
   },
+  toggleMinimapCollapsed: () => {
+    const minimapCollapsed = !get().minimapCollapsed;
+    persistPanelCollapsed(DASHBOARD_MINIMAP_COLLAPSED_STORAGE_KEY, minimapCollapsed);
+    set({ minimapCollapsed });
+  },
   toggleSessionListCollapsed: () => {
     const sessionListCollapsed = !get().sessionListCollapsed;
-    persistSessionListCollapsed(sessionListCollapsed);
+    persistPanelCollapsed(DASHBOARD_SESSION_LIST_COLLAPSED_STORAGE_KEY, sessionListCollapsed);
     set({ sessionListCollapsed });
   },
   requestUserTurnStep: (tabId, delta) => set((state) => queueUserTurnRequest(state, tabId, { kind: "step", delta })),
@@ -793,7 +813,7 @@ export function beginEphemeralDashboardSession(): () => void {
     query: "", workspaceFilter: null, agentFilter: null, stateFilter: null,
     selectedTabId: null, chatColumnTabIds: [], activeChatColumn: 0,
     pinnedChatColumnTabIds: [], chatColumnLimit: DASHBOARD_CHAT_COLUMN_LIMIT_DEFAULT,
-    minimapWidth: DASHBOARD_MINIMAP_DEFAULT_WIDTH, sessionListCollapsed: false,
+    minimapWidth: null, minimapCollapsed: false, sessionListCollapsed: false,
     previewColumn: null, userTurnRequests: {}, userTurnRequestSeq: 0,
   });
   return () => {

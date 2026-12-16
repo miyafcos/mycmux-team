@@ -21,9 +21,13 @@ beforeEach(async () => {
   let pending: { version: string; currentVersion: string } | null = null;
   mocks.invoke.mockImplementation(async (command, args) => {
     if (command !== "update_restart_pending") return null;
-    if (!pending && args?.installVersion) {
+    const request = args?.request;
+    if (request?.kind === "checkDrafts" || request?.kind === "prepareRestart") {
+      return { attempt: request.approvedAttempt ? 2 : 1, dirty: false };
+    }
+    if (!pending && request?.kind === "install") {
       await mocks.downloadAndInstall();
-      pending = { version: args.installVersion, currentVersion: "1.0.0" };
+      pending = { version: request.version, currentVersion: "1.0.0" };
     }
     return pending;
   });
@@ -77,9 +81,13 @@ it("L6 fix2 restarts an installed update once window B takes over from window A"
   let pending: { version: string; currentVersion: string } | null = null;
   mocks.invoke.mockImplementation(async (command, args) => {
     if (command !== "update_restart_pending") return null;
-    if (!pending && args?.installVersion) {
+    const request = args?.request;
+    if (request?.kind === "checkDrafts" || request?.kind === "prepareRestart") {
+      return { attempt: request.approvedAttempt ? 2 : 1, dirty: false };
+    }
+    if (!pending && request?.kind === "install") {
       await mocks.downloadAndInstall();
-      pending = { version: args.installVersion, currentVersion: "1.0.0" };
+      pending = { version: request.version, currentVersion: "1.0.0" };
     }
     return pending;
   });
@@ -117,7 +125,11 @@ it("L6 fix3 carries an accepted install through loss of the requesting window", 
   mocks.check.mockResolvedValue({ ...selected, downloadAndInstall: legacyInstall, close: vi.fn(async () => {}) });
   mocks.invoke.mockImplementation(async (command, args) => {
     if (command !== "update_restart_pending") return null;
-    if (args?.installVersion === selected.version) {
+    const request = args?.request;
+    if (request?.kind === "checkDrafts" || request?.kind === "prepareRestart") {
+      return { attempt: request.approvedAttempt ? 2 : 1, dirty: false };
+    }
+    if (request?.kind === "install" && request.version === selected.version) {
       await mocks.downloadAndInstall();
       pending = selected;
     } else if (args?.installing) {

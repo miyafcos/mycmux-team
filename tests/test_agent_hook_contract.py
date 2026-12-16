@@ -141,6 +141,9 @@ def test_bash_two_launches_in_one_shell_receive_fresh_capabilities(tmp_path: Pat
             encoding="utf-8",
             errors="replace",
             timeout=10,
+            # Git Bash leaves a shared console on code page 65001; give it its own hidden console so
+            # later tests in the same run keep the console they started with (the perf-report tests need 932).
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
     assert_two_launches(server, capture)
 

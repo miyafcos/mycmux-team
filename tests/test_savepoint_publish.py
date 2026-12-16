@@ -183,14 +183,18 @@ def test_records_r2_recovers_the_newest_readable_backup(tmp_path: Path) -> None:
         sp.read_head_manifest_with_recovery(head)
 
 
-def test_records_r2_hybrid_uuid_accepts_only_canonical_grouping(tmp_path: Path) -> None:
+def test_hybrid_publish_requires_canonical_grouping_but_reads_legacy_heads(tmp_path: Path) -> None:
     cases = json.loads((REPO_ROOT / "tests/fixtures/savepoint-heads.json").read_text(encoding="utf-8"))
 
     def identity(session: str):
         return sp.manifest_identity({"agent_kind": "claude-codex", "agent_session_id": session})
 
-    for valid in [cases["first"], cases["first"].upper()]:
+    compact = cases["legacy_hybrid_uuid"]
+    for valid in [cases["first"], cases["first"].upper(), compact, compact.upper()]:
         assert identity(valid) == ("claude-codex", valid)
+    write_fixture_transcript(tmp_path / "projects", CWD_WIN, compact)
+    with pytest.raises(ValueError, match="exact UUID"):
+        run_publish(tmp_path, agent_kind="claude-codex", session=compact)
     for invalid in cases["invalid_hybrid_uuids"]:
         with pytest.raises(ValueError):
             identity(invalid)
@@ -269,6 +273,23 @@ def test_savepoint_head_checks_kind_and_never_reclaims_a_vacant_short_name(tmp_p
     with pytest.raises(RuntimeError, match="identity"):
         run_publish(tmp_path, record_kind="final")
     assert json.loads((full / "manifest.json").read_text(encoding="utf-8")) == foreign
+
+
+def test_legacy_hybrid_head_is_not_overwritten_by_a_canonical_publish(tmp_path: Path) -> None:
+    compact = SESSION_ID.replace("-", "")
+    head = tmp_path / "online" / f"alice_claude-codex_{compact[:8]}"
+    (head / "transcript").mkdir(parents=True)
+    original = {"agent_kind": "claude-codex", "agent_session_id": compact}
+    (head / "manifest.json").write_text(json.dumps(original), encoding="utf-8")
+    transcript = head / "transcript" / f"{compact}.jsonl"
+    transcript.write_text("original\n", encoding="utf-8")
+
+    saved = Path(run_publish(tmp_path, agent_kind="claude-codex")["bundle_dir"])
+    assert saved == head.parent / f"alice_claude-codex_{SESSION_ID}"
+    assert sp.read_head_manifest_with_recovery(saved)["agent_session_id"] == SESSION_ID
+    assert (saved / "transcript" / f"{SESSION_ID}.jsonl").is_file()
+    assert sp.read_head_manifest_with_recovery(head) == original
+    assert transcript.read_text(encoding="utf-8") == "original\n"
 
 
 def test_savepoint_legacy_claude_identity_keeps_head(tmp_path):

@@ -1,4 +1,4 @@
-import { seededRandom, type NightRect, type NightSceneLayout } from "./hanabiScene";
+import { seededRandom } from "./hanabiScene";
 import type { HanabiScene, SceneScenery } from "./hanabiScenery";
 import type { WatersideId } from "./hanabiScenes";
 
@@ -69,21 +69,6 @@ export function createWatersideMotion(id: WatersideId, art: SceneScenery, scene:
     }
   }
   return { id, paths };
-}
-
-/** Fade out before a complete sprite, including its light and wake, touches any reading surface. */
-export function motionClearance(layout: NightSceneLayout, x: number, y: number, rx: number, ry: number) {
-  let d = x - rx - (layout.sidebarWidth ?? 0);
-  const measure = (rect: NightRect) => {
-    d = Math.min(d, Math.max(rect.left - x - rx, x - rx - rect.right, rect.top - y - ry, y - ry - rect.bottom));
-  };
-  if (layout.motionRects) {
-    for (const rect of layout.motionRects) measure(rect);
-  } else {
-    if (layout.conversationRect) measure(layout.conversationRect);
-    if (layout.inputRect) measure(layout.inputRect);
-  }
-  return clamp((d - 10) / 28);
 }
 
 export function watersidePoint(id: WatersideId, path: WaterPath, seconds: number) {
@@ -167,17 +152,6 @@ function lantern(ctx: CanvasRenderingContext2D, x: number, y: number, p: number,
   }
 }
 
-/** In a maximized terminal a completely covered route keeps its subject at rest.
- * Partial occlusion fades the travelling sprite as it approaches the text. */
-export function routeCovered(id: WatersideId, path: WaterPath, rect: NightRect): boolean {
-  const airborne = id === "firefly-marsh";
-  const x0 = airborne ? path.x - path.dx : Math.min(path.x, path.x + path.dx);
-  const x1 = airborne ? path.x + path.dx : Math.max(path.x, path.x + path.dx);
-  const y0 = path.y - (airborne ? path.dy : path.size);
-  const y1 = path.y + path.dy + (airborne ? 0 : path.size);
-  return rect.left <= x0 && rect.right >= x1 && rect.top <= y0 && rect.bottom >= y1;
-}
-
 export function paintWatersideMotion(ctx: CanvasRenderingContext2D, scene: HanabiScene, flow: WatersideMotion, timeMs: number) {
   const seconds = timeMs / 1000;
   const { id, paths } = flow;
@@ -189,24 +163,16 @@ export function paintWatersideMotion(ctx: CanvasRenderingContext2D, scene: Hanab
     for (let i = 0; i < 9; i++) {
       const y = bank.y + p * (1 + 4 * i);
       const x = axis + Math.sin(i * 2.3 + seconds * 0.63) * radius * 0.5;
-      const a = motionClearance(scene.layout, x, y, radius * 0.5, p);
-      if (a <= 0) continue;
-      ctx.globalAlpha = a * (0.23 + 0.12 * Math.sin(seconds * 1.05 + i));
+      ctx.globalAlpha = 0.23 + 0.12 * Math.sin(seconds * 1.05 + i);
       ctx.fillRect(x - radius * 0.38, y, radius * 0.76, p);
     }
   }
   for (let i = 0; i < paths.length; i++) {
     const path = paths[i], p = path.size;
-    const resting = scene.layout.motionRects?.some(rect => routeCovered(id, path, rect));
-    const localTime = resting ? 0 : seconds;
-    const { x, y, alpha, size } = watersidePoint(id, path, localTime);
-    const margin = (id === "harbor-dawn" ? 15 : id === "lantern-river" ? 10 : 6) * p;
-    // Resting lights sit on top of the cached reading layer. Leave room for
-    // the bright core and overlapping halos even under a clear terminal.
-    const a = alpha * (resting ? 0.08 : motionClearance(scene.layout, x, y, margin, margin));
+    const { x, y, alpha: a, size } = watersidePoint(id, path, seconds);
     if (a <= 0) continue;
-    if (id === "harbor-dawn") boat(ctx, x, y, p, Math.sign(path.dx), a, localTime);
-    else if (id === "lantern-river") lantern(ctx, x, y, size ?? p, a, localTime + path.phase * turn, i % 3 === 0);
+    if (id === "harbor-dawn") boat(ctx, x, y, p, Math.sign(path.dx), a, seconds);
+    else if (id === "lantern-river") lantern(ctx, x, y, size ?? p, a, seconds + path.phase * turn, i % 3 === 0);
     else {
       ctx.fillStyle = i % 4 ? "#cafe6f" : "#6ffbc0";
       // Terraced halos keep the pixel art look without an opaque square.
@@ -215,7 +181,7 @@ export function paintWatersideMotion(ctx: CanvasRenderingContext2D, scene: Hanab
       ctx.fillRect(x - p * 2, y - p * 4, 4 * p, 8 * p);
       ctx.globalAlpha = a * 0.088;
       ctx.fillRect(x - p * 3, y - p * 3, 6 * p, 6 * p);
-      const tail = watersidePoint(id, path, localTime - 0.22);
+      const tail = watersidePoint(id, path, seconds - 0.22);
       ctx.globalAlpha = a * 0.18;
       ctx.fillRect(tail.x - p / 2, tail.y - p / 2, p, p);
       ctx.globalAlpha = a * 0.38;

@@ -88,6 +88,25 @@ def convert_bundle_to_codex(bundle: Path) -> None:
     manifest_path.write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
 
 
+def test_legacy_hybrid_join_uses_only_the_original_transcript_stem(tmp_path: Path) -> None:
+    bundle = make_bundle(tmp_path / "online")
+    path = bundle / "manifest.json"
+    manifest = json.loads(path.read_text(encoding="utf-8"))
+    compact = SESSION_ID.replace("-", "")
+    manifest.update(agent_kind="claude-codex", agent_session_id=compact, claude_session_id=None)
+    path.write_text(json.dumps(manifest), encoding="utf-8")
+    with pytest.raises(FileNotFoundError):
+        run_join(tmp_path, bundle, "full")
+
+    original = bundle / "transcript" / f"{compact}.jsonl"
+    contents = json.dumps({"type": "user", "sessionId": compact}) + "\n"
+    original.write_text(contents, encoding="utf-8")
+    joined = run_join(tmp_path, bundle, "full")
+    assert joined["source_session_id"] == compact
+    assert sj.transcript_io_path(Path(joined["transplanted_jsonl"])).read_text(encoding="utf-8") == contents
+    assert original.read_text(encoding="utf-8") == contents
+
+
 def test_hybrid_join_uses_wrapper_root_and_keeps_the_bundle(tmp_path: Path) -> None:
     home = tmp_path / "home"
     home.mkdir()

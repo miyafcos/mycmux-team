@@ -239,16 +239,53 @@ pub(crate) fn clear_hook_session_mapping(map_dir: &Path, session_id: &str) {
     hook_mappings().lock().unwrap_or_else(|p| p.into_inner()).remove(&path);
 }
 
+// A verified process identifies the conversation, but both Claude variants
+// report provider "claude". Its default is not evidence for later hooks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HookMappingKind {
+    ClaudeFallback,
+    Confirmed(&'static str),
+}
+
+impl HookMappingKind {
+    pub(crate) fn from_claude_kind(kind: &str) -> Option<Self> {
+        match kind {
+            "claude" => Some(Self::Confirmed("claude")),
+            "claude-codex" => Some(Self::Confirmed("claude-codex")),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::ClaudeFallback => "claude",
+            Self::Confirmed(kind) => kind,
+        }
+    }
+}
+
 pub(crate) fn write_hook_session_mapping(
-    map_dir: &Path, terminal_session_id: &str, provider: &str, provider_session_id: &str,
-) -> Result<(), &'static str> {
-    write_hook_session_mapping_with(map_dir, terminal_session_id, provider, provider_session_id, write_text_file_atomic)
+    map_dir: &Path,
+    terminal_session_id: &str,
+    provider: &str,
+    provider_session_id: &str,
+    previous: Option<HookMappingKind>,
+) -> Result<HookMappingKind, &'static str> {
+    write_hook_session_mapping_with(
+        map_dir, terminal_session_id, provider, provider_session_id, previous, write_text_file_atomic,
+    )
 }
 
 fn write_hook_session_mapping_with(
-    map_dir: &Path, terminal_session_id: &str, provider: &str, provider_session_id: &str,
+    map_dir: &Path,
+    terminal_session_id: &str,
+    provider: &str,
+    provider_session_id: &str,
+    previous: Option<HookMappingKind>,
     write: impl FnOnce(&Path, &str) -> Result<(), String>,
-) -> Result<(), &'static str> {
+) -> Result<HookMappingKind, &'static str> {
+    use HookMappingKind::{ClaudeFallback, Confirmed};
+
     if !is_safe_mapping_id(terminal_session_id) || !is_safe_mapping_id(provider_session_id) {
         return Err("malformed");
     }
@@ -258,19 +295,33 @@ fn write_hook_session_mapping_with(
     let _guard = gate.lock().unwrap_or_else(|p| p.into_inner());
     let mappings = read_session_mapping_files_unlocked(map_dir, [terminal_session_id]);
     let existing = mappings.get(terminal_session_id);
-    let kind = match existing.and_then(|mapping| mapping.agent_kind.as_deref()) {
-        Some("claude-codex") if provider == "claude" => "claude-codex",
-        Some(kind) if kind == provider => kind,
-        None => provider,
+    let existing_kind = existing.and_then(|mapping| mapping.agent_kind.as_deref());
+    let same_session = existing.is_some_and(|mapping| mapping.session_id == provider_session_id);
+    // Check compatibility under the write lock even for an already known kind.
+    let resolved = match (provider, existing_kind) {
+        ("claude", None | Some("claude" | "claude-codex")) => match previous {
+            Some(known @ Confirmed("claude" | "claude-codex")) => known,
+            Some(Confirmed(_)) => return Err("wrong_provider"),
+            // The launcher can finish after SessionStart. Ignore a child's
+            // different id and never confirm a read of our own default.
+            Some(ClaudeFallback) if same_session && existing_kind == Some("claude-codex") => {
+                Confirmed("claude-codex")
+            }
+            Some(ClaudeFallback) => ClaudeFallback,
+            None => existing_kind.and_then(HookMappingKind::from_claude_kind).unwrap_or(ClaudeFallback),
+        },
+        ("codex", None | Some("codex")) => Confirmed("codex"),
+        ("grok", None | Some("grok")) => Confirmed("grok"),
         _ => return Err("wrong_provider"),
     };
-    if existing.is_none_or(|mapping| mapping.session_id != provider_session_id) {
+    let kind = resolved.as_str();
+    if existing_kind != Some(kind) || !same_session {
         write(&path, &format!("{kind}:{provider_session_id}\n")).map_err(|_| "queue_dropped")?;
     }
     hook_mappings().lock().unwrap_or_else(|p| p.into_inner()).insert(path, AgentSessionMapping {
         agent_kind: Some(kind.to_string()), session_id: provider_session_id.to_string(), hook_confirmed: true,
     });
-    Ok(())
+    Ok(resolved)
 }
 
 pub(crate) fn agent_mappings_for_ids<I, S>(session_ids: I) -> HashMap<String, AgentSessionMapping>
@@ -482,6 +533,30 @@ mod tests {
     }
 
     #[test]
+    fn verified_claude_kind_repairs_a_missing_file_but_respects_other_providers() {
+        use super::*;
+        use std::fs;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pane-a.txt");
+        let sync = || {
+            write_hook_session_mapping(
+                dir.path(),
+                "pane-a",
+                "claude",
+                "own",
+                Some(HookMappingKind::Confirmed("claude-codex")),
+            )
+        };
+        assert_eq!(sync(), Ok(HookMappingKind::Confirmed("claude-codex")));
+        assert_eq!(fs::read_to_string(&path).unwrap(), "claude-codex:own\n");
+        for foreign in ["codex:external\n", "grok:external\n"] {
+            fs::write(&path, foreign).unwrap();
+            assert_eq!(sync(), Err("wrong_provider"));
+            assert_eq!(fs::read_to_string(&path).unwrap(), foreign);
+        }
+    }
+
+    #[test]
     fn hook_fsync_releases_global_lock_but_stale_same_pane_monitor_cannot_overwrite() {
         use super::*;
         let dir = tempfile::tempdir().unwrap();
@@ -490,7 +565,7 @@ mod tests {
         let (release_tx, release_rx) = std::sync::mpsc::channel();
         std::thread::scope(|scope| {
             let dir = dir.path();
-            let hook = scope.spawn(move || write_hook_session_mapping_with(dir, "pane-a", "codex", "new", |path, contents| {
+            let hook = scope.spawn(move || write_hook_session_mapping_with(dir, "pane-a", "codex", "new", None, |path, contents| {
                 started_tx.send(()).unwrap();
                 release_rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
                 write_text_file_atomic(path, contents)
@@ -698,7 +773,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let tab = "11111111-aaaa-4aaa-8aaa-aaaaaaaaaaa1";
         let composite = format!("pty-5231da42-1111-4111-8111-111111111111-bb391b49-3333-4333-8333-333333333333-{tab}");
-        write_hook_session_mapping(dir.path(), &composite, "claude", "hook-session").unwrap();
+        write_hook_session_mapping(dir.path(), &composite, "claude", "hook-session", None).unwrap();
         write_session_mapping_file_to_dir(dir.path(), tab, "claude", "stale-tick").unwrap();
         let mappings = read_session_mapping_files_for_ids(dir.path(), [tab]);
         assert!(mappings[tab].hook_confirmed);
@@ -708,7 +783,7 @@ mod tests {
         assert!(!read_session_mapping_files_for_ids(dir.path(), [tab])[tab].hook_confirmed);
         write_session_mapping_file_to_dir(dir.path(), tab, "claude", "successor").unwrap();
         assert_eq!(read_session_mapping_files_for_ids(dir.path(), [tab])[tab].session_id, "successor");
-        write_hook_session_mapping(dir.path(), tab, "claude", "hook-session").unwrap();
+        write_hook_session_mapping(dir.path(), tab, "claude", "hook-session", None).unwrap();
         remove_session_mapping_file_from_dir(dir.path(), &composite).unwrap();
         write_session_mapping_file_to_dir(dir.path(), tab, "codex", "new-process").unwrap();
         assert_eq!(read_session_mapping_files_for_ids(dir.path(), [tab])[tab].session_id, "new-process");

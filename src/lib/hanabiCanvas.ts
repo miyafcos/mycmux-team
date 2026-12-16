@@ -1,5 +1,4 @@
-import { motionClearance } from "./hanabiWaterside";
-import { nightBranchExtent, nightEmissionColor, nightRaySections, nightFireworkFrame, nightFireworkLight, nightMeteor, nightSkyColor, nightSnowAsterisk, nightTreeBranches, nightParticle, seededRandom, snowPosition, starOpacity, type NightFirework, type NightRect, type NightTree, type WinterNightScene } from "./hanabiScene";
+import { nightBranchExtent, nightEmissionColor, nightRaySections, nightFireworkFrame, nightFireworkLight, nightMeteor, nightSkyColor, nightSnowAsterisk, nightTreeBranches, nightParticle, seededRandom, snowPosition, starOpacity, type NightFirework, type NightTree, type WinterNightScene } from "./hanabiScene";
 import { paintSceneryStill, paintSceneryLife, scenerySkyColor, clipSceneryWater, type HanabiScene } from "./hanabiScenery";
 
 /** Build clumps from the tip down. All needles stay inside the same stepped
@@ -197,17 +196,11 @@ function twinkle(ctx: CanvasRenderingContext2D, scene: HanabiScene, time: number
   ctx.fillStyle = "#fdf3dd";
   for (const star of scene.stars) {
     if (!star.cross || star.y > scene.height * 0.42) continue;
-    const clearance = motionClearance(scene.layout, star.x, star.y, 6, 6);
-    if (clearance <= 0) continue;
-    ctx.globalAlpha = clearance * Math.max(0, starOpacity(star, time) / star.alpha - 0.67);
+    ctx.globalAlpha = Math.max(0, starOpacity(star, time) / star.alpha - 0.67);
     ctx.fillRect(star.x - 4, star.y, 9, 1);
     ctx.fillRect(star.x, star.y - 4, 1, 9);
   }
   ctx.globalAlpha = 1;
-}
-
-function quietScene(scene: HanabiScene) {
-  return scene.layout.motionRects || scene.scenery?.flow || scene.scenery?.illustration;
 }
 
 /** Render only on resize. Ordered dithering + seeded grain prevents sky bands. */
@@ -253,16 +246,14 @@ export function paintNightStill(ctx: CanvasRenderingContext2D, scene: HanabiScen
 function paintHouseLife(ctx: CanvasRenderingContext2D, scene: WinterNightScene, time: number) {
   const { x, y, width: w, height: h } = scene.house;
   const p = scene.pixel, snap = (n: number) => Math.round(n / p) * p;
-  const free = motionClearance(scene.layout, x + w / 2, y - h, w, h * 3);
-  if (free === 0) return;
-  ctx.globalAlpha = free * (0.28 + 0.08 * Math.sin(time / 2600) + 0.04 * Math.sin(time / 1700 + 1));
+  ctx.globalAlpha = 0.28 + 0.08 * Math.sin(time / 2600) + 0.04 * Math.sin(time / 1700 + 1);
   ctx.fillStyle = "#f3bf89";
   for (const offset of [0.17, 0.7]) ctx.fillRect(snap(x + w * offset), snap(y - h * 0.72), p * 2, p * 2);
-  ctx.globalAlpha = 0.055 * free; ctx.fillStyle = "#dfc2a1";
+  ctx.globalAlpha = 0.055; ctx.fillStyle = "#dfc2a1";
   ctx.fillRect(snap(x + w * 0.12), snap(y - h * 0.8), snap(w * 0.83), snap(h * 0.7));
   for (let puff = 0; puff < 5; puff += 1) {
     const phase = ((time / 6000 + puff / 5) % 1 + 1) % 1;
-    ctx.globalAlpha = Math.sin(phase * Math.PI) * 0.19 * free; ctx.fillStyle = "#b9b0ce";
+    ctx.globalAlpha = Math.sin(phase * Math.PI) * 0.19; ctx.fillStyle = "#b9b0ce";
     const size = snap(p * (1 + phase * 2));
     ctx.fillRect(snap(x + w * 0.85 + Math.sin(phase * 3 + puff) * p + phase * p * 4),
       snap(y - h * 1.85 - phase * p * 11), size, size);
@@ -270,19 +261,19 @@ function paintHouseLife(ctx: CanvasRenderingContext2D, scene: WinterNightScene, 
   ctx.globalAlpha = 1;
 }
 
-function paintFirework(ctx: CanvasRenderingContext2D, scene: HanabiScene, firework: NightFirework, time: number, backdrop?: { color: string; opacity: number }, maskReading = true) {
+interface TerminalTint { color: string; opacity: number }
+
+function paintFirework(ctx: CanvasRenderingContext2D, scene: HanabiScene, firework: NightFirework, time: number, backdrop?: TerminalTint) {
   const launch = (time - firework.startedAt) / firework.launchMs;
   if (launch < 0) return;
   // Every emitted pixel is light. Alpha alone removes it, never an opaque grey.
   ctx.globalCompositeOperation = "lighter";
   const sky = scene.scenery ? scenerySkyColor(scene.scenery.id, firework.y / scene.height, scene.layout.lightSky) : nightSkyColor(firework.y / scene.height);
-  // On a full terminal keep a subdued completion cue, even if no open sky remains.
-  const intensity = quietScene(scene) && backdrop ? 0.05 : 1;
   const emissionColor = (color: string, halo = 0) => {
     if (!scene.scenery && !backdrop) return nightEmissionColor(color, firework.y / scene.height, halo);
     const channels = sky.map((channel, index) => {
       const ground = backdrop ? channel * (1 - backdrop.opacity) + parseInt(backdrop.color.slice(1 + index * 2, 3 + index * 2), 16) * backdrop.opacity : channel;
-      return Math.max(0, Math.round(intensity * (parseInt(color.slice(1 + index * 2, 3 + index * 2), 16) - ground - [240,138,108][index] * halo)));
+      return Math.max(0, Math.round(parseInt(color.slice(1 + index * 2, 3 + index * 2), 16) - ground - [240,138,108][index] * halo));
     });
     return `rgb(${channels.join(",")})`;
   };
@@ -306,7 +297,7 @@ function paintFirework(ctx: CanvasRenderingContext2D, scene: HanabiScene, firewo
     const radius = firework.radius * 2.4;
     const glow = ctx.createRadialGradient(firework.x, firework.y, 0, firework.x, firework.y, radius);
     glow.addColorStop(0, firework.color); glow.addColorStop(1, "transparent");
-    ctx.globalAlpha = frame.flash * intensity; ctx.fillStyle = glow;
+    ctx.globalAlpha = frame.flash; ctx.fillStyle = glow;
     ctx.fillRect(firework.x - radius, firework.y - radius, radius * 2, radius * 2);
     ctx.strokeStyle = emission; ctx.lineWidth = scene.pixel;
     for (const tree of scene.trees) {
@@ -320,10 +311,12 @@ function paintFirework(ctx: CanvasRenderingContext2D, scene: HanabiScene, firewo
     const radius = firework.radius * 0.4;
     const glow = ctx.createRadialGradient(firework.x, firework.y, 0, firework.x, firework.y, radius);
     glow.addColorStop(0, "rgba(240,138,108,0.22)"); glow.addColorStop(1, "rgba(240,138,108,0)");
-    ctx.globalAlpha = light.glowAlpha * intensity; ctx.fillStyle = glow;
+    ctx.globalAlpha = light.glowAlpha; ctx.fillStyle = glow;
     ctx.fillRect(firework.x - radius, firework.y - radius, radius * 2, radius * 2);
   }
-  const reading = maskReading ? scene.layout.conversationRect : undefined;
+  // Only the part crossing a message is half lit. Terminal light is drawn
+  // above its own tint, so it always uses the full emission.
+  const reading = backdrop ? undefined : scene.layout.conversationRect;
   const pointOpacity = (x: number, y: number) => reading && x >= reading.left && x < reading.right && y >= reading.top && y < reading.bottom ? 0.5 : 1;
   const strokeRay = (ax: number, ay: number, bx: number, by: number, alpha: number) => {
     for (const part of nightRaySections(ax, ay, bx, by, reading)) {
@@ -362,7 +355,7 @@ function paintFirework(ctx: CanvasRenderingContext2D, scene: HanabiScene, firewo
   ctx.fillStyle = firework.style === "ring" ? emission : emissionColor(firework.core);
   for (const ray of firework.rays) {
     const point = nightParticle(firework, ray, frame.progress);
-    const crackle = !quietScene(scene) && frame.progress > 0.65 ? Math.max(0, Math.sin(time / 31 + ray.phase * 15)) : 1;
+    const crackle = frame.progress > 0.65 ? Math.max(0, Math.sin(time / 31 + ray.phase * 15)) : 1;
     if (firework.style === "ring") {
       const previous = nightParticle(firework, ray, Math.max(0, frame.progress - 0.045));
       ctx.globalAlpha = pointOpacity(previous.x, previous.y) * light.alpha * 0.3;
@@ -400,21 +393,20 @@ export function paintWinterNight(
   if (reducedMotion) return;
   const meteor = scene.scenery?.flow ? null : nightMeteor(scene, time);
   if (meteor) {
-    ctx.globalAlpha = meteor.alpha * motionClearance(scene.layout, meteor.x - 19, meteor.y - 10, 21, 12); ctx.strokeStyle = "#cbc7e6"; ctx.lineWidth = 1;
+    ctx.globalAlpha = meteor.alpha; ctx.strokeStyle = "#cbc7e6"; ctx.lineWidth = 1;
     ctx.beginPath(); ctx.moveTo(meteor.x - 38, meteor.y - 19); ctx.lineTo(meteor.x, meteor.y); ctx.stroke(); ctx.globalAlpha = 1;
   }
   for (const flake of scene.scenery ? [] : scene.snow) {
     const point = snowPosition(flake, scene, time);
     const fade = Math.max(0, Math.min(1, point.y / 20, (scene.height - point.y) / 20, (scene.width - point.x) / 20));
-    const opacity = fade * motionClearance(scene.layout, point.x, point.y, 6, 6);
-    if (!opacity) continue;
-    ctx.globalAlpha = [0.24, 0.4, 0.56][flake.layer] * opacity; ctx.fillStyle = "#d5d5ec";
+    if (!fade) continue;
+    ctx.globalAlpha = [0.24, 0.4, 0.56][flake.layer] * fade; ctx.fillStyle = "#d5d5ec";
     if (flake.layer === 2) {
       for (const pixel of nightSnowAsterisk(point.x, point.y)) ctx.fillRect(pixel.x, pixel.y, pixel.width, pixel.height);
     } else ctx.fillRect(Math.round(point.x), Math.round(point.y), Math.round(flake.size), Math.round(flake.size));
   }
   ctx.globalAlpha = 1;
-  paintNightFireworks(ctx, scene, time, fireworks);
+  if (fireworks.length) paintNightFireworks(ctx, scene, time, fireworks);
 }
 
 /** Keep the ink legible over snowcaps, planets and lamps. Compress only the
@@ -436,42 +428,22 @@ export function softenReadingHighlights(ctx: CanvasRenderingContext2D, scene: Ha
   ctx.restore();
 }
 
-// Intersect each exclusion separately so overlapping rectangles never reopen a hole.
-function clipOutside(ctx: CanvasRenderingContext2D, scene: HanabiScene, rects: readonly NightRect[]) {
-  for (const r of rects) {
-    ctx.beginPath();
-    ctx.rect(0, 0, scene.width, scene.height);
-    ctx.rect(r.left - 10, r.top - 10, r.right - r.left + 20, r.bottom - r.top + 20);
-    ctx.clip("evenodd");
-  }
-}
-
-/** A theme without a dedicated terminal canvas still needs a completion cue
- * when a terminal fills the window. The CSS tint is owned by the terminal. */
-export function paintTerminalCue(ctx: CanvasRenderingContext2D, scene: HanabiScene, time: number,
-  fireworks: readonly NightFirework[], terminals: readonly NightRect[], text: readonly NightRect[]) {
-  if (!terminals.length || !fireworks.length) return;
-  ctx.save();
-  ctx.beginPath();
-  for (const r of terminals) ctx.rect(r.left, r.top, r.right - r.left, r.bottom - r.top);
-  ctx.clip();
-  clipOutside(ctx, scene, text);
-  for (const f of fireworks) paintFirework(ctx, scene, f, time, { color: "#000000", opacity: 0 }, false);
-  ctx.restore();
+/** Standalone canvases include the water. A terminal copies it from the sky. */
+export function paintNightFireworks(ctx: CanvasRenderingContext2D, scene: HanabiScene, time: number,
+  fireworks: readonly NightFirework[], backdrop?: TerminalTint) {
+  paintNightBursts(ctx, scene, time, fireworks, backdrop);
+  if (!backdrop) paintNightReflections(ctx, scene, time, fireworks);
 }
 
 /** Light is composited after the surface tint, before terminal text. */
-export function paintNightFireworks(ctx: CanvasRenderingContext2D, scene: HanabiScene, time: number,
-  fireworks: readonly NightFirework[], backdrop?: { color: string; opacity: number }) {
-  // Terminal light has its own pass. Scenes with reading regions attenuate it there
-  // and keep the main burst out of the text rectangles on the underlying sky.
-  const protectedSky = quietScene(scene) && !backdrop && fireworks.length ? scene.layout.motionRects : undefined;
-  if (protectedSky?.length) {
-    ctx.save();
-    clipOutside(ctx, scene, protectedSky);
-  }
-  for (const firework of fireworks) paintFirework(ctx, scene, firework, time, backdrop, !backdrop);
-  if (scene.scenery?.id === "summer-seaside" && fireworks.length && !backdrop) {
+export function paintNightBursts(ctx: CanvasRenderingContext2D, scene: HanabiScene, time: number,
+  fireworks: readonly NightFirework[], backdrop?: TerminalTint) {
+  for (const firework of fireworks) paintFirework(ctx, scene, firework, time, backdrop);
+}
+
+export function paintNightReflections(ctx: CanvasRenderingContext2D, scene: HanabiScene, time: number,
+  fireworks: readonly NightFirework[]) {
+  if (scene.scenery?.id === "summer-seaside" && fireworks.length) {
     const art = scene.scenery, horizon = art.horizon, p = scene.pixel;
     // The water breaks each ray into short horizontal glints. Project the
     // particles once instead of filtering a second, inverted fireworks pass.
@@ -500,5 +472,4 @@ export function paintNightFireworks(ctx: CanvasRenderingContext2D, scene: Hanabi
     }
     ctx.restore();
   }
-  if (protectedSky?.length) ctx.restore();
 }

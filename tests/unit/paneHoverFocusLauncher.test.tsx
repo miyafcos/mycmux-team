@@ -117,8 +117,10 @@ describe("launcher hover and approved popover protection", () => {
   });
 });
 
-it("L6 fix2 opens the original extended drive path locally when PDF preview fails", async () => {
-  const uri = String.raw`\\?\X:\reports\fixture.pdf`;
+it.each([
+  String.raw`\\?\X:\reports\fixture.pdf`,
+  String.raw`\\fileserver.example.test\share\doc.html`,
+])("passes %s unchanged to the default app when terminal preview fails", async uri => {
   const previous = mocks.invoke.getMockImplementation()!;
   mocks.invoke.mockImplementation((name: string, args: unknown) =>
     name === "preview_artifact_uri_for_session_v2" ? Promise.reject(new Error("fixture preview rejected"))

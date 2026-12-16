@@ -58,25 +58,82 @@ fn has_local_windows_prefix(value: &str) -> bool {
         return matches!(rest.as_bytes(), [drive, b':', b'\\', ..] if drive.is_ascii_alphabetic());
     }
     // Compare the entire host, never a prefix of a longer server name.
-    value[2..].split_once(['/', '\\']).is_some_and(|(host, _)| {
-        host.eq_ignore_ascii_case("wsl$") || host.eq_ignore_ascii_case("wsl.localhost")
-    })
+    value[2..]
+        .split_once(['/', '\\'])
+        .is_some_and(|(host, _)| is_wsl_host(host))
+}
+
+pub(super) fn is_wsl_host(host: &str) -> bool {
+    host.eq_ignore_ascii_case("wsl$") || host.eq_ignore_ascii_case("wsl.localhost")
+}
+
+/// Background link detection checks a terminal candidate before it knows
+/// exactly where the path ends. Never probe a server to find that boundary.
+pub(crate) fn has_local_prefix(value: &str) -> bool {
+    if cfg!(windows) {
+        has_local_windows_prefix(value)
+    } else {
+        !starts_with_two_separators(value)
+    }
 }
 
 /// Check the spelling that will actually reach the file system, including
 /// after any repairs to a path copied from terminal output.
 pub(super) fn is_local_file_target(value: &str) -> bool {
-    let local_prefix = if cfg!(windows) {
-        has_local_windows_prefix(value)
-    } else {
-        !starts_with_two_separators(value)
+    has_local_prefix(value) && !value.contains("://") && has_safe_components(Path::new(value))
+}
+
+fn has_safe_components(path: &Path) -> bool {
+    path.components().all(|component| match component {
+        Component::Normal(segment) => is_safe_path_segment(&segment.to_string_lossy()),
+        _ => true,
+    })
+}
+
+/// Only an explicit file action can use an ordinary Windows share. The server
+/// and share live in the prefix, outside the normal path components.
+pub(super) fn document_share(path: &Path) -> Option<(&str, &str)> {
+    let Component::Prefix(prefix) = path.components().next()? else {
+        return None;
     };
-    local_prefix
-        && !value.contains("://")
-        && Path::new(value).components().all(|component| match component {
-            Component::Normal(segment) => is_safe_path_segment(&segment.to_string_lossy()),
-            _ => true,
-        })
+    let std::path::Prefix::UNC(server, share) = prefix.kind() else {
+        return None;
+    };
+    let (server, share) = (server.to_str()?, share.to_str()?);
+    for name in [server, share] {
+        if name.trim_matches([' ', '.']).is_empty()
+            || name.contains(['?', '*', '"', '<', '>', '|'])
+            || !is_safe_path_segment(name)
+        {
+            return None;
+        }
+    }
+    if ["pipe", "mailslot", "ipc$"]
+        .iter()
+        .any(|s| share.eq_ignore_ascii_case(s))
+    {
+        return None;
+    }
+    has_safe_components(path).then_some((server, share))
+}
+
+#[cfg(windows)]
+pub(super) fn same_document_share(original: (&str, &str), resolved: &Path) -> bool {
+    // Windows may add the verbatim prefix while canonicalizing an ordinary UNC
+    // path. Accept it only as an identity, never as a caller-supplied path.
+    let value = resolved.to_string_lossy();
+    let ordinary = if value
+        .get(..8)
+        .is_some_and(|s| s.eq_ignore_ascii_case(r"\\?\UNC\"))
+    {
+        format!(r"\\{}", &value[8..]).into()
+    } else {
+        value
+    };
+    document_share(Path::new(&*ordinary)).is_some_and(|(server, share)| {
+        (server.eq_ignore_ascii_case(original.0) || is_wsl_host(server) && is_wsl_host(original.0))
+            && share.eq_ignore_ascii_case(original.1)
+    })
 }
 
 /// Resolves `.` and `..` without touching the disk, and refuses a path that

@@ -158,7 +158,7 @@ spawn 直後に親が `python ~/.claude/skills/session-dispatch/scripts/dispatch
   そのタブへの次の閉じる要求と別の便への引き継ぎは、タブが一覧から消えるか手で解くまで断られる。
   要求の最中に別の書き手が台帳を `closed` にし、要求も閉じたと確かめられなかった (時間切れ・応答の誤り) ときも同じ `DONE-VERIFIED-CLOSE-UNKNOWN` (exit 1) で、要求の前に書いた保留の印が残る。親はタブがまだ一覧にあるかを確かめる
 - 応答の `closed` が真と確かめられない (`DONE-VERIFIED-CLOSE-UNCONFIRMED`・exit 1) → 閉じたとは言えず台帳にも書かない。親は台帳と一覧を見て、手で `close` する
-- 検収の間に親が状態を変えた便 (`DONE-VERIFIED-STATE-CHANGED`・exit 1) → 要求も追記もしない。親は便の今の状態を確かめ、要れば見張りを張り直す
+- 検収の間に親が状態を変えた便 (`DONE-VERIFIED-STATE-CHANGED`・exit 1) → 要求も追記もしない。親は便の今の状態を確かめ、要れば監視を張り直す
 - DONE を扱う前に台帳が `closed` 系・`lost` になっていた便 (`DONE-SETTLED-ELSEWHERE`) → 何も書かず要求も出さない。`closed` 系は exit 0、`lost` は exit 2 (`TAB-GONE` と同じ)
 - 検収が通ったが、台帳が既に別の書き手で `closed` になっていた便 (`DONE-VERIFIED-ALREADY-CLOSED`・exit 0) → 何もしない。この判定は要求の結果に不明な点が無いときだけ (不明なら上の `DONE-VERIFIED-CLOSE-UNKNOWN`)
 - タブは閉じたが台帳への反映が成り立たない → verdict `TAB-CLOSED-LEDGER-PENDING` (exit 4。成功の判定は書かない)。
@@ -184,13 +184,13 @@ DONE.md の「検証手順」を母艦が実行して初めて done。子の「�
 
 - Windows PowerShell で `python3` が使えないときは、この節のコマンド例の `python3` を `py -3` に読み替える (`"$HOME/..."` の引用と `-X utf8` はそのまま使える)。検収後は `python3 -X utf8 "$HOME/.claude/skills/session-dispatch/scripts/dispatch_ledger.py" close --slug <slug> --tab-session-id <tab_session_id>` でタブを閉じ、台帳に `closed` を記録する。ID の全文は当該便の台帳行から取る。表示の `tab_session` 列は末尾24文字。タブが一覧に無い場合は3秒あけた2回の一覧で不在を確かめる。`close` は持ち主の最後の確かめから `close-tab` の要求と closed の追記までを台帳の鍵を持ったまま続けて行う (要求には8秒の時間の上限がある)。mycmux の中で呼び出し元の席を決められない (`MYCMUX_PANE_SESSION_ID` が無く、`MYCMUX_TAB_ID` に当たるタブも一覧に無い) ときは、タブを閉じる要求を出さない。
 - `tab_closed` は今回の `close-tab` がタブの閉鎖を確認したときに真。台帳に追記したかは `wrote` で見る。`already-closed` の応答でも、今回の確認の結果は `tab_closed` に出る。
-- 別の台帳で見張った場合 (`DISPATCH_LEDGER`)、`close`・`reconcile`・`update` と `dispatch_status.py` の台帳も同じ環境変数で決まる (`--ledger` → `DISPATCH_LEDGER` → 既定の場所の順)。環境に置かないときは、サブコマンドの前 (`dispatch_status.py` は引数) に `--ledger <使用中の台帳>` を付ける。空の `--ledger` や空の `DISPATCH_LEDGER` は既定の台帳に化けず、操作の前に誤りで止まる。
+- 別の台帳で監視した場合 (`DISPATCH_LEDGER`)、`close`・`reconcile`・`update` と `dispatch_status.py` の台帳も同じ環境変数で決まる (`--ledger` → `DISPATCH_LEDGER` → 既定の場所の順)。環境に置かないときは、サブコマンドの前 (`dispatch_status.py` は引数) に `--ledger <使用中の台帳>` を付ける。空の `--ledger` や空の `DISPATCH_LEDGER` は既定の台帳に化けず、操作の前に誤りで止まる。
 - `close` の `close-tab` が時間切れ (8 秒) になると、タブが閉じたかどうかは分からない。台帳の便に `close_unknown_tab` が記録され、`close_result` が `unknown` で返る。そのタブへの次の `close` と、同じタブを使う別の便の `append`・`bind` は、タブが一覧から消える (その後 `close` で台帳に記録する) か、確かめた親が `update --slug <slug> --tab-session-id <id> --set close_unknown_tab=` で解くまで断られる。`MYCMUX_RUNTIME_DIR` を置くときは絶対パスにする (`~` を含む値や相対の値は CLI が作業フォルダの下を見るため、`close` と `--apply` は止まる)。
 - 画面で閉じた席や、再起動の復元後も一覧に戻らない席は `python3 -X utf8 "$HOME/.claude/skills/session-dispatch/scripts/dispatch_ledger.py" reconcile` で下見する。`registry_problem` に理由が出た一覧は適用に使えないので、mycmux の復元やプロファイルを確認して下見をやり直す。使える一覧なら `candidate_count`・`needs_review_count`・`candidates_fingerprint` を見る。
 - `superseded_count` は、タブが一覧になく、同じ slug に新しい未閉鎖便があるため候補から外した旧便の数。`sibling_alive_count` は、同じ slug の古い便のタブが一覧にあるため候補から外した新しい便の数。後者を明示的な `close` で片付けると `warning` が出る。slug 単位の読み手で古い便の表示への影響を確認する。
 - `close` が `newer open run` で止まったら、エラーに出た新しい便を先に片付ける。タブ番号があれば上の `close`、番号が無ければ下の `update --spawn-ts` を使う。同じ slug で立て直す前に旧便を片付けておく。
 - 旧便のタブが既に無く台帳だけ閉じる必要があれば、slug 単位の表示への影響を確認して `python3 -X utf8 "$HOME/.claude/skills/session-dispatch/scripts/dispatch_ledger.py" update --slug <slug> --tab-session-id <旧便の tab_session_id> --status closed` を使う。
-- 要検収の件数は、候補の `done`・`close_failed` は DONE の有無にかかわらず、`open`・`running`・`blocked`・`lost` は `done_file_exists` が真の場合に数える。`done_file_exists` は、`done_path` を記録した便ではそのファイル (相対なら記録した絶対の `dir` を起点にする)、無い便では dir の `DONE.md` か `DONE_01.md` などのレーン別の DONE (見張りと同じ決まり) があるかで決まる。起点が決まらない指定 (`dir` が無い・相対) は `done_file_unverified` が真になり、`open`・`running`・`blocked`・`lost` でも要検収に数える。候補 JSON の `status` と `done_file_exists` を見て、親検収と片付けを済ませる。`python3 -X utf8 "$HOME/.claude/skills/session-dispatch/scripts/dispatch_status.py" --no-pin` で状況も確認できる。表の「DONE(要検収)」は dir の DONE.md がある `open`・`running`・`blocked` の表示で、台帳の `done_path` は候補 JSON の方で照合する。
+- 要検収の件数は、候補の `done`・`close_failed` は DONE の有無にかかわらず、`open`・`running`・`blocked`・`lost` は `done_file_exists` が真の場合に数える。`done_file_exists` は、`done_path` を記録した便ではそのファイル (相対なら記録した絶対の `dir` を起点にする)、無い便では dir の `DONE.md` か `DONE_01.md` などのレーン別の DONE (監視と同じ決まり) があるかで決まる。起点が決まらない指定 (`dir` が無い・相対) は `done_file_unverified` が真になり、`open`・`running`・`blocked`・`lost` でも要検収に数える。候補 JSON の `status` と `done_file_exists` を見て、親検収と片付けを済ませる。`python3 -X utf8 "$HOME/.claude/skills/session-dispatch/scripts/dispatch_status.py" --no-pin` で状況も確認できる。表の「DONE(要検収)」は dir の DONE.md がある `open`・`running`・`blocked` の表示で、台帳の `done_path` は候補 JSON の方で照合する。
 - `--apply` は起動・復元が済んだ既定の mycmux で行う。台本は既定外の実行ディレクトリと、空または呼び出し元のタブが欠けた一覧で止める。
 - 片付け後に下見をやり直し、`python3 -X utf8 "$HOME/.claude/skills/session-dispatch/scripts/dispatch_ledger.py" reconcile --apply --expect-candidates <下見の candidate_count> --expect-fingerprint <下見の candidates_fingerprint>` を実行する。3秒あけた2回の一覧で不在を確かめ、候補数と照合値 (slug・spawn_ts・タブ ID・要検収の状態) が下見と一致し、上限 (既定20件) 以内なら控えを取って追記する。件数が同じでも候補が入れ替わっていれば止まるので、下見をやり直して確認する。既定の20件を超えて閉じるには、`--expect-candidates` と `--max-candidates` の両方を明示する。要検収の候補が残っていて閉じてよいと親が確認した場合だけ `--allow-needs-review` を足す。
 - `ledger changed while listing tabs` や `ledger changed before appending closed rows` なら、その後の状態から下見または `close` をやり直す。`close-tab succeeded` の後に台帳のエラーが出たら、閉鎖行があるか先に確かめる。台帳に未反映なら、タブの無い道で `close` を再実行する。追記後の照合エラーでは既に行がある場合があるので、台帳と、表示された控えを確認する。`tab appeared in the second listing` は一覧を確認してから `close` をやり直す。
@@ -232,11 +232,11 @@ DONE.md の「検証手順」を母艦が実行して初めて done。子の「�
 - 引継ぎ書コピペ起動 49 本 = 手動分散の既存実績。本 skill はその自動化
 - 分析レポート: `<調べの作業先>`
 
-## 見張り (dispatch_guard.py) — 2026-09-16 から停止中
+## 監視 (dispatch_guard.py) — 2026-09-16 から停止中
 
-- 常駐の見張りは `~/.claude/dispatch/guard/DISABLED` がある間は動かない (`dispatch_guard.py` の ensure / run / once は何もせず exit 0。doctor と stop は動く)。席の一覧は `/seats` で見る。
+- 常駐の監視は `~/.claude/dispatch/guard/DISABLED` がある間は動かない (`dispatch_guard.py` の ensure / run / once は何もせず exit 0。doctor と stop は動く)。席の一覧は `/seats` で見る。
 - spawn 前に `python -X utf8 ~/.claude/skills/session-dispatch/scripts/dispatch_preflight.py run --cwd <cwd> --spec <spec.md> --json` を実行する。exit 3 は必要な認証経路の不通で spawn を止める。settings.json は変更しない。
 - 人が書いた本文は送らない。
-- dispatch_send の追加フィールド `delivered_confirmed` は、空の入力欄と状態遷移または子ログ増分の観測結果。`guard_pending: true` は見張りへの引き渡しの印で、停止中は誰も拾わない。配送不明時に本文を再送せず、現状を読み直す。
+- dispatch_send の追加フィールド `delivered_confirmed` は、空の入力欄と状態遷移または子ログ増分の観測結果。`guard_pending: true` は監視への引き渡しの印で、停止中は誰も拾わない。配送不明時に本文を再送せず、現状を読み直す。
 - lost は非 active だが CLOSED_STATUSES には含めない。blocked は人待ちとして active に残す。
 - 実機試験は mycmux の委譲元ペイン内で `python -X utf8 ~/.claude/skills/session-dispatch/scripts/dispatch_canary.py --scenario startup,askuser,draft` を実行する。結果は JSON と一時 cwd の result.json。--keep 以外は子ペインを閉じる。試験は最初の失敗で停止する。

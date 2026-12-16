@@ -90,6 +90,7 @@ import { publishTrialWindowFragment, trialClosePresentation, wireTabs, type Tria
 import { closeWorkspaceAfterConfirmation } from "../../src/lib/workspaceClose";
 import { usePaneMetadataStore } from "../../src/stores/paneMetadataStore";
 import { useToastStore } from "../../src/stores/toastStore";
+import { dashboardDraftOwner, discardArtifactDraft, getArtifactDraft, putArtifactDraft } from "../../src/stores/artifactDraftStore";
 
 function trialReceipt(phase: TrialCloseResult["phase"] = "confirm"): TrialCloseResult {
   const targets = wireTabs(useWorkspaceListStore.getState().workspaces, { kind: "window" });
@@ -309,6 +310,42 @@ describe("native close-request path scopes its victims to the closing window", (
     expect(save).toHaveBeenCalledTimes(33);
     expect(useWorkspaceListStore.getState().getWorkspace(current.id)?.panes[0].tabs.map(tab => tab.cwd))
       .toEqual(Array.from({ length: 35 }, (_, index) => "/fixture/work-" + index));
+  });
+
+  it("0912-008 keeps a newly edited document when a trial close reports all targets stopped", async () => {
+    const drafts = await import("../../src/stores/artifactDraftStore");
+    const current = workspace();
+    const pane = current.panes[0];
+    pane.tabs[0].type = "browser";
+    current.panes.push({
+      ...pane, id: "stay", sessionId: "keeper-a", activeTabId: "keeper-a",
+      tabs: [{ id: "keeper-a", sessionId: "keeper-a", agentId: "shell", type: "terminal" }],
+    });
+    current.splitColumns = [[pane.id, "stay"]];
+    useWorkspaceListStore.setState({ workspaces: [current], activeWorkspaceId: current.id });
+    bootTrial();
+    const plan = trialReceipt();
+    plan.targets = plan.targets.filter(target => target.tab.place.paneId === pane.id);
+    const late = {
+      owner: "victim-a", sourcePath: "memo.md", sourceMtimeMs: null, content: "still here",
+      dirty: true, revision: 1, editId: Symbol(),
+    };
+    mocks.wire.mockImplementation(async (_command, value) => {
+      const { action } = (value as { request: { action: string } }).request;
+      if (action === "placement") return { generation: "synthetic-generation", revision: "layout", tabs: [] };
+      if (action !== "confirm") return plan;
+      drafts.putArtifactDraft("trial-late", late);
+      return { ...plan, phase: "complete", targets: plan.targets.map(target => ({ ...target, result: "stopped" })) };
+    });
+    try {
+      const result = await closePaneOperation({ kind: "pane", workspaceId: current.id, paneId: pane.id }, "ui");
+      expect(result.closedTabIds).toEqual(["victim-b"]);
+      expect(useWorkspaceListStore.getState().getWorkspace(current.id)?.panes[0].tabs.map(tab => tab.id))
+        .toEqual(["victim-a"]);
+      expect(drafts.getArtifactDraft("trial-late")).toBe(late);
+    } finally {
+      drafts.discardArtifactDraft("trial-late");
+    }
   });
 
   it("C2FR-008 includes a stopped trial conversation in pane-close confirmation", async () => {
@@ -872,6 +909,203 @@ describe("native close-request path scopes its victims to the closing window", (
   });
 
 
+  describe("0912 close while stopping terminals", () => {
+    const key = "closing-memo";
+    const draft = {
+      owner: "victim-a", sourcePath: "memo.md", sourceMtimeMs: 1, content: "first",
+      dirty: true, revision: 1, editId: Symbol(),
+    };
+    const late = { ...draft, content: "first and second", revision: 2, editId: Symbol() };
+
+    function editMemo({ dirty = true, partial = false } = {}) {
+      const current = workspace();
+      const tabs = current.panes[0].tabs;
+      tabs[0] = { ...tabs[0], type: "browser", sourcePath: draft.sourcePath, sourceKind: "markdown", isDirty: dirty };
+      if (partial) tabs.push({ id: "refused", sessionId: "refused", agentId: "shell", type: "terminal" });
+      useWorkspaceListStore.setState({ workspaces: [current], activeWorkspaceId: current.id });
+      putArtifactDraft(key, dirty ? draft : { ...draft, dirty: false });
+      return tabs[0];
+    }
+
+    function trialStop(onStop: () => void, phase: "complete" | "partial" = "complete") {
+      bootTrial();
+      const plan = trialReceipt();
+      const actions: string[] = [];
+      mocks.wire.mockImplementation(async (_command, value) => {
+        const { action } = (value as { request: { action: string } }).request;
+        actions.push(action);
+        if (action === "placement") return { generation: "synthetic-generation", revision: "layout", tabs: [] };
+        if (action !== "confirm") return plan;
+        onStop();
+        // Exercise partial cleanup even if the reply also marks the document stopped.
+        return { ...plan, phase, targets: plan.targets.map(row => ({
+          ...row, epoch: row.tab.kind === "browser" ? null : row.epoch,
+          result: row.tab.id === "refused" ? "refused" : "stopped",
+        })) };
+      });
+      return { plan, actions };
+    }
+
+    afterEach(() => {
+      discardArtifactDraft(key);
+      discardArtifactDraft("dashboard-memo");
+    });
+
+    it.each(["complete", "partial"] as const)("009 keeps a newer edit in the same tab on a %s workspace reply", async phase => {
+      const tab = editMemo({ partial: phase === "partial" });
+      const { plan, actions } = trialStop(() => putArtifactDraft(key, late), phase);
+      const approved = new Set([draft.editId]);
+      useToastStore.setState({ toasts: [] });
+      const result = await closeWorkspaceAfterConfirmation("victim-ws", plan, approved);
+      const pane = useWorkspaceListStore.getState().getWorkspace("victim-ws")?.panes[0];
+      expect(pane?.tabs[0]).toBe(tab);
+      expect(pane?.tabs.map(t => t.id)).toEqual(phase === "complete" ? [tab.id] : [tab.id, "refused"]);
+      expect(pane?.activeTabId).toBe(tab.id);
+      expect(getArtifactDraft(key)).toBe(late);
+      expect(result.closed).toBe(false);
+      expect(actions).toContain("cancel");
+      expect(actions).not.toContain("finalize");
+      expect(useToastStore.getState().toasts).toContainEqual(expect.objectContaining({
+        kind: "warning", message: expect.stringContaining("資料"),
+      }));
+    });
+
+    it("009 closes the whole workspace when only the approved edit's snapshot arrives late", async () => {
+      editMemo();
+      const { plan, actions } = trialStop(() => putArtifactDraft(key, { ...draft, content: "snapshot" }));
+      const result = await closeWorkspaceAfterConfirmation("victim-ws", plan, new Set([draft.editId]));
+      expect(result.closed).toBe(true);
+      expect(actions).toContain("finalize");
+      expect(useWorkspaceListStore.getState().workspaces).toHaveLength(0);
+      expect(getArtifactDraft(key)).toBeUndefined();
+    });
+
+    it("009 gives CLI workspace close no permission to discard an edit made during the stop", async () => {
+      const tab = editMemo({ dirty: false });
+      useWorkspaceListStore.setState({ activeWorkspaceId: null });
+      trialStop(() => putArtifactDraft(key, late));
+      await expect(closeWorkspaceAfterConfirmation("victim-ws", undefined, "cli")).rejects.toThrow("unsaved_artifact_draft");
+      expect(useWorkspaceListStore.getState().getWorkspace("victim-ws")?.panes[0].tabs).toEqual([tab]);
+      expect(getArtifactDraft(key)).toBe(late);
+    });
+
+    function inputBlocked() {
+      return document.body.hasAttribute("inert")
+        && !window.dispatchEvent(new KeyboardEvent("keydown", { key: "x", cancelable: true }));
+    }
+
+    function expectInputRestored() {
+      expect(document.body.hasAttribute("inert")).toBe(false);
+      expect(window.dispatchEvent(new KeyboardEvent("keydown", { key: "x", cancelable: true }))).toBe(true);
+      expect(window.dispatchEvent(new KeyboardEvent("keyup", { key: "x", cancelable: true }))).toBe(true);
+    }
+
+    async function confirmWindow(label: string) {
+      await boot(label);
+      const dialogs = await import("../../src/lib/appConfirmation");
+      const real = await vi.importActual<typeof import("../../src/lib/paneCloseConfirmation")>("../../src/lib/paneCloseConfirmation");
+      mocks.confirm.mockImplementation(real.confirmPaneClose);
+      return vi.spyOn(dialogs, "confirm").mockResolvedValue(true);
+    }
+
+    it.each([
+      ["main", "success"], ["main", "timeout"], ["mycmux-w2", "first edit"], ["mycmux-w2", "dashboard"],
+    ])("013 protects late edits while %s awaits a terminal stop (%s)", async (label, step) => {
+      const answer = await confirmWindow(label);
+      const tab = editMemo({ dirty: step !== "first edit" });
+      vi.useFakeTimers();
+      vi.spyOn(console, "warn").mockImplementation(() => {});
+      let stopped!: () => void;
+      const pending = new Promise<void>(resolve => { stopped = resolve; });
+      mocks.kill.mockImplementation(id => id === "victim-b" ? pending : Promise.resolve());
+      const closing = mocks.close!({ preventDefault: vi.fn() });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(mocks.kill).toHaveBeenCalledWith("victim-b");
+      const blocked = inputBlocked();
+      const updated = step === "dashboard" ? { ...late, owner: dashboardDraftOwner } : late;
+      const updatedKey = step === "dashboard" ? "dashboard-memo" : key;
+      putArtifactDraft(updatedKey, updated);
+      if (step === "timeout") await vi.advanceTimersByTimeAsync(WINDOW_CLOSE_TIMEOUT_MS);
+      else stopped();
+      await closing;
+      expect(getArtifactDraft(updatedKey)).toBe(updated);
+      if (step === "dashboard") expect(getArtifactDraft(key)).toBe(draft);
+      expect(useWorkspaceListStore.getState().getWorkspace("victim-ws")?.panes[0].tabs[0]).toBe(tab);
+      expect(mocks.destroy).not.toHaveBeenCalled();
+      expect(mocks.intent.mock.calls).toEqual([[true], [false]]);
+      expect(answer).toHaveBeenCalledOnce();
+      expect(blocked).toBe(true);
+      expectInputRestored();
+    });
+
+    it.each(["complete", "partial"] as const)("013 keeps a trial window's late edit on a %s reply", async phase => {
+      const answer = await confirmWindow("mycmux-w2");
+      const tab = editMemo({ partial: phase === "partial" });
+      mocks.publish.mockImplementation(async fragment => { mocks.fragments = [{ ...fragment }]; });
+      let blocked = false;
+      const { actions } = trialStop(() => {
+        blocked = inputBlocked();
+        putArtifactDraft(key, late);
+      }, phase);
+      await mocks.close!({ preventDefault: vi.fn() });
+      expect(actions).toContain("confirm");
+      expect(mocks.destroy).not.toHaveBeenCalled();
+      const tabs = useWorkspaceListStore.getState().getWorkspace("victim-ws")?.panes[0].tabs;
+      expect(tabs?.[0]).toBe(tab);
+      expect(tabs?.map(t => t.id)).toEqual(phase === "complete" ? [tab.id] : [tab.id, "refused"]);
+      expect(getArtifactDraft(key)).toBe(late);
+      expect(actions).toContain("cancel");
+      expect(answer).toHaveBeenCalledOnce();
+      expect(blocked).toBe(true);
+      expectInputRestored();
+    });
+
+    it.each([false, true])("013 releases input and accepts a retry after a failed stop (trial %s)", async trial => {
+      const answer = await confirmWindow("main");
+      editMemo();
+      vi.spyOn(console, "warn").mockImplementation(() => {});
+      let blocked = false;
+      const fail = () => {
+        blocked = inputBlocked();
+        throw new Error("stop failed");
+      };
+      if (trial) {
+        mocks.publish.mockImplementation(async fragment => { mocks.fragments = [{ ...fragment }]; });
+        trialStop(fail);
+      } else {
+        mocks.kill.mockImplementationOnce(async () => fail());
+      }
+      await mocks.close!({ preventDefault: vi.fn() });
+      expect(blocked).toBe(true);
+      expectInputRestored();
+      answer.mockResolvedValueOnce(false);
+      await mocks.close!({ preventDefault: vi.fn() });
+      expect(answer).toHaveBeenCalledTimes(2);
+      expect(mocks.destroy).not.toHaveBeenCalled();
+      expect(getArtifactDraft(key)).toBe(draft);
+      expectInputRestored();
+    });
+
+    it.each([false, true])("013 holds input through destroy for an approved snapshot (trial %s)", async trial => {
+      const answer = await confirmWindow("main");
+      editMemo();
+      const snapshot = () => putArtifactDraft(key, { ...draft, content: "snapshot" });
+      if (trial) {
+        mocks.publish.mockImplementation(async fragment => { mocks.fragments = [{ ...fragment }]; });
+        trialStop(snapshot);
+      } else {
+        mocks.kill.mockImplementationOnce(async () => snapshot());
+      }
+      let blocked = false;
+      mocks.destroy.mockImplementationOnce(async () => { blocked = inputBlocked(); });
+      await mocks.close!({ preventDefault: vi.fn() });
+      expect(answer).toHaveBeenCalledOnce();
+      expect(mocks.destroy).toHaveBeenCalledOnce();
+      expect(blocked).toBe(true);
+      expectInputRestored();
+    });
+  });
+
   describe("editor R2 close approval", () => {
     const draft = { owner: "victim-a", sourcePath: "/test/a.md", sourceMtimeMs: 3,
       dirty: true, content: "keep me", revision: 1 };
@@ -964,6 +1198,7 @@ describe("native close-request path scopes its victims to the closing window", (
       await vi.advanceTimersByTimeAsync(WINDOW_CLOSE_TIMEOUT_MS * 3);
       await closing;
       expect(mocks.destroy).toHaveBeenCalledOnce();
+      expect(document.body.hasAttribute("inert")).toBe(false);
       expect(useWorkspaceListStore.getState().getWorkspace("victim-ws")).toBeUndefined();
       expect(drafts.getArtifactDraft(key)).toBeUndefined();
     });

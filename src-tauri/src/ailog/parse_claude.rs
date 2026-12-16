@@ -83,7 +83,7 @@ fn parse_source_chunk(text: &str, fallback_session: &str, source: Option<&Path>)
         let value: Value = match serde_json::from_str(line) {
             Ok(value) => value,
             Err(_) => {
-                data.parse_errors += 1;
+                data.parse_error_lines.push(line_no);
                 continue;
             }
         };

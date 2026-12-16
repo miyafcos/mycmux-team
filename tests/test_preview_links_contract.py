@@ -8,6 +8,23 @@ def read(relative):
     return (ROOT / relative).read_text(encoding="utf-8")
 
 
+def test_office_picture_checks_a_literal_local_path_before_decoding_or_file_access():
+    office = read("src-tauri/src/commands/artifact/office.rs")
+    lookup = office[office.index("fn resolve_external_media("):]
+    lookup = lookup[:lookup.index("\n}")]
+    # A stat can already contact a share. Only the checked path may reach either call.
+    assert lookup.index("local_media_path(trimmed)") < lookup.index("std::fs::")
+    assert "std::fs::metadata(&path)" in lookup and "std::fs::read(&path)" in lookup
+
+    resolver = office[office.index("fn local_media_path("):]
+    resolver = resolver[:resolver.index("\n}")]
+    # Returning a bare path before the URI decoder keeps a literal %20 unambiguous.
+    literal, decoder, _ = resolver.partition("decode_local_file_target(target)")
+    assert decoder and 'if !target.contains("://")' in literal
+    assert "path.is_absolute()" in literal and "is_local_file_target(target)" in literal
+    assert "return " in literal and "decode_file_uri(" not in literal
+
+
 def test_preview_popups_never_reach_the_os_opener():
     rust = read("src-tauri/src/commands/webpane.rs")
     popup = rust[rust.index(".on_new_window(move") : rust.index("let creation_start", rust.index(".on_new_window(move"))]
