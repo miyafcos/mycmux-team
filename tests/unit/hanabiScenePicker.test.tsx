@@ -76,7 +76,12 @@ describe("thumbnail choices in the actual background panel",()=>{
     };
     click("clear");expect(useThemeStore.getState().themeTweaks.background).toMatchObject({solidSurfaces:false,panelOpacity:0.25,terminalOpacity:0.15});
     click("solid");expect(useThemeStore.getState().themeTweaks.background.solidSurfaces).toBe(true);
-    click("frosted");expect(useThemeStore.getState().themeTweaks.background).toMatchObject({solidSurfaces:false,panelOpacity:0.68,terminalOpacity:0.62});
+    // Preserve the visible 07 standard for Hanabi, including its contrast floors.
+    click("frosted");
+    const standard = useThemeStore.getState().themeTweaks.background;
+    expect(standard).toMatchObject({ solidSurfaces: false, surfacePolicy: "direct-v2", panelOpacity: 0.9, terminalOpacity: 0.95 });
+    click("frosted");
+    expect(useThemeStore.getState().themeTweaks.background).toEqual(standard);
     expect(host.textContent).not.toContain("塗りつぶし: 壁紙を隠す");
   });
 });

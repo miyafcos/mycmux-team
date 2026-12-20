@@ -12,7 +12,11 @@ import { useAutoNameRuntimeStore } from "../../stores/autoNameRuntimeStore";
 import { getTabDisplayLabel } from "../../lib/tabDisplayLabel";
 import { acquireLiveTailConsumer, liveTailAttentionChanged, liveTailTargetsForView, statusForLiveTailTarget, useLiveTailStore, type LiveTailEntry, type LiveTailTarget } from "../../stores/liveTailStore";
 import { useSessionAttentionStore } from "../../stores/sessionAttentionStore";
-import { connectLiveBriefStore } from "../../stores/liveBriefStore";
+import { useComposerStore } from "../../stores/composerStore";
+import { useSessionStateTick } from "../../hooks/useSessionStateClock";
+import { useStallStore } from "../../stores/stallStore";
+import { presentSessionState, type PresentedSessionState } from "../../lib/sessionStatePresentation";
+import { connectLiveBriefStore, useLiveBriefStore } from "../../stores/liveBriefStore";
 import { setLiveTailRowVisible } from "../../lib/liveTail/rowVisibility";
 import { useThemeStore } from "../../stores/themeStore";
 import type { PaneMetadata, PaneVolatileMetadata } from "../../stores/paneMetadataStore";
@@ -150,6 +154,7 @@ type TailRowVisual = Readonly<{
   attentionSince: number | null;
   status: LiveTailTarget["status"];
   cropState: LiveTailCrop["state"] | null;
+  presentation?: PresentedSessionState | null;
 }>;
 
 interface TailRowProps {
@@ -283,7 +288,7 @@ function TailRow({ visual, tab, colors }: TailRowProps) {
   const enter = () => { clearTimeout(leaveTimer.current); setDismissed(false); setHovered(true); };
   const leave = () => { leaveTimer.current = setTimeout(() => setHovered(false), 120); };
   const jump = () => jumpToPaneTab({ workspaceId, paneId, tab });
-  const stateLine = liveTailStateLine({ fact, status, attentionKind, attentionSince, cropState, now });
+  const stateLine = liveTailStateLine({ fact, status, attentionKind, attentionSince, cropState, now, presentation: visual.presentation });
   const tone = stateLine?.tone ?? "neutral";
   const badge = stateLine?.badge;
 
@@ -348,7 +353,15 @@ const MemoTailRow = memo(TailRow, sameRowPresentation);
 
 /** Workspace order and names come from the same layout as the pane tab bar. */
 export function LiveTailList({ workspace, targets, entries, metadataBySession = {}, volatileMetadataBySession = {} }: LiveTailListProps) {
-  useSessionAttentionStore(state => state.attentionBySession);
+  const attention = useSessionAttentionStore(state => state.attentionBySession);
+  const signals = useSessionAttentionStore(state => state.statusSignalsBySession);
+  const stalls = useStallStore(state => state.entries);
+  const briefs = useLiveBriefStore(state => state.briefsBySession);
+  const observations = useLiveBriefStore(state => state.observationsBySession);
+  const sent = useComposerStore(state => state.dashboardSentAtBySession);
+  useSessionStateTick(targets.some(({ sessionId }) =>
+    Boolean(signals[sessionId]?.hookTurnActiveAt || sent[sessionId] || observations[sessionId]
+      || (briefs[sessionId]?.telemetryDetail === "readFailed" && attention[sessionId]))));
   const baseTheme = useThemeStore(state => state.theme);
   const tweaks = useThemeStore(state => state.themeTweaks);
   const colors = useMemo(() => buildLiveTailThemeVars(applyThemeTweaks(baseTheme, tweaks)), [baseTheme, tweaks]);
@@ -367,12 +380,24 @@ export function LiveTailList({ workspace, targets, entries, metadataBySession = 
   const rows = workspace.panes.flatMap(pane => pane.tabs.flatMap(tab => {
     const view = byTab.get(tab.id);
     if (!view || view.target.paneId !== pane.id || view.target.sessionId !== tab.sessionId) return [];
-    const { target, entry, fact, inputIdle } = view;
-    const row = <MemoTailRow key={tab.id} tab={tab} colors={colors} visual={projectTailRow({
+    const { target, entry, fact } = view;
+    const id = tab.sessionId;
+    const meta = metadataBySession[id];
+    const kind = meta?.agentKind ?? tab.agentKind ?? target.agentKind ?? briefs[id]?.agentKind;
+    // A legacy attention snapshot without the status feed has its own
+    // verified crop/idle rules. Do not replace it with a guessed state.
+    const hasEvidence = !!(briefs[id]?.telemetryHealth || signals[id] || sent[id]);
+    const presentation = hasEvidence && kind && ["claude", "claude-codex", "codex", "grok"].includes(kind)
+      ? presentSessionState({ attention: attention[id], signals: signals[id], brief: briefs[id], observation: observations[id],
+          ptyAlive: stalls[id]?.reason !== "pty_dead" && volatileMetadataBySession[id]?.ptyAlive !== false,
+          dashboardSentAt: sent[id], identity: { sessionId: id, agentKind: kind, agentSessionId: meta?.agentSessionId ?? tab.agentSessionId ?? tab.claudeSessionId } })
+      : null;
+    const inputIdle = view.inputIdle && presentation !== "running" && presentation !== "needsHuman";
+    const row = <MemoTailRow key={tab.id} tab={tab} colors={colors} visual={{ presentation, ...projectTailRow({
       workspaceId: workspace.id, paneId: pane.id, tab, target, entry, fact, compact: inputIdle,
       name: getTabDisplayLabel(tab, tab.id === pane.activeTabId, metadataBySession, volatileMetadataBySession),
       child: tab.origin?.kind === "agent" && Boolean(tab.origin.parentTabId),
-    })} />;
+    })}} />;
     if (inputIdle) { idleRows.push(row); return []; }
     return [row];
   }));

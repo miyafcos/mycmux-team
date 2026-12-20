@@ -138,7 +138,7 @@
           "backgroundState": "known",
           "pendingNotificationCount": 1
         },
-        "display": "running"
+        "display": "done"
       },
       {
         "record": {
@@ -153,7 +153,7 @@
           "backgroundState": "known",
           "pendingNotificationCount": 1
         },
-        "display": "running"
+        "display": "done"
       },
       {
         "record": {
@@ -335,7 +335,7 @@
           "backgroundState": "known",
           "pendingNotificationCount": 1
         },
-        "display": "running"
+        "display": "done"
       },
       {
         "record": {
@@ -350,7 +350,7 @@
           "backgroundState": "known",
           "pendingNotificationCount": 1
         },
-        "display": "running"
+        "display": "done"
       },
       {
         "record": {
@@ -409,7 +409,7 @@
           "backgroundState": "known",
           "pendingNotificationCount": 1
         },
-        "display": "running"
+        "display": "done"
       },
       {
         "record": {
@@ -424,7 +424,7 @@
           "backgroundState": "known",
           "pendingNotificationCount": 2
         },
-        "display": "running"
+        "display": "done"
       },
       {
         "record": {
@@ -480,7 +480,7 @@
           "backgroundState": "known",
           "pendingNotificationCount": 1
         },
-        "display": "running"
+        "display": "done"
       },
       {
         "record": {
@@ -539,7 +539,7 @@
           "backgroundState": "known",
           "pendingNotificationCount": 1
         },
-        "display": "running"
+        "display": "done"
       },
       {
         "record": {
@@ -554,7 +554,7 @@
           "backgroundState": "known",
           "pendingNotificationCount": 2
         },
-        "display": "running"
+        "display": "done"
       },
       {
         "record": {
@@ -610,7 +610,7 @@
           "backgroundState": "known",
           "pendingNotificationCount": 1
         },
-        "display": "running"
+        "display": "done"
       },
       {
         "record": {
@@ -803,7 +803,7 @@
           "backgroundState": "known",
           "pendingNotificationCount": 1
         },
-        "display": "running",
+        "display": "done",
         "expectedLastEventAtOffsetMs": 14000
       }
     ],
@@ -812,12 +812,12 @@
       {
         "atStep": 8,
         "elapsedMs": 1000,
-        "display": "running"
+        "display": "done"
       },
       {
         "atStep": 8,
         "elapsedMs": 1799000,
-        "display": "running"
+        "display": "done"
       },
       {
         "atStep": 8,
@@ -1174,18 +1174,18 @@
     "name": "K1 anonymous dequeue user then remove; B via user",
     "note": "Synthetic records follow the supplied skeleton keys. Anonymous dequeue plus both receipts of A must leave B possible; later B user/remove settles it, otherwise complete reaches the existing 30-minute safety net.",
     "steps": [
-      {"record":{"type":"queue-operation","operation":"enqueue","content":"<task-notification><task-id>id-00592</task-id><status>completed</status></task-notification>"},"expected":{"turnState":"complete","openToolCount":0,"armedBackgroundCount":0,"backgroundState":"known","pendingNotificationCount":1},"display":"running","expectedLastEventAtOffsetMs":6000},
-      {"record":{"type":"queue-operation","operation":"dequeue"},"expected":{"turnState":"complete","openToolCount":0,"armedBackgroundCount":0,"backgroundState":"known","pendingNotificationCount":1},"display":"running","expectedLastEventAtOffsetMs":6000},
-      {"record":{"type":"queue-operation","operation":"enqueue","content":"<task-notification><task-id>id-00592</task-id><status>completed</status></task-notification>"},"expected":{"turnState":"complete","openToolCount":0,"armedBackgroundCount":0,"backgroundState":"known","pendingNotificationCount":2},"display":"running","expectedLastEventAtOffsetMs":8000},
+      {"record":{"type":"queue-operation","operation":"enqueue","content":"<task-notification><task-id>id-00592</task-id><status>completed</status></task-notification>"},"expected":{"turnState":"complete","openToolCount":0,"armedBackgroundCount":0,"backgroundState":"known","pendingNotificationCount":1},"display":"done","expectedLastEventAtOffsetMs":6000},
+      {"record":{"type":"queue-operation","operation":"dequeue"},"expected":{"turnState":"complete","openToolCount":0,"armedBackgroundCount":0,"backgroundState":"known","pendingNotificationCount":1},"display":"done","expectedLastEventAtOffsetMs":6000},
+      {"record":{"type":"queue-operation","operation":"enqueue","content":"<task-notification><task-id>id-00592</task-id><status>completed</status></task-notification>"},"expected":{"turnState":"complete","openToolCount":0,"armedBackgroundCount":0,"backgroundState":"known","pendingNotificationCount":2},"display":"done","expectedLastEventAtOffsetMs":8000},
       {"record":{"type":"user","message":{"role":"user","content":"<task-notification><task-id>id-00592</task-id><status>completed</status></task-notification>"}},"expected":{"turnState":"active","openToolCount":0,"armedBackgroundCount":0,"backgroundState":"known","pendingNotificationCount":1},"display":"running","expectedLastEventAtOffsetMs":9000},
       {"record":{"type":"queue-operation","operation":"remove","reason":"absorbed_mid_turn","content":"<task-notification><task-id>id-00592</task-id><status>completed</status></task-notification>","commandUuid":"opaque-A"},"expected":{"turnState":"active","openToolCount":0,"armedBackgroundCount":0,"backgroundState":"known","pendingNotificationCount":1},"display":"running","expectedLastEventAtOffsetMs":10000},
-      {"record":{"type":"assistant","message":{"stop_reason":"end_turn","content":[]}},"expected":{"turnState":"complete","openToolCount":0,"armedBackgroundCount":0,"backgroundState":"known","pendingNotificationCount":1},"display":"running","expectedLastEventAtOffsetMs":11000},
+      {"record":{"type":"assistant","message":{"stop_reason":"end_turn","content":[]}},"expected":{"turnState":"complete","openToolCount":0,"armedBackgroundCount":0,"backgroundState":"known","pendingNotificationCount":1},"display":"done","expectedLastEventAtOffsetMs":11000},
       {"record":{"type":"user","message":{"role":"user","content":"<task-notification><task-id>id-00592</task-id><status>completed</status></task-notification>"}},"expected":{"turnState":"active","openToolCount":0,"armedBackgroundCount":0,"backgroundState":"known","pendingNotificationCount":0},"display":"running","expectedLastEventAtOffsetMs":12000},
       {"record":{"type":"assistant","message":{"stop_reason":"end_turn","content":[]}},"expected":{"turnState":"complete","openToolCount":0,"armedBackgroundCount":0,"backgroundState":"known","pendingNotificationCount":0},"display":"done","expectedLastEventAtOffsetMs":13000}
     ],
     "undeliveredPolls": [
-      {"atStep":5,"elapsedMs":1000,"display":"running"},
-      {"atStep":5,"elapsedMs":1799000,"display":"running"},
+      {"atStep":5,"elapsedMs":1000,"display":"done"},
+      {"atStep":5,"elapsedMs":1799000,"display":"done"},
       {"atStep":5,"elapsedMs":1800000,"display":"done"}
     ]
   },
@@ -1193,18 +1193,18 @@
     "name": "K1 anonymous dequeue user then remove; B via remove",
     "note": "Synthetic records follow the supplied skeleton keys. Anonymous dequeue plus both receipts of A must leave B possible; later B user/remove settles it, otherwise complete reaches the existing 30-minute safety net.",
     "steps": [
-      {"record":{"type":"queue-operation","operation":"enqueue","content":"<task-notification><task-id>id-00592</task-id><status>completed</status></task-notification>"},"expected":{"turnState":"complete","openToolCount":0,"armedBackgroundCount":0,"backgroundState":"known","pendingNotificationCount":1},"display":"running","expectedLastEventAtOffsetMs":6000},
-      {"record":{"type":"queue-operation","operation":"dequeue"},"expected":{"turnState":"complete","openToolCount":0,"armedBackgroundCount":0,"backgroundState":"known","pendingNotificationCount":1},"display":"running","expectedLastEventAtOffsetMs":6000},
-      {"record":{"type":"queue-operation","operation":"enqueue","content":"<task-notification><task-id>id-00592</task-id><status>completed</status></task-notification>"},"expected":{"turnState":"complete","openToolCount":0,"armedBackgroundCount":0,"backgroundState":"known","pendingNotificationCount":2},"display":"running","expectedLastEventAtOffsetMs":8000},
+      {"record":{"type":"queue-operation","operation":"enqueue","content":"<task-notification><task-id>id-00592</task-id><status>completed</status></task-notification>"},"expected":{"turnState":"complete","openToolCount":0,"armedBackgroundCount":0,"backgroundState":"known","pendingNotificationCount":1},"display":"done","expectedLastEventAtOffsetMs":6000},
+      {"record":{"type":"queue-operation","operation":"dequeue"},"expected":{"turnState":"complete","openToolCount":0,"armedBackgroundCount":0,"backgroundState":"known","pendingNotificationCount":1},"display":"done","expectedLastEventAtOffsetMs":6000},
+      {"record":{"type":"queue-operation","operation":"enqueue","content":"<task-notification><task-id>id-00592</task-id><status>completed</status></task-notification>"},"expected":{"turnState":"complete","openToolCount":0,"armedBackgroundCount":0,"backgroundState":"known","pendingNotificationCount":2},"display":"done","expectedLastEventAtOffsetMs":8000},
       {"record":{"type":"user","message":{"role":"user","content":"<task-notification><task-id>id-00592</task-id><status>completed</status></task-notification>"}},"expected":{"turnState":"active","openToolCount":0,"armedBackgroundCount":0,"backgroundState":"known","pendingNotificationCount":1},"display":"running","expectedLastEventAtOffsetMs":9000},
       {"record":{"type":"queue-operation","operation":"remove","reason":"absorbed_mid_turn","content":"<task-notification><task-id>id-00592</task-id><status>completed</status></task-notification>","commandUuid":"opaque-A"},"expected":{"turnState":"active","openToolCount":0,"armedBackgroundCount":0,"backgroundState":"known","pendingNotificationCount":1},"display":"running","expectedLastEventAtOffsetMs":10000},
-      {"record":{"type":"assistant","message":{"stop_reason":"end_turn","content":[]}},"expected":{"turnState":"complete","openToolCount":0,"armedBackgroundCount":0,"backgroundState":"known","pendingNotificationCount":1},"display":"running","expectedLastEventAtOffsetMs":11000},
+      {"record":{"type":"assistant","message":{"stop_reason":"end_turn","content":[]}},"expected":{"turnState":"complete","openToolCount":0,"armedBackgroundCount":0,"backgroundState":"known","pendingNotificationCount":1},"display":"done","expectedLastEventAtOffsetMs":11000},
       {"record":{"type":"queue-operation","operation":"remove","reason":"absorbed_mid_turn","content":"<task-notification><task-id>id-00592</task-id><status>completed</status></task-notification>","commandUuid":"opaque-B"},"expected":{"turnState":"active","openToolCount":0,"armedBackgroundCount":0,"backgroundState":"known","pendingNotificationCount":0},"display":"running","expectedLastEventAtOffsetMs":12000},
       {"record":{"type":"assistant","message":{"stop_reason":"end_turn","content":[]}},"expected":{"turnState":"complete","openToolCount":0,"armedBackgroundCount":0,"backgroundState":"known","pendingNotificationCount":0},"display":"done","expectedLastEventAtOffsetMs":13000}
     ],
     "undeliveredPolls": [
-      {"atStep":5,"elapsedMs":1000,"display":"running"},
-      {"atStep":5,"elapsedMs":1799000,"display":"running"},
+      {"atStep":5,"elapsedMs":1000,"display":"done"},
+      {"atStep":5,"elapsedMs":1799000,"display":"done"},
       {"atStep":5,"elapsedMs":1800000,"display":"done"}
     ]
   },
@@ -1212,18 +1212,18 @@
     "name": "K1 anonymous dequeue remove then user; B via user",
     "note": "Synthetic records follow the supplied skeleton keys. Anonymous dequeue plus both receipts of A must leave B possible; later B user/remove settles it, otherwise complete reaches the existing 30-minute safety net.",
     "steps": [
-      {"record":{"type":"queue-operation","operation":"enqueue","content":"<task-notification><task-id>id-00592</task-id><status>completed</status></task-notification>"},"expected":{"turnState":"complete","openToolCount":0,"armedBackgroundCount":0,"backgroundState":"known","pendingNotificationCount":1},"display":"running","expectedLastEventAtOffsetMs":6000},
-      {"record":{"type":"queue-operation","operation":"dequeue"},"expected":{"turnState":"complete","openToolCount":0,"armedBackgroundCount":0,"backgroundState":"known","pendingNotificationCount":1},"display":"running","expectedLastEventAtOffsetMs":6000},
-      {"record":{"type":"queue-operation","operation":"enqueue","content":"<task-notification><task-id>id-00592</task-id><status>completed</status></task-notification>"},"expected":{"turnState":"complete","openToolCount":0,"armedBackgroundCount":0,"backgroundState":"known","pendingNotificationCount":2},"display":"running","expectedLastEventAtOffsetMs":8000},
+      {"record":{"type":"queue-operation","operation":"enqueue","content":"<task-notification><task-id>id-00592</task-id><status>completed</status></task-notification>"},"expected":{"turnState":"complete","openToolCount":0,"armedBackgroundCount":0,"backgroundState":"known","pendingNotificationCount":1},"display":"done","expectedLastEventAtOffsetMs":6000},
+      {"record":{"type":"queue-operation","operation":"dequeue"},"expected":{"turnState":"complete","openToolCount":0,"armedBackgroundCount":0,"backgroundState":"known","pendingNotificationCount":1},"display":"done","expectedLastEventAtOffsetMs":6000},
+      {"record":{"type":"queue-operation","operation":"enqueue","content":"<task-notification><task-id>id-00592</task-id><status>completed</status></task-notification>"},"expected":{"turnState":"complete","openToolCount":0,"armedBackgroundCount":0,"backgroundState":"known","pendingNotificationCount":2},"display":"done","expectedLastEventAtOffsetMs":8000},
       {"record":{"type":"queue-operation","operation":"remove","reason":"absorbed_mid_turn","content":"<task-notification><task-id>id-00592</task-id><status>completed</status></task-notification>","commandUuid":"opaque-A"},"expected":{"turnState":"active","openToolCount":0,"armedBackgroundCount":0,"backgroundState":"known","pendingNotificationCount":1},"display":"running","expectedLastEventAtOffsetMs":9000},
       {"record":{"type":"user","message":{"role":"user","content":"<task-notification><task-id>id-00592</task-id><status>completed</status></task-notification>"}},"expected":{"turnState":"active","openToolCount":0,"armedBackgroundCount":0,"backgroundState":"known","pendingNotificationCount":1},"display":"running","expectedLastEventAtOffsetMs":10000},
-      {"record":{"type":"assistant","message":{"stop_reason":"end_turn","content":[]}},"expected":{"turnState":"complete","openToolCount":0,"armedBackgroundCount":0,"backgroundState":"known","pendingNotificationCount":1},"display":"running","expectedLastEventAtOffsetMs":11000},
+      {"record":{"type":"assistant","message":{"stop_reason":"end_turn","content":[]}},"expected":{"turnState":"complete","openToolCount":0,"armedBackgroundCount":0,"backgroundState":"known","pendingNotificationCount":1},"display":"done","expectedLastEventAtOffsetMs":11000},
       {"record":{"type":"user","message":{"role":"user","content":"<task-notification><task-id>id-00592</task-id><status>completed</status></task-notification>"}},"expected":{"turnState":"active","openToolCount":0,"armedBackgroundCount":0,"backgroundState":"known","pendingNotificationCount":0},"display":"running","expectedLastEventAtOffsetMs":12000},
       {"record":{"type":"assistant","message":{"stop_reason":"end_turn","content":[]}},"expected":{"turnState":"complete","openToolCount":0,"armedBackgroundCount":0,"backgroundState":"known","pendingNotificationCount":0},"display":"done","expectedLastEventAtOffsetMs":13000}
     ],
     "undeliveredPolls": [
-      {"atStep":5,"elapsedMs":1000,"display":"running"},
-      {"atStep":5,"elapsedMs":1799000,"display":"running"},
+      {"atStep":5,"elapsedMs":1000,"display":"done"},
+      {"atStep":5,"elapsedMs":1799000,"display":"done"},
       {"atStep":5,"elapsedMs":1800000,"display":"done"}
     ]
   },
@@ -1231,18 +1231,18 @@
     "name": "K1 anonymous dequeue remove then user; B via remove",
     "note": "Synthetic records follow the supplied skeleton keys. Anonymous dequeue plus both receipts of A must leave B possible; later B user/remove settles it, otherwise complete reaches the existing 30-minute safety net.",
     "steps": [
-      {"record":{"type":"queue-operation","operation":"enqueue","content":"<task-notification><task-id>id-00592</task-id><status>completed</status></task-notification>"},"expected":{"turnState":"complete","openToolCount":0,"armedBackgroundCount":0,"backgroundState":"known","pendingNotificationCount":1},"display":"running","expectedLastEventAtOffsetMs":6000},
-      {"record":{"type":"queue-operation","operation":"dequeue"},"expected":{"turnState":"complete","openToolCount":0,"armedBackgroundCount":0,"backgroundState":"known","pendingNotificationCount":1},"display":"running","expectedLastEventAtOffsetMs":6000},
-      {"record":{"type":"queue-operation","operation":"enqueue","content":"<task-notification><task-id>id-00592</task-id><status>completed</status></task-notification>"},"expected":{"turnState":"complete","openToolCount":0,"armedBackgroundCount":0,"backgroundState":"known","pendingNotificationCount":2},"display":"running","expectedLastEventAtOffsetMs":8000},
+      {"record":{"type":"queue-operation","operation":"enqueue","content":"<task-notification><task-id>id-00592</task-id><status>completed</status></task-notification>"},"expected":{"turnState":"complete","openToolCount":0,"armedBackgroundCount":0,"backgroundState":"known","pendingNotificationCount":1},"display":"done","expectedLastEventAtOffsetMs":6000},
+      {"record":{"type":"queue-operation","operation":"dequeue"},"expected":{"turnState":"complete","openToolCount":0,"armedBackgroundCount":0,"backgroundState":"known","pendingNotificationCount":1},"display":"done","expectedLastEventAtOffsetMs":6000},
+      {"record":{"type":"queue-operation","operation":"enqueue","content":"<task-notification><task-id>id-00592</task-id><status>completed</status></task-notification>"},"expected":{"turnState":"complete","openToolCount":0,"armedBackgroundCount":0,"backgroundState":"known","pendingNotificationCount":2},"display":"done","expectedLastEventAtOffsetMs":8000},
       {"record":{"type":"queue-operation","operation":"remove","reason":"absorbed_mid_turn","content":"<task-notification><task-id>id-00592</task-id><status>completed</status></task-notification>","commandUuid":"opaque-A"},"expected":{"turnState":"active","openToolCount":0,"armedBackgroundCount":0,"backgroundState":"known","pendingNotificationCount":1},"display":"running","expectedLastEventAtOffsetMs":9000},
       {"record":{"type":"user","message":{"role":"user","content":"<task-notification><task-id>id-00592</task-id><status>completed</status></task-notification>"}},"expected":{"turnState":"active","openToolCount":0,"armedBackgroundCount":0,"backgroundState":"known","pendingNotificationCount":1},"display":"running","expectedLastEventAtOffsetMs":10000},
-      {"record":{"type":"assistant","message":{"stop_reason":"end_turn","content":[]}},"expected":{"turnState":"complete","openToolCount":0,"armedBackgroundCount":0,"backgroundState":"known","pendingNotificationCount":1},"display":"running","expectedLastEventAtOffsetMs":11000},
+      {"record":{"type":"assistant","message":{"stop_reason":"end_turn","content":[]}},"expected":{"turnState":"complete","openToolCount":0,"armedBackgroundCount":0,"backgroundState":"known","pendingNotificationCount":1},"display":"done","expectedLastEventAtOffsetMs":11000},
       {"record":{"type":"queue-operation","operation":"remove","reason":"absorbed_mid_turn","content":"<task-notification><task-id>id-00592</task-id><status>completed</status></task-notification>","commandUuid":"opaque-B"},"expected":{"turnState":"active","openToolCount":0,"armedBackgroundCount":0,"backgroundState":"known","pendingNotificationCount":0},"display":"running","expectedLastEventAtOffsetMs":12000},
       {"record":{"type":"assistant","message":{"stop_reason":"end_turn","content":[]}},"expected":{"turnState":"complete","openToolCount":0,"armedBackgroundCount":0,"backgroundState":"known","pendingNotificationCount":0},"display":"done","expectedLastEventAtOffsetMs":13000}
     ],
     "undeliveredPolls": [
-      {"atStep":5,"elapsedMs":1000,"display":"running"},
-      {"atStep":5,"elapsedMs":1799000,"display":"running"},
+      {"atStep":5,"elapsedMs":1000,"display":"done"},
+      {"atStep":5,"elapsedMs":1799000,"display":"done"},
       {"atStep":5,"elapsedMs":1800000,"display":"done"}
     ]
   }

@@ -71,7 +71,7 @@ function CardRow({ card, selected, open, now, hideWorkspaceBadge, onSelect, onJu
     ?? firstLine(card.task)
     ?? firstLine(card.lastLog)
     ?? firstLine(card.metadata?.cwd);
-  const labels = stateLabels(state);
+  const labels = stateLabels(state, card.agentKind !== "none");
   const elapsedMinutes = card.noUpdateMinutes
     ?? (card.lastActivityAt ? Math.max(0, Math.floor((now - card.lastActivityAt) / 60_000)) : null);
   const agentColor = card.mark?.color.fg ?? "var(--cmux-text-tertiary)";

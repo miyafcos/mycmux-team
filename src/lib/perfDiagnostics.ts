@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { terminalHeartbeatCounts } from "../components/terminal/terminalCache";
 import { pendingAppInvokes } from "./trackedTauriCore";
+import { observeRendererInput } from "./rendererInputDiagnostics";
 
 const LONG_TASK_WARNING_THRESHOLD_MS = 200;
 const LONG_TASK_WARNING_THROTTLE_MS = 5_000;
@@ -234,6 +235,7 @@ export function initializeRendererHeartbeat(): () => void {
     observer = null;
   }
 
+  const input = observeRendererInput();
   let previousHeapMib: number | null = null;
   let heartbeatId: ReturnType<typeof globalThis.setInterval>;
   try {
@@ -260,6 +262,7 @@ export function initializeRendererHeartbeat(): () => void {
           pendingInvokes: pendingAppInvokes(),
           visibility,
           focus: document.hasFocus(),
+          input: input?.take(),
           heapAlert, ...counts,
           progress: {
             timerDelayMs,
@@ -279,6 +282,7 @@ export function initializeRendererHeartbeat(): () => void {
     }, RENDERER_HEARTBEAT_INTERVAL_MS);
   } catch {
     try { observer?.disconnect(); } catch { /* optional diagnostics */ }
+    input?.stop();
     lastLongTaskMs = null;
     return noop;
   }
@@ -288,6 +292,7 @@ export function initializeRendererHeartbeat(): () => void {
     if (disposed) return;
     disposed = true;
     clearHeartbeat(heartbeatId);
+    input?.stop();
     try { observer?.disconnect(); } catch { /* optional diagnostics */ }
     rendererHeartbeatCleanup = null;
   };

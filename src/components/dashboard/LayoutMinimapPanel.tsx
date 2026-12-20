@@ -1,4 +1,4 @@
-import { FolderPlus, PanelRightClose, PanelRightOpen, X } from "lucide-react";
+import { ChevronLeft, ChevronRight, FolderPlus, X } from "lucide-react";
 import { DashboardIconButton } from "./DashboardUi";
 import { isDetachedDashboardHost } from "../../lib/dashboardHost";
 import { getTabDisplayLabel } from "../../lib/tabDisplayLabel";
@@ -15,16 +15,19 @@ import {
 } from "react";
 import type { DashboardDisplayState } from "./dashboardModel";
 import { dashboardStrings } from "./dashboardStrings";
+import { canOpenAdditionalChatColumn, useDashboardViewStore } from "../../stores/dashboardViewStore";
+import { useToastStore } from "../../stores/toastStore";
 import { MinimapWorkspaceBlock } from "./MinimapWorkspaceBlock";
 import { tabsInVisualOrder } from "../../lib/layoutMutation";
-import { minimapTabDragItem, moveMinimapItemToNewWorkspace } from "./minimapWorkspaceActions";
+import { createWorkspaceFromActiveFolder } from "../../lib/workspaceBootstrap";
+import { addMinimapTab } from "./minimapWorkspaceActions";
 import { buildGroups } from "../../lib/groupMembership";
 import { handleSocketCommand } from "../layout/socketCommands";
 import { TabSweepButton } from "../layout/TabSweepButton";
 import { TAB_GROUPING_ENTRY_ENABLED, TabGroupingButton } from "../layout/TabGroupingButton";
 import type { Workspace } from "../../types";
-import { paneContainsSession } from "../../stores/workspaceListStore";
-import { usePaneDragStore, type PaneDragItem } from "../../stores/paneDragStore";
+import { paneContainsSession, useWorkspaceListStore } from "../../stores/workspaceListStore";
+import { usePaneDragStore } from "../../stores/paneDragStore";
 import { usePaneDragSource } from "../../hooks/usePaneDragSource";
 import "./MinimapPanel.css";
 
@@ -162,6 +165,7 @@ export const LayoutMinimapPanel = memo(function LayoutMinimapPanel({
   openTabIds = [], activePaneSessionId, onSelect, onJump,
 }: LayoutMinimapPanelProps) {
   const stackRef = useRef<HTMLDivElement>(null);
+  const revealTab = useRef<string | null>(null);
   const pointerStateRef = useRef<MinimapPointerState>({ phase: "idle" });
   const selectedTabIdRef = useRef<string | null>(null);
   const minimapSelectionIntentRef = useRef<string | null>(null);
@@ -188,18 +192,6 @@ export const LayoutMinimapPanel = memo(function LayoutMinimapPanel({
   const tabIdsInVisualOrder = useMemo(() => tabsInVisualOrder(workspaces).map(tab => tab.id), [workspaces]);
   const knownTabIds = useMemo(() => new Set(tabIdsInVisualOrder), [tabIdsInVisualOrder]);
   const selectedWorkspaceId = useMemo(() => workspaces.find((workspace) => workspace.panes.some((pane) => pane.tabs.some((tab) => tab.id === selectedTabId)))?.id ?? null, [workspaces, selectedTabId]);
-  const selectedItem = useMemo<PaneDragItem | null>(() => {
-    const anchorId = selectionAnchorTabId && selectedTabIds.has(selectionAnchorTabId)
-      ? selectionAnchorTabId : tabIdsInVisualOrder.find(id => selectedTabIds.has(id));
-    if (!anchorId) return null;
-    for (const workspace of workspaces) {
-      for (const pane of workspace.panes) {
-        const tab = pane.tabs.find(candidate => candidate.id === anchorId);
-        if (tab) return minimapTabDragItem(workspace.id, pane.id, tab.id, getTabDisplayLabel(tab), selectedTabIds);
-      }
-    }
-    return null;
-  }, [selectedTabIds, selectionAnchorTabId, tabIdsInVisualOrder, workspaces]);
   const groupTabIdsByTabId = useMemo(() => {
     const byTabId = new Map<string, string[]>();
     for (const members of buildGroups([...workspaces]).values()) {
@@ -254,6 +246,17 @@ export const LayoutMinimapPanel = memo(function LayoutMinimapPanel({
     if (pulseTimerRef.current) window.clearTimeout(pulseTimerRef.current);
   }, []);
 
+  useEffect(() => {
+    const id = revealTab.current;
+    if (!id || !stackRef.current) return;
+    const chip = Array.from(stackRef.current.querySelectorAll<HTMLElement>("[data-minimap-tab]"))
+      .find(node => node.dataset.minimapTab === id);
+    if (!chip) return;
+    revealTab.current = null;
+    chip.focus({ preventScroll: true });
+    chip.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+  }, [workspaces, collapsedWorkspaceIds, collapsed]);
+
   const selectedIdsForMarquee = useCallback((marquee: MarqueePointer) => {
     const root = stackRef.current;
     if (!root) return;
@@ -305,6 +308,38 @@ export const LayoutMinimapPanel = memo(function LayoutMinimapPanel({
     const primary = onSelect(tabId);
     if (keepLocalSelection && primary !== undefined) minimapSelectionIntentRef.current = primary;
   }, [onSelect]);
+
+  const selectCreated = (workspaceId: string, tabId: string | undefined) => {
+    if (!tabId) return;
+    revealTab.current = tabId;
+    if (collapsedWorkspaceIds.has(workspaceId)) {
+      const next = new Set(collapsedWorkspaceIds);
+      next.delete(workspaceId);
+      setCollapsedWorkspaceIds(next);
+      persistCollapsedWorkspaceIds(next);
+    }
+    setSelectedTabIds(new Set([tabId]));
+    setSelectionAnchorTabId(tabId);
+    selectInDashboard(tabId, true);
+  };
+
+  const canShowLauncher = () => {
+    const view = useDashboardViewStore.getState();
+    if (canOpenAdditionalChatColumn(view.chatColumnTabIds, view.chatColumnLimit,
+      view.pinnedChatColumnTabIds, view.chatColumnTabIds[view.activeChatColumn] ?? null)) return true;
+    useToastStore.getState().pushToast(dashboardStrings.chatColumnOpenBlocked, "warning");
+    return false;
+  };
+
+  const addTab = (workspaceId: string) => {
+    if (canShowLauncher()) selectCreated(workspaceId, addMinimapTab(workspaceId, activePaneSessionId));
+  };
+
+  const newWorkspace = () => {
+    if (!canShowLauncher()) return;
+    const id = createWorkspaceFromActiveFolder();
+    if (id) selectCreated(id, useWorkspaceListStore.getState().getWorkspace(id)?.panes[0]?.activeTabId);
+  };
 
   const selectTab = useCallback((tabId: string, event: ReactMouseEvent<HTMLButtonElement>) => {
     const additive = event.ctrlKey || event.metaKey;
@@ -514,7 +549,7 @@ export const LayoutMinimapPanel = memo(function LayoutMinimapPanel({
     <div ref={stackRef} className={`cmux-minimap-stack${isMinimapDragging ? " is-minimap-dragging" : ""}`} onPointerDownCapture={handlePointerDown} onPointerMoveCapture={handlePointerMove} onPointerUpCapture={finishPointer} onPointerCancelCapture={cancelMarquee} onScroll={handleStackScroll}>
       {workspaces.map((workspace) => {
         const activePaneId = workspace.panes.find((pane) => paneContainsSession(pane, activePaneSessionId))?.id ?? null;
-        return <MinimapWorkspaceBlock key={workspace.id} workspace={workspace} selectedTabId={selectedTabId} selectedTabIds={selectedTabIds} openColumnByTabId={openColumnByTabId} groupPulseTabIds={groupPulseTabIds} displayStateByTabId={displayStateByTabId} expanded={!collapsedWorkspaceIds.has(workspace.id)} activePaneId={activePaneId} now={now} onToggle={() => setCollapsedWorkspaceIds((current) => {
+        return <MinimapWorkspaceBlock key={workspace.id} workspace={workspace} selectedTabId={selectedTabId} selectedTabIds={selectedTabIds} openColumnByTabId={openColumnByTabId} groupPulseTabIds={groupPulseTabIds} displayStateByTabId={displayStateByTabId} expanded={!collapsedWorkspaceIds.has(workspace.id)} activePaneId={activePaneId} now={now} onAddTab={() => addTab(workspace.id)} onToggle={() => setCollapsedWorkspaceIds((current) => {
           const next = new Set(current);
           if (next.has(workspace.id)) next.delete(workspace.id);
           else next.add(workspace.id);
@@ -525,15 +560,17 @@ export const LayoutMinimapPanel = memo(function LayoutMinimapPanel({
       {marquee ? <div className="cmux-minimap-selection-marquee" aria-hidden="true" style={{ left: marquee.left, top: marquee.top, width: marquee.right - marquee.left, height: marquee.bottom - marquee.top }} /> : null}
     </div>
     <div className="cmux-minimap-footer">
-    {selectedTabIds.size > 0 ? <div className="cmux-minimap-selection-summary" aria-live="polite">
-      <span className="cmux-minimap-selection-count" aria-label={`選択中：${selectedTabIds.size}タブ`} title={`選択中：${selectedTabIds.size}タブ`}>{`選択中：${selectedTabIds.size}タブ`}</span>
-      <DashboardIconButton icon={X} label="選択タブを閉じる" data-minimap-close-selection="true" onClick={openCloseConfirmation} />
-    </div> : null}
+      {selectedTabIds.size > 0 ? <div className="cmux-minimap-selection-summary" aria-live="polite">
+        <span className="cmux-minimap-selection-count" aria-label={`選択中：${selectedTabIds.size}タブ`} title={`選択中：${selectedTabIds.size}タブ`}>
+          <span className="cmux-minimap-selection-prefix">選択中：</span>{selectedTabIds.size}タブ
+        </span>
+        <DashboardIconButton icon={X} label="選択タブを閉じる" data-minimap-close-selection="true" onClick={openCloseConfirmation} />
+      </div> : null}
 
       <div className={`cmux-minimap-new-workspace-zone${isNewWorkspaceTarget ? " is-minimap-drop-target" : ""}`} data-minimap-new-workspace-target="true">
-        <DashboardIconButton icon={FolderPlus} label="選んだタブを新しいワークスペースへ移す" title={selectedItem ? "選んだタブを新しいワークスペースへ移す" : "移すタブを配置図で選んでください"} data-minimap-new-workspace-button="true" disabled={!selectedItem} onClick={() => { if (selectedItem) moveMinimapItemToNewWorkspace(selectedItem); }} />
+        <DashboardIconButton icon={FolderPlus} label="新しいワークスペース" data-minimap-create-workspace="true"
+          title="新しいワークスペース（タブをここにドラッグして移動）" onClick={newWorkspace} />
       </div>
-      {!selectedItem ? <small>移すタブを配置図で選んでください</small> : null}
       {TAB_GROUPING_ENTRY_ENABLED ? <TabGroupingButton /> : null}
       <TabSweepButton />
     </div>
@@ -551,8 +588,7 @@ export const LayoutMinimapPanel = memo(function LayoutMinimapPanel({
   return <section className="cmux-minimap-panel" aria-label={dashboardStrings.layoutMinimapAriaLabel} data-collapsed={collapsed}>
     <header className="cmux-dashboard-layout-heading">
       {!collapsed && <>
-        <strong>タブの配置</strong>
-        <span>{workspaces.reduce((count, workspace) => count + workspace.panes.reduce((n, pane) => n + pane.tabs.length, 0), 0)}</span>
+        <span className="cmux-minimap-tab-count" aria-label="タブ数" title="タブ数">{workspaces.reduce((count, workspace) => count + workspace.panes.reduce((n, pane) => n + pane.tabs.length, 0), 0)}</span>
       </>}
       {onToggleCollapsed && <button
         type="button"
@@ -564,7 +600,7 @@ export const LayoutMinimapPanel = memo(function LayoutMinimapPanel({
         title={toggleTitle}
         onClick={onToggleCollapsed}
       >
-        {collapsed ? <PanelRightOpen aria-hidden="true" /> : <PanelRightClose aria-hidden="true" />}
+        {collapsed ? <ChevronLeft aria-hidden="true" /> : <ChevronRight aria-hidden="true" />}
       </button>}
     </header>
     {content}

@@ -14,7 +14,7 @@ export interface PaneIdentity {
   project: PaneProject | null; projectReason: ProjectReason;
   subject: string | null; subjectReason: SubjectReason; displayName: string | null;
 }
-export interface PaneIdentityInput { registry: readonly ProjectRegistration[]; workspaces: readonly IdentityWorkspace[]; tabs: readonly PaneEvidence[]; allowLabelProjects?: boolean }
+export interface PaneIdentityInput { registry: readonly ProjectRegistration[]; workspaces: readonly IdentityWorkspace[]; tabs: readonly PaneEvidence[]; allowLabelProjects?: boolean; grouping?: boolean }
 export interface PaneIdentityResult { tabs: Map<string, PaneIdentity>; homes: Map<string, string>; homeScores: Map<string, number> }
 const normPath = (s: string) => s.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
 const segments = (s: string) => s.replace(/\\/g, "/").split("/").filter(Boolean);
@@ -101,6 +101,12 @@ export function displayNameForWorkspace(identity: PaneIdentity, workspaceId: str
   const homed = [...homes].filter(([, id]) => id === workspaceId).map(([key]) => key);
   return clipIdentityName(p && !(homed.length === 1 && homed[0] === p.key) ? p.short + " " + identity.subject : identity.subject);
 }
+export function distinctGroupingName(text: string): boolean {
+  const name = normalizeIdentityText(text.trim());
+  if (/^(?:今日ノ作業|新シイワークスペース|ワークスペース|制作中|確認中|レビュー|チェック|資料作成|原稿作成|作業用|ターミナル|デフォルト|main|work|workspace|terminal|default|projects?|documents|desktop|users|downloads|review|build|test|claude|codex)(?:[ _-]*\d+)?$/u.test(name)) return false;
+  return (name.match(/[\p{L}]/gu)?.length ?? 0) >= (/[ぁ-ヿ一-龯]/u.test(name) ? 3 : 4);
+}
+
 export function resolvePaneIdentities(input: PaneIdentityInput): PaneIdentityResult {
   const entries = registryEntries(input.registry);
   const df = new Map<string, number>();
@@ -114,7 +120,21 @@ export function resolvePaneIdentities(input: PaneIdentityInput): PaneIdentityRes
     const ident = e.identity.reduce((n, t) => n + ((t.length >= 2 && meaningfulIdentityToken(t) && normalized.includes(normalizeIdentityText(t))) || (romaji.get(t) && ascii.includes(romaji.get(t)!)) ? weight(t) : 0), 0);
     return ident <= 0 ? 0 : ident + 0.5 * e.facets.reduce((n, t) => n + (meaningfulIdentityToken(t) && normalized.includes(normalizeIdentityText(t)) ? weight(t) : 0), 0);
   };
+  // With only a handful of registrations even the complete project name
+  // scores below the statistical threshold. Match a unique full name first,
+  // without accepting a generic role or an ASCII fragment inside another word.
+  const fullNames = input.grouping ? entries.flatMap(entry => {
+    const name = normalizeIdentityText(entry.display);
+    if (!distinctGroupingName(name)) return [];
+    const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const pattern = new RegExp((/^[a-z0-9]/.test(name) ? "(?:^|[^a-z0-9])" : "")
+      + escaped + (/[a-z0-9]$/.test(name) ? "(?![a-z0-9])" : ""));
+    return [{ entry, pattern }];
+  }) : [];
   const best = (text: string) => {
+    const normalized = normalizeIdentityText(text);
+    const exact = fullNames.filter(({ pattern }) => pattern.test(normalized));
+    if (exact.length) return exact.length === 1 ? exact[0].entry : null;
     const ranked = entries.map(e => ({ e, s: score(text, e) })).sort((a, b) => b.s - a.s);
     return ranked[0]?.s >= 2 && (!ranked[1] || Math.abs(ranked[0].s - ranked[1].s) >= 1e-9) ? ranked[0].e : null;
   };
@@ -177,10 +197,14 @@ export function resolvePaneIdentities(input: PaneIdentityInput): PaneIdentityRes
   for (const tab of input.tabs) {
     const e = resolved.get(tab.id)!.e;
     if (!e || !isToolIdentifier(tab)) continue;
+    // Inherited siblings do not provide independent votes, but the token
+    // still belongs to another case and can rule out an ambiguous alias.
+    const vote = input.grouping && resolved.get(tab.id)?.reason === "lineage" ? 0 : 1;
     for (const token of new Set((tab.label ?? "").toLowerCase().split(/[-_]/))) {
       if (!/^[a-z]{4,}$/.test(token) || stop.has(token)) continue;
+      if (input.grouping && /^(?:last|first|final|worker|parent|child|agent|check|audit|verify|build|release|task|draft|edit|proof|report|research|plan|setup|impl)$/.test(token)) continue;
       const counts = aliasCounts.get(token) ?? new Map<string, number>();
-      counts.set(e.key, (counts.get(e.key) ?? 0) + 1); aliasCounts.set(token, counts);
+      counts.set(e.key, (counts.get(e.key) ?? 0) + vote); aliasCounts.set(token, counts);
     }
   }
   const aliases = new Map([...aliasCounts].flatMap(([t, counts]) => counts.size === 1 && [...counts.values()][0] >= 3 ? [[t, [...counts.keys()][0]]] : []));

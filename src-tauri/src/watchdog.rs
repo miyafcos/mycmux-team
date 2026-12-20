@@ -868,6 +868,116 @@ pub struct RendererHeartbeat {
     pub pending_tickets: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     progress: Option<RendererProgress>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    input: Option<RendererInput>,
+}
+
+// Process-wide observations. Each UI-thread GotFocus handler stamps its own
+// category with the next sequence number. Reading the largest stamp at sample
+// time keeps the kind and sequence together even during a notification.
+const FOCUS_KINDS: [&str; 4] = ["main", "main-child", "other", "other-child"];
+pub(crate) static NATIVE_FOCUS: NativeFocus = NativeFocus::new();
+
+pub(crate) struct NativeFocus {
+    #[cfg(any(windows, test))]
+    next_seq: AtomicU64,
+    last_seq_by_kind: [AtomicU64; FOCUS_KINDS.len()],
+    registration_failures: AtomicU64,
+    spare_created: AtomicU64,
+    spare_adopted: AtomicU64,
+}
+
+impl NativeFocus {
+    const fn new() -> Self {
+        Self {
+            #[cfg(any(windows, test))]
+            next_seq: AtomicU64::new(1),
+            last_seq_by_kind: [const { AtomicU64::new(0) }; FOCUS_KINDS.len()],
+            registration_failures: AtomicU64::new(0),
+            spare_created: AtomicU64::new(0),
+            spare_adopted: AtomicU64::new(0),
+        }
+    }
+
+    #[cfg(any(windows, test))]
+    fn observer(&self, window: &str, label: &str) -> impl Fn() + '_ {
+        // Resolve the slot once, before registration. Never retain a label or tab ID.
+        let kind = match (window, label.starts_with("web-pane-")) {
+            ("main", false) => 0,
+            ("main", true) => 1,
+            (_, false) => 2,
+            (_, true) => 3,
+        };
+        let slot = &self.last_seq_by_kind[kind];
+        move || slot.store(self.next_seq.fetch_add(1, Ordering::Relaxed), Ordering::Relaxed)
+    }
+
+    #[cfg(any(windows, test))]
+    fn registration_failed(&self) {
+        self.registration_failures.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[cfg(any(windows, target_os = "macos", test))]
+    pub(crate) fn spare_created(&self) {
+        self.spare_created.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn spare_adopted(&self) {
+        self.spare_adopted.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn latest(&self) -> (&'static str, u64) {
+        let mut latest = ("unknown", 0);
+        for (kind, slot) in FOCUS_KINDS.into_iter().zip(&self.last_seq_by_kind) {
+            let seq = slot.load(Ordering::Relaxed);
+            if seq > latest.1 {
+                latest = (kind, seq);
+            }
+        }
+        latest
+    }
+}
+
+#[derive(Debug, Default, Deserialize, Serialize)]
+#[serde(default, rename_all = "camelCase")]
+struct RendererInput {
+    active: String,
+    keydown: u32,
+    prevented: u32,
+    synthetic: u32,
+    doc_keydown: u32,
+    pointerdown: u32,
+    field_clicks: u32,
+    unfocused_field_clicks: u32,
+    beforeinput: u32,
+    composing: bool,
+    grouping: bool,
+    body_inert: bool,
+    modal: bool,
+}
+
+impl RendererInput {
+    fn fields(&self, native: &NativeFocus) -> String {
+        // Also enforce the closed vocabulary at the log boundary.
+        let active = match self.active.as_str() {
+            "none" | "xterm" | "composer" | "searchbox" | "textbox" | "body" | "input"
+            | "textarea" | "button" | "select" | "iframe" | "embed" | "editable" => self.active.as_str(),
+            _ => "other",
+        };
+        let (last, seq) = native.latest();
+        format!(
+            " active={active} keydown={} prevented={} synthetic={} doc_keydown={} pointerdown={} \
+             beforeinput={} composing={} grouping={} body_inert={} modal={} \
+             field_clicks={} unfocused_field_clicks={} \
+             last_wv2={last} wv2_seq={seq} wv2_reg_fail={} spare_created={} spare_adopted={}",
+            self.keydown, self.prevented, self.synthetic, self.doc_keydown, self.pointerdown,
+            self.beforeinput, self.composing, self.grouping, self.body_inert, self.modal,
+            self.field_clicks, self.unfocused_field_clicks,
+            native.registration_failures.load(Ordering::Relaxed),
+            native.spare_created.load(Ordering::Relaxed),
+            native.spare_adopted.load(Ordering::Relaxed),
+        )
+    }
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, Serialize)]
@@ -1015,14 +1125,27 @@ struct RendererWatches {
 
 impl RendererWatches {
     fn heartbeat(&mut self, label: &str, heartbeat: &RendererHeartbeat, now_ms: u64) -> Vec<String> {
-        self.views.entry(label.to_string()).or_insert_with(|| RendererWatch::new(now_ms))
+        let mut lines = self.views.entry(label.to_string()).or_insert_with(|| RendererWatch::new(now_ms))
             .heartbeat(heartbeat, now_ms).into_iter()
             .map(|line| {
                 let line = format!("{line} webview={label}");
                 if !line.starts_with("[renderer] ") { return line; }
                 format!("{line} |diag-meta| live={} cache={} pending_tickets={}",
                     heartbeat.live_count, heartbeat.cache_count, heartbeat.pending_tickets)
-            }).collect()
+            }).collect::<Vec<_>>();
+        // Input counts reset every 30 s. Keep active intervals between the
+        // ten-minute samples without changing their cadence or logging idle ticks.
+        if let Some(input) = &heartbeat.input {
+            if let Some(line) = lines.iter_mut().find(|line| line.starts_with("[renderer] ")) {
+                line.push_str(&input.fields(&NATIVE_FOCUS));
+            } else if input.keydown != 0 || input.pointerdown != 0 || input.beforeinput != 0 || input.field_clicks != 0 {
+                lines.push(format!(
+                    "[renderer-input] webview={label} focus={}{}",
+                    heartbeat.focus, input.fields(&NATIVE_FOCUS)
+                ));
+            }
+        }
+        lines
     }
 
     fn poll(&mut self, now_ms: u64, exists: impl Fn(&str) -> bool) -> Vec<String> {
@@ -1076,7 +1199,17 @@ pub async fn report_renderer_heartbeat(
         }
         let lines = renderers().lock().unwrap_or_else(|p| p.into_inner())
             .heartbeat(caller.label(), &heartbeat, renderer_clock_ms());
-        for line in lines { log_with_memory(line); }
+        for mut line in lines {
+            // A fresh spare can receive initial focus before GotFocus is
+            // wired up. Check ownership only on output, outside the watch lock.
+            if caller.label() != "main" && heartbeat.input.is_some()
+                && (line.starts_with("[renderer] ") || line.starts_with("[renderer-input] "))
+                && crate::tearout::idle_spare_label(caller.app_handle()).as_deref() == Some(caller.label())
+            {
+                line.push_str(" idle_spare=true");
+            }
+            log_with_memory(line);
+        }
     }
     if let Some(sample) = heap_sample {
         if let Some(line) = recovery_heap::received(caller.label(), sample)? { log_with_memory(line); }
@@ -1292,6 +1425,7 @@ pub(crate) fn register_process_failed(webview: &tauri::Webview) {
         webview.window().label(),
         webview.label()
     );
+    let got_focus = NATIVE_FOCUS.observer(webview.window().label(), webview.label());
     let webview_label = webview.label().to_string();
     let posted_label = label.clone();
     if let Err(error) = webview.with_webview(move |platform| {
@@ -1339,7 +1473,19 @@ pub(crate) fn register_process_failed(webview: &tauri::Webview) {
             ));
         }
         // CoreWebView2 owns the handler until the view is destroyed.
+        // The controller owns this optional observer. No UI work or lock
+        // acquisition on the focus path, even if the watchdog is stalled.
+        let focus = webview2_com::FocusChangedEventHandler::create(Box::new(move |_, _| {
+            got_focus();
+            Ok(())
+        }));
+        let mut focus_token = 0;
+        if unsafe { platform.controller().add_GotFocus(&focus, &mut focus_token) }.is_err() {
+            NATIVE_FOCUS.registration_failed();
+        }
     }) {
+        // The shared registration closure never reached the controller.
+        NATIVE_FOCUS.registration_failed();
         log_with_memory(format!(
             "[webview2] ProcessFailed registration post failed {label}: {error}"
         ));
@@ -1931,6 +2077,7 @@ mod tests {
             visibility: "visible".to_string(),
             focus: true,
             progress: None,
+            input: None,
         }
     }
 
@@ -2024,6 +2171,112 @@ mod tests {
             assert!(watches.heartbeat(label, &heartbeat(), 30_000).is_empty());
             assert_eq!(watches.heartbeat(label, &heartbeat(), 600_000).len(), 1);
         }
+    }
+
+    #[test]
+    fn native_focus_only_reports_the_owner_and_view_kind() {
+        let native = NativeFocus::new();
+        let kind = |window, label| {
+            native.observer(window, label)();
+            native.latest().0
+        };
+        assert_eq!(kind("main", "main"), "main");
+        assert_eq!(kind("main", "web-pane-private"), "main-child");
+        assert_eq!(kind("mycmux-w2", "mycmux-w2"), "other");
+        assert_eq!(kind("mycmux-w2", "web-pane-private"), "other-child");
+    }
+
+    #[test]
+    fn focus_diagnostics_sequence_tracks_each_notification_even_for_the_same_kind() {
+        let native = NativeFocus::new();
+        let main = native.observer("main", "main");
+        let child = native.observer("private-window", "web-pane-private-tab");
+        let input = RendererInput::default();
+        assert_eq!(native.latest(), ("unknown", 0));
+        main();
+        assert_eq!(native.latest(), ("main", 1));
+        main();
+        assert_eq!(native.latest(), ("main", 2));
+        child();
+        let fields = input.fields(&native);
+        assert!(fields.ends_with("last_wv2=other-child wv2_seq=3 wv2_reg_fail=0 spare_created=0 spare_adopted=0"));
+        assert!(!fields.contains("private"));
+        assert_eq!(input.fields(&native), fields);
+        main();
+        assert_eq!(native.latest(), ("main", 4));
+    }
+
+    #[test]
+    fn focus_diagnostics_count_spares_and_registration_gaps_without_inventing_focus() {
+        let native = NativeFocus::new();
+        let input = RendererInput::default();
+        assert!(input.fields(&native).ends_with(
+            "last_wv2=unknown wv2_seq=0 wv2_reg_fail=0 spare_created=0 spare_adopted=0"
+        ));
+        native.observer("main", "main")();
+        // A spare can be created and claimed entirely between two heartbeats.
+        native.spare_created();
+        native.spare_adopted();
+        assert!(input.fields(&native).ends_with(
+            "last_wv2=main wv2_seq=1 wv2_reg_fail=0 spare_created=1 spare_adopted=1"
+        ));
+        native.spare_created();
+        native.registration_failed();
+        native.registration_failed();
+        let fields = input.fields(&native);
+        assert!(fields.ends_with("last_wv2=main wv2_seq=1 wv2_reg_fail=2 spare_created=2 spare_adopted=1"));
+        assert_eq!(input.fields(&native), fields);
+    }
+
+    #[test]
+    fn focus_diagnostics_stay_on_existing_input_lines_and_ignore_renderer_supplied_counters() {
+        let mut watches = RendererWatches::default();
+        let mut sample = heartbeat();
+        assert!(!watches.heartbeat("main", &sample, 0)[0].contains("wv2_seq="));
+        sample.input = Some(serde_json::from_value(serde_json::json!({
+            "active": "composer", "wv2Seq": 999, "wv2RegFail": 999, "spareCreated": 999, "spareAdopted": 999
+        })).unwrap());
+        assert!(watches.heartbeat("main", &sample, 30_000).is_empty());
+        let periodic = watches.heartbeat("main", &sample, 600_000);
+        assert_eq!(periodic.len(), 1);
+        assert!(periodic[0].starts_with("[renderer] "));
+        assert!(periodic[0].contains(" active=composer "));
+        sample.input = Some(RendererInput { active: "button".into(), pointerdown: 1, ..Default::default() });
+        let click = watches.heartbeat("main", &sample, 630_000);
+        assert_eq!(click.len(), 1);
+        assert!(click[0].starts_with("[renderer-input] webview=main focus=true active=button "));
+        for line in [&periodic[0], &click[0]] {
+            assert!(line.ends_with("last_wv2=unknown wv2_seq=0 wv2_reg_fail=0 spare_created=0 spare_adopted=0"));
+        }
+    }
+
+    #[test]
+    fn input_samples_cover_active_intervals_without_changing_the_renderer_schedule() {
+        let mut watches = RendererWatches::default();
+        let mut sample = heartbeat();
+        sample.focus = false;
+        sample.input = Some(serde_json::from_value(serde_json::json!({
+            "active": "xterm", "keydown": 3, "prevented": 1, "synthetic": 1,
+            "docKeydown": 2, "pointerdown": 4, "beforeinput": 1,
+            "fieldClicks": 2, "unfocusedFieldClicks": 1,
+            "composing": true, "grouping": true, "bodyInert": true, "modal": false
+        })).unwrap());
+        let first = watches.heartbeat("main", &sample, 0);
+        assert_eq!(first.len(), 1);
+        assert!(first[0].starts_with("[renderer] "));
+        assert!(first[0].contains("focus=false webview=main"));
+        assert!(first[0].contains("active=xterm keydown=3 prevented=1 synthetic=1 doc_keydown=2 pointerdown=4 beforeinput=1 composing=true grouping=true body_inert=true modal=false field_clicks=2 unfocused_field_clicks=1 last_wv2="));
+
+        sample.input = Some(RendererInput { active: "private\ntext".into(), pointerdown: 1, ..Default::default() });
+        let click = watches.heartbeat("main", &sample, 30_000);
+        assert_eq!(click.len(), 1);
+        assert!(click[0].starts_with("[renderer-input] webview=main focus=false active=other keydown=0 "));
+        assert!(!click[0].contains("private"));
+        sample.input = Some(RendererInput { keydown: 1, ..Default::default() });
+        assert_eq!(watches.heartbeat("main", &sample, 60_000).len(), 1);
+        sample.input = Some(RendererInput::default());
+        assert!(watches.heartbeat("main", &sample, 90_000).is_empty());
+        assert!(watches.heartbeat("main", &sample, 600_000)[0].starts_with("[renderer] "));
     }
 
     #[test]

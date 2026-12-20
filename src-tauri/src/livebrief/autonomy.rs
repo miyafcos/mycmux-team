@@ -19,6 +19,7 @@ pub enum TurnState {
     Idle,
     Active,
     Complete,
+    Error,
 }
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -41,6 +42,8 @@ pub struct SessionAutonomy {
     pub pending_notification_count: usize,
     #[serde(default)]
     pub turn_started_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_work_started_at: Option<i64>,
 }
 
 #[derive(Clone, Debug)]
@@ -135,7 +138,21 @@ impl AutonomyTracker {
             || process_started_at
                 .zip(self.first_record_at)
                 .is_some_and(|(start, first)| start > first);
+        // Old unpaired tool calls can outlive their turn. Queued wakeups
+        // are not running tasks. Neither can supersede a completion notice.
+        let tools = self.open_tools.values().copied().filter(|at| {
+            self.turn == TurnState::Active
+                && turn_is_current
+                && current(*at, process_started_at)
+                && self.turn_started_at.is_some_and(|start| *at >= start)
+        });
+        let background = self
+            .background
+            .values()
+            .filter(|work| !work.scheduled && work.alive(now, process_started_at))
+            .map(|work| work.started_at);
         SessionAutonomy {
+            latest_work_started_at: tools.chain(background).max(),
             turn_state: if turn_is_current {
                 self.turn
             } else {
@@ -322,7 +339,14 @@ impl AutonomyTracker {
     fn claude(&mut self, value: &Value, at: i64) -> bool {
         let message = value.get("message").unwrap_or(value);
         match string(value, "type") {
-            Some("system") if string(value, "subtype") == Some("turn_duration") => self.finish(at),
+            Some("system") if string(value, "subtype") == Some("turn_duration") => {
+                // A duration after a failed turn or a resume marker is not a reply.
+                match self.turn {
+                    TurnState::Error => false,
+                    TurnState::Idle if self.turn_at.is_some() => false,
+                    _ => self.finish(at),
+                }
+            }
             Some("queue-operation") => {
                 if string(value, "operation") == Some("dequeue") {
                     self.dequeue_notification(string(value, "content"), notification_delivery_id(value));
@@ -352,6 +376,20 @@ impl AutonomyTracker {
                 }
             }
             Some("assistant") => {
+                let api_error =
+                    value.get("isApiErrorMessage").and_then(Value::as_bool) == Some(true);
+                if api_error || claude_resume_placeholder(message) {
+                    self.turn = if api_error {
+                        TurnState::Error
+                    } else {
+                        self.turn_started_at = None;
+                        TurnState::Idle
+                    };
+                    self.turn_at = Some(at);
+                    self.open_tools.clear();
+                    self.tool_inputs.clear();
+                    return true;
+                }
                 let mut recognized = false;
                 if let Some(parts) = message.get("content").and_then(Value::as_array) {
                     for part in parts {
@@ -692,6 +730,22 @@ fn notification_delivery_id(value: &Value) -> Option<&str> {
                 .get("message")
                 .and_then(|message| string(message, "commandUuid"))
         })
+}
+
+fn claude_resume_placeholder(message: &Value) -> bool {
+    if string(message, "model") != Some("<synthetic>")
+        || string(message, "stop_reason") != Some("stop_sequence")
+    {
+        return false;
+    }
+    let text = match message.get("content") {
+        Some(Value::Array(parts)) => match parts.as_slice() {
+            [part] if string(part, "type") == Some("text") => string(part, "text"),
+            _ => None,
+        },
+        content => content.and_then(Value::as_str),
+    };
+    text == Some("No response requested.")
 }
 
 fn current(at: i64, start: Option<i64>) -> bool {

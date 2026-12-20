@@ -10,7 +10,7 @@ const flush = async () => { for (let n = 0; n < 30; n++) await Promise.resolve()
 function page(id: string, from: number, large: boolean): TranscriptPage {
   const count = large ? 60 : 10;
   const items: ArchiveItem[] = Array.from({ length: count }, (_, i) => ({ occurrenceId: `${id}:${from + i}`, sourceStart: String(from + i), sourceEnd: String(from + i + 1), slot: 0, kind: "user", timestamp: null, text: large ? "x".repeat(8100) : `message ${from + i}`, bodyRef: null, callId: null, tool: null, target: null, aliases: [] }));
-  return { readerId: id, sourceGeneration: id, snapshotEnd: "20000", items, olderCursor: `older-${from}`, newerCursor: `newer-${from + count}`, latestCursor: "latest", scanContinuation: null, reachedStart: false, reachedFence: false, diagnostics: [] };
+  return { readerId: id, sourceGeneration: id, snapshotEnd: "20000", items, olderCursor: `older-${from}`, newerCursor: `newer-${from + count}`, startCursor: "newer-0", latestCursor: "latest", scanContinuation: null, reachedStart: false, reachedFence: false, diagnostics: [] };
 }
 function setup(from: number, large: boolean) {
   const count = large ? 60 : 10;
@@ -67,7 +67,7 @@ describe("anchored archive window review", () => {
     const regular = mock.invoke.getMockImplementation()!;
     mock.invoke.mockImplementation(async (command: string, args: any) => {
       const reply = await regular(command, args);
-      if (command === "read_transcript_history_page" && args.request.cursor === "older-10") return { ...reply, reachedStart: true, olderCursor: null };
+      if (command === "read_transcript_history_page" && args.request.cursor === "newer-0") return { ...reply, reachedStart: true, olderCursor: null };
       return reply;
     });
     const r = make("first"); await full(r, "older");
@@ -76,7 +76,7 @@ describe("anchored archive window review", () => {
     expect(await navigation).toBe(true); expect(r.snapshot.items[0].occurrenceId).toBe("first:0");
     expectContinuous(r);
   });
-  it("F4 keeps a frozen sourceChanged error, descriptor and blocked navigation after cache eviction", async () => {
+  it("F4 keeps a frozen sourceChanged window after cache eviction until explicit Latest", async () => {
     setup(10000, true);
     const frozen = make("frozen"); await full(frozen, "older");
     frozen.setAnchor("frozen:10005"); frozen.report("sourceChanged");
@@ -87,8 +87,14 @@ describe("anchored archive window review", () => {
     expect(frozen.snapshot.descriptor).toBe(originalDescriptor); expect(frozen.snapshot.following).toBe(false);
     expect(frozen.snapshot.items.some(item => item.occurrenceId === "frozen:10005")).toBe(true);
     const calls = mock.invoke.mock.calls.length;
-    await frozen.load("older"); await frozen.load("newer"); await frozen.latest(); expect(await frozen.first()).toBe(false);
+    await frozen.load("older"); await frozen.load("newer"); expect(await frozen.first()).toBe(false);
     expect(mock.invoke.mock.calls).toHaveLength(calls);
+    await frozen.latest(); await flush();
+    expect(frozen.snapshot.descriptor).toBe(originalDescriptor);
+    expect(frozen.snapshot.status).toBe("ready");
+    expect(frozen.snapshot.following).toBe(true);
+    expect(frozen.snapshot.error).toBeNull();
+    expect(frozen.snapshot.items[0].occurrenceId).toBe("frozen:10000");
     expect(archiveCacheStats().bytes).toBeLessThanOrEqual(ARCHIVE_CACHE_BYTES);
     for (const r of readers) expectContinuous(r);
   });

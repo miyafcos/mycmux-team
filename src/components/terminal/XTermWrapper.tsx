@@ -1,3 +1,4 @@
+import { migrateSurfaceOpacity } from "../../lib/theme/readingSurfaces";
 ﻿import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, useCallback } from "react";
 import { reportTerminalDiagnostic, diagnosticException, terminalDiagnosticId } from "../../lib/terminalDiagnostics";
 import { watchTerminalQueue } from "../../lib/terminalRecoveryDiagnostics";
@@ -31,6 +32,7 @@ import {
   getAgentConversationOwner,
   killSession,
   getSessionChannelId,
+  getSessionClickRevision,
   type SessionAttachOptions,
   SessionClosedError,
   ackFrontendData,
@@ -62,7 +64,7 @@ import { IS_MAC } from "../../lib/keybindings";
 import { useSettingsStore } from "../../stores/settingsStore";
 import { LightDarkColorAdaptController, shouldAdaptLightColorsForPane } from "../../lib/lightDarkColorAdapt";
 import { resolveEffectiveTerminalRenderer } from "../../stores/settingsMigration";
-import { DEFAULT_TERMINAL_FONT_FAMILY, useThemeStore } from "../../stores/themeStore";
+import { DEFAULT_TERMINAL_FONT_FAMILY, displayedBackground, useThemeStore } from "../../stores/themeStore";
 import { useToastStore } from "../../stores/toastStore";
 import { openWatchdogSession } from "../../stores/dispatchWatchdogStore";
 import { getTabDisplayLabel } from "../../lib/tabDisplayLabel";
@@ -136,8 +138,11 @@ import {
   chunkedWrite,
   enqueueSessionWrite,
   getTerminalOutputDecoder,
+  hasParsedClickBuffer,
   liveTerms,
+  isReattachedClickBufferCurrent,
   isTerminalBufferReady,
+  isTerminalParsingCurrentOutput,
   markTerminalBufferReady,
   registerCurrentOutputParser,
   planTerminalScrollbackRecovery,
@@ -162,6 +167,7 @@ import {
   clearActiveTerminalNotification,
   focusTerminalIfNeeded,
   hasTerminalLiveOutput,
+  isActiveTerminalInputTarget,
   isPlainTerminalInputEvent,
   markTerminalHasLiveOutput,
   registerTerminalFocusSync,
@@ -170,11 +176,15 @@ import {
 } from "./terminalFocusHelpers";
 import { disposeSelectionCopyListener, registerSelectionCopyListener } from "./terminalSelectionCopy";
 import {
+  attachTerminalClick,
   attachTerminalWheelScroll,
   createTerminalMouseModeControlFilter,
   filterTerminalMouseInputSequences,
   filterWheelFocusInputSequences,
+  hasTerminalClickMode,
+  resetTerminalMouseModeStream,
   stripTerminalMouseModeControlSequences,
+  stripTerminalMouseModeControlSequencesForResync,
   stripTerminalMouseModeControlSequencesForSession,
 } from "./terminalMouseInputFilter";
 import { HTTP_LINK_REGEX, registerArtifactLinkProvider } from "./terminalLinkProvider";
@@ -399,7 +409,7 @@ function applyTranscriptTurn(sessionId: string, intent: TranscriptTurnIntent): b
   return applyTranscriptTurnPayload(sessionId, payload);
 }
 
-function queueTerminalVisibilityUpdate(sessionId: string, visible: boolean, channelId: number): void {
+function queueTerminalVisibilityUpdate(sessionId: string, visible: boolean, channelId: number): Promise<void> {
   const previous = terminalVisibilityUpdates.get(sessionId) ?? Promise.resolve();
   const next = previous
     .catch(() => {})
@@ -414,6 +424,7 @@ function queueTerminalVisibilityUpdate(sessionId: string, visible: boolean, chan
         terminalVisibilityUpdates.delete(sessionId);
       }
     });
+  return next;
 }
 
 function buildThemeFromConfig(
@@ -444,6 +455,8 @@ function resolveEffectiveTerminalRendererFromStores(): "webgl" | "dom" {
 
 // Cache terminal config globally - fetched once, reused across all panes
 const sgrLightRewriters = new WeakMap<Terminal, SgrLightRewriter>();
+const mouseModeSources = new Map<string, PtyReadGeneration>();
+subscribePtyReads((id, retired) => { if (retired) mouseModeSources.delete(id); });
 
 let cachedConfig: { theme: ITheme; fontSize: number; fontFamily: string; windowsBuildNumber: number | null } | null = null;
 let configPromise: Promise<void> | null = null;
@@ -1309,7 +1322,7 @@ export default memo(function XTermWrapper({
   const storeFontSize = useThemeStore((s) => s.fontSize);
   const storeFontFamily = useThemeStore((s) => s.fontFamily);
   const storeLineHeight = useThemeStore((s) => s.lineHeight);
-  const storeTerminalOpacity = useThemeStore((s) => s.themeTweaks.background.terminalOpacity);
+  const storeTerminalOpacity = useThemeStore((s) => migrateSurfaceOpacity(s.theme, displayedBackground(s)).terminalOpacity);
   const terminalRenderer = useSettingsStore((s) => s.terminalRenderer);
   const colorAdaptCommands = useSettingsStore((s) => s.colorAdaptCommands);
   const colorAdaptCommandsRef = useRef(colorAdaptCommands);
@@ -1323,10 +1336,12 @@ export default memo(function XTermWrapper({
   // meant every percent of a download re-rendered every mounted terminal;
   // AppShell publishes the single boolean instead.
   const mediaBackgroundActive = useCompositionStore((s) => s.mediaActive);
+  const backdrop = useCompositionStore(s => s.terminalBackdrop);
   const { terminalOpacity, minimumContrastRatio } = resolveTerminalAppearance({
     mediaActive: mediaBackgroundActive,
     isLight: storeTheme.colorScheme === "light",
     terminalOpacity: storeTerminalOpacity,
+    backdrop,
   });
   // Single source of truth: is this tab the currently-focused terminal?
   // Used for scroll-to-bottom-on-activate.
@@ -1337,7 +1352,7 @@ export default memo(function XTermWrapper({
   useEffect(() => {
     if (!termRef.current) return;
     bumpPaintStat("settings", sessionId);
-    termRef.current.options.theme = resolveTerminalTheme(storeTheme.terminal, terminalOpacity, mediaBackgroundActive);
+    termRef.current.options.theme = resolveTerminalTheme(storeTheme.terminal, terminalOpacity, mediaBackgroundActive, backdrop);
     resetTerminalScreenColors(termRef.current);
     termRef.current.options.minimumContrastRatio = minimumContrastRatio;
     termRef.current.options.fontSize = storeFontSize;
@@ -1356,7 +1371,7 @@ export default memo(function XTermWrapper({
         settingsResizeTimerRef.current = null;
       }
     };
-  }, [storeTheme, storeFontSize, storeFontFamily, storeLineHeight, terminalOpacity, mediaBackgroundActive, minimumContrastRatio]);
+  }, [storeTheme, storeFontSize, storeFontFamily, storeLineHeight, terminalOpacity, mediaBackgroundActive, minimumContrastRatio, backdrop]);
 
   // Return an activated tab to the live tail only if it is already following it.
   // Asked of the buffer rather than isAtBottomRef: the ref is refreshed on a
@@ -1431,6 +1446,7 @@ export default memo(function XTermWrapper({
     let removeFocusSync: (() => void) | null = null;
     let removeWheelFocusGuard: (() => void) | null = null;
     let removeWheelScrollGuard: (() => void) | null = null;
+    let removeClickForwarding: (() => void) | null = null;
     let removePtyReplayTarget: (() => void) | null = null;
     let idleFlush: ReturnType<typeof setTimeout> | null = null;
     let backgroundScanThrottle: ReturnType<typeof setTimeout> | null = null;
@@ -1451,6 +1467,9 @@ export default memo(function XTermWrapper({
     let visibleAskAttentionId: string | null = null;
     let lastScanSignature: string | null = null;
     let isImeComposing = false;
+    // A click may span ordinary writes, but never a change of view, channel
+    // or input owner, even when the interruption ends before pointerup.
+    let clickRevision = 0;
     let historyDragging = false;
     const historyAdmission = {
       composing: () => isImeComposing,
@@ -1497,6 +1516,7 @@ export default memo(function XTermWrapper({
     resetPaintVisibilityRef.current = resetPaintVisibility;
     const stopPaintReadChanges = subscribePtyReads(id => {
       if (id !== sessionId) return;
+      clickRevision++;
       streamHealth.resetReadProgress();
       resetPaintVisibility();
     });
@@ -1518,11 +1538,15 @@ export default memo(function XTermWrapper({
     let replayActive = false;
     let scrollbackSyncInFlight: Promise<boolean> | null = null;
     let lastSynchronizedScrollbackEnd = 0;
+    let verifiedClickGeneration: PtyReadGeneration | undefined;
+    let windowRevision = 0;
+    let synchronizedWindowRevision = 0;
     let recoveryRedrawTimer: ReturnType<typeof setTimeout> | null = null;
     let recoveryRedrawDelayResolve: (() => void) | null = null;
     let recoveryRedrawInFlight: Promise<boolean> | null = null;
     let pendingDrainTimer: ReturnType<typeof setTimeout> | null = null;
     let frontendVisible: boolean | null = null;
+    let lastVisibilityUpdate: Promise<void> | undefined;
     let terminalPaintedVisible: boolean | null = null;
     const ackCoalescer = new TerminalAckCoalescer(({ generation, seq, bytes }) => (
       ackFrontendData(sessionId, generation, seq, bytes)
@@ -1681,6 +1705,7 @@ export default memo(function XTermWrapper({
      * streaming output continuously, is revealed at the deadline instead.
      */
     const beginResizeHold = (currentTerm: Terminal): void => {
+      clickRevision++;
       clearResizeHoldWatchers();
       const now = Date.now();
       const deadline = resolveRepaintHoldDeadline({
@@ -1915,6 +1940,7 @@ export default memo(function XTermWrapper({
       }
 
       const handleCompositionStart = (): void => {
+        clickRevision++;
         isImeComposing = true;
         resizePendingDuringComposition = false;
         clearResizeTimer();
@@ -2462,7 +2488,13 @@ export default memo(function XTermWrapper({
     const setFrontendVisibleIfChanged = (visible: boolean): boolean => {
       if (frontendVisible === visible) return false;
       frontendVisible = visible;
-      if (ownedChannelId !== undefined) queueTerminalVisibilityUpdate(sessionId, visible, ownedChannelId);
+      if (!visible) {
+        clickRevision++;
+        if (frontendChannelReady && isParkedByWindowOnly()) windowRevision++;
+      } else if (!pendingBatches.length && !writingBatch && needsWindowTailCheck()) {
+        terminalScrollbackResyncNeeded.add(sessionId);
+      }
+      if (ownedChannelId !== undefined) lastVisibilityUpdate = queueTerminalVisibilityUpdate(sessionId, visible, ownedChannelId);
       return true;
     };
 
@@ -2643,6 +2675,19 @@ export default memo(function XTermWrapper({
         : undefined;
       let scrollbackSnapshot: Awaited<ReturnType<typeof getSessionScrollback>>;
       try {
+        if (windowRevision !== synchronizedWindowRevision) {
+          refreshFrontendVisible();
+          const update = lastVisibilityUpdate;
+          if (!frontendVisible || !update) return false;
+          try {
+            await update;
+          } catch {
+            if (lastVisibilityUpdate === update) frontendVisible = null;
+            return false;
+          }
+          if (update !== lastVisibilityUpdate || !currentPtyRead(sessionId, readGeneration)
+            || generation !== pumpGeneration || !canWritePendingBatches()) return false;
+        }
         scrollbackSnapshot = await withTerminalDeadline(getSessionScrollback(sessionId), "get_session_scrollback");
       } catch {
         return false;
@@ -2652,6 +2697,14 @@ export default memo(function XTermWrapper({
       invalidateContainerVisibilityMemo();
       if (!currentPtyRead(sessionId, readGeneration) || generation !== pumpGeneration || disposed || termDisposed || !term || !canWritePendingBatches()) return false;
       const scrollback = new Uint8Array(scrollbackSnapshot.data);
+      const previous = mouseModeSources.get(sessionId);
+      const sameProducer = previous === readGeneration
+        || (readGeneration.epoch !== undefined && previous?.epoch === readGeneration.epoch);
+      if (!sameProducer || (!scrollback.byteLength && lastSynchronizedScrollbackEnd !== scrollbackSnapshot.endOffset)) {
+        resetTerminalMouseModeStream(sessionId);
+      }
+      mouseModeSources.set(sessionId, readGeneration);
+      verifiedClickGeneration = undefined;
       if (scrollback.byteLength === 0) {
         replaceTerminalRawTail(sessionId, scrollback);
         lastSynchronizedScrollbackEnd = scrollbackSnapshot.endOffset;
@@ -2665,7 +2718,11 @@ export default memo(function XTermWrapper({
         scrollbackSnapshot.endOffset,
         lastSynchronizedScrollbackEnd,
         knownTail,
+        scrollbackSnapshot.persistedEnd,
       );
+      // Only a contiguous append can inherit modes and an incomplete escape.
+      // A reconstructed frame has lost the original mouse control stream.
+      if (recoveryPlan.action !== "append") resetTerminalMouseModeStream(sessionId);
       if (recoveryPlan.action === "rebuild-truncated") {
         const prepared = await buildTerminalRecoveryFrame(scrollback, scrollbackSnapshot.startOffset, term.cols, term.rows);
         if (!currentPtyRead(sessionId, readGeneration) || generation !== pumpGeneration || disposed || termDisposed || !canWritePendingBatches()) return false;
@@ -2709,6 +2766,14 @@ export default memo(function XTermWrapper({
       }
       const replay = recoveryPlan.data;
       if (replay.byteLength === 0) {
+        if (sameProducer && cached?.term === term && cached.parsedClickEnd === scrollbackSnapshot.endOffset
+          && lastSynchronizedScrollbackEnd === scrollbackSnapshot.endOffset
+          && scrollbackSnapshot.sessionEpoch === readGeneration.epoch && scrollbackSnapshot.persistedEnd !== undefined
+          && hasParsedClickBuffer(term, readGeneration) && !pendingBatches.length && !currentPendingBatch
+          && ownedChannelId !== undefined && ownedChannelId === getSessionChannelId(sessionId)
+          && getSessionClickRevision(sessionId) !== null) {
+          verifiedClickGeneration = readGeneration;
+        }
         replaceTerminalRawTail(sessionId, scrollback);
         lastSynchronizedScrollbackEnd = scrollbackSnapshot.endOffset;
         return true;
@@ -2732,33 +2797,43 @@ export default memo(function XTermWrapper({
           resetTerminalScreenState(term);
           outputDecoder = resetTerminalOutputDecoder(sessionId);
         }
-        const replayText = outputDecoder.decode(replay, { stream: true });
+        const replayStart = scrollbackSnapshot.endOffset - replay.byteLength;
+        const persistedEnd = scrollbackSnapshot.persistedEnd;
+        const savedBytes = Math.max(0, (persistedEnd ?? scrollbackSnapshot.endOffset) - replayStart);
+        const restoreSavedScreen = savedBytes > 0 && (persistedEnd !== undefined || coldPersistedRestore);
+        const finalizePersistedReplay = shouldFinalizePersistedInitialReplay(restoreSavedScreen, recoveryPlan.action);
         bumpPaintStat("resync", sessionId);
         const resyncStartedAt = import.meta.env.DEV ? performance.now() : null;
         backgroundScanResync = true;
         recordPerf("xterm.backend-replay.enter", sessionId);
-        await writeTerminalOutput(
-          stripTerminalMouseModeControlSequences(replayText),
-          replacesVisibleBuffer ? 8000 : 2000,
-          scrollbackSnapshot.endOffset,
-          undefined, readGeneration,
-        );
-        if (!currentPtyRead(sessionId, readGeneration) || generation !== pumpGeneration || disposed || termDisposed) return false;
-        recordPerf("xterm.backend-replay.done", sessionId);
-        const finalizePersistedReplay = shouldFinalizePersistedInitialReplay(
-          coldPersistedRestore,
-          recoveryPlan.action,
-        );
-        if (finalizePersistedReplay) {
-          if (replayTerm.buffer.active.type === "alternate") {
+        if (savedBytes > 0) {
+          resetTerminalMouseModeStream(sessionId);
+          const prefix = replay.subarray(0, savedBytes);
+          const newline = replayStart > 0 && replacesVisibleBuffer ? prefix.indexOf(10) : -1;
+          const savedStart = replayStart === 0 || !replacesVisibleBuffer ? 0 : newline < 0 ? savedBytes : newline + 1;
+          const saved = new TextDecoder().decode(prefix.subarray(savedStart));
+          await writeTerminalOutput(stripTerminalMouseModeControlSequencesForResync(sessionId, saved, saved.length),
+            8000, replayStart + savedBytes, undefined, readGeneration);
+          if (!currentPtyRead(sessionId, readGeneration) || generation !== pumpGeneration || disposed || termDisposed) return false;
+          if (restoreSavedScreen && replayTerm.buffer.active.type === "alternate") {
             await writeTerminalOutput("\x1b[?1049l\x1b[?25h\x1b[0m\r\n", 2000, undefined, undefined, readGeneration);
+            if (!currentPtyRead(sessionId, readGeneration) || generation !== pumpGeneration || disposed || termDisposed) return false;
           }
+        }
+        if (finalizePersistedReplay) {
           terminalInitialReplayMarkers.get(sessionId)?.dispose();
           const replayMarker = replayTerm.registerMarker(0);
           if (replayMarker) {
             terminalInitialReplayMarkers.set(sessionId, replayMarker);
           }
         }
+        if (savedBytes < replay.byteLength) {
+          const activeText = outputDecoder.decode(replay.subarray(savedBytes), { stream: true });
+          await writeTerminalOutput(stripTerminalMouseModeControlSequencesForResync(sessionId, activeText),
+            replacesVisibleBuffer ? 8000 : 2000, scrollbackSnapshot.endOffset, undefined, readGeneration);
+          if (!currentPtyRead(sessionId, readGeneration) || generation !== pumpGeneration || disposed || termDisposed) return false;
+        }
+        recordPerf("xterm.backend-replay.done", sessionId);
         reanchorTurnMarks(sessionId, replayTerm);
         if (finalizePersistedReplay && getTurnMarkData(sessionId).length === 0) {
           noteRestoreBoundaryTurn(sessionId);
@@ -2784,7 +2859,12 @@ export default memo(function XTermWrapper({
 
     const syncBackendScrollbackToTerminal = (): Promise<boolean> => {
       if (scrollbackSyncInFlight) return scrollbackSyncInFlight;
-      const request = performBackendScrollbackSync().finally(() => {
+      clickRevision++;
+      const syncingWindow = windowRevision;
+      const request = performBackendScrollbackSync().then(synchronized => {
+        if (synchronized) synchronizedWindowRevision = syncingWindow;
+        return synchronized;
+      }).finally(() => {
         if (scrollbackSyncInFlight === request) {
           scrollbackSyncInFlight = null;
         }
@@ -2799,8 +2879,11 @@ export default memo(function XTermWrapper({
       if (delay !== null) schedulePendingWriteDrain(delay);
     };
 
+    const needsWindowTailCheck = (): boolean =>
+      windowRevision !== synchronizedWindowRevision && hasTerminalClickMode(sessionId);
+
     const syncDroppedBatchScrollbackIfNeeded = async (): Promise<void> => {
-      if (!terminalScrollbackResyncNeeded.has(sessionId)) return;
+      if (!terminalScrollbackResyncNeeded.has(sessionId) && !needsWindowTailCheck()) return;
       if (!canWritePendingBatches()) return;
       const generation = pumpGeneration;
       terminalScrollbackResyncNeeded.delete(sessionId);
@@ -2817,7 +2900,7 @@ export default memo(function XTermWrapper({
       const generation = pumpGeneration;
       writingBatch = true;
       try {
-        await syncDroppedBatchScrollbackIfNeeded();
+        if (terminalScrollbackResyncNeeded.has(sessionId)) await syncDroppedBatchScrollbackIfNeeded();
         if (generation !== pumpGeneration || disposed || termDisposed) return;
         if (terminalScrollbackResyncNeeded.has(sessionId)) {
           scheduleScrollbackRetry();
@@ -2892,6 +2975,8 @@ export default memo(function XTermWrapper({
             if (currentPendingBatch === pending) currentPendingBatch = null;
           }
         }
+        if (generation === pumpGeneration && !disposed && !termDisposed && !pendingBatches.length
+          && !terminalScrollbackResyncNeeded.has(sessionId)) await syncDroppedBatchScrollbackIfNeeded();
       } finally {
         if (generation !== pumpGeneration || disposed || termDisposed) return;
         writingBatch = false;
@@ -2926,6 +3011,8 @@ export default memo(function XTermWrapper({
         ) {
           throw new Error(`PTY replay target ${sessionId} is not quiescent`);
         }
+        clickRevision++;
+        resetTerminalMouseModeStream(sessionId);
         replayOutputDecoder = new TextDecoder();
         replayMouseModeFilter = createTerminalMouseModeControlFilter();
         colorAdapterRef.current.reset();
@@ -3212,6 +3299,7 @@ export default memo(function XTermWrapper({
     const recoverFrontendStream = (reason: "channel-stall" | "write-stall"): Promise<void> => {
       if (recoveryInFlight) return recoveryInFlight;
       if (disposed || termDisposed || sessionExitPending || !term || !isContainerWritable()) return Promise.resolve();
+      clickRevision++;
       const diagnosticTerm = term;
       const attempt = ++channelAttempts;
       reportStalledDisplay(diagnosticTerm, "channel");
@@ -3353,14 +3441,52 @@ export default memo(function XTermWrapper({
       dataDisposable?.dispose();
       binaryDisposable?.dispose();
       titleDisposable?.dispose();
+      removeClickForwarding?.();
+
+      const withAcceptedInput = (inputData: string, accept: () => void): void => {
+        if (!inputData || conversationCoveredRef.current) return;
+        if (focusController.deferHoverFocusReport(sessionId, inputData, accept)) return;
+        if (shouldAcceptTerminalInput(sessionId)) accept();
+      };
+
+      // The pane's pointerup capture can select it before the grid sees the
+      // release. Require an already selected pane at both ends of the gesture.
+      let lastChannelRevision: number | null = null;
+      const currentClickRevision = (): number | null => {
+        if (!isActiveTerminalInputTarget(sessionId) || isImeComposing || !paintSurfaceExposed()
+          || currentTerm.element?.querySelector(".composition-view.active")
+          || repaintHold.depth > 0 || recoveryScreenOwners > 0 || recoveryInFlight
+          || !sessionStarted || sessionExitPending || ptyExitConfirmed(sessionId, ptyReadGeneration(sessionId).epoch)
+          || ownedChannelId === undefined || getSessionChannelId(sessionId) !== ownedChannelId
+          || liveTerms.get(sessionId) !== currentTerm) return null;
+        const channelRevision = getSessionClickRevision(sessionId);
+        if (channelRevision === null) return null;
+        if (lastChannelRevision !== channelRevision) {
+          lastChannelRevision = channelRevision;
+          clickRevision++;
+        }
+        if (windowRevision !== synchronizedWindowRevision) {
+          if (!writingBatch && !pendingBatches.length && !scrollbackSyncInFlight && !terminalScrollbackResyncNeeded.has(sessionId)) {
+            terminalScrollbackResyncNeeded.add(sessionId);
+            scheduleFrontendResync();
+          }
+          return null;
+        }
+        if (!isTerminalParsingCurrentOutput(sessionId) && !(verifiedClickGeneration
+          && isReattachedClickBufferCurrent(sessionId, currentTerm, verifiedClickGeneration))) return null;
+        return clickRevision;
+      };
+      removeClickForwarding = attachTerminalClick(currentTerm, sessionId, currentClickRevision, (report) => {
+        // A mouse report must not be recorded as a keystroke or part of the prompt.
+        withAcceptedInput(report, () => chunkedWrite(sessionId, report));
+      });
 
       dataDisposable = currentTerm.onData((data) => {
         const { data: inputData, hasNonWheelInput } = filterWheelFocusInputSequences(
           sessionId,
           filterTerminalMouseInputSequences(data),
         );
-        if (!inputData || conversationCoveredRef.current) return;
-        const accept = () => {
+        withAcceptedInput(inputData, () => {
           if (hasNonWheelInput) {
             recordPerf("terminal.input.accepted", sessionId);
             awaitingInputPaint = true;
@@ -3379,9 +3505,7 @@ export default memo(function XTermWrapper({
               // Ignore dispatch failures; the input-probe event is non-critical.
             }
           }
-        };
-        if (focusController.deferHoverFocusReport(sessionId, inputData, accept)) return;
-        if (shouldAcceptTerminalInput(sessionId)) accept();
+        });
       });
 
       binaryDisposable = currentTerm.onBinary((data) => {
@@ -3426,6 +3550,9 @@ export default memo(function XTermWrapper({
           xtermElement: element,
           unlistenExit: null,
           scrollbackEnd: lastSynchronizedScrollbackEnd,
+          parsedClickEnd: !writingBatch && !scrollbackSyncInFlight && !replayActive && !currentPendingBatch
+            && !pendingBatches.length && !terminalScrollbackResyncNeeded.has(sessionId)
+            && hasParsedClickBuffer(term, ptyReadGeneration(sessionId)) ? lastSynchronizedScrollbackEnd : undefined,
           disposeRenderer: disposeTerminalRenderer.bind(null, sessionId, term),
         });
         if (outcome === "disposed") {
@@ -3520,6 +3647,8 @@ export default memo(function XTermWrapper({
       removeWheelFocusGuard = null;
       removeWheelScrollGuard?.();
       removeWheelScrollGuard = null;
+      removeClickForwarding?.();
+      removeClickForwarding = null;
       removePtyReplayTarget?.();
       removePtyReplayTarget = null;
       disposeSelectionCopyListener(term);
@@ -3585,6 +3714,7 @@ export default memo(function XTermWrapper({
         useThemeStore.getState().theme.terminal,
         attachAppearance.terminalOpacity,
         attachAppearance.mediaActive,
+        useCompositionStore.getState().terminalBackdrop,
       );
       resetTerminalScreenColors(cached.term);
       cached.term.options.minimumContrastRatio = attachAppearance.minimumContrastRatio;
@@ -3677,6 +3807,7 @@ export default memo(function XTermWrapper({
         theme ?? liveThemeState.theme.terminal,
         initAppearance.terminalOpacity,
         initAppearance.mediaActive,
+        useCompositionStore.getState().terminalBackdrop,
       );
       const baseFontSize = fontSize ?? storeFontSize ?? cfg?.fontSize ?? 14;
       const baseFontFamily = fontFamily ?? storeFontFamily ?? cfg?.fontFamily ?? DEFAULT_TERMINAL_FONT_FAMILY;
@@ -3724,6 +3855,7 @@ export default memo(function XTermWrapper({
 
       registerRenderListener(term);
       term.open(container!);
+      registerCompositionGuard(term, fitAddon);
       recordPerf("xterm.mount.opened", sessionId);
       refreshTurnChipAfterFirstRender(term);
       invalidateContainerVisibilityMemo();
@@ -3783,7 +3915,6 @@ export default memo(function XTermWrapper({
         void restoreTurnMarksFromTranscript(sessionId);
       }
       registerScrollListener(term);
-      registerCompositionGuard(term, fitAddon);
       registerPaintFocusListeners(term);
       registerSelectionCopyListener(term, sessionId);
       removeWheelScrollGuard = attachTerminalWheelScroll(wheelScrollContainer, term, sessionId, forceWheelMouseReport, historyAdmission);

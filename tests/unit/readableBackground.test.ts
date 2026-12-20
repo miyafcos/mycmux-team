@@ -13,6 +13,10 @@ import { displayedBackground, useThemeStore } from "../../src/stores/themeStore"
 const current = useThemeStore.getState;
 const saved = () => current().themeTweaks;
 const visible = () => displayedBackground(current());
+const converted = (background = READABLE_THEME_BACKGROUND) => {
+  const { panelOpacity, terminalOpacity } = readingPlan(current().theme, { ...background, mode: "scene", surfacePolicy: "readable-v1" }).paint;
+  return { ...background, surfacePolicy: "direct-v2" as const, panelOpacity, terminalOpacity };
+};
 const load = (themeTweaks: unknown, themeId = "mayonaka") => current().hydrateSettings({
   themeId, themeTweaks: themeTweaksForLoad(themeTweaks),
 });
@@ -40,17 +44,17 @@ describe("reading surface migration", () => {
 
   it.each([undefined, {}, { enabled: false, colors: {} }])("initializes settings without a background once (%j)", settings => {
     load(settings);
-    expect(visible()).toEqual(READABLE_THEME_BACKGROUND);
+    expect(visible()).toEqual(converted());
     reload();
-    expect(visible()).toEqual(READABLE_THEME_BACKGROUND);
+    expect(visible()).toEqual(converted());
     current().setThemeBackground({ mode: "preset", presetId: "snowy" });
-    expect(resolveBackgroundPreset(visible())).toBe("frosted");
+    expect(resolveBackgroundPreset(visible(), converted())).toBe("frosted");
     current().setThemeBackground(applyBackgroundPreset("clear"));
     current().setThemeBackground({ mode: "scene", sceneId: "winter-night" });
-    expect(resolveBackgroundPreset(visible())).toBe("clear");
-    expect(visible().surfacePolicy).toBe("readable-v1");
+    expect(resolveBackgroundPreset(visible(), converted())).toBe("clear");
+    expect(visible().surfacePolicy).toBe("direct-v2");
     reload();
-    expect(resolveBackgroundPreset(visible())).toBe("clear");
+    expect(resolveBackgroundPreset(visible(), converted())).toBe("clear");
   });
 
   it("keeps imageDim, the scene fallback and old values through cancellation, adoption and an older save", () => {
@@ -60,7 +64,7 @@ describe("reading surface migration", () => {
     const before = saved();
     expect(visible().surfacePolicy).toBeUndefined();
     current().previewReadableBackground();
-    expect(visible()).toEqual({ ...before.background, surfacePolicy: "readable-v1" });
+    expect(visible()).toEqual(converted(before.background));
     current().setThemeBackground({ panelOpacity: 0.54, sceneId: "summer-seaside", completionFireworks: false });
     expect(saved()).toBe(before);
     current().cancelBackgroundPreview();
@@ -76,7 +80,7 @@ describe("reading surface migration", () => {
     expect(saved().colors["chrome.accent"]).toBe("#ddec00");
     reload();
     expect(visible()).toEqual(trial);
-    expect(visible()).toMatchObject({ surfacePolicy: "readable-v1", wallpaperTone: -0.28, terminalOpacity: 0.23 });
+    expect(visible()).toMatchObject({ surfacePolicy: "direct-v2", wallpaperTone: -0.28, terminalOpacity: 0.23 });
     const { surfacePolicy: _dropped, ...olderSave } = visible();
     load({ ...saved(), background: olderSave });
     reload();
@@ -98,14 +102,14 @@ describe("reading surface migration", () => {
     current().previewReadableBackground();
     load({ background: READABLE_THEME_BACKGROUND });
     current().adoptBackgroundPreview();
-    expect(visible()).toEqual(READABLE_THEME_BACKGROUND);
+    expect(visible()).toEqual(converted());
   });
 
   it("makes a trial reset temporary, and clears hidden edit marks and the restore memo on a real reset", () => {
     const before = saved();
     current().previewReadableBackground();
     current().resetThemeBackground();
-    expect(visible()).toEqual(READABLE_THEME_BACKGROUND);
+    expect(visible()).toEqual(converted());
     expect(saved()).toBe(before);
     current().cancelBackgroundPreview();
     expect(visible()).toEqual(before.background);
@@ -134,25 +138,26 @@ describe("reading surface migration", () => {
     current().setThemeBackground({ completionFireworks: false });
     expect(saved()).toBe(before);
     current().adoptBackgroundPreview();
-    expect(saved().hanabiBackgroundRestore).toEqual(READABLE_THEME_BACKGROUND);
+    const restore = converted();
+    expect(saved().hanabiBackgroundRestore).toEqual(restore);
     reload();
     const adopted = saved();
     current().setTheme("geppaku");
-    expect(visible()).toEqual({ ...READABLE_THEME_BACKGROUND, completionFireworks: false });
+    expect(visible()).toEqual({ ...restore, completionFireworks: false });
     current().restoreThemeSnapshot();
     expect(saved()).toEqual(adopted);
     current().setTheme("mayonaka");
-    expect(visible()).toEqual({ ...READABLE_THEME_BACKGROUND, completionFireworks: false });
+    expect(visible()).toEqual({ ...restore, completionFireworks: false });
     current().setTheme("hanabi");
-    expect(resolveBackgroundPreset(visible())).toBe("frosted");
+    expect(resolveBackgroundPreset(visible(), converted())).toBe("frosted");
     expect(visible().mode).toBe("scene");
     current().setThemeBackground(applyBackgroundPreset("clear"));
     expect(saved().hanabiBackgroundRestore).toBeUndefined();
     reload();
     current().setTheme("geppaku");
-    expect(visible()).toMatchObject({ mode: "scene", terminalOpacity: 0.15, surfacePolicy: "readable-v1" });
+    expect(visible()).toMatchObject({ mode: "scene", terminalOpacity: 0.15, surfacePolicy: "direct-v2" });
     current().resetThemeTweaks();
-    expect(visible()).toEqual(READABLE_THEME_BACKGROUND);
+    expect(visible()).toEqual(converted());
   });
 
   it("never revives a dropped policy from a mismatched or damaged restore memo", () => {

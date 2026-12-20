@@ -82,8 +82,10 @@ export function toChatMessages(events: readonly SemanticEventEnvelope[], agentKi
  * Keeps content-bearing events in source order while folding adjacent tool work.
  * The first tool event id is deliberately retained as the stable disclosure key.
  */
-export function toChatTranscriptRows(events: readonly SemanticEventEnvelope[], agentKind = "none"): ChatTranscriptRow[] {
+export function toChatTranscriptRows(events: readonly SemanticEventEnvelope[], agentKind = "none", includeTools = true): ChatTranscriptRow[] {
   const messages = toChatMessages(events, agentKind);
+  // Keep tool boundaries between answers, but never build their summaries for chat.
+  if (!includeTools) return messages.map(message => ({ kind: "message", message }));
   const messageById = new Map(messages.map((message) => [message.id, message] as const));
   const endByCallId = new Map(events.flatMap((event) => (
     event.kind.type === "toolEnd" ? [[event.kind.call_id, event.kind] as const] : []

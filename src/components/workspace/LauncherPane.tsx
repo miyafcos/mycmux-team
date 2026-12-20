@@ -89,6 +89,7 @@ interface LauncherPaneProps {
    * all of them were selected, and the arrow keys only ever reach one.
    */
   isActive: boolean;
+  onDashboardLaunch?: (create: () => void) => boolean;
   /** Where a launch lands until a directory row changes it. */
   cwd?: string;
 }
@@ -357,6 +358,7 @@ function LauncherTab({
   tabId,
   sessionId,
   isActive,
+  onDashboardLaunch,
   cwd,
 }: LauncherPaneProps) {
   const covered = useContext(LauncherCoveredContext);
@@ -553,12 +555,12 @@ function LauncherTab({
    * going somewhere else.
    */
   const claimFocus = useCallback(() => {
-    setActivePaneId(sessionId);
+    if (!onDashboardLaunch) setActivePaneId(sessionId);
     inputRef.current?.focus();
-  }, [setActivePaneId, sessionId]);
+  }, [onDashboardLaunch, setActivePaneId, sessionId]);
 
   const hoverFocusEnabled = usePaneHoverFocus(hoverListRef, {
-    enabled: hoverWorkspaceVisible && (zoomedPaneId === null || zoomedPaneId === paneId)
+    enabled: !onDashboardLaunch && hoverWorkspaceVisible && (zoomedPaneId === null || zoomedPaneId === paneId)
       && !isStartupSessionPending(sessionId) && !isTearoutSessionDormant(sessionId),
     workspaceId, paneId, tabId, sessionId, kind: "launcher",
     onActivate: (focusGuard) => {
@@ -699,9 +701,14 @@ function LauncherTab({
     node?.scrollIntoView({ block: "nearest" });
   }, [cursor]);
 
-  const closeLauncherTab = useCallback(() => {
+  const startFromLauncher = useCallback((create: () => void) => {
+    if (onDashboardLaunch) {
+      if (!isActive || covered || !paneRef.current?.isConnected || paneRef.current.closest("[inert]")
+        || !onDashboardLaunch(create)) return false;
+    } else create();
     void closePaneOperation({ kind: "tab", workspaceId, paneId, tabId }, "ui");
-  }, [workspaceId, paneId, tabId]);
+    return true;
+  }, [workspaceId, paneId, tabId, onDashboardLaunch, isActive, covered]);
 
   const readLatestLauncherGate = useCallback((): {
     gate: LauncherGateSnapshot;
@@ -788,38 +795,36 @@ function LauncherTab({
         Object.assign(launchEnv, claudeLaunchProfileEnv(claudeProfile));
       }
       const entry = getCatalogEntry(target);
-      addTabToPaneWithOptions(workspaceId, paneId, {
+      startFromLauncher(() => addTabToPaneWithOptions(workspaceId, paneId, {
         agentId: agentIdForSessionKind(entry?.agentKind) ?? "shell-starter",
         agentKind: entry?.agentKind,
         cwd: targetCwd,
         launchEnv,
-      });
-      closeLauncherTab();
+      }));
     },
-    [addTabToPaneWithOptions, workspaceId, paneId, targetCwd, closeLauncherTab, confirmServiceVisibleForAction],
+    [addTabToPaneWithOptions, workspaceId, paneId, targetCwd, startFromLauncher, confirmServiceVisibleForAction],
   );
 
   const launchTerminal = useCallback((command?: string) => {
     if (terminalLaunchStartedRef.current || (command !== undefined && terminalCommandError(command))) return;
     terminalLaunchStartedRef.current = true;
-    addTabToPaneWithOptions(workspaceId, paneId, {
+    const started = startFromLauncher(() => addTabToPaneWithOptions(workspaceId, paneId, {
       agentId: "shell-starter",
       cwd: targetCwd,
       launchEnv: buildTerminalShellLaunchEnv(command),
-    });
-    closeLauncherTab();
-  }, [addTabToPaneWithOptions, workspaceId, paneId, targetCwd, closeLauncherTab]);
+    }));
+    if (!started) terminalLaunchStartedRef.current = false;
+  }, [addTabToPaneWithOptions, workspaceId, paneId, targetCwd, startFromLauncher]);
 
   const launchWeb = useCallback(
     (item: LauncherLaunchItem) => {
       // L3: web rows are a child webview, not a PTY, so they go the web route.
-      addWebTabToPane(workspaceId, paneId, {
+      startFromLauncher(() => addWebTabToPane(workspaceId, paneId, {
         presetId: item.target.replace(/^web-/, ""),
         label: item.short,
-      });
-      closeLauncherTab();
+      }));
     },
-    [addWebTabToPane, workspaceId, paneId, closeLauncherTab],
+    [addWebTabToPane, workspaceId, paneId, startFromLauncher],
   );
 
   const launchResume = useCallback(
@@ -844,7 +849,7 @@ function LauncherTab({
       // Same env pair CrsmPalette sends (CrsmPalette.tsx:912): launcher.sh
       // resolves the session file, restores its cwd and picks the resume flags
       // per CLI, so none of that is rebuilt here.
-      addTabToPaneWithOptions(workspaceId, paneId, {
+      startFromLauncher(() => addTabToPaneWithOptions(workspaceId, paneId, {
         agentId: "shell-starter",
         label: item.label,
         labelSource: "ai",
@@ -855,10 +860,9 @@ function LauncherTab({
           MYCMUX_RESUME: item.agentKind,
           MYCMUX_SESSION_ID: item.id,
         },
-      });
-      closeLauncherTab();
+      }));
     },
-    [addTabToPaneWithOptions, workspaceId, paneId, closeLauncherTab, readLatestLauncherGate, sessions],
+    [addTabToPaneWithOptions, workspaceId, paneId, startFromLauncher, readLatestLauncherGate, sessions],
   );
 
   const openSpec = useCallback((target: string, saved?: SavedClaudeLaunch) => {

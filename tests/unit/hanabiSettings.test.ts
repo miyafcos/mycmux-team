@@ -63,10 +63,19 @@ describe("hanabi settings and compatibility", () => {
     });
   });
   it("turns opaque surfaces into the recommended glass so the scene is visible", () => {
-    useThemeStore.getState().setThemeBackground({ solidSurfaces: true, panelOpacity: 0.25, terminalOpacity: 0.15 });
+    useThemeStore.getState().hydrateSettings({ themeId: "mayonaka", themeTweaks: {
+      background: { solidSurfaces: true, panelOpacity: 0.25, terminalOpacity: 0.15 },
+    } });
     useThemeStore.getState().setTheme("hanabi");
     expect(useThemeStore.getState().themeTweaks.background).toMatchObject({
       mode: "scene", sceneId: "winter-night", solidSurfaces: false, panelOpacity: 0.55, terminalOpacity: 0.25,
+    });
+  });
+  it("uncovers the scene without resetting explicit direct opacity edits", () => {
+    useThemeStore.getState().setThemeBackground({ solidSurfaces: true, panelOpacity: 0.25, terminalOpacity: 0.15 });
+    useThemeStore.getState().setTheme("hanabi");
+    expect(useThemeStore.getState().themeTweaks.background).toMatchObject({
+      mode: "scene", sceneId: "winter-night", solidSurfaces: false, panelOpacity: 0.25, terminalOpacity: 0.15, surfacePolicy: "direct-v2",
     });
   });
   it.each(["image", "preset"] as const)("preserves a chosen %s background and opacity", mode => {

@@ -100,13 +100,15 @@ describe("applyBackgroundPreset", () => {
 });
 
 describe("surface opacity floor", () => {
-  it("clamps panel and terminal opacities to 0.1", () => {
+  it("keeps the legacy 0.1 clamp and permits zero with direct opacity", () => {
     const normalized = normalizeThemeBackground({
       ...DEFAULT_THEME_BACKGROUND,
       panelOpacity: 0,
       terminalOpacity: -1,
     });
-    expect(SURFACE_OPACITY_MIN).toBe(0.1);
+    expect(SURFACE_OPACITY_MIN).toBe(0);
+    expect(normalizeThemeBackground({ ...normalized, surfacePolicy: "direct-v2", panelOpacity: -1, terminalOpacity: 0 }))
+      .toMatchObject({ panelOpacity: 0, terminalOpacity: 0 });
     expect(normalized.panelOpacity).toBe(0.1);
     expect(normalized.terminalOpacity).toBe(0.1);
   });
@@ -141,11 +143,13 @@ describe("single background preset segment and tweak reset contract", () => {
     expect(tweak).toContain("appearanceStrings.resetAllTweaksLabel");
     expect(panel).not.toContain("resetThemeTweaks");
     expect(panel).not.toContain(">リセット<");
-    // The scene owns one celebration toggle; surface presets still use the shared segment.
     const checkboxes = panel.match(/<input\s+type="checkbox"[\s\S]*?\/>/g) ?? [];
-    expect(checkboxes).toHaveLength(1);
-    expect(checkboxes[0]).toContain("checked={background.completionFireworks ?? true}");
-    expect(checkboxes[0]).not.toContain("solidSurfaces");
+    expect(checkboxes).toHaveLength(2);
+    const fireworks = checkboxes.find(input => input.includes("checked={background.completionFireworks ?? true}"));
+    const dashboard = checkboxes.find(input => input.includes("checked={background.showOnDashboard === true}"));
+    expect(fireworks).toContain("setThemeBackground({ completionFireworks: event.target.checked })");
+    expect(dashboard).toContain("setThemeBackground({ showOnDashboard: event.target.checked })");
+    expect(checkboxes.join("")).not.toContain("solidSurfaces");
   });
 });
 

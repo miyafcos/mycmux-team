@@ -14,7 +14,7 @@ export interface StateLabels {
 }
 
 /** The dashboard's sole old-state to two-axis vocabulary conversion. */
-export function stateLabels(state: DashboardDisplayState): StateLabels {
+export function stateLabels(state: DashboardDisplayState, agent = false): StateLabels {
   if (state === "needsHuman") return stateLabelsForAxes("needsAnswer", "waiting");
   if (state === "error") return { ...stateLabelsForAxes("needsReview", "error"), primary: dashboardStrings.stateError };
   if (state === "unknown") return stateLabelsForAxes(null, "unknown");
@@ -23,6 +23,9 @@ export function stateLabels(state: DashboardDisplayState): StateLabels {
   if (state === "done") return { ...stateLabelsForAxes("needsReview", "done"), primary: dashboardStrings.stateTurnEnded,
     activityLabel: dashboardStrings.stateTurnEnded, tooltip: `${dashboardStrings.stateTurnEnded} · ${dashboardStrings.stateNeedsReview}` };
   if (state === "acknowledged") return stateLabelsForAxes(null, "done");
+  if (state === "stopped" && agent) {
+    return { ...stateLabelsForAxes(null, "stopped"), primary: "終了済み", activityLabel: "終了済み", tooltip: "終了済み" };
+  }
   if (state === "stopped") return stateLabelsForAxes(null, "stopped");
   if (state === "delegated") {
     return { ...stateLabelsForAxes(null, "waiting"), primary: dashboardStrings.stateDelegated,

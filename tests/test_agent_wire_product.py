@@ -26,8 +26,13 @@ def test_app_dispatch_appends_only_nine_commands_to_the_legacy_guard():
         "commands::window::settings_writer_window",
     }
     reload_commands = {"commands::window_registry::reload_drafts_put", "commands::window_registry::reload_drafts_load"}
-    assert launch_commands | reload_commands <= set(paths[:-9])
-    assert len(paths) == 331 + len(launch_commands) + len(reload_commands)
+    dashboard_commands = {
+        "commands::dashboard_attachment::save_dashboard_attachment",
+        "commands::grouping_parents::read_grouping_spawn_parents",
+        "livebrief::archive_commands::read_transcript_history_image",
+    }
+    assert launch_commands | reload_commands | dashboard_commands <= set(paths[:-9])
+    assert len(paths) == 331 + len(launch_commands) + len(reload_commands) + len(dashboard_commands)
     assert {path.rsplit("::", 1)[1] for path in paths[-9:]} == COMMANDS
     handler = source("src-tauri/src/app_commands.rs")
     assert "ipc_caller::guard_app_handler(" in handler

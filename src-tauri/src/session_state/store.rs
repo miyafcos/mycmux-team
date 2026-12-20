@@ -196,6 +196,17 @@ impl SessionStateStore {
     }
 
     pub fn ingest(&self, session_id: impl Into<String>, evidence: Evidence) -> SessionView {
+        self.ingest_with_turn(session_id, evidence, None)
+    }
+
+    // Only the reconciled lifecycle hook can distinguish TurnActive from
+    // cancellation: both clear attention. Publish proof in the same revision.
+    pub(crate) fn ingest_with_turn(
+        &self,
+        session_id: impl Into<String>,
+        evidence: Evidence,
+        turn_active: Option<bool>,
+    ) -> SessionView {
         let _operation_guard = self.operation_guard();
         let now = (self.inner.clock)();
         let session_id = session_id.into();
@@ -208,12 +219,29 @@ impl SessionStateStore {
         // incoming evidence may remove that protection in this operation.
         let observation = if has_output || incoming_output {
             self.reader_observation_locked(&session_id)
-        } else { None };
-        let (view, reschedule) = self.ingest_locked(session_id, evidence, observation, now);
+        } else {
+            None
+        };
+        let (view, reschedule) =
+            self.ingest_locked(session_id, evidence, observation, now, turn_active);
         if reschedule {
             self.inner.quiet_worker.reschedule();
         }
         view
+    }
+
+    pub(crate) fn clear_hook_turn(&self, id: &str, epoch: Option<u64>) {
+        let _operation_guard = self.operation_guard();
+        let Some(mut record) = self.inner.sessions.get_mut(id) else {
+            return;
+        };
+        if epoch != record.view.session_epoch || record.view.hook_turn_active_at.take().is_none() {
+            return;
+        }
+        record.view.session_revision = record.view.session_revision.saturating_add(1);
+        let projected = record.projected();
+        drop(record);
+        self.publish_locked(projected);
     }
 
     fn reader_observation_locked(&self, session_id: &str) -> Option<(u64, Option<u64>)> {
@@ -230,13 +258,48 @@ impl SessionStateStore {
         evidence: Evidence,
         observation: Option<(u64, Option<u64>)>,
         now: u64,
+        turn_active: Option<bool>,
     ) -> (SessionView, bool) {
         let mut record = self
             .inner
             .sessions
             .entry(session_id.clone())
             .or_insert_with(|| SessionRecord::new(session_id));
-        let changed = record.ingest(evidence, observation, now);
+        let epoch = evidence.session_epoch;
+        let at = evidence.observed_at;
+        let shell = matches!(
+            &evidence.signal,
+            super::EvidenceSignal::MonitorStatus {
+                status: super::MonitorStatus::Idle,
+            }
+        );
+        let mut changed = record.ingest(evidence, observation, now);
+        let view = &mut record.view;
+        let proof = if view.lifecycle == super::Lifecycle::Exited
+            || (shell
+                && epoch == view.session_epoch
+                && at == view.last_monitor_at
+                && view
+                    .hook_turn_active_at
+                    .is_some_and(|started| at >= started))
+        {
+            None
+        } else if epoch == view.session_epoch && at >= view.attention.observed_at {
+            match turn_active {
+                Some(true) => Some(at),
+                Some(false) => None,
+                None => view.hook_turn_active_at,
+            }
+        } else {
+            view.hook_turn_active_at
+        };
+        if proof != view.hook_turn_active_at {
+            view.hook_turn_active_at = proof;
+            if !changed {
+                view.session_revision = view.session_revision.saturating_add(1);
+                changed = true;
+            }
+        }
         let reschedule = record.refresh_deadline();
         let projected = record.projected();
         drop(record);
@@ -281,6 +344,7 @@ impl SessionStateStore {
                             Evidence::last_output(observed_output, epoch, super::OutputOrigin::Pty),
                             None, // This output is already the gated reader observation.
                             now,
+                            None,
                         );
                         reschedule |= changed;
                     }
@@ -395,6 +459,27 @@ mod tests {
     use super::*;
     use crate::session_state::{Activity, MonitorStatus, OutputOrigin, QUIET_AFTER_MS};
     use std::sync::atomic::{AtomicU64, Ordering};
+
+    #[test]
+    fn returning_to_shell_clears_a_turn_but_an_old_idle_sample_does_not() {
+        let store = SessionStateStore::with_clock(Arc::new(|| 500));
+        let active = store.ingest_with_turn(
+            "fixture",
+            Evidence::monitor_status(400, 1, MonitorStatus::Working, None),
+            Some(true),
+        );
+        assert_eq!(active.hook_turn_active_at, Some(400));
+        let late = store.ingest(
+            "fixture",
+            Evidence::monitor_status(300, 1, MonitorStatus::Idle, None),
+        );
+        assert_eq!(late.hook_turn_active_at, Some(400));
+        let shell = store.ingest(
+            "fixture",
+            Evidence::monitor_status(500, 1, MonitorStatus::Idle, None),
+        );
+        assert_eq!(shell.hook_turn_active_at, None);
+    }
 
     #[test]
     fn publication_and_snapshot_callbacks_hold_the_operation_gate_without_map_guards() {

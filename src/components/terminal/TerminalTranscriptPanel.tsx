@@ -101,7 +101,7 @@ export function TerminalTranscriptPanel({
   const detailLoaded = useLiveBriefStore((state) => state.eventsFetchedAtBySession[sessionId] != null);
   const brief = useLiveBriefStore((state) => state.briefsBySession[sessionId]);
   const mode = useSettingsStore((s) => s.conversationHistoryMode);
-  const mappedDescriptor = useArchiveDescriptor(sessionId, tabId, !fullTab || live);
+  const mappedDescriptor = useArchiveDescriptor(sessionId, tabId, live);
   // The hook can still contain a previous binding during a props transition.
   const descriptor = mappedDescriptor?.ptySessionId === sessionId && mappedDescriptor.tabId === tabId ? mappedDescriptor : null;
   const [search] = useState(() => new TranscriptSearch());
@@ -132,6 +132,11 @@ export function TerminalTranscriptPanel({
   const reader = useTranscriptHistory(retained.current.archiveStarted && (!fullTab || live) ? descriptor : null, retained.current.archiveStarted ? archiveReader : undefined);
   const readerState = useSyncExternalStore(reader?.subscribe ?? noSubscription, reader?.getSnapshot ?? noSnapshot, reader?.getSnapshot ?? noSnapshot);
   const exactDescriptor = descriptor && (!readerState || readerState.status !== "closed" && !["bindingChanged", "sourceChanged", "identityMismatch"].includes(readerState.error ?? "") && descriptorKey(readerState.descriptor) === descriptorKey(descriptor)) ? descriptor : null;
+  // A query still belongs to the conversation it was opened against.
+  // Keep it pinned across a rollover until the reader explicitly switches.
+  useLayoutEffect(() => {
+    if (searchState.normalizedQuery && reader?.snapshot.following) reader.setFollowing(false);
+  }, [reader, searchState.normalizedQuery]);
   const searchActive = visible && !dashboardOpen && documentVisible && panelFocused;
   useEffect(() => { reader?.setVisible(archiveEnabled && visible && !dashboardOpen && documentVisible); }, [reader, archiveEnabled, visible, dashboardOpen, documentVisible]);
   useLayoutEffect(() => { search.setContext(exactDescriptor, searchActive); }, [search, exactDescriptor, searchActive]);
@@ -147,39 +152,23 @@ export function TerminalTranscriptPanel({
   useEffect(() => holdEvents ? holdDetailSession(sessionId) : undefined, [sessionId, holdEvents]);
   useEffect(() => connectBrief ? connectLiveBriefStore() : undefined, [connectBrief]);
 
-  // Only a failed read is reopened. Ordinary diagnostics leave its scan alone.
   const sourceKey = descriptor ? descriptorKey(descriptor) : null;
-  const retry = useRef({ reader, sourceKey, delay: 3000 });
-  if (retry.current.reader !== reader || retry.current.sourceKey !== sourceKey) retry.current = { reader, sourceKey, delay: 3000 };
-  useEffect(() => {
-    if (!fullTab || !live || !reader || !descriptor) return;
-    if (descriptorKey(reader.snapshot.descriptor) !== descriptorKey(descriptor)) {
-      reader.reopen(descriptor);
-      return;
-    }
-    if (readerState?.status === "ready" && !readerState.error) {
-      retry.current.delay = 3000;
-      return;
-    }
-    if (!readerState?.error && readerState?.status !== "frozen" && readerState?.status !== "error") return;
-    const delay = retry.current.delay;
-    const timer = window.setTimeout(() => {
-      retry.current.delay = Math.min(delay * 2, 60_000);
-      reader.reopen(descriptor);
-    }, delay);
-    return () => window.clearTimeout(timer);
-  }, [Boolean(fullTab), live, reader, descriptor, readerState?.status, readerState?.error]);
-
   const fallback = fullTab ? conversationFallback({ agentKind, brief, events, archiveEnabled, descriptor, history: readerState }) : null;
   const lastReadable = useRef<{ sourceKey: string; state: HistoryState } | null>(null);
   if (!fullTab || !archiveEnabled || sourceKey !== lastReadable.current?.sourceKey) lastReadable.current = null;
   if (fullTab && archiveEnabled && sourceKey && !fallback && readerState) lastReadable.current = { sourceKey, state: readerState };
-  else if (fallback !== "loading") lastReadable.current = null;
+  else if (fallback !== "loading" && !readerState?.items.some(item => item.kind !== "diagnostic" && item.kind !== "source")) lastReadable.current = null;
   const keepWhileLoading = Boolean(fullTab && archiveEnabled && fallback === "loading" && sourceKey && lastReadable.current?.sourceKey === sourceKey);
   const retainedArchiveState = keepWhileLoading && lastReadable.current ? { ...lastReadable.current.state, status: "opening" as const, loading: "initial" as const } : undefined;
   // Prefer readable search results over the recent-event window. Until the
   // archive is readable, legacy search keeps its original conversation.
-  const displayFallback = fullTab && !ordinaryArchive && archiveEnabled
+  // The reader keeps the visible window through both a failure and its
+  // next open. A transient brief error must not unmount the reply field.
+  const holdingPrevious = fullTab && archiveEnabled && readerState && readerState.status !== "closed"
+    && readerState.descriptor.ptySessionId === sessionId && readerState.descriptor.tabId === tabId
+    && (readerState.status === "frozen" || lastReadable.current?.sourceKey === descriptorKey(readerState.descriptor))
+    && readerState.items.length > 0;
+  const displayFallback = holdingPrevious ? null : fullTab && !ordinaryArchive && archiveEnabled
     ? !fallback || keepWhileLoading ? null : conversationFallback({ agentKind, brief, events, archiveEnabled: false, descriptor, history: readerState })
     : keepWhileLoading ? null : fallback;
   const covered = Boolean(fullTab && !displayFallback && live);

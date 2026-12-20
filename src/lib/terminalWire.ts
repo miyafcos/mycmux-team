@@ -18,6 +18,7 @@ export interface BinaryScrollbackSnapshot {
   sessionEpoch?: number;
   sizeRevision?: number;
   isDelta?: boolean;
+  persistedEnd?: number;
 }
 
 function assertFrameMagic(bytes: Uint8Array, expected: readonly number[], label: string): void {
@@ -80,6 +81,11 @@ export function decodeScrollbackSnapshot(buffer: ArrayBuffer): BinaryScrollbackS
     snapshot.sessionEpoch = readSafeU64(view, 24, "PTY session epoch");
     snapshot.sizeRevision = readSafeU64(view, 32, "PTY size revision");
     snapshot.isDelta = (flags & 1) !== 0;
+    const encodedEnd = view.getUint32(44, true);
+    if (encodedEnd > 0) {
+      if (encodedEnd - 1 > endOffset) throw new Error("Invalid PTY persisted byte range");
+      snapshot.persistedEnd = encodedEnd - 1;
+    }
   }
   return snapshot;
 }

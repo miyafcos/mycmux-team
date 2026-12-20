@@ -177,6 +177,14 @@ describe("気づき欄の事実カード", () => {
     expect(useToastStore.getState().toasts.at(-1)?.message).toBe(dashboardStrings.attentionActionFailed);
     __resetToastStoreForTests();
   });
+  it("初回の読み取り失敗で別途確認できた質問を隠さない", async () => {
+    useAskQuestionStore.getState().clearScreen("s-1", "read_failure");
+    await renderAttention([source({ brief: brief({ pendingInputKind: "choice", pendingPrompt: "続けますか？" }) })]);
+    expect(container.querySelector("[data-attention-fact-prompt]")?.textContent).toBe("続けますか？");
+    expect(container.querySelector("[data-ask-question-session]")).toBeNull();
+    expect(container.querySelector("[data-ask-question-option]")).toBeNull();
+  });
+
   it("質問を出したまま待っている席は、質問文と選択肢をそのまま出す", async () => {
     const handlers = await renderAttention([source({
       brief: brief({
@@ -251,6 +259,30 @@ describe("一覧の行", () => {
 });
 
 describe("セッション一覧のナビ", () => {
+  it("keeps list and attention navigation as named icons without visible headings", async () => {
+    const openAttention = vi.fn();
+    await act(async () => root.render(<DashboardSessionList
+      needsHuman={[]} all={[]} deferred={[]} hideWorkspaceBadge={false} selectedTabId={null} now={now}
+      onSelect={vi.fn()} onJump={vi.fn()} onHoverChange={vi.fn()}
+      query="" searchInputRef={createRef<HTMLInputElement>()} onQueryChange={vi.fn()}
+      onSearchFocusChange={vi.fn()} onClose={vi.fn()} clearDoneCount={0}
+      onClearDone={vi.fn()} filteredSummary={null} attentionOpen={false}
+      onOpenAttention={openAttention} collapsed={false} onToggleCollapsed={vi.fn()}
+    />));
+    const navigation = container.querySelector(".cmux-dashboard-list-tabs")!;
+    const buttons = navigation.querySelectorAll<HTMLButtonElement>("button");
+    expect(buttons).toHaveLength(2);
+    expect(navigation.textContent).not.toMatch(/一覧|気づき/);
+    expect(buttons[0].getAttribute("aria-label")).toBe("一覧");
+    expect(buttons[0].title).toBe("一覧");
+    expect(buttons[0].textContent).toBe("");
+    expect(buttons[1].getAttribute("aria-label")).toContain("気づき");
+    expect(buttons[1].textContent).toBe("0");
+    for (const button of buttons) expect(button.querySelector("svg[aria-hidden=true]")).not.toBeNull();
+    await act(async () => buttons[1].click());
+    expect(openAttention).toHaveBeenCalledTimes(1);
+  });
+
   it("keeps the filtered count and total in visible text independently of accessible words", async () => {
     await act(async () => root.render(<DashboardSessionList
       needsHuman={[]} all={[]} deferred={[]} hideWorkspaceBadge={false} selectedTabId={null} now={now}

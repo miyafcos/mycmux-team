@@ -230,6 +230,19 @@ describe("terminal pane pointer behavior", () => {
     expect(document.activeElement).toBe(content().querySelector("textarea"));
   });
 
+  it.each(["up", "cancel"] as const)("does not refocus the terminal on pointer%s after a new editor was selected", async phase => {
+    await renderPane("terminal");
+    const editor = document.createElement("textarea");
+    container.append(editor);
+    await pointer(content(), "down");
+    editor.focus();
+    await pointer(content(), phase);
+    await settleFocus();
+    expect(document.activeElement).toBe(editor);
+    expect(useUiStore.getState().activePaneId).toBe(previousSessionId);
+    expect(focusController.request).toHaveBeenLastCalledWith("pointer", { sessionId: "target-session", action: "abort", focus: false });
+  });
+
   it("keeps immediate terminal right-click activation", async () => {
     await renderPane("terminal");
     await pointer(content(), "down", { button: 2 }); await settleFocus();

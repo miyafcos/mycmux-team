@@ -77,6 +77,15 @@ describe("focusController state machine", () => {
     expect(core.state.pendingPointer).toBeNull();
   });
 
+  it("can clear an interrupted press without requesting a second focus change", () => {
+    const { core, commits, focusRequests } = controllerHarness();
+    core.request("pointer", { sessionId: "pending", action: "pending", focus: false });
+    core.request("pointer", { sessionId: "pending", action: "abort", focus: false });
+    expect(core.state.pendingPointer).toBeNull();
+    expect(commits).toEqual([]);
+    expect(focusRequests).toEqual([]);
+  });
+
   it("treats focusin as an observation and reconciles back to the active pane", () => {
     const { core, commits, focusRequests } = controllerHarness();
 

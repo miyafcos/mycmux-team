@@ -109,7 +109,7 @@
   font-weight: 400; color: var(--cmux-text); text-align: start;
   border: 1px solid var(--bg-rule); overflow: hidden; min-height: 108px;
 }
-.bg-sample-art, .bg-sample-art > * { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
+.bg-sample-art, .bg-sample-art > *, .bg-sample-art > span > * { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
 .bg-sample-art canvas { object-position: center 85%; }
 .theme-background .bg-modes .bg-choice {
   display: grid; grid-template-columns: minmax(0, 1fr); grid-template-rows: auto 1fr auto; align-items: stretch;
@@ -279,4 +279,55 @@
    that whole layer (including any old ink), leaving dimensions intact. */
 [data-bg-reading] [data-hanabi-terminal-surface][aria-hidden="true"] {
   visibility: hidden;
+}
+
+/* Glyph edges only. Leave scene pixels and the xterm cell background unchanged. */
+@media (forced-colors: none) {
+  [data-thin-panel="#000000"] :is(.terminal-transcript-panel .cmux-archive-log, .live-tail-list),
+  [data-thin-terminal="#000000"] .xterm-rows { --reading-edge: #fff; --reading-ink: #000; }
+  [data-thin-panel="#ffffff"] :is(.terminal-transcript-panel .cmux-archive-log, .live-tail-list),
+  [data-thin-terminal="#ffffff"] .xterm-rows { --reading-edge: #111; --reading-ink: #fff; }
+  /* Capture the theme before the transparent sidebar and bars change the ink. */
+  [data-light-panel] {
+    --panel-base-text: var(--cmux-text);
+    --panel-base-text-secondary: var(--cmux-text-secondary);
+    --panel-base-text-tertiary: var(--cmux-text-tertiary);
+    --panel-base-text-dim: var(--cmux-text-dim);
+  }
+  [data-light-panel="#ffffff"] { --panel-ink: #fff; --panel-edge: #111; }
+  [data-light-panel="#000000"] { --panel-ink: #000; --panel-edge: #fff; }
+  [data-light-panel] :is([data-dnd-workspace-sidebar], [data-cmux-title-bar], .pane-tabbar, .live-tail-list) {
+    --cmux-text: var(--panel-ink);
+    --cmux-text-secondary: var(--panel-ink);
+    --cmux-text-tertiary: var(--panel-ink);
+    --cmux-text-dim: var(--panel-ink);
+    color: var(--panel-ink);
+    text-shadow: -1px 0 var(--panel-edge), 1px 0 var(--panel-edge),
+      0 -1px var(--panel-edge), 0 1px var(--panel-edge);
+  }
+  [data-light-panel] .pane-tabbar[role="dialog"] {
+    --pane-tabbar-bg: var(--cmux-popover);
+  }
+  [data-light-panel] :is([data-dnd-workspace-sidebar] [role="menu"],
+    .pane-tabbar[role="dialog"], [data-cmux-title-bar] #update-panel) {
+    --cmux-text: var(--panel-base-text);
+    --cmux-text-secondary: var(--panel-base-text-secondary);
+    --cmux-text-tertiary: var(--panel-base-text-tertiary);
+    --cmux-text-dim: var(--panel-base-text-dim);
+    color: var(--cmux-text);
+    text-shadow: none;
+  }
+  [data-light-panel] :is(.live-tail-list .live-tail-badge, .live-tail-list .live-tail-fact,
+    .live-tail-list .live-tail-line, .pane-tabbar .pane-active-heading-name, .pane-tabbar .pane-session-state,
+    .pane-tabbar [data-pane-tab-strip]) {
+    color: var(--panel-ink);
+  }
+  [data-thin-panel] :is(.terminal-transcript-panel .cmux-dashboard-msg.is-agent, .live-tail-row) {
+    color: var(--reading-ink);
+  }
+  [data-thin-panel] :is(.terminal-transcript-panel .cmux-dashboard-msg.is-agent, .live-tail-row),
+  [data-thin-terminal] .xterm-rows span {
+    text-shadow: -1px 0 var(--reading-edge), 1px 0 var(--reading-edge),
+      0 -1px var(--reading-edge), 0 1px var(--reading-edge);
+  }
 }

@@ -13,9 +13,11 @@ import {
 } from "./helpers/groupingTestEntrypoint";
 import {
   defaultLayoutForTabs,
+  scanGroupingContext,
   type AnalysisBaselineEntry,
   type GroupingPlan,
 } from "../../src/components/layout/tabGrouping";
+import { composeEvidencePlans } from "../../src/components/layout/evidenceGrouping";
 import type { GroupingUndoRecord } from "../../src/stores/groupingRuntimeStore";
 
 const NOW = 1_800_000_000_000;
@@ -292,6 +294,27 @@ describe("persistent numeric validation", () => {
 });
 
 describe("Gate 1 CommitTicket OCC", () => {
+  it("applies the one outlying project tab and restores the exact original layout and selection", async () => {
+    const engine = createGroupingEngine();
+    const current = initialLayout();
+    const scan = await scanGroupingContext({
+      workspaces: current, metadata: {}, processMetadata: {}, processMetadataAvailable: false,
+      lastOutputBySession: {}, readTail: async () => [], now: NOW, skipLivenessFilter: true,
+    });
+    const [plan] = composeEvidencePlans(scan, [{ section: "anken", label: "サンプル企画", path: "C:/work" }]);
+    const prepared = engine.prepareGroupingCommit(plan, current, contextFor(current, "case-majority"));
+    if (!prepared.ok) throw new Error(prepared.errors.join(" / "));
+    const store = harness(current);
+    const before = structuredClone(store.selection());
+    const result = engine.commitPreparedGrouping(plan, prepared.ticket, store.deps);
+    if (!result.ok) throw new Error(JSON.stringify(result));
+    expect(result.transaction.expected.movedTabIds).toEqual(["t3"]);
+    expect(store.workspaces().find(w => w.id === "ws-a")!.panes.flatMap(p => p.tabs.map(t => t.id))).toEqual(["t1", "t2", "t3"]);
+    expect(engine.restoreGroupingUndo(store.deps).ok).toBe(true);
+    expect(store.workspaces()).toEqual(current);
+    expect(store.selection()).toEqual(before);
+  });
+
   it("follows the moved active-workspace tab when dashboard focus clears the active session", () => {
     const engine = createGroupingEngine(); const current = initialLayout();
     const plan = planFor(["t1", "t2", "t3"], ["t1"]);

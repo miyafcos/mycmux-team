@@ -40,7 +40,12 @@ vi.mock("../../src/stores/workspaceListStore", () => ({
     getState: () => ({ workspaces: [{ id: "sample-workspace", panes: mocks.panes }], activeWorkspaceId: "sample-workspace" }),
   }),
 }));
-vi.mock("../../src/stores/themeStore", () => ({ useThemeStore: () => ({ themeTweaks: { background: "#000" } }) }));
+// The dashboard wallpaper stays off, as it is by default: its lazy module needs the real store.
+vi.mock("../../src/stores/themeStore", () => {
+  const state = { themeTweaks: { background: "#000" } };
+  return { displayedBackground: () => ({ showOnDashboard: false }),
+    useThemeStore: (select?: (value: typeof state) => unknown) => select ? select(state) : state };
+});
 vi.mock("../../src/components/layout/themeVars", () => ({ buildThemeVars: () => ({}) }));
 vi.mock("../../src/components/workspace/WorkspaceView", () => ({ default: () => {
   useEffect(() => { mocks.childHost.push(isDetachedDashboardHost()); }, []);

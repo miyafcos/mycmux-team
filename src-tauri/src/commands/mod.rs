@@ -8,6 +8,7 @@ pub mod agent_dormancy;
 pub mod agent_hooks;
 pub mod agent_prompts;
 pub mod crsm;
+pub mod dashboard_attachment;
 pub mod dispatch;
 pub mod fs;
 pub mod launcher;
@@ -39,4 +40,5 @@ pub mod webpane_native;
 #[cfg(windows)]
 mod webpane_native_win;
 pub mod grouping_diagnostics;
+pub mod grouping_parents;
 pub mod terminal_diagnostics;

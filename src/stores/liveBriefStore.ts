@@ -40,7 +40,7 @@ interface LiveBriefStoreState {
   applyBrief: (brief: LiveSessionBrief) => void;
   applyBriefs: (briefs: readonly LiveSessionBrief[]) => void;
   applyEvents: (sessionId: string, events: SemanticEventEnvelope[], fetchedAt: number) => void;
-  applyDetailBatch: (entries: ReadonlyArray<{ ptySessionId: string; events: SemanticEventEnvelope[] }>, fetchedAt: number) => void;
+  applyDetailBatch: (entries: ReadonlyArray<{ ptySessionId: string; events: SemanticEventEnvelope[]; readObservation?:LiveReadObservation }>, fetchedAt: number) => void;
   applyEventsBatch: (entries: readonly LiveSessionEvents[], fetchedAt: number) => void;
   /** 詳細スライスを `keep` に無いセッションぶんだけ捨てる。取得が止まった古い行を最新より優先させない。 */
   dropDetailExcept: (keep: ReadonlySet<string>) => void;
@@ -62,17 +62,29 @@ export function matchesReadObservation(brief:LiveSessionBrief,proof:LiveReadObse
     && brief.ptySessionId===proof.ptySessionId && brief.agentKind===proof.agentKind && brief.agentSessionId===proof.agentSessionId;
 }
 
+// Both event batches carry the last successful sweep time. Receipt of cached
+// events is not evidence of a new read.
+function withReadTimes(state: LiveBriefStoreState, proofs: readonly (LiveReadObservation | undefined)[], wanted: ReadonlySet<string>) {
+  const keep = new Set([...wanted, ...listIds, ...detailIds(), ...observationHolds.keys()]);
+  const next = Object.fromEntries(Object.entries(state.observationsBySession).filter(([id, proof]) => {
+    const brief = state.briefsBySession[id];
+    return keep.has(id) && brief && matchesReadObservation(brief, proof);
+  }));
+  for (const proof of proofs) {
+    if (!proof || !wanted.has(proof.ptySessionId)) continue;
+    const brief = state.briefsBySession[proof.ptySessionId];
+    if (!brief || !matchesReadObservation(brief, proof) || !Number.isFinite(proof.lastSuccessfulReadAt)) continue;
+    const old = next[proof.ptySessionId];
+    if (!old || old.lastSuccessfulReadAt < proof.lastSuccessfulReadAt) next[proof.ptySessionId] = proof;
+  }
+  return next;
+}
+
 export const useLiveBriefStore = create<LiveBriefStoreState>((set) => ({
   briefsBySession: {}, observationsBySession: {},
-  applyObservations:(proofs,wanted)=>set(state=>{
-    const observationsBySession=Object.fromEntries(Object.entries(state.observationsBySession).filter(([id])=>wanted.has(id)).slice(0,LIVE_EVENT_VISIBLE_LIMIT));
-    for(const proof of proofs.slice(0,LIVE_EVENT_VISIBLE_LIMIT)) {
-      const brief=state.briefsBySession[proof.ptySessionId];
-      if(!wanted.has(proof.ptySessionId)||!brief||!matchesReadObservation(brief,proof)||!Number.isFinite(proof.lastSuccessfulReadAt))continue;
-      const old=observationsBySession[proof.ptySessionId];if(!old||old.lastSuccessfulReadAt<=proof.lastSuccessfulReadAt)observationsBySession[proof.ptySessionId]=proof;
-    }
-    return {observationsBySession};
-  }),
+  applyObservations: (proofs, wanted) => set(state => ({
+    observationsBySession: withReadTimes(state, proofs.slice(0, LIVE_EVENT_VISIBLE_LIMIT), wanted),
+  })),
   eventsBySession: {},
   eventsFetchedAtBySession: {},
   listEventsBySession: {},
@@ -98,7 +110,8 @@ export const useLiveBriefStore = create<LiveBriefStoreState>((set) => ({
       eventsBySession[entry.ptySessionId] = entry.events;
       eventsFetchedAtBySession[entry.ptySessionId] = fetchedAt;
     }
-    return { eventsBySession, eventsFetchedAtBySession };
+    return { eventsBySession, eventsFetchedAtBySession,
+      observationsBySession: withReadTimes(state, entries.map(e => e.readObservation), new Set(entries.map(e => e.ptySessionId))) };
   }),
   // 1 回の set() で全キーを入れ替える (セッション数ぶん再描画を撃たない)。
   applyEventsBatch: (entries, fetchedAt) => set((state) => {
@@ -109,7 +122,8 @@ export const useLiveBriefStore = create<LiveBriefStoreState>((set) => ({
       listEventsBySession[entry.ptySessionId] = entry.events;
       listEventsFetchedAtBySession[entry.ptySessionId] = fetchedAt;
     }
-    return { listEventsBySession, listEventsFetchedAtBySession };
+    return { listEventsBySession, listEventsFetchedAtBySession,
+      observationsBySession: withReadTimes(state, entries.map(e => e.readObservation), new Set(entries.map(e => e.ptySessionId))) };
   }),
   dropDetailExcept: (keep) => set((state) => {
     const stale = Object.keys(state.eventsBySession).filter((sessionId) => !keep.has(sessionId));
@@ -325,6 +339,8 @@ function reconcilePollingHold(): void {
 /** 集合から外れたセッションの詳細スライスを捨てる (古い行を最新の一覧より優先させない)。 */
 function pruneDetailSlices(): void {
   useLiveBriefStore.getState().dropDetailExcept(new Set(detailIds()));
+  // A read time only expires a session while somebody is sampling it.
+  useLiveBriefStore.getState().applyObservations([], new Set());
 }
 
 /** Refresh every owned detail session, with at most sixty ids in each IPC. */
@@ -361,7 +377,9 @@ async function fetchListBatch(): Promise<void> {
   if (listInFlight || !listIds.length) return;
   listInFlight = true;
   try {
-    const snapshot = await getLiveEvents([...listIds], LIVE_EVENT_LIST_LIMIT);
+    const requested = listIds;
+    const snapshot = await getLiveEvents([...requested], LIVE_EVENT_LIST_LIMIT);
+    if (requested !== listIds) return;
     useLiveBriefStore.getState().applyEventsBatch(snapshot, Date.now());
     applyListBackoff(snapshot);
   } catch {
@@ -470,8 +488,8 @@ export function syncDashboardEvents(opts: { selectedId: string | null; visibleId
 
   const ids = clampVisibleIds(opts.visibleIds);
   const listChanged = ids.join(",") !== listIds.join(",");
-  listIds = ids;
   if (listChanged) {
+    listIds = ids;
     lastListRevisions = null;
     listUnchangedStreak = 0;
     listIntervalMs = LIVE_EVENT_LIST_POLL_MS;
@@ -481,7 +499,7 @@ export function syncDashboardEvents(opts: { selectedId: string | null; visibleId
   const wantedDetail = uniqueDetailIds([opts.selectedId ?? "", ...(opts.detailIds ?? [])]);
   const detailChanged = wantedDetail.join(",") !== dashboardDetailIds.join(",");
   dashboardDetailIds = wantedDetail;
-  if (detailChanged) pruneDetailSlices();
+  if (detailChanged || listChanged) pruneDetailSlices();
   if (detailChanged || (detailIds().length && detailTimer === undefined && !isHidden())) startDetailPolling();
 
   settleAfterChange();

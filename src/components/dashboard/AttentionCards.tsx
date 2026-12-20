@@ -14,7 +14,7 @@ import {
   type AttentionFactCard,
   type AttentionFactSource,
 } from "./attentionModel";
-import { QuestionCard } from "./QuestionCard";
+import { isInitialQuestionReadFailure, QuestionCard } from "./QuestionCard";
 import "./AttentionCards.css";
 
 export interface AttentionCardActions {
@@ -55,7 +55,7 @@ export function AttentionCards({ sessions = NO_SESSIONS, ...actions }: Attention
   const allCards = useMemo(() => sortAttentionCards(cardIds.flatMap((id) => cardsById[id] ? [cardsById[id]!] : [])), [cardsById, cardIds]);
   const cards = useMemo(() => allCards.filter((card) => card.kind !== "agentAsked"), [allCards]);
   const askSessions = useMemo(() => Object.entries(askBySession).filter(([, state]) => (
-    state.screen !== null || state.stopReason !== null
+    state.screen !== null || (state.stopReason !== null && !isInitialQuestionReadFailure(state))
   )), [askBySession]);
   // 質問は答えられる QuestionCard が出ているほうを採り、同じ席で二重に出さない。
   const askSessionIds = useMemo(() => new Set(askSessions.map(([sessionId]) => sessionId)), [askSessions]);

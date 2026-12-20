@@ -681,12 +681,29 @@ describe("ChatTranscript scroll work", () => {
     expect(samples).toEqual([300, 345, 370]);
   });
 
+  it("keeps dashboard answers and markdown but never renders a tool target or output", () => {
+    const events = [userMessage("お願い"), envelope({ type: "agentMessage", text: "**確認中**" }),
+      envelope({ type: "toolStart", call_id: "c", tool: "Read", target: "private target" }),
+      envelope({ type: "toolEnd", call_id: "c", tool: "Read", target: "private target", ok: true, summary: "private output" }),
+      envelope({ type: "agentMessage", text: "確認できました" })];
+    act(() => root.render(<ChatTranscript compact events={events} displayState="running" />));
+    expect(host.querySelector(".is-user")?.textContent).toBe("お願い");
+    expect(host.querySelectorAll(".is-agent")).toHaveLength(2);
+    expect(host.querySelector(".is-agent strong")?.textContent).toBe("確認中");
+    expect(host.querySelector("details")).toBeNull();
+    expect(host.textContent).not.toContain("private");
+    expect(host.querySelectorAll(".cmux-dashboard-thinking")).toHaveLength(1);
+    expect(host.querySelector(".cmux-dashboard-thinking")?.textContent).toBe("考え中…");
+    act(() => root.render(<ChatTranscript compact events={events} displayState="done" />));
+    expect(host.textContent).not.toContain("考え中");
+  });
+
   it("bounds lookups and row renders during settled wheel scrolling", () => {
     const linkedText = vi.spyOn(linkedTextModule, "DashboardLinkedText").mockImplementation(({ text }) => <>{text}</>);
     const events = transcriptEvents();
     act(() => root.render(<ChatTranscript compact events={events} displayState="idle" />));
     act(() => vi.advanceTimersToNextFrame());
-    expect(linkedText.mock.calls.filter(([props]) => props.text.startsWith("tool target "))).toHaveLength(turnCount);
+    expect(linkedText.mock.calls.filter(([props]) => props.text.startsWith("tool target "))).toHaveLength(0);
     linkedText.mockClear();
 
     const log = host.querySelector<HTMLElement>(".cmux-dashboard-chat")!;
@@ -700,7 +717,7 @@ describe("ChatTranscript scroll work", () => {
     )));
     const selectors = vi.spyOn(log, "querySelectorAll");
     const frames = vi.spyOn(window, "requestAnimationFrame");
-    const next = host.querySelector<HTMLButtonElement>(`button[aria-label="${NEXT_LABEL}"]`)!;
+    const next = host.querySelector<HTMLButtonElement>('button[aria-label="次の指示へ"]')!;
 
     for (const [scrollTop, expectedTurn, followingBottom] of [
       [2250, 26, false],
@@ -751,7 +768,7 @@ describe("ChatTranscript scroll work", () => {
     const events = transcriptEvents();
     act(() => root.render(<ChatTranscript compact events={events} displayState="idle" />));
     expect(projectRows).toHaveBeenCalledTimes(1);
-    expect(linkedText.mock.calls.filter(([props]) => props.text.startsWith("tool target "))).toHaveLength(turnCount);
+    expect(linkedText.mock.calls.filter(([props]) => props.text.startsWith("tool target "))).toHaveLength(0);
 
     for (let poll = 0; poll < 3; poll += 1) {
       const copy: SemanticEventEnvelope[] = JSON.parse(JSON.stringify(events));
@@ -766,7 +783,7 @@ describe("ChatTranscript scroll work", () => {
     };
     if (process.env.DASHBOARD_SCROLL_METRICS === "1") console.info("Initial render and refetch counts", counts);
     expect.soft(counts.rowBuilds).toBe(1);
-    expect.soft(counts.toolRowRenders).toBe(turnCount);
+    expect.soft(counts.toolRowRenders).toBe(0);
     expect.soft(counts.userBubbleRenders).toBe(turnCount);
 
     const changed: SemanticEventEnvelope = {

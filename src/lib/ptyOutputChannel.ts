@@ -30,6 +30,7 @@ export class PtyOutputChannel extends Channel<ArrayBuffer> {
   private retiring = false;
   private retireTimer: ReturnType<typeof setTimeout> | null = null;
   private gap = false;
+  private reorderRevision = 0;
 
   constructor() {
     super();
@@ -49,6 +50,11 @@ export class PtyOutputChannel extends Channel<ArrayBuffer> {
     return gap;
   }
 
+  clickRevision(): number | null {
+    return this.closed || this.retiring || this.gap || this.endIndex !== null || this.pending.size > 0
+      ? null : this.reorderRevision;
+  }
+
   private ingest(message: Message): void {
     if (this.closed || !Number.isSafeInteger(message.index) || message.index < this.nextIndex) return;
     if (this.retiring) {
@@ -57,6 +63,7 @@ export class PtyOutputChannel extends Channel<ArrayBuffer> {
     }
     if ("end" in message) this.endIndex = message.index;
     else if (message.message instanceof ArrayBuffer && !this.pending.has(message.index)) {
+      if (message.index > this.nextIndex) this.reorderRevision++;
       this.pending.set(message.index, message.message);
       this.pendingBytes += message.message.byteLength;
     }

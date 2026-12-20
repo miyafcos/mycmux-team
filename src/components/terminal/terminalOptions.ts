@@ -1,6 +1,7 @@
 import type { ITerminalOptions, ITheme } from "@xterm/xterm";
 import { colorWithOpacity } from "../../lib/theme/colorPrimitives";
-import { withAnsiContrastFloor } from "./terminalThemeColors";
+import { ANSI_KEYS, withAnsiContrastFloor } from "./terminalThemeColors";
+import { applyContrastFloor, contrastRatio, isHexColor } from "../theme/colorContrast";
 
 export function withTerminalOpacity(theme: ITheme, opacity: number, mediaActive: boolean): ITheme {
   return {
@@ -11,7 +12,18 @@ export function withTerminalOpacity(theme: ITheme, opacity: number, mediaActive:
 }
 
 /** Every live/capture theme goes through the same contrast and opacity policy. */
-export function resolveTerminalTheme(theme: ITheme, opacity: number, mediaActive: boolean): ITheme {
+export function resolveTerminalTheme(theme: ITheme, opacity: number, mediaActive: boolean, backdrop?: string): ITheme {
+  if (mediaActive && backdrop && isHexColor(backdrop)) {
+    // DOM and WebGL use the transparent background's RGB for 256-colour
+    // and true-colour contrast. Keep alpha zero: the scene is painted once.
+    const ink = contrastRatio("#ffffff", backdrop) >= contrastRatio("#000000", backdrop) ? "#ffffff" : "#000000";
+    const palette: Record<string, string> = {};
+    for (const key of ANSI_KEYS) {
+      const color = theme[key];
+      if (typeof color === "string" && isHexColor(color)) palette[key] = applyContrastFloor(color, ink, backdrop, 7);
+    }
+    return withTerminalOpacity({ ...theme, ...palette, background: backdrop, foreground: ink, cursor: ink, cursorAccent: backdrop }, opacity, true);
+  }
   return withTerminalOpacity(withAnsiContrastFloor(theme, mediaActive), opacity, mediaActive);
 }
 

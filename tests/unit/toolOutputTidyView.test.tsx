@@ -43,7 +43,7 @@ const toolItems = (text: string) => [
 let host: HTMLDivElement, root: Root, state: HistoryState, reader: TranscriptHistoryReader;
 const readBody = vi.fn();
 async function renderArchive(tabPresentation = true) {
-  await act(async () => root.render(<ArchiveTranscript descriptor={descriptor} prepared={reader} compact tabPresentation={tabPresentation} />));
+  await act(async () => root.render(<ArchiveTranscript descriptor={descriptor} prepared={reader} compact={tabPresentation} tabPresentation={tabPresentation} />));
 }
 function plainFor(entry: ArchiveItem): HTMLElement {
   const container = host.querySelector(`[data-archive-member="${entry.occurrenceId}"]`)
@@ -76,7 +76,7 @@ async function renderChat(summary: string | null) {
     envelope({ type: "toolStart", call_id: "call", tool: "Bash", target: cut }, 1),
     envelope({ type: "toolEnd", call_id: "call", tool: "Bash", target: cut, ok: true, summary }, 2),
   ];
-  await act(async () => root.render(<ChatTranscript events={events} compact />));
+  await act(async () => root.render(<ChatTranscript events={events} />));
   expect(events[1].kind).toEqual({ type: "toolEnd", call_id: "call", tool: "Bash", target: cut, ok: true, summary });
   return host.querySelector<HTMLElement>(".cmux-dashboard-toolfold-item")!;
 }
@@ -231,7 +231,7 @@ describe("tool output display boundaries", () => {
     state = { ...state, items: toolItems(text) };
     await act(async () => root.render(<>
       <div className="baseline"><DashboardLinkedText text={text} context={null} /></div>
-      <ArchiveTranscript descriptor={descriptor} prepared={reader} compact tabPresentation={tabPresentation} />
+      <ArchiveTranscript descriptor={descriptor} prepared={reader} compact={tabPresentation} tabPresentation={tabPresentation} />
     </>));
     const baseline = host.querySelector(".baseline")!;
     const plain = plainFor(state.items[1]);

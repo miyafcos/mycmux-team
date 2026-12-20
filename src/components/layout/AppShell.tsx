@@ -1,6 +1,6 @@
-import { useState, useCallback, useEffect, useMemo, useRef, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent } from "react";
-import { convertFileSrc } from "@tauri-apps/api/core";
-import type { ThemeBackgroundSettings, Workspace } from "../../types";
+import { useState, useCallback, useEffect, useLayoutEffect, useMemo, useRef, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent } from "react";
+import type { Workspace } from "../../types";
+import { useSurfaceInk } from "../../lib/theme/surfaceInk";
 import { readingPlan } from "../../lib/theme/readingSurfaces";
 import "../theme/themeBackground.css";
 import {
@@ -25,8 +25,7 @@ import {
   activeWorkspaceCwd,
   createWorkspaceAtCwd,
   resolveEmptyWorkspaceState,
-  uniqueWorkspaceName,
-  workspaceNameFromCwd,
+  createWorkspaceFromActiveFolder,
 } from "../../lib/workspaceBootstrap";
 import SocketListener from "./SocketListener";
 import KeybindingsModal from "./KeybindingsModal";
@@ -48,7 +47,7 @@ import {
   refreshWallpaperCache,
   useWallpaperCache,
 } from "../../lib/wallpaperCache";
-import { useEffectiveMediaActive } from "../../stores/compositionStore";
+import { useCompositionStore, useEffectiveMediaActive } from "../../stores/compositionStore";
 import { focusController } from "../../lib/focusController";
 import { OVERLAY_EXIT_MS, useDeferredUnmount } from "../../hooks/useDeferredUnmount";
 import { closePaneOperation } from "../../lib/paneCloseOperation";
@@ -66,8 +65,9 @@ import {
   useSessionAttentionStore,
 } from "../../stores/sessionAttentionStore";
 import { useDashboardViewStore } from "../../stores/dashboardViewStore";
+import { useDashboardTerminalVisibility } from "../../lib/terminalVisibilityTracker";
 import { buildThemeVars } from "./themeVars";
-import { WinterNightBackground } from "../theme/WinterNightBackground";
+import { AppBackgroundLayer } from "../theme/AppBackgroundLayer";
 export { dashboardTypographyVars, buildThemeVars } from "./themeVars";
 
 type Direction = "up" | "down" | "left" | "right";
@@ -92,138 +92,6 @@ const TERMINAL_PLAIN_INPUT_KEYS = new Set([
 // Read back by the inline script in index.html before the React bundle loads,
 // so a light theme no longer flashes the dark default ground on every launch.
 const BOOT_CHROME_STORAGE_KEY = "mycmux-boot-chrome";
-
-/**
- * Paints the wallpaper and the tone layer over it.
- *
- * `toneColor` is what a positive `wallpaperTone` moves the wallpaper toward —
- * the active theme's paper, so a warm theme stays warm instead of silting up
- * with grey. A negative tone is the old black scrim, which is what dark themes
- * keep using (design memo section 4).
- */
-function AppBackgroundLayer({
-  background,
-  presetImagePath,
-  tone,
-  toneColor,
-  sidebarWidth,
-  terminalColor,
-}: {
-  background: ThemeBackgroundSettings;
-  /** Cached full-resolution file for the selected preset; "" until it lands. */
-  presetImagePath: string;
-  tone: number;
-  toneColor: string;
-  sidebarWidth: number;
-  terminalColor?: string;
-}) {
-  const userImageUrl = background.mode === "image" && background.imagePath
-    ? convertFileSrc(background.imagePath)
-    : "";
-  // No path means the wallpaper has not been downloaded yet. Painting nothing
-  // leaves the theme's own colour showing, which is what the settings already
-  // fall back to, and the fetch is running in the background.
-  const presetImageUrl = background.mode === "preset" && presetImagePath
-    ? convertFileSrc(presetImagePath)
-    : "";
-  const finalImageUrl = userImageUrl || presetImageUrl;
-  const [currentImageUrl, setCurrentImageUrl] = useState(finalImageUrl);
-  const [previousImageUrl, setPreviousImageUrl] = useState("");
-  const [fadeStarted, setFadeStarted] = useState(false);
-  const currentImageUrlRef = useRef(finalImageUrl);
-
-  useEffect(() => {
-    if (background.mode === "scene") {
-      currentImageUrlRef.current = "";
-      setPreviousImageUrl("");
-      setCurrentImageUrl("");
-      return;
-    }
-    if (finalImageUrl === currentImageUrlRef.current) {
-      return;
-    }
-
-    const previousUrl = currentImageUrlRef.current;
-    currentImageUrlRef.current = finalImageUrl;
-    setPreviousImageUrl(previousUrl);
-    setCurrentImageUrl(finalImageUrl);
-    setFadeStarted(false);
-
-    const frameId = window.requestAnimationFrame(() => setFadeStarted(true));
-    const timeoutId = window.setTimeout(() => {
-      setPreviousImageUrl("");
-    }, 420);
-
-    return () => {
-      window.cancelAnimationFrame(frameId);
-      window.clearTimeout(timeoutId);
-    };
-  }, [finalImageUrl, background.mode]);
-
-  const hasVisualBackground = Boolean(currentImageUrl || previousImageUrl);
-  const toneStrength = Math.abs(tone);
-  const toneOpacity = currentImageUrl
-    ? toneStrength
-    : previousImageUrl && !fadeStarted
-      ? toneStrength
-      : 0;
-
-  const renderImageLayer = (imageUrl: string, opacity: number) => {
-    if (!imageUrl) {
-      return null;
-    }
-
-    return (
-      <div
-        style={{
-          position: "absolute",
-          inset: background.imageBlur > 0 ? -24 : 0,
-          backgroundImage: `url("${imageUrl}")`,
-          backgroundSize: "cover",
-          backgroundPosition: "center",
-          backgroundRepeat: "no-repeat",
-          opacity,
-          filter: background.imageBlur > 0 ? `blur(${background.imageBlur}px)` : undefined,
-          transform: background.imageBlur > 0 ? "scale(1.04)" : undefined,
-          transition: "opacity 0.4s ease",
-        }}
-      />
-    );
-  };
-
-  return (
-    <div style={{ position: "absolute", inset: 0, overflow: "hidden", pointerEvents: "none", zIndex: 0 }}>
-      <div style={{ position: "absolute", inset: 0, background: "var(--cmux-bg-solid)" }} />
-      {background.mode === "scene" && (
-        <WinterNightBackground
-          terminalColor={terminalColor}
-          terminalOpacity={terminalColor ? background.terminalOpacity : undefined}
-          sceneId={background.sceneId}
-          fireworksEnabled={background.completionFireworks ?? true}
-          sidebarWidth={sidebarWidth}
-        />
-      )}
-      {background.mode !== "scene" && hasVisualBackground && (
-        <>
-          {renderImageLayer(previousImageUrl, fadeStarted ? 0 : background.imageOpacity)}
-          {renderImageLayer(
-            currentImageUrl,
-            previousImageUrl ? (fadeStarted ? background.imageOpacity : 0) : background.imageOpacity,
-          )}
-          <div
-            style={{
-              position: "absolute",
-              inset: 0,
-              background: toneColor,
-              opacity: toneOpacity,
-              transition: "opacity 0.4s ease, background 0.4s ease",
-            }}
-          />
-        </>
-      )}
-    </div>
-  );
-}
 
 /**
  * Find the best pane to focus when navigating in a direction.
@@ -529,6 +397,7 @@ export default function AppShell({ uiVariant = "default" }: AppShellProps) {
   const [isCrsmPaletteOpen, setIsCrsmPaletteOpen] = useState(false);
   const workspaces = useWorkspaceListStore((s) => s.workspaces);
   const dashboardOpen = useDashboardViewStore((s) => s.open);
+  useDashboardTerminalVisibility(dashboardOpen);
   const toggleDashboard = useDashboardViewStore((s) => s.toggle);
   const closeDashboard = useDashboardViewStore((s) => s.close);
   const activeId = useWorkspaceListStore((s) => s.activeWorkspaceId);
@@ -558,6 +427,7 @@ export default function AppShell({ uiVariant = "default" }: AppShellProps) {
   const getActionsForEvent = useKeybindingStore((s) => s.getActionsForEvent);
   const currentTheme = useThemeStore((s) => s.theme);
   const themeBackground = useThemeStore(displayedBackground);
+  const dashboardWallpaper = dashboardOpen && themeBackground.showOnDashboard === true;
   const fontFamily = useThemeStore((s) => s.fontFamily);
   const fontSize = useThemeStore((s) => s.fontSize);
   const lineHeight = useThemeStore((s) => s.lineHeight);
@@ -605,11 +475,22 @@ export default function AppShell({ uiVariant = "default" }: AppShellProps) {
   // one surface cannot end up translucent while another stays opaque — and a
   // download's percent ticks cannot re-render every mounted terminal.
   const mediaActive = useEffectiveMediaActive(themeBackground, wallpaperCache);
-  const readable = themeBackground.surfacePolicy === "readable-v1";
+  const readable = Boolean(themeBackground.surfacePolicy);
   const reading = useMemo(
     () => readable ? readingPlan(currentTheme, themeBackground, mediaActive) : undefined,
     [readable, currentTheme, themeBackground, mediaActive],
   );
+
+  const { panelInk, terminalInk, terminalBackdrop } = useSurfaceInk(currentTheme, reading?.paint ?? themeBackground, presetImagePath,
+    Boolean(reading && !dashboardWallpaper && reading.paint.panelOpacity * 100 < reading.panelMin),
+    Boolean(reading && !dashboardWallpaper && reading.paint.terminalOpacity * 100 < reading.terminalMin));
+
+  const lightBackdrop = currentTheme.colorScheme === "light" && mediaActive ? terminalBackdrop : undefined;
+  useLayoutEffect(() => {
+    if (useCompositionStore.getState().terminalBackdrop !== lightBackdrop) {
+      useCompositionStore.setState({ terminalBackdrop: lightBackdrop });
+    }
+  }, [lightBackdrop]);
 
   const themeVars = buildThemeVars({
     theme: currentTheme,
@@ -686,19 +567,7 @@ export default function AppShell({ uiVariant = "default" }: AppShellProps) {
     hasCreatedWorkspace,
   });
 
-  // One click, one workspace: the dialog only ever got its Launch button
-  // pressed, so the button now does that directly and the dialog moved to the
-  // caret next to it. The new workspace inherits the folder the user is looking
-  // at, which is what they would have typed into the dialog anyway.
-  const handleNewWorkspace = useCallback(() => {
-    if (isPreparingLayoutQuit()) return;
-    const cwd = activeWorkspaceCwd();
-    const taken = useWorkspaceListStore.getState().workspaces.map((workspace) => workspace.name);
-    createWorkspaceAtCwd(cwd, {
-      name: uniqueWorkspaceName(workspaceNameFromCwd(cwd), taken),
-      nameSource: "auto",
-    });
-  }, []);
+  const handleNewWorkspace = createWorkspaceFromActiveFolder;
 
   const handleOpenSetup = useCallback(() => {
     // Resolved once, on open: the live cwd would otherwise move under the
@@ -1142,8 +1011,12 @@ export default function AppShell({ uiVariant = "default" }: AppShellProps) {
     <div
       className={uiVariant === "cmux" ? "ui-cmux" : undefined}
       data-cmux-themed-root="true"
+      data-dashboard-wallpaper={dashboardWallpaper || undefined}
       data-cmux-theme={currentTheme.id}
       data-bg-reading={readable || undefined}
+      data-thin-panel={panelInk}
+      data-light-panel={currentTheme.colorScheme === "light" ? panelInk : undefined}
+      data-thin-terminal={terminalInk}
       data-hanabi-glass={themeBackground.mode === "scene" && !themeBackground.solidSurfaces ? "true" : undefined}
       data-cmux-zoom-active={zoomedPaneId && !dashboardOpen ? "true" : undefined}
       style={{
@@ -1203,6 +1076,7 @@ export default function AppShell({ uiVariant = "default" }: AppShellProps) {
         {/* Sidebar — kept mounted so terminals don't remount; width animates to 0 */}
         <div
           data-cmux-hide-during-pane-zoom={zoomedPaneId ? "true" : undefined}
+          data-dashboard-underlay={dashboardWallpaper || undefined} inert={dashboardWallpaper || undefined}
           style={{
             ...reading?.vars,
             width: sidebarCollapsed ? 0 : sidebarWidth,
@@ -1235,7 +1109,7 @@ export default function AppShell({ uiVariant = "default" }: AppShellProps) {
             position: "relative",
           }}
         >
-          <div inert={showSetup || accountsPanelVisible || dashboardOpen}
+          <div data-dashboard-terminals="true" inert={showSetup || accountsPanelVisible || dashboardOpen} data-dashboard-underlay={dashboardWallpaper || undefined}
             style={{ ...reading?.vars, position: "absolute", inset: 0, visibility: dashboardOpen ? "hidden" : "visible", pointerEvents: dashboardOpen ? "none" : "auto" }}>
             <LauncherCoveredContext.Provider value={showSetup || accountsPanelVisible || settingsMounted || dashboardOpen}>
               <WorkspaceView />
@@ -1257,14 +1131,14 @@ export default function AppShell({ uiVariant = "default" }: AppShellProps) {
             <CrsmPalette open={isCrsmPaletteOpen} onClose={() => setIsCrsmPaletteOpen(false)} />
           </ErrorBoundary>
           {emptyStateVariant && (
-            <div data-cmux-native-webview-occluder="true" style={{ position: "absolute", inset: 0, zIndex: 45, background: "var(--cmux-bg)" }}>
+            <div data-dashboard-underlay={dashboardWallpaper || undefined} data-cmux-native-webview-occluder="true" style={{ position: "absolute", inset: 0, zIndex: 45, background: "var(--cmux-bg)" }}>
               <ErrorBoundary fallback={chromeCrashFallback("ワークスペース未作成画面")}>
                 <EmptyWorkspaceState variant={emptyStateVariant} onOpenSetup={handleOpenSetup} />
               </ErrorBoundary>
             </div>
           )}
           {setupDefaultCwd !== null && (
-            <div hidden={!showSetup} inert={accountsPanelVisible} data-cmux-native-webview-occluder={showSetup ? "true" : undefined}
+            <div hidden={!showSetup} inert={accountsPanelVisible} data-dashboard-underlay={dashboardWallpaper || undefined} data-cmux-native-webview-occluder={showSetup ? "true" : undefined}
               style={{ position: "absolute", inset: 0, zIndex: 50, background: "var(--cmux-bg)" }}>
               <ErrorBoundary fallback={chromeCrashFallback("ワークスペース作成画面")}>
                 <WorkspaceSetup

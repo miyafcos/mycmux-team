@@ -2,6 +2,7 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { AppBackgroundLayer } from "../../src/components/theme/AppBackgroundLayer";
 import { WinterNightBackground } from "../../src/components/theme/WinterNightBackground";
 import { HANABI_SCENES } from "../../src/lib/hanabiScenes";
 import * as sceneGeometry from "../../src/lib/hanabiScene";
@@ -74,6 +75,38 @@ describe("winter scene lifetime and render budget", () => {
     act(()=>{reduced=true;motionListener?.();}); expect(callbacks.size).toBe(0);
     act(()=>{reduced=false;motionListener?.();}); expect(callbacks.size).toBe(1);
   });
+  it("uses the original scene pixels for direct-v2 only, retaining the motion mask", () => {
+    const { measure } = fullWindow();
+    vi.spyOn(HTMLDivElement.prototype, "getBoundingClientRect").mockImplementation(measure);
+    vi.mocked(HTMLCanvasElement.prototype.getContext).mockImplementation(function (this: HTMLCanvasElement) {
+      return { ...ctx, canvas: this } as unknown as CanvasRenderingContext2D;
+    });
+    const still = vi.spyOn(scenePainter, "paintNightStill");
+    const paint = vi.spyOn(scenePainter, "paintWinterNight");
+    const shade = vi.spyOn(scenePainter, "softenReadingHighlights");
+    const render = (surfacePolicy?: "readable-v1" | "direct-v2") => {
+      act(() => root.render(<>
+        <AppBackgroundLayer background={{ mode: "scene", sceneId: "onsen-autumn", surfacePolicy,
+          presetId: "", imagePath: "", imageOpacity: 1, imageBlur: 0, wallpaperTone: 0,
+          panelOpacity: 0, terminalOpacity: 0, solidSurfaces: false }}
+          presetImagePath="" tone={0} toneColor="#000" sidebarWidth={0} />
+        <div className="cmux-composer-shell" />
+      </>));
+      const frame = paint.mock.calls.at(-1)!;
+      expect(frame[1].layout.motionRects).toEqual([{ left: 0, right: 320, top: 0, bottom: 200 }]);
+      return frame[3] === still.mock.calls.at(-1)![0].canvas;
+    };
+    expect(render()).toBe(false);
+    expect(shade.mock.calls.at(-1)![0]).toMatchObject({
+      globalCompositeOperation: "darken", globalAlpha: 0.8, fillStyle: "#654755",
+    });
+    shade.mockClear();
+    expect(render("direct-v2")).toBe(true);
+    expect(shade).not.toHaveBeenCalled();
+    expect(render("readable-v1")).toBe(false);
+    expect(shade).toHaveBeenCalledOnce();
+  });
+
   it("caps DPR at two, keeps exactly one RAF, and paints at 30fps normally", () => {
     act(() => root.render(<WinterNightBackground fireworksEnabled />));
     const canvas = host.querySelector("canvas")!;

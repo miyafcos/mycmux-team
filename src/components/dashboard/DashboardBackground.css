@@ -1,0 +1,102 @@
+/* Keep the main window's one existing scene running. Opacity also hides
+   descendants which explicitly set visibility: visible. Terminals stay mounted. */
+[data-dashboard-wallpaper="true"] :is([data-dashboard-underlay], [data-sidebar-resizer], .cmux-grouping-status-bar) {
+  visibility: hidden;
+  opacity: 0;
+  pointer-events: none;
+}
+
+[data-dashboard-wallpaper="true"] { --dashboard-panel: var(--cmux-surface); }
+.cmux-dashboard-view[data-dashboard-background="true"] {
+  background: var(--dashboard-panel, var(--cmux-surface-solid));
+  --cmux-text-secondary: color-mix(in srgb, var(--cmux-text) 92%, var(--cmux-surface-solid));
+  --cmux-text-tertiary: var(--cmux-text-secondary);
+  --cmux-text-dim: var(--cmux-text-secondary);
+}
+.cmux-dashboard-view[data-dashboard-background="true"] :is(.cmux-dashboard-chat-pane, .cmux-dashboard-chat-column, .cmux-dash-list, .cmux-dashboard-right-pane, .cmux-minimap-panel) {
+  background: transparent;
+}
+@media (forced-colors: none) {
+  .cmux-dashboard-view[data-dashboard-background="true"] :is(.cmux-dashboard-chat-header, .cmux-dashboard-askstrip, .cmux-dashboard-askchip:not(:hover)) {
+    background: transparent;
+  }
+  .cmux-dashboard-view[data-dashboard-background="true"]:not([data-dashboard-ink]) .cmux-dashboard-chat-header-meta .cmux-dashboard-status-mark:is(.is-done, .is-acknowledged) {
+    color: var(--dashboard-completion, var(--status-done));
+  }
+  .cmux-dashboard-view[data-dashboard-background="true"] .cmux-dashboard-chat-columns:not([data-visible-columns="1"]) .cmux-dashboard-chat-column.is-active > .cmux-dashboard-chat-header {
+    box-shadow: inset 0 -2px var(--cmux-chat-column-color, var(--cmux-accent));
+  }
+  .cmux-dashboard-view[data-dashboard-background="true"] .cmux-dashboard-chat-column > .cmux-dashboard-composer:not(.is-mention-drop-over) { background: transparent; }
+  .cmux-dashboard-view[data-dashboard-background="true"] .cmux-dashboard-chat-column > .cmux-dashboard-composer > .cmux-composer-shell.is-focused {
+    --cmux-surface-raised: var(--cmux-surface-solid);
+  }
+
+  .cmux-dashboard-view[data-dashboard-ink] .cmux-dashboard-chat-column > .cmux-dashboard-composer:not(.is-mention-drop-over) > :is(
+    .cmux-dashboard-composer-target, .cmux-composer-hint, .cmux-dashboard-next-actions,
+    .cmux-dashboard-composer-note:not(.is-error), [role="status"]
+  ),
+  .cmux-dashboard-view[data-dashboard-ink] :is(
+    .cmux-dashboard-toolbar > strong, .cmux-dashboard-toolbar > button, .cmux-dashboard-toolbar > details > summary,
+    .cmux-dashboard-msg.is-agent, .cmux-dashboard-chat-empty, .cmux-dashboard-chat-empty-reason, .cmux-dashboard-thinking,
+    .cmux-dash-list-toggle, .cmux-dashboard-search-icon, .cmux-dashboard-list-tabs > button,
+    .cmux-dash-list-heading, .cmux-dash-list-empty, .cmux-dash-list-footer button,
+    .cmux-dashboard-layout-heading, .cmux-minimap-workspace-header, .cmux-minimap-workspace-summary,
+    .cmux-minimap-add-tab, .cmux-minimap-footer button, .cmux-minimap-selection-count
+  ),
+  .cmux-dashboard-view[data-dashboard-ink]:not([data-dashboard-thin]) .cmux-dash-row:not(.is-ask, .is-error, .is-open) :is(
+    .cmux-dash-row-title strong, .cmux-dash-row-preview, .cmux-dash-row-instrument, .cmux-dash-row-elapsed, .cmux-dashboard-status-text
+  ) { color: var(--dashboard-ink); }
+  .cmux-dashboard-view[data-dashboard-ink] :is(.cmux-dashboard-markdown-code, .cmux-dashboard-markdown-inline-code) {
+    color: var(--cmux-text);
+    text-shadow: none;
+  }
+
+  /* Only text directly over the scene inherits this ink. Bubbles, cards and editors have their own paper. */
+  .cmux-dashboard-view[data-dashboard-thin="dark"] { --dashboard-edge: #08101a; }
+  .cmux-dashboard-view[data-dashboard-thin="light"] { --dashboard-edge: #fff; }
+  /* Hover paints its own surface in both hosts. Transparent rows use the scene ink. */
+  .cmux-dashboard-view[data-dashboard-thin] .cmux-dash-row {
+    --cmux-surface-raised: var(--cmux-surface-solid);
+  }
+  .cmux-dashboard-view[data-dashboard-thin] :is(
+    .cmux-dashboard-toolbar > strong, .cmux-dashboard-toolbar > button, .cmux-dashboard-column-options > summary,
+    .cmux-dashboard-askstrip > .cmux-dashboard-count, .cmux-dashboard-askchip,
+    .cmux-dashboard-chat-header .cmux-dashboard-chat-identity > strong,
+    .cmux-dashboard-chat-header .cmux-dashboard-chat-header-meta > span,
+    .cmux-dashboard-chat-actions button:not(:disabled), .cmux-dashboard-chat-actions .cmux-dashboard-user-turn-nav,
+    .cmux-dash-list .cmux-dash-list-toggle, .cmux-dashboard-right-pane .cmux-dash-list-toggle,
+    .cmux-dashboard-list-tabs > button, .cmux-dash-list-footer button, .cmux-dashboard-chat-latest button,
+    .cmux-dashboard-msg.is-agent:not(.is-source-highlighted), .cmux-dashboard-thinking,
+    .cmux-dash-row:is(.is-selected, :not(.is-open, .is-ask, .is-error, :hover)) :is(.cmux-dash-row-title strong, .cmux-dash-row-workspace, .cmux-dash-row-preview, .cmux-dash-row-instrument, .cmux-dash-row-elapsed, .cmux-dashboard-status-text)
+  ) {
+    color: var(--dashboard-ink);
+    text-shadow: -0.7px 0 var(--dashboard-edge), 0.7px 0 var(--dashboard-edge),
+      0 -0.7px var(--dashboard-edge), 0 0.7px var(--dashboard-edge);
+  }
+  .cmux-dashboard-view[data-dashboard-thin] :is(.cmux-dashboard-toolbar, .cmux-dashboard-chat-header, .cmux-dash-list-toggle, .cmux-dashboard-askstrip) svg {
+    color: var(--dashboard-ink);
+    filter: drop-shadow(0 1px 0 var(--dashboard-edge));
+  }
+  .cmux-dashboard-view[data-dashboard-thin] .cmux-dashboard-msg.is-agent :is(a, [role="link"], .cmux-dashboard-markdown-link) {
+    color: var(--dashboard-ink);
+    text-decoration: underline;
+  }
+  .cmux-dashboard-view[data-dashboard-thin] .cmux-dashboard-msg.is-agent li::marker { color: var(--dashboard-ink); }
+  .cmux-dashboard-view[data-dashboard-thin] :is(.cmux-dashboard-chat-header-meta, .cmux-dash-row:is(.is-selected, :not(.is-open, .is-ask, .is-error, :hover))) .cmux-dashboard-status-mark {
+    --status-ink: var(--cmux-text-secondary);
+    color: color-mix(in srgb, var(--dashboard-ink) 86%, var(--status-ink));
+  }
+  .cmux-dashboard-view[data-dashboard-thin] .cmux-dashboard-status-mark:is(.is-needsHuman, .is-needsReview, .is-noUpdate) { --status-ink: var(--status-waiting); }
+  .cmux-dashboard-view[data-dashboard-thin] .cmux-dashboard-status-mark:is(.is-error, .is-failed) { --status-ink: var(--status-error); }
+  .cmux-dashboard-view[data-dashboard-thin] .cmux-dashboard-status-mark.is-running { --status-ink: var(--status-working); }
+  .cmux-dashboard-view[data-dashboard-thin] .cmux-dashboard-status-mark.is-done { --status-ink: var(--status-done); }
+  .cmux-dashboard-view[data-dashboard-thin] .cmux-dashboard-msg.is-optimistic .cmux-dashboard-status-mark {
+    color: var(--cmux-text);
+  }
+  .cmux-dashboard-view[data-dashboard-thin] .cmux-dashboard-chat-header .cmux-dashboard-status-mark {
+    text-shadow: -0.7px 0 var(--dashboard-edge), 0.7px 0 var(--dashboard-edge), 0 -0.7px var(--dashboard-edge), 0 0.7px var(--dashboard-edge);
+  }
+}
+@media (forced-colors: active) {
+  .cmux-dashboard-view[data-dashboard-background="true"] { background: var(--cmux-bg-solid); }
+}

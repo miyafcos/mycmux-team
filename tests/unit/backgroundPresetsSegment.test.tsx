@@ -60,6 +60,22 @@ describe("BackgroundPresetSegment writes the theme store", () => {
     return match;
   }
 
+  it("accepts 0% with advice and restores exactly the former standard", () => {
+    const standard = readingPlan(useThemeStore.getState().theme, { ...READABLE_THEME_BACKGROUND, mode: "scene" }).paint;
+    const sliders = [...host.querySelectorAll<HTMLInputElement>(".bg-sliders input")];
+    for (const field of sliders) {
+      expect(field.min).toBe("0");
+      act(() => {
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(field, "0");
+        field.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+    }
+    expect(useThemeStore.getState().themeTweaks.background).toMatchObject({ panelOpacity: 0, terminalOpacity: 0 });
+    expect(host.textContent).toContain("読みにく");
+    act(() => radio("標準").click());
+    expect(useThemeStore.getState().themeTweaks.background).toMatchObject({ panelOpacity: standard.panelOpacity, terminalOpacity: standard.terminalOpacity });
+  });
+
   it("exposes a labelled radiogroup", () => {
     const group = host.querySelector('[role="radiogroup"]');
     expect(group?.getAttribute("aria-label")).toBe(appearanceStrings.backgroundPresetAriaLabel);
@@ -141,12 +157,13 @@ describe("BackgroundPresetSegment writes the theme store", () => {
   });
 
   it("shows the applied step on a selected legacy value at the edge of the preset tolerance", () => {
-    act(() => { useThemeStore.getState().setThemeBackground({ terminalOpacity: 0.615 }); });
-    const standard = radio("標準");
-    expect(standard.checked).toBe(true);
-    expect(standard.closest("label")!.querySelector(".bg-pair")!.textContent).toContain("端末 94%");
+    act(() => { useThemeStore.getState().hydrateSettings({ themeId: "hanabi",
+      themeTweaks: { background: { ...READABLE_THEME_BACKGROUND, mode: "scene", terminalOpacity: 0.615 } } }); });
+    // At this edge v1 rounded to 94%, a whole step from the new 95% standard.
+    expect(radio("標準").checked).toBe(false);
+    expect(host.querySelector(".bg-status")?.textContent).toBe("手動調整");
     expect(host.querySelector<HTMLInputElement>('.bg-sliders input[aria-label="端末"]')?.value).toBe("94");
-    expect(useThemeStore.getState().themeTweaks.background.terminalOpacity).toBe(0.615);
+    expect(useThemeStore.getState().themeTweaks.background.terminalOpacity).toBe(0.94);
   });
 
   it("keeps one tab stop and follows the same order in both directions", () => {
@@ -198,7 +215,7 @@ describe("BackgroundPresetSegment writes the theme store", () => {
     expect(radios().every(radio => !radio.checked)).toBe(true);
   });
 
-  it("shows the actual slider bounds, automatic sidebar floor and fixed input opacity", () => {
+  it("shows the actual slider bounds, linked sidebar opacity and fixed input opacity", () => {
     act(() => { useThemeStore.getState().setThemeBackground({ panelOpacity: 0.1 }); });
     const { theme, themeTweaks } = useThemeStore.getState();
     const plan = readingPlan(theme, themeTweaks.background);
@@ -206,15 +223,16 @@ describe("BackgroundPresetSegment writes the theme store", () => {
     expect(ranges).toHaveLength(2);
     ranges.forEach((range, index) => {
       const input = range.querySelector("input")!;
-      const min = index === 0 ? plan.terminalMin : plan.panelMin;
+      const min = 0;
+      expect(host.textContent).toContain(`${index === 0 ? plan.terminalMin : plan.panelMin}%`);
       expect(input.min).toBe(String(min));
       expect(input.max).toBe("100");
       expect([...range.querySelectorAll(".bg-bounds span")].map(n => n.textContent)).toEqual([`${min}%`, "100%"]);
       expect(range.querySelector("output")?.textContent).toBe(input.getAttribute("aria-valuetext"));
     });
-    expect(plan.sidebar).toBeGreaterThan(plan.paint.panelOpacity);
+    expect(plan.sidebar).toBe(plan.paint.panelOpacity);
     const meta = host.querySelector(".bg-meta")!;
-    expect(meta.textContent).toContain("自動調整");
+    expect(meta.textContent).toContain("会話と同じ");
     expect(meta.textContent).toContain("固定");
     expect([...meta.querySelectorAll("b")].map(n => n.textContent)).toEqual([`${Math.round(plan.sidebar * 100)}%`, "100%"]);
     expect(meta.querySelector("input, button, [tabindex]")).toBeNull();
@@ -244,8 +262,9 @@ describe("BackgroundPresetSegment writes the theme store", () => {
   it("starts from the shipped frosted default", () => {
     const background = useThemeStore.getState().themeTweaks.background;
     expect(background).toMatchObject({
-      panelOpacity: DEFAULT_THEME_BACKGROUND.panelOpacity,
-      terminalOpacity: DEFAULT_THEME_BACKGROUND.terminalOpacity,
+      panelOpacity: 0.90,
+      terminalOpacity: 0.95,
+      surfacePolicy: "direct-v2",
       solidSurfaces: false,
     });
   });

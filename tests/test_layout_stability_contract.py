@@ -444,7 +444,9 @@ def test_selection_copy_listener_survives_cached_terminal_remounts() -> None:
         "refocusActiveTerminalIfNeeded();",
         "if (!selectedText) {\n      restoreSelectionFocus();\n      return;\n    }",
         "copyTextToClipboard(selectedText, restoreSelectionFocus, selectionStillCurrent);",
-        "const selectionStillCurrent = (): boolean => useUiStore.getState().focusRevision === revision;",
+        "const selectionStillCurrent = (): boolean => useUiStore.getState().focusRevision === revision\n"
+        "      && !isNonTerminalEditor(currentTerm.element?.ownerDocument.activeElement);",
+        "if (isActiveTerminalInputTarget(sessionId)) {\n        focusTerminalSoon(currentTerm, sessionId);",
         "if (!selectionStillCurrent()) return;",
         ".then(() => restoreFocus?.())",
         ".catch(() => canUseFallback() ? fallbackCopyTextToClipboard(text, restoreFocus) : false)",
@@ -521,11 +523,24 @@ def test_terminal_toolbar_actions_restore_xterm_focus() -> None:
         "        pointerId: event.pointerId,\n        focus: true,\n      });\n"
         "      if (event.button === 2) {\n        pendingPaneClickActivationRef.current = null;\n"
         "        activatePane();\n        return;\n      }\n    }",
-        "const handlePanePointerUpCapture = useCallback((event: ReactPointerEvent<HTMLDivElement>) => {",
+        "const takePendingPaneClick = useCallback(() => {\n"
+        "    const pending = pendingPaneClickActivationRef.current;\n"
+        "    pendingPaneClickActivationRef.current = null;\n"
+        "    const focused = document.activeElement;\n"
+        "    if (pending?.focusTerminal && focused !== pending.focusedAtPress && isNonTerminalEditor(focused)) {\n"
+        '      focusController.request("pointer", { sessionId: pending.sessionId, action: "abort", focus: false });\n'
+        "      return null;\n    }\n    return pending;",
+        "const handlePanePointerUpCapture = useCallback((event: ReactPointerEvent<HTMLDivElement>) => {\n"
+        "    const pending = takePendingPaneClick();",
+        "const handlePanePointerCancelCapture = useCallback(() => {\n"
+        "    const pending = takePendingPaneClick();\n"
+        "    if (pending?.focusTerminal) {\n"
+        '      focusController.request("pointer", { sessionId: pending.sessionId, action: "abort" });',
         "function getDocumentSelectionText(): string",
         'target.closest(".xterm-helper-textarea")',
         "pendingPaneClickActivationRef.current = {\n      sessionId: tab.sessionId,\n      pointerId: event.pointerId,\n"
-        "      button: event.button,\n      focusTerminal,\n      x: event.clientX,\n      y: event.clientY,\n"
+        "      button: event.button,\n      focusTerminal,\n      focusedAtPress: document.activeElement,\n"
+        "      x: event.clientX,\n      y: event.clientY,\n"
         "      selectionText: getDocumentSelectionText(),\n    };",
         "const selectNonTerminalPane = useCallback(() => {",
         "if (event.detail !== 0 || event.button !== 0 || event.shiftKey || event.altKey || event.ctrlKey || event.metaKey) return;",

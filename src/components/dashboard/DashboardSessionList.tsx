@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef } from "react";
-import { CheckCheck, Ellipsis, Filter, Lightbulb, LoaderCircle, MessageSquareReply, PanelLeftClose, PanelLeftOpen, Search, TriangleAlert, type LucideIcon } from "lucide-react";
+import { CheckCheck, ChevronLeft, ChevronRight, Ellipsis, Filter, Lightbulb, List, LoaderCircle, MessageSquareReply, Search, TriangleAlert, type LucideIcon } from "lucide-react";
 import { DashboardCount } from "./DashboardUi";
 import type { ReactNode, RefObject } from "react";
 
@@ -147,7 +147,7 @@ export function DashboardSessionList({
         title={collapsed ? dashboardStrings.sessionListExpandTitle : dashboardStrings.sessionListCollapseTitle}
         onClick={onToggleCollapsed}
       >
-        {collapsed ? <PanelLeftOpen aria-hidden="true" /> : <PanelLeftClose aria-hidden="true" />}
+        {collapsed ? <ChevronRight aria-hidden="true" /> : <ChevronLeft aria-hidden="true" />}
       </button>
       <div className="cmux-dash-list-search">
         <Search aria-hidden="true" className="cmux-dashboard-search-icon" />
@@ -165,7 +165,7 @@ export function DashboardSessionList({
       </div>
     </div>
     <nav className="cmux-dashboard-list-tabs" aria-label="一覧の表示">
-    <button type="button" aria-pressed={!attentionOpen} onClick={() => { if (attentionOpen) onOpenAttention(); }}>一覧</button>
+    <button type="button" aria-label="一覧" title="一覧" aria-pressed={!attentionOpen} onClick={() => { if (attentionOpen) onOpenAttention(); }}><List aria-hidden="true" /></button>
     <button
       type="button"
       data-attention-nav="true"
@@ -175,7 +175,7 @@ export function DashboardSessionList({
       title={`${dashboardStrings.attentionTitle} · ${dashboardStrings.attentionNavHint}`}
       onClick={onOpenAttention}
     >
-      <Lightbulb aria-hidden="true" /><span>{dashboardStrings.attentionTitle} {needsHuman.length}</span>
+      <Lightbulb aria-hidden="true" /><span>{needsHuman.length}</span>
     </button>
     </nav>
     <div className="cmux-dash-list-scroll">

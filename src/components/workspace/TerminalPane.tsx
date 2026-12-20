@@ -46,6 +46,7 @@ import { previewArtifactUriForSessionV2, type SaveEditableArtifactResult } from 
 import { openPathWithDefaultApp, revealPathInExplorer } from "../../lib/ipc";
 import { isArtifactPreviewUri, isDirectoryLikeUri, WINDOWS_ABSOLUTE_PATH_REGEX } from "../terminal/terminalLinkProvider";
 import { captureTemporaryFocusReturn, focusController, type FocusSource } from "../../lib/focusController";
+import { isNonTerminalEditor } from "../../lib/keybindings";
 import { usePaneHoverFocus } from "../../hooks/usePaneHoverFocus";
 import { useDismissOnOutside } from "../../hooks/useDismissOnOutside";
 import { usePaneDragStore } from "../../stores/paneDragStore";
@@ -158,6 +159,7 @@ type PendingPaneClickActivation = {
   pointerId: number;
   button: number;
   focusTerminal: boolean;
+  focusedAtPress: Element | null;
   x: number;
   y: number;
   selectionText: string;
@@ -550,15 +552,26 @@ const TerminalPane = memo(function TerminalPane({
       pointerId: event.pointerId,
       button: event.button,
       focusTerminal,
+      focusedAtPress: document.activeElement,
       x: event.clientX,
       y: event.clientY,
       selectionText: getDocumentSelectionText(),
     };
   }, [activatePane, workspaceId, pane.id, trialEnabled, trialTab]);
 
-  const handlePanePointerUpCapture = useCallback((event: ReactPointerEvent<HTMLDivElement>) => {
+  const takePendingPaneClick = useCallback(() => {
     const pending = pendingPaneClickActivationRef.current;
     pendingPaneClickActivationRef.current = null;
+    const focused = document.activeElement;
+    if (pending?.focusTerminal && focused !== pending.focusedAtPress && isNonTerminalEditor(focused)) {
+      focusController.request("pointer", { sessionId: pending.sessionId, action: "abort", focus: false });
+      return null;
+    }
+    return pending;
+  }, []);
+
+  const handlePanePointerUpCapture = useCallback((event: ReactPointerEvent<HTMLDivElement>) => {
+    const pending = takePendingPaneClick();
     if (!pending || pending.pointerId !== event.pointerId || event.button !== pending.button) return;
     const abortPendingActivation = (): void => {
       if (pending.focusTerminal) {
@@ -583,15 +596,14 @@ const TerminalPane = memo(function TerminalPane({
       return;
     }
     activatePane();
-  }, [activatePane, trialTab]);
+  }, [activatePane, takePendingPaneClick, trialTab]);
 
   const handlePanePointerCancelCapture = useCallback(() => {
-    const pending = pendingPaneClickActivationRef.current;
-    pendingPaneClickActivationRef.current = null;
+    const pending = takePendingPaneClick();
     if (pending?.focusTerminal) {
       focusController.request("pointer", { sessionId: pending.sessionId, action: "abort" });
     }
-  }, []);
+  }, [takePendingPaneClick]);
 
   const handlePaneClickCapture = useCallback((event: ReactMouseEvent<HTMLDivElement>) => {
     if (trialTab || (trialEnabled && event.target instanceof Element && event.target.closest("[data-trial-pane-tabs]"))) return;

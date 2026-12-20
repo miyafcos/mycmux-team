@@ -3,7 +3,7 @@ import { feedbackStrings as strings } from "./feedbackStrings";
 
 const MAX_BYTES = 2 * 1024 * 1024;
 function invalid(): Error { return new Error(strings.errors.invalidImage); }
-async function readFile(file: File): Promise<string> {
+export async function readImageDataUrl(file: File): Promise<string> {
   if (!file.type.startsWith("image/") || file.size > 30 * 1024 * 1024) throw invalid();
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
@@ -30,7 +30,7 @@ function bytes(image: FeedbackImage): number {
   return Math.floor(image.data.length * 3 / 4) - (image.data.endsWith("==") ? 2 : image.data.endsWith("=") ? 1 : 0);
 }
 export async function normalizeFeedbackImage(source: File | string): Promise<FeedbackImage> {
-  const image = await loadImage(typeof source === "string" ? source : await readFile(source));
+  const image = await loadImage(typeof source === "string" ? source : await readImageDataUrl(source));
   if (!Number.isFinite(image.naturalWidth) || !Number.isFinite(image.naturalHeight)
     || image.naturalWidth < 1 || image.naturalHeight < 1) throw invalid();
   const scale = Math.min(1, 1920 / Math.max(image.naturalWidth, image.naturalHeight));

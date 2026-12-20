@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import { composeEvidencePlans, runEvidenceGroupingAnalysis } from "../../src/components/layout/evidenceGrouping";
 import { buildJevRoleRequests } from "../../src/components/layout/jevGroupingDecisions";
 import { validateEditedPlan, parseGroupingOutput, type GroupingScan } from "../../src/components/layout/tabGrouping";
+import { withGroupingParents, readGroupingParents } from "../../src/lib/groupingParents";
 import { buildLocalGroupingAnalysis } from "../../src/components/layout/groupingLocalPlan";
 import { useLauncherDirsStore } from "../../src/stores/launcherDirsStore";
 import type { PaneTab, Pane, Workspace } from "../../src/types";
@@ -131,5 +132,106 @@ describe("material grouping", () => {
     if (local.parsed.status === "ok" && updated.parsed.status === "ok") expect(updated.parsed.plans.slice(0, 2)).toEqual(local.parsed.plans.slice(0, 2));
     const instant = buildLocalGroupingAnalysis(s, {})!;
     expect(instant.parsed.status === "ok" && instant.parsed.plans.map(p => p.strategy)).toEqual(["minimal_move", "project", "role"]);
+  });
+});
+
+describe("project evidence and minimal moves", () => {
+  const entries = [
+    { section: "anken", label: "サンプル企画", path: "D:/case/sample" },
+    { section: "anken", label: "北斗学院", path: "D:/case/hokuto" },
+  ];
+  function scenario(workspaces: Workspace[]) {
+    const result = scan(workspaces);
+    for (const tab of result.tabs) { tab.taskTitle = "校正の確認"; tab.label = "review-last"; }
+    return result;
+  }
+  function moves(s: GroupingScan, registrations = entries) {
+    const [plan] = checkPlans(s, composeEvidencePlans(s, registrations));
+    return plan.groups.filter(g => g.disposition === "reorganize")
+      .map(g => [g.destination.kind === "existing_workspace" ? g.destination.workspaceId : g.title, g.tabIds]);
+  }
+
+  it("uses a full distinctive name even in a two-project registry, never a shared job or an ambiguous comparison", () => {
+    const s = scenario([
+      workspace("desk", "今日", [pane("a", ""), pane("b", ""), pane("both", ""), pane("plain", "")]),
+      workspace("sample", "サンプル企画", [pane("local", "D:/case/sample")]),
+      workspace("school", "北斗学院", [pane("resident", "D:/case/hokuto")]),
+    ]);
+    s.tabs[0].taskTitle = "サンプル企画　春号の校正";
+    s.tabs[1].sessionTitle = "北斗学院の校正";
+    s.tabs[2].taskTitle = "サンプル企画と北斗学院を比較";
+    expect(moves(s)).toEqual([["sample", ["a"]], ["school", ["b"]]]);
+  });
+
+  it("reunites a scattered project at its majority without creating a new workspace or moving the residents", () => {
+    const s = scenario([
+      workspace("desk", "制作中", [pane("a", "D:/case/sample/text"), pane("b", "D:/case/sample/art")]),
+      workspace("else", "別の作業", [pane("proof", "D:/case/sample/proof"), pane("other", "D:/case/hokuto")]),
+    ]);
+    expect(moves(s)).toEqual([["desk", ["proof"]]]);
+    const reversed = { ...s, tabs: [...s.tabs].reverse() };
+    expect(moves(reversed)).toEqual(moves(s));
+  });
+
+  it("uses a named workspace with independent folder evidence even before a project is registered", () => {
+    const s = scenario([
+      workspace("desk", "今日の作業", [pane("proof", "D:/jobs/北斗学院/校正"), pane("other", "D:/jobs/北斗学院別館")]),
+      workspace("home", "北斗学院", [pane("resident", "D:/jobs/北斗学院/原稿")]),
+    ]);
+    expect(moves(s, [])).toEqual([["home", ["proof"]]]);
+  });
+
+  it("keeps a pin in place and prioritizes a registered folder over a conflicting title or parent", () => {
+    const locked = pane("locked", "D:/case/sample");
+    locked.pinnedTabId = "locked";
+    const s = scenario([
+      workspace("desk", "制作中", [locked, pane("x", "D:/case/hokuto/text")]),
+      workspace("sample", "サンプル企画", [pane("parent", "D:/case/sample")]),
+      workspace("school", "北斗学院", [pane("resident", "D:/case/hokuto")]),
+    ]);
+    s.tabs[1].taskTitle = "サンプル企画の例に合わせて校正";
+    const linked = withGroupingParents(s, new Map([["x", "parent"]]));
+    expect(moves(linked)).toEqual([["school", ["x"]]]);
+    for (const plan of composeEvidencePlans(linked, entries)) {
+      expect(plan.groups.find(g => g.tabIds.includes("locked"))?.disposition).toBe("keep");
+    }
+  });
+
+  it("treats a repeated role alias used by another case's worker as ambiguous", () => {
+    const s = scenario([
+      workspace("school", "北斗学院", [pane("one", "D:/case/hokuto/1"), pane("two", "D:/case/hokuto/2"), pane("three", "D:/case/hokuto/3")]),
+      workspace("sample", "サンプル企画", [pane("parent", "D:/case/sample"), pane("worker", "")]),
+      workspace("desk", "手元", [pane("unknown", "")]),
+    ]);
+    for (const tab of s.tabs) tab.label = tab.id === "parent" ? "agent" : "nimbus-" + tab.id;
+    const linked = withGroupingParents(s, new Map([["worker", "parent"]]));
+    expect(moves(linked)).toEqual([]);
+  });
+
+  it("resolves delegated and logged children, ignores human, missing and cyclic links and never rewrites the layout", async () => {
+    const parent = pane("parent", "D:/case/sample");
+    const direct = pane("direct", "");
+    direct.tabs[0].delegatedByTabId = "parent";
+    const s = scenario([
+      workspace("desk", "別の作業", [direct, pane("via", ""), pane("human", ""), pane("missing", "")]),
+      workspace("temp", "確認", [pane("x", ""), pane("y", "")]),
+      workspace("home", "サンプル企画", [parent]),
+    ]);
+    s.tabs.forEach(tab => { tab.label = "review-nimbus"; });
+    s.tabs[2].origin = { kind: "human" };
+    const before = structuredClone(s);
+    const call = vi.fn(async (command: string) => {
+      expect(command).toBe("read_grouping_spawn_parents");
+      return { via: "direct", direct: "human", human: "parent", missing: "closed", x: "y", y: "x" };
+    });
+    vi.stubGlobal("window", { __TAURI_INTERNALS__: { invoke: call } });
+    try {
+      const linked = await readGroupingParents(s);
+      expect(call).toHaveBeenCalledTimes(1);
+      expect(linked.lineageClusters.map(c => c.tabIds)).toEqual([["direct", "parent", "via"]]);
+      expect(moves(linked)).toEqual([["home", ["direct", "via"]]]);
+      expect(moves(withGroupingParents(s))).toEqual(moves(linked));
+      expect(s).toEqual(before);
+    } finally { vi.unstubAllGlobals(); }
   });
 });

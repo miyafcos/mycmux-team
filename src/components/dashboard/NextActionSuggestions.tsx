@@ -164,18 +164,15 @@ export function NextActionSuggestions(props: NextActionSuggestionsProps) {
     retryFollowLoading.current = aiSuggestion?.status === "loading";
   }, [moreOpen, aiSuggestion?.status]);
 
-  if (!sessionId || questionActive) return null;
+  if (!sessionId || questionActive || !aiEnabled || !suggestionsEnabled) return null;
   const request = () => {
     setRequestedKey(expectedKey);
     setReadAttempt(attempt => attempt + 1);
     setElapsed(0);
     if (!aiSuggestion || aiSuggestion.status === "failed") retryActiveSession();
   };
-  if (!aiEnabled || !suggestionsEnabled) return <section className="cmux-dashboard-next-actions is-balanced is-unavailable" data-next-action-status="unavailable" role="note">
-    <span>{!aiEnabled ? "AIの提案は無効です" : "返信案の準備は無効です"}</span>
-  </section>;
   if (!requested) return <section className="cmux-dashboard-next-actions is-balanced" data-next-action-status="not-requested">
-    <span>{!aiEnabled || !suggestionsEnabled ? "AIの提案は無効です" : !eligible ? dashboardStrings.nextActionWaitSettle : dashboardStrings.nextActionNotRequested}</span>
+    <span>{eligible ? dashboardStrings.nextActionNotRequested : dashboardStrings.nextActionWaitSettle}</span>
     <button type="button" disabled={!canRead || sending} onClick={request}>提案を読む</button>
   </section>;
   if (!aiSuggestion) return <section className="cmux-dashboard-next-actions is-balanced" role="status">

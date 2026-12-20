@@ -64,6 +64,7 @@ pub(crate) const EPHEMERAL_LAUNCH_ENV_KEYS: &[&str] = &[
     "MYCMUX_ARTIFACTS_DIR",
     "MYCMUX_RUNTIME_DIR",
     "MYCMUX_TEST_PROFILE",
+    "MYCMUX_TEST_LIVE_RECORDS",
     "MYCMUX_HOOK_CAP",
     "__CMUX_LAUNCHER_DONE",
 ];
@@ -469,6 +470,7 @@ app_commands![
             livebrief::archive_commands::read_transcript_history_page,
             livebrief::archive_commands::refresh_transcript_history_tail,
             livebrief::archive_commands::read_transcript_history_body,
+            livebrief::archive_commands::read_transcript_history_image,
             livebrief::archive_commands::close_transcript_history,
             livebrief::archive_commands::heartbeat_transcript_history,
             livebrief::get_transcript_user_prompts,
@@ -616,9 +618,11 @@ app_commands![
             tearout::tearout_synthetic_sample,
             watchdog::report_renderer_heartbeat,
             watchdog::get_available_memory_mib,
+            commands::dashboard_attachment::save_dashboard_attachment,
             commands::agent_dormancy::save_agent_dormancy_record,
             commands::agent_dormancy::get_agent_dormancy_record,
             commands::grouping_diagnostics::log_grouping_operation,
+            commands::grouping_parents::read_grouping_spawn_parents,
             tearout::tearout_settle,
             tearout::tearout_resolve_release,
             tearout::tearout_release_begin,
@@ -734,6 +738,7 @@ pub fn run() {
         eprintln!("[mycmux] {error}");
         return;
     }
+    livebrief::init_display_records();
     std::panic::set_hook(Box::new(|info| {
         eprintln!("[mycmux][panic] {info}");
         // Release builds have no console, so the stderr line above goes nowhere.

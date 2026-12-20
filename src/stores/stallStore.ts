@@ -2,6 +2,7 @@ import { create } from "zustand";
 
 import { getPtyMetadataSnapshot, getSessionScrollback, type PtyMetadataSnapshot, type SessionAttentionKind, type SessionUiState } from "../lib/ipc";
 import { fingerprintDormancySemanticState } from "../lib/agentDormancy";
+import { sessionDraft } from "../lib/inputLineDraft";
 import { detectPromptShape } from "../lib/promptShape";
 import { resolveStallVerdict } from "../lib/stallVerdict";
 import type { SessionActivity } from "../lib/sessionStatusSignals";
@@ -111,13 +112,29 @@ export function selectStallCandidates(
   return candidates;
 }
 
+// Claude paints an example inside an empty prompt and a status line below
+// the input box. Neither is a draft. Keep actual edits, including wrapped lines.
+function stallInputPreview(sessionId: string, tail: readonly string[]): string | undefined {
+  let prompt = tail.length - 1;
+  while (prompt >= 0 && !/^\s*❯/u.test(tail[prompt])) prompt--;
+  if (prompt < 0) return getQueuedInputPreview(tail);
+  const end = tail.findIndex((line, index) => index > prompt && /^\s*[─━]{3,}\s*$/u.test(line));
+  const draft = sessionDraft(sessionId);
+  if (draft.text || !draft.clean) return getQueuedInputPreview(tail);
+  const input = tail.slice(prompt, end < 0 ? undefined : end);
+  if (/^\s*❯\s*Try "[^"]+"\s*$/u.test(input[0])) {
+    input[0] = "❯";
+  }
+  return getQueuedInputPreview(input);
+}
+
 export function classifyStallCandidate(
   candidate: StallStageOneCandidate,
   tail: readonly string[],
   screenAdvanced = false,
   screenSilentMs = 0,
 ): StallEntry | null {
-  const queuedInput = getQueuedInputPreview(tail);
+  const queuedInput = stallInputPreview(candidate.sessionId, tail);
   const verdict = resolveStallVerdict({
     processActivity: candidate.processActivity ?? "unknown",
     queuedInput: Boolean(queuedInput),

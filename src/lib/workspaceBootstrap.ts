@@ -8,6 +8,8 @@
  * free of store access so they can be unit tested in the node environment.
  */
 import type { GridTemplateId, Pane } from "../types";
+import { paneContainsSession } from "../stores/workspaceListStore";
+import { isPreparingLayoutQuit } from "./layoutQuit";
 import type { PaneLaunchSpec } from "./agentCatalog";
 import {
   usePaneMetadataStore,
@@ -100,7 +102,11 @@ export function activeWorkspaceCwd(): string {
   const workspace = listState.workspaces.find((w) => w.id === listState.activeWorkspaceId);
   if (!workspace) return "";
 
-  const activeSessionId = useUiStore.getState().activePaneId;
+  // A dashboard temporarily clears terminal focus. Use the previous session
+  // only if it still belongs to this workspace.
+  const ui = useUiStore.getState();
+  const activeSessionId = [ui.activePaneId, ui.lastActivePaneId, listState.lastActivePaneByWorkspace[workspace.id]]
+    .find(id => workspace.panes.some(pane => paneContainsSession(pane, id)));
   if (activeSessionId) {
     const liveCwd = usePaneMetadataStore.getState().metadata[activeSessionId]?.cwd;
     if (liveCwd) return liveCwd;
@@ -151,6 +157,17 @@ export function createWorkspaceAtCwd(
   );
 
   return workspaceId;
+}
+
+/** One-click creation shared by the main toolbar, shortcut and dashboard. */
+export function createWorkspaceFromActiveFolder(): string | undefined {
+  if (isPreparingLayoutQuit()) return;
+  const cwd = activeWorkspaceCwd();
+  const taken = useWorkspaceListStore.getState().workspaces.map(workspace => workspace.name);
+  return createWorkspaceAtCwd(cwd, {
+    name: uniqueWorkspaceName(workspaceNameFromCwd(cwd), taken),
+    nameSource: "auto",
+  });
 }
 
 export type EmptyWorkspaceVariant = "first-run" | "returning";

@@ -21,6 +21,7 @@ export interface CachedTerm {
   xtermElement: HTMLElement;
   unlistenExit: (() => void) | null;
   scrollbackEnd?: number;
+  parsedClickEnd?: number;
   disposeRenderer?: () => void;
 }
 
@@ -93,6 +94,17 @@ export function isTerminalParsingCurrentOutput(sessionId: string): boolean {
     && parsedPtyGenerations.get(term) === generation && !pendingTerminalBufferWrites(term, generation)
     && failedWrites.get(term) !== generation && currentOutputParsers.get(term)?.());
 }
+
+export function hasParsedClickBuffer(term: Terminal, generation: PtyReadGeneration): boolean {
+  return generation.epoch !== undefined && parsedPtyGenerations.get(term)?.epoch === generation.epoch
+    && isTerminalBufferReady(term) && !submittedWrites.has(term) && !failedWrites.has(term);
+}
+
+export function isReattachedClickBufferCurrent(sessionId: string, term: Terminal, verified: PtyReadGeneration): boolean {
+  return liveTerms.get(sessionId) === term && !termCache.has(sessionId) && currentPtyRead(sessionId, verified)
+    && hasParsedClickBuffer(term, verified) && currentOutputParsers.get(term)?.() === true;
+}
+
 /** A ready current buffer with submitted writes, not permission to read it.
  * The pump itself also reports false while its write callback is outstanding. */
 export function isTerminalBufferWritePending(sessionId: string): boolean {
@@ -464,6 +476,7 @@ export function planTerminalScrollbackRecovery(
   endOffset: number,
   synchronizedEnd: number,
   knownTail?: Uint8Array,
+  persistedEnd?: number,
 ): TerminalScrollbackRecoveryPlan {
   const cursorIsInsideSnapshot = synchronizedEnd >= startOffset
     && synchronizedEnd <= endOffset
@@ -488,7 +501,7 @@ export function planTerminalScrollbackRecovery(
     }
   }
 
-  if (startOffset === 0) {
+  if (startOffset === 0 || (persistedEnd !== undefined && startOffset <= persistedEnd && persistedEnd <= endOffset)) {
     return {
       action: synchronizedEnd === 0 ? "initial-replay" : "replace",
       data: scrollback,

@@ -93,6 +93,40 @@ def test_payload_env_is_absent_in_command_and_external_child(tmp_path: Path, eng
     assert result.stdout.splitlines() == ["CHILD_CLEAN", "SHELL_ALIVE"]
 
 
+@pytest.mark.skipif(os.name != "nt", reason="Git Bash and cmd.exe")
+@pytest.mark.parametrize(
+    "arg_excl,env_excl",
+    [(None, None), ("/keep;/other", "KEEP_ONE;KEEP_TWO"), ('a&b^c" !%x%', "KEEP ONE")],
+)
+def test_claude_cmd_restores_msys_environment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, arg_excl: str | None, env_excl: str | None,
+) -> None:
+    for name, value in (("MSYS2_ARG_CONV_EXCL", arg_excl), ("MSYS2_ENV_CONV_EXCL", env_excl)):
+        if value is None:
+            monkeypatch.delenv(name, raising=False)
+        else:
+            monkeypatch.setenv(name, value)
+    shim = tmp_path / "mock claude.cmd"
+    shim.write_text(
+        '@echo off\n"%TERMINAL_PYTHON%" probe.py %*\n'
+        '"C:\\Program Files\\Git\\bin\\bash.exe" --noprofile --norc hook.sh\n',
+        encoding="ascii",
+    )
+    (tmp_path / "probe.py").write_text(
+        "import json, os, sys\n"
+        "print(json.dumps([os.getenv('MSYS2_ARG_CONV_EXCL'), os.getenv('MSYS2_ENV_CONV_EXCL'), "
+        "os.getenv('MYCMUX_CLAUDE_CMDLINE'), sys.argv[1:]]))\n", encoding="ascii",
+    )
+    (tmp_path / "hook.sh").write_bytes(b'"$TERMINAL_PYTHON" "$(cygpath -au hook.py)"\n')
+    (tmp_path / "hook.py").write_text("print('HOOK_OK')\n", encoding="ascii")
+    args = ['a "quote"', '100% %PATH% ! &', 'space \u65e5\u672c\u8a9e', 'end\\']
+    command = shlex.join(["__mycmux_run_claude_cmd", shim.name, *args])
+    result = run_launcher(tmp_path, "bash", command)
+    first, *rest = result.stdout.splitlines()
+    assert json.loads(first) == [arg_excl, env_excl, None, args]
+    assert rest == ["HOOK_OK", "SHELL_ALIVE"]
+
+
 def test_command_resolves_the_integrated_claude_function(tmp_path: Path, engine: str) -> None:
     if engine == "bash":
         command = (

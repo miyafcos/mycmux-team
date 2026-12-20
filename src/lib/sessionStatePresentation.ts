@@ -9,51 +9,96 @@ export const SESSION_STATE_LABELS: Record<PresentedSessionState, string> = {
 };
 const FRESH_MS = 30_000;
 const recent = (at: number | null | undefined, now: number): boolean =>
-  typeof at === "number" && Number.isFinite(at) && now >= at && now - at <= FRESH_MS;
+  typeof at === "number" && Number.isFinite(at) && at > 0 && at <= now + 15_000 && now - at <= FRESH_MS;
 
-/** The same evidence order drives headers and dashboard rows. Silence is not a stop signal. */
-export function presentSessionState({ attention, signals, brief, observation, identity, now = Date.now() }: {
+export function hasActiveTurn(brief: LiveSessionBrief | undefined): boolean {
+  const turn = brief?.autonomy;
+  return brief?.telemetryHealth === "live" && (turn?.turnState === "active"
+    || (turn?.openToolCount ?? 0) > 0 || (turn?.armedBackgroundCount ?? 0) > 0);
+}
+
+/** Same decision for the dashboard, workspace header and live list. */
+export function presentSessionState({ attention, signals, brief, observation, identity, dashboardSentAt, ptyAlive, now = Date.now() }: {
   attention?: SessionAttention;
   signals?: SessionStatusSignals;
   brief?: LiveSessionBrief;
   observation?: LiveReadObservation;
   identity?: { sessionId: string; agentKind?: string; agentSessionId?: string };
+  dashboardSentAt?: number;
+  ptyAlive?: boolean;
   now?: number;
 }): PresentedSessionState | null {
-  if (attention && signals) {
-    const fresh = signals.health === "fresh" && recent(Math.max(signals.lastMonitorAt ?? 0, signals.lastEvidenceAt ?? 0), now);
-    if (fresh) {
-      if (attention.kind === "input" || attention.kind === "approval") return "needsHuman";
-      if (attention.kind === "error" || attention.kind === "rate_limited") return "error";
-      if (attention.kind === "done" || attention.uiState === "done") return "done";
+  const kind = identity?.agentKind || brief?.agentKind;
+  const agent = kind === "claude" || kind === "claude-codex" || kind === "codex" || kind === "grok";
+  const conflicts = (left?: string, right?: string) => !!left && !!right && left !== right;
+  if (brief && (conflicts(identity?.sessionId, brief.ptySessionId)
+    || conflicts(identity?.agentKind, brief.agentKind)
+    || conflicts(identity?.agentSessionId, brief.agentSessionId)
+    || conflicts(attention?.sessionId, brief.ptySessionId)
+    || (attention?.sessionEpoch != null && attention.sessionEpoch !== brief.ptyGeneration))) return "unknown";
+  if (brief?.telemetryHealth === "ended") {
+    if (brief.telemetryDetail !== "readFailed") return "stopped";
+    // A pending question can outlive many monitor updates. Only the monitor
+    // must still be fresh when the transcript cannot be read.
+    if (ptyAlive !== false && signals?.health === "fresh"
+      && (recent(signals.lastMonitorAt, now) || recent(signals.lastEvidenceAt, now))
+      && attention?.sessionId === brief.ptySessionId && attention.sessionEpoch === brief.ptyGeneration
+      && (attention.kind === "input" || attention.kind === "approval")) return "needsHuman";
+    return "unknown";
+  }
+
+  // A brief or monitor notification is a change event. Only the sampled read
+  // time advances on every successful sweep of an unchanged conversation.
+  const live = brief?.telemetryHealth === "live";
+  const sampled = observation && live && observation.serviceEpoch === brief.serviceEpoch
+    && observation.ptySessionId === brief.ptySessionId && observation.agentKind === brief.agentKind
+    && observation.agentSessionId === brief.agentSessionId && observation.ptyGeneration === brief.ptyGeneration
+    && observation.ptyInstanceId === brief.ptyInstanceId;
+  if (live && observation && (!sampled || !recent(observation.lastSuccessfulReadAt, now))) return "unknown";
+  const readOK = live && (sampled || recent(brief.lastSuccessfulReadAt, now));
+  const fresh = signals?.health === "fresh" && (agent ||
+    recent(Math.max(signals.lastMonitorAt ?? 0, signals.lastEvidenceAt ?? 0), now));
+  const sent = agent && recent(dashboardSentAt, now) ? dashboardSentAt! : 0;
+  const hook = signals?.hookTurnActiveAt ?? 0;
+  const start = Math.max(sent, hook);
+  const failed = live && brief.autonomy?.turnState === "error" && (!start || (brief.lastEventAt ?? 0) >= start);
+  if (attention && fresh) {
+    if (attention.kind === "input" || attention.kind === "approval") return "needsHuman";
+    if (attention.kind === "error" || attention.kind === "rate_limited") return "error";
+    if (failed) return "error";
+    if ((attention.kind === "done" || attention.uiState === "done") && (!start || attention.stateSince >= start)) {
+      const work = live && agent ? brief.autonomy : null;
+      if (work && (work.openToolCount > 0 || work.armedBackgroundCount > 0)
+        && (work.latestWorkStartedAt ?? 0) > attention.stateSince) return "running";
+      return "done";
+    }
+    if (!agent) {
       if (attention.uiState === "idle") return "idle";
       if (attention.uiState === "working") return "running";
       return "unknown";
     }
-    // A stale canonical feed can yield only to proof for the current owner.
-    if (!brief || attention.sessionId !== brief.ptySessionId || attention.sessionEpoch !== brief.ptyGeneration
-      || !identity?.agentKind || !identity.agentSessionId) return "unknown";
   }
+  if (!fresh && ((attention && signals) || signals?.health === "stale" || signals?.health === "degraded")
+    && !(readOK && (!attention || (identity?.agentKind && identity.agentSessionId)))) return "unknown";
+  if (agent && brief && !live && brief.telemetryHealth !== "unlinked" && brief.telemetryDetail !== "recordNotFound"
+      && kind !== "grok") return "unknown";
+  if (live && brief.operationalState === "needsHuman") return "needsHuman";
+  if (failed) return "error";
+  if (hasActiveTurn(brief)) return "running";
+  if (kind === "grok" && !brief?.autonomy && fresh && attention?.uiState === "working") return "running";
+  const complete = live && brief.autonomy?.turnState === "complete";
+  if (start && (!complete || (brief.lastEventAt ?? 0) < start)) {
+    if (sent && (brief?.lastEventAt ?? 0) < sent) return "running";
+    if (hook) return recent(hook, now) ? "running" : "unknown";
+  }
+  if (complete) return "done";
+  if (kind === "grok" && !brief?.autonomy) {
+    if (fresh && attention?.uiState === "idle") return "idle";
+    if (live && brief.operationalState === "running") return "running";
+  }
+  if (agent) return "idle";
   if (!brief) return null;
-  if (identity && (identity.sessionId !== brief.ptySessionId
-    || (identity.agentKind && identity.agentKind !== brief.agentKind)
-    || (identity.agentSessionId && identity.agentSessionId !== brief.agentSessionId))) return "unknown";
-  if (brief.telemetryHealth === "ended") return "stopped";
-  const proof = observation?.serviceEpoch === brief.serviceEpoch
-    && observation.ptySessionId === brief.ptySessionId && observation.agentKind === brief.agentKind
-    && observation.agentSessionId === brief.agentSessionId && observation.ptyGeneration === brief.ptyGeneration
-    && observation.ptyInstanceId === brief.ptyInstanceId ? observation.lastSuccessfulReadAt : null;
-  if (brief.telemetryHealth !== "live" || !recent(proof ?? brief.lastSuccessfulReadAt, now)) return "unknown";
-  if (brief.operationalState === "needsHuman") return "needsHuman";
-  const autonomy = brief.autonomy;
-  const recentWork = brief.lastEventAt !== null && now - brief.lastEventAt < 30 * 60_000;
-  const pendingNotification = (autonomy?.pendingNotificationCount ?? 0) > 0
-    && (autonomy?.turnState !== "complete" || brief.lastEventAt === null || recentWork);
-  if (autonomy?.turnState === "active" || (autonomy?.openToolCount ?? 0) > 0
-    || (autonomy?.armedBackgroundCount ?? 0) > 0 || pendingNotification
-    || (recentWork && (autonomy?.turnState === "unknown" || autonomy?.backgroundState === "unknown"))) return "running";
-  if (autonomy?.turnState === "complete") return "done";
-  if (autonomy?.turnState === "idle") return "idle";
-  if (brief.operationalState === "running") return "running";
-  return "unknown";
+  if (!readOK) return "unknown";
+  if (brief.autonomy?.turnState === "idle") return "idle";
+  return brief.operationalState === "running" ? "running" : "unknown";
 }

@@ -57,7 +57,11 @@ describe("narrow dashboard labels", () => {
     const mark = host.querySelector('[role="img"]')!;
     expect(mark.getAttribute("title")).toBe(text);
     expect(mark.getAttribute("aria-label")).toBe(text);
-    expect(read("ChatColumn.tsx")).toContain('className="cmux-dashboard-chat-header-meta" title={stateLabels(displayState).tooltip}');
+    const column = read("ChatColumn.tsx");
+    expect(column).toContain('const stateTooltip = stateLabels(displayState, card.agentKind !== "none").tooltip;');
+    expect(column).toContain('className="cmux-dashboard-chat-header-meta" title={stateTooltip}');
+    expect(column).toContain('label={card.neverStarted ? dashboardStrings.stateNotStarted : stateTooltip}');
+    expect(stateLabels(state, true).tooltip).toBe(text);
   });
 
   it("keeps the two-line budget and reserves the final glyph slot only for truncated expanded names", () => {

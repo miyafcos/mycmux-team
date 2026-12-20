@@ -112,12 +112,18 @@ export function clampDashboardChatColumnLimit(value: number): number {
   );
 }
 
-function readStoredPanelCollapsed(key: string): boolean {
+function readStoredPanelCollapsed(key: string, fallback = false): boolean {
   try {
-    return window.localStorage.getItem(key) === "true";
+    const value = window.localStorage.getItem(key);
+    return value === null ? fallback : value === "true";
   } catch {
-    return false;
+    return fallback;
   }
+}
+
+function narrowTalkWindow(): boolean {
+  const width = viewportWidth();
+  return width > 0 && width < DASHBOARD_COMPACT_SIDE_WIDTH + DASHBOARD_CHAT_MIN_WIDTH + DASHBOARD_MINIMAP_COLLAPSED_WIDTH;
 }
 
 let dashboardPreferencesPersistent = true;
@@ -492,7 +498,9 @@ interface DashboardViewState {
   setStateFilter: (stateFilter: DashboardStateFilter | null) => void;
   setSelectedTabId: (tabId: string | null) => void;
   toggleChatColumn: (tabId: string) => void;
+  selectConversation: (tabId: string) => void;
   focusChatColumn: (tabId: string) => void;
+  replaceLauncherColumn: (launcherId: string, nextId: string) => void;
   setChatColumnLimit: (limit: number) => void;
   toggleChatColumnPin: (tabId: string) => void;
   addChatColumn: (tabId: string) => void;
@@ -538,8 +546,8 @@ export const useDashboardViewStore = create<DashboardViewState>((set, get) => ({
   highlightedEventId: null,
   highlightedEventRequest: 0,
   minimapWidth: readStoredMinimapWidth(),
-  minimapCollapsed: readStoredPanelCollapsed(DASHBOARD_MINIMAP_COLLAPSED_STORAGE_KEY),
-  sessionListCollapsed: readStoredPanelCollapsed(DASHBOARD_SESSION_LIST_COLLAPSED_STORAGE_KEY),
+  minimapCollapsed: readStoredPanelCollapsed(DASHBOARD_MINIMAP_COLLAPSED_STORAGE_KEY, readStoredMinimapWidth() === null),
+  sessionListCollapsed: readStoredPanelCollapsed(DASHBOARD_SESSION_LIST_COLLAPSED_STORAGE_KEY, narrowTalkWindow()),
   userTurnRequests: {},
   userTurnRequestSeq: 0,
   toggle: () => set((state) => ({ open: !state.open, ...(state.open ? { pendingDashboardRequest: null } : {}) })),
@@ -551,10 +559,29 @@ export const useDashboardViewStore = create<DashboardViewState>((set, get) => ({
   setStateFilter: (stateFilter) => set({ stateFilter }),
   setSelectedTabId: (selectedTabId) => set((state) => applyPreviewColumnDrop(state, applyFocusChatColumn(state, selectedTabId, false)) ?? state),
   toggleChatColumn: (tabId) => set((state) => applyPreviewColumnDrop(state, applyToggleChatColumn(state, tabId)) ?? state),
+  selectConversation: (tabId) => set((state) => {
+    if (state.chatColumnIdFilter?.(tabId) === false) return state;
+    const [current] = state.chatColumnTabIds;
+    const single = state.minimapCollapsed && state.chatColumnTabIds.length === 1 && current
+      && !isDashboardSpecialColumn(current) && !state.pinnedChatColumnTabIds.includes(current);
+    const next = applyFocusChatColumn(single ? { ...state, chatColumnLimit: 1 } : state, tabId);
+    return applyPreviewColumnDrop(state, next) ?? state;
+  }),
   focusChatColumn: (tabId) => {
     if (get().chatColumnIdFilter?.(tabId) === false) return;
     set((state) => applyPreviewColumnDrop(state, applyFocusChatColumn(state, tabId)) ?? state);
   },
+  replaceLauncherColumn: (launcherId, nextId) => set(state => {
+    const index = state.chatColumnTabIds.indexOf(launcherId);
+    if (index < 0 || state.chatColumnTabIds.includes(nextId) || state.chatColumnIdFilter?.(nextId) === false) return state;
+    const replace = (id: string) => id === launcherId ? nextId : id;
+    const pinnedChatColumnTabIds = state.pinnedChatColumnTabIds.map(replace);
+    if (state.pinnedChatColumnTabIds.includes(launcherId)) persistChatColumnPins(pinnedChatColumnTabIds);
+    return {
+      chatColumnTabIds: state.chatColumnTabIds.map(replace), pinnedChatColumnTabIds,
+      selectedTabId: state.selectedTabId === launcherId ? nextId : state.selectedTabId,
+    };
+  }),
   setChatColumnLimit: (limit) => set((state) => {
     const chatColumnLimit = clampDashboardChatColumnLimit(limit);
     const next = applyPreviewColumnDrop(
@@ -813,7 +840,7 @@ export function beginEphemeralDashboardSession(): () => void {
     query: "", workspaceFilter: null, agentFilter: null, stateFilter: null,
     selectedTabId: null, chatColumnTabIds: [], activeChatColumn: 0,
     pinnedChatColumnTabIds: [], chatColumnLimit: DASHBOARD_CHAT_COLUMN_LIMIT_DEFAULT,
-    minimapWidth: null, minimapCollapsed: false, sessionListCollapsed: false,
+    minimapWidth: null, minimapCollapsed: true, sessionListCollapsed: narrowTalkWindow(),
     previewColumn: null, userTurnRequests: {}, userTurnRequestSeq: 0,
   });
   return () => {

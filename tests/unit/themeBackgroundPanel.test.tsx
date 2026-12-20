@@ -1,3 +1,4 @@
+import { readingPlan } from "../../src/lib/theme/readingSurfaces";
 // @vitest-environment jsdom
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
@@ -85,6 +86,51 @@ afterEach(() => {
 });
 
 describe("background trial in the settings panel", () => {
+  it("controls the scene itself and its black or white overlay independently of the surface", () => {
+    const controls = [...host.querySelectorAll<HTMLInputElement>(".bg-scene-adjust input[type=range]")];
+    expect(controls.map(input => [input.min, input.max, input.value])).toEqual([["0", "100", "100"], ["-85", "85", "0"]]);
+    const set = (field: HTMLInputElement, value: string) => act(() => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(field, value);
+      field.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    set(controls[0], "30");
+    set(controls[1], "-25");
+    expect(saved()).toMatchObject({ sceneOpacity: 0.3, sceneTone: -0.25, terminalOpacity: 0.31 });
+    set(controls[1], "15");
+    expect(saved()).toMatchObject({ sceneTone: 0.15 });
+  });
+
+  it("opts into the dashboard background independently, round-trips it and restores the opaque default", () => {
+    const label = [...host.querySelectorAll("label")].find(node => node.textContent?.includes("ダッシュボードにも背景を出す"))!;
+    const toggle = label.querySelector("input")!;
+    expect(toggle.checked).toBe(false);
+    expect(document.getElementById(toggle.getAttribute("aria-describedby")!)?.textContent).toContain("配置図");
+    expect(document.getElementById(toggle.getAttribute("aria-describedby")!)?.textContent).toContain("会話とパネル");
+    const before = saved();
+    act(() => toggle.click());
+    expect(saved()).toEqual({ ...before, showOnDashboard: true });
+    const stored = JSON.parse(JSON.stringify(current().themeTweaks));
+    act(() => { current().hydrateSettings({ themeId: "hanabi", themeTweaks: stored }); });
+    expect(toggle.checked).toBe(true);
+    act(() => toggle.click());
+    expect(saved()).toEqual(before);
+    act(() => { current().hydrateSettings({ themeTweaks: { background: { ...before, showOnDashboard: "true" } } }); });
+    expect(toggle.checked).toBe(false);
+    act(() => toggle.click());
+    click("背景を初期化");
+    expect(toggle.checked).toBe(false);
+  });
+
+  it("keeps a dashboard preview out of saved preferences until adoption", () => {
+    click("読みやすい設定を試す");
+    const label = [...host.querySelectorAll("label")].find(node => node.textContent?.includes("ダッシュボードにも背景を出す"))!;
+    act(() => label.querySelector("input")!.click());
+    expect(displayedBackground(current()).showOnDashboard).toBe(true);
+    expect(saved().showOnDashboard).toBeUndefined();
+    click("キャンセル");
+    expect(displayedBackground(current()).showOnDashboard).toBeUndefined();
+  });
+
   it("returns focus on Escape and leaves no draft after the panel closes", () => {
     const original = saved();
     expect(host.textContent).toContain("今の見え方を使用中");
@@ -115,14 +161,15 @@ describe("background trial in the settings panel", () => {
     const choice = displayedBackground(current());
     click("採用");
     expect(saved()).toEqual(choice);
-    expect(saved()).toMatchObject({ surfacePolicy: "readable-v1", sceneId: "winter-night", terminalOpacity: 0.31 });
+    expect(saved()).toMatchObject({ surfacePolicy: "direct-v2", sceneId: "winter-night",
+      terminalOpacity: readingPlan(current().theme, { ...initial, mode: "scene", sceneId: "winter-night", surfacePolicy: "readable-v1" }).paint.terminalOpacity });
     expect(host.textContent).not.toContain("読みやすい設定を試す");
     click("背景を初期化");
     expect(button("背景を初期化").disabled).toBe(true);
     click("テーマの単色");
     expect(button("背景を初期化").disabled).toBe(true);
     expect(saved().backgroundCustomized).toBeUndefined();
-    expect(saved().surfacePolicy).toBe("readable-v1");
+    expect(saved().surfacePolicy).toBe("direct-v2");
   });
 
   it("moves through all eleven cards in display order with exactly one tab stop", () => {
@@ -238,7 +285,8 @@ describe("wallpaper selection races", () => {
       act(() => { current().hydrateSettings({ themeTweaks: JSON.parse(JSON.stringify({ background: preset })) }); });
       expect(host.querySelector(".bg-modes")).toBeNull();
       expect(host.textContent).toContain("壁紙を取得するまで単色で表示します。");
-      expect(saved()).toEqual(preset);
+      const paint = readingPlan(current().theme, { ...preset, mode: "preset", sceneId: "summer-seaside", surfacePolicy: "readable-v1" }).paint;
+      expect(saved()).toEqual({ ...paint, surfacePolicy: "direct-v2" });
       expect(downloadWallpaper).not.toHaveBeenCalled();
     }
   });
@@ -279,4 +327,30 @@ describe("wallpaper selection races", () => {
     expect(saved()).toEqual(initial);
     expect(clearWallpaperCache).not.toHaveBeenCalled();
   });
+});
+
+it.each(["標準", "標準に戻す"])("adopts one stable standard from a legacy setting using %s", action => {
+  expect(saved().surfacePolicy).toBeUndefined();
+  const pick = () => act(() => {
+    if (action === "標準") host.querySelector<HTMLInputElement>('.bg-modes input[value="frosted"]')!.click();
+    else button(action).click();
+  });
+  pick();
+  const first = saved();
+  expect(host.querySelector(".bg-status")?.textContent).toBe("標準");
+  expect(host.querySelector<HTMLInputElement>('.bg-modes input[value="frosted"]')?.checked).toBe(true);
+  pick();
+  expect(saved()).toEqual(first);
+});
+
+it("warns next to the sliders and restores the original appearance even after adoption", () => {
+  const old = saved();
+  expect(host.querySelector(".bg-surfaces")?.textContent).toContain("見え方");
+  click("読みやすい設定を試す");
+  act(() => current().setThemeBackground({ panelOpacity: 0.03 }));
+  click("採用");
+  expect(saved().surfacePolicy).toBe("direct-v2");
+  click("元に戻す");
+  expect(saved()).toEqual(old);
+  expect(displayedBackground(current())).toEqual(old);
 });

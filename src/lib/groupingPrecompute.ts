@@ -174,7 +174,13 @@ function sameCheapIdentity(
 }
 
 export function groupingFingerprints(scan: GroupingScan): GroupingFingerprints {
-  const exact = groupingPromptPayload(scan);
+  // Keep project evidence in the local cache identity. It is not added to
+  // the judge payload. A renamed case or a new pin can change the move set.
+  const exact = {
+    ...groupingPromptPayload(scan),
+    projectEvidence: scan.tabs.map(t => [t.taskTitle ?? "", t.sessionTitle ?? "", t.displayName ?? ""]),
+    workspaceEvidence: scan.workspaces.map(w => [w.nameSource ?? "", w.panes.map(p => p.pinnedTabId ?? "")]),
+  };
   const structural = {
     ...exact,
     tabs: exact.tabs.map(({ tail: _tail, lastOutputAt: _lastOutputAt, attention: _attention, ...tab }) => tab),
@@ -283,7 +289,7 @@ function productionDependencies(requestedStrategy?: GroupingPresetStrategy): Gro
     now: Date.now,
     setTimer: (callback, ms) => setTimeout(callback, ms),
     clearTimer: timer => clearTimeout(timer),
-    prepareIdentity: () => strategy() === "attribute" && !useLauncherDirsStore.getState().view
+    prepareIdentity: () => !useLauncherDirsStore.getState().view
       ? useLauncherDirsStore.getState().load() : undefined,
     getAiIdentity: () => {
       const jev = useJevSettingsStore.getState();
@@ -292,7 +298,7 @@ function productionDependencies(requestedStrategy?: GroupingPresetStrategy): Gro
         provider: ai.aiEnabled ? ai.aiProvider : "local", model: ai.aiModel,
         promptVersion: `${ATTRIBUTE_GROUPING_VERSION}:${ai.aiEnabled}:${jev.enabled}:${jev.model}:${jev.revision}:${hashCanonical(paneRegistry())}` };
       return { enabled: true, provider: useJev() ? "jev-openrouter" : "local",
-        model: useJev() ? jev.model : "", promptVersion: `${EVIDENCE_GROUPING_VERSION}:${jev.revision}` };
+        model: useJev() ? jev.model : "", promptVersion: `${EVIDENCE_GROUPING_VERSION}:${jev.revision}:${hashCanonical(paneRegistry())}` };
     },
     getLayoutRevision: () => useWorkspaceListStore.getState().layoutRevision,
     getPtyQuietDelay: () => 0,
@@ -305,7 +311,7 @@ function productionDependencies(requestedStrategy?: GroupingPresetStrategy): Gro
       const cli = useAiSettingsStore.subscribe((s, p) => { if (s.aiEnabled !== p.aiEnabled || (strategy() === "attribute" && (s.aiProvider !== p.aiProvider || s.aiModel !== p.aiModel))) listener(); });
       const jev = useJevSettingsStore.subscribe((s, p) => { if (s.enabled !== p.enabled || s.model !== p.model || s.revision !== p.revision) listener(); });
       const registry = useLauncherDirsStore.subscribe((s, p) => {
-        if (strategy() === "attribute" && s.view?.doc?.entries !== p.view?.doc?.entries) listener();
+        if (s.view?.doc?.entries !== p.view?.doc?.entries) listener();
       });
       return () => { cli(); jev(); registry(); };
     },

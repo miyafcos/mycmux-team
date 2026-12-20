@@ -4,6 +4,7 @@ import { useShallow } from "zustand/react/shallow";
 import { focusController, registerFocusReturnOwner } from "../../lib/focusController";
 import { observeActiveSession, observeAheadSessions } from "../../lib/backgroundAiScheduler";
 import { isEditableTarget } from "../../lib/keybindings";
+import { useDashboardBackground } from "./dashboardBackground";
 import { useKeybindingStore } from "../../stores/keybindingStore";
 import type { AttentionCard, SessionRef } from "../../lib/attentionBridge";
 import { workorderRetrySpawn } from "../../lib/workOrderCommands";
@@ -30,6 +31,7 @@ import {
   useWebPaneTranscriptStore,
   webPaneTranscriptEntry,
 } from "../../stores/webPaneTranscriptStore";
+import { useRecentInputStore } from "../../stores/recentInputStore";
 import { useComposerStore } from "../../stores/composerStore";
 import {
   connectLiveBriefStore,
@@ -104,7 +106,8 @@ import BrowserPane from "../workspace/BrowserPane";
 import "./DashboardView.css";
 import "./DashboardChatSurface.css";
 import "./DashboardA.css";
-import { ArrowLeft, CornerDownRight, Info, Pin, PinOff, X } from "lucide-react";
+import "./DashboardBackground.css";
+import { ArrowLeft, Info, Pin, PinOff, SlidersHorizontal, X } from "lucide-react";
 import { DashboardGlyph, DashboardIconButton, DashboardStatusMark } from "./DashboardUi";
 
 /** 番号キーで撃てる選択肢。ここを増やすなら dashboardStrings.numberKeyHint も直す。 */
@@ -155,13 +158,32 @@ interface TrialDashboardSelection {
   select: (tab?: string) => void;
 }
 
+function ColumnComposer({ card, cards, questionActive, active }: {
+  card: DashboardCardModel | null;
+  cards: readonly DashboardCardModel[];
+  questionActive?: boolean;
+  active: boolean;
+}) {
+  const input = useRef<HTMLTextAreaElement>(null);
+  return <>
+    {card && <WorkOrderContract card={card} mentionTargets={cards} reportInboxOpen={false}
+      onFix={() => input.current?.focus()} />}
+    <ReplyComposer card={card} inputRef={input} mentionTargets={cards} inbox={!card}
+      showSuggestions={active && !!card} questionActive={questionActive} />
+  </>;
+}
+
 function DashboardView({ onClose, trial }: { onClose: () => void; trial?: TrialDashboardSelection }) {
   const activeTrialTab = trial?.active;
+  const wallpaper = useDashboardBackground();
   const rootRef = useRef<HTMLDivElement>(null);
   const chatColumnsRef = useRef<HTMLDivElement>(null);
   const searchRef = useRef<HTMLInputElement>(null);
   const pendingSearchFocusRef = useRef(false);
-  const composerRef = useRef<HTMLTextAreaElement>(null);
+  const focusSessionInput = useCallback((sessionId: string) => {
+    const fields = chatColumnsRef.current?.querySelectorAll<HTMLTextAreaElement>("textarea[data-dashboard-composer-session]");
+    Array.from(fields ?? []).find(field => field.dataset.dashboardComposerSession === sessionId)?.focus();
+  }, []);
   const yourTurnComposerRef = useRef<HTMLTextAreaElement>(null);
   const yourTurnTabId = useDashboardViewStore((state) => state.yourTurnTabId);
   const resizeRef = useRef<{ pointerId: number; startX: number; startWidth: number } | null>(null);
@@ -203,6 +225,7 @@ function DashboardView({ onClose, trial }: { onClose: () => void; trial?: TrialD
     setStateFilter: state.setStateFilter,
     setSelectedTabId: state.setSelectedTabId,
     toggleChatColumn: state.toggleChatColumn,
+    selectConversation: state.selectConversation,
     focusChatColumn: state.focusChatColumn,
     setChatColumnLimit: state.setChatColumnLimit,
     toggleChatColumnPin: state.toggleChatColumnPin,
@@ -257,7 +280,10 @@ function DashboardView({ onClose, trial }: { onClose: () => void; trial?: TrialD
     ingestLiveBriefs: state.ingestLiveBriefs,
     ingestSemanticEvents: state.ingestSemanticEvents,
   })));
+  const recentBySession = useRecentInputStore(state => state.recentBySession);
+  const dashboardSentAtBySession = useComposerStore(state => state.dashboardSentAtBySession);
   const cards = useMemo(() => buildDashboardCards(workspaces, {
+    dashboardSentAtBySession, recentBySession, eventsBySession, listEventsBySession,
     peerWindowTabs,
     metadataBySession: metadataState.metadata,
     volatileMetadataBySession: metadataState.volatileMetadata,
@@ -274,7 +300,7 @@ function DashboardView({ onClose, trial }: { onClose: () => void; trial?: TrialD
     delegationParents,
     now,
     hasTerminalBuffer,
-  }), [attentionState, briefsBySession, observationsBySession, delegationParents, metadataState, now, stallsBySession, workspaces, peerWindowTabs]);
+  }), [dashboardSentAtBySession, recentBySession, eventsBySession, listEventsBySession, attentionState, briefsBySession, observationsBySession, delegationParents, metadataState, now, stallsBySession, workspaces, peerWindowTabs]);
   const attentionFactSources = useMemo<AttentionFactSource[]>(() => cards.map((card) => ({
     sessionId: card.tab.sessionId,
     label: card.label,
@@ -359,8 +385,6 @@ function DashboardView({ onClose, trial }: { onClose: () => void; trial?: TrialD
     const active = columns?.querySelector<HTMLElement>("[data-dashboard-chat-column][data-active='true']");
     if (columns && active) columns.scrollLeft = active.offsetLeft;
   }, [activeColumnTabId, viewportWidth, renderedColumnKey, chatWidth]);
-  const activeColumnIsInbox = isDashboardInboxColumn(activeColumnTabId);
-  const activeColumnIsPreview = isDashboardPreviewColumn(activeColumnTabId);
   const registerPreviewFocusOwner = useCallback((article: HTMLElement | null) => {
     if (!article) return;
     return registerFocusReturnOwner(article, {
@@ -371,7 +395,6 @@ function DashboardView({ onClose, trial }: { onClose: () => void; trial?: TrialD
       fallback: () => article.querySelector<HTMLElement>("header[tabindex]"),
     });
   }, []);
-  // Direct composer routing must use the same column the user sees as active.
   // Do not fall back to another card if a stale layout id disappears.
   const activeColumnCard = !activeTrialTab && activeColumnTabId && !isDashboardSpecialColumn(activeColumnTabId)
     ? cards.find((candidate) => candidate.tab.id === activeColumnTabId) ?? null
@@ -383,7 +406,12 @@ function DashboardView({ onClose, trial }: { onClose: () => void; trial?: TrialD
     ?? (activeColumnSessionId ? listEventsBySession[activeColumnSessionId] ?? [] : []);
   const askBySession = useAskQuestionStore((state) => state.bySession);
   const activeColumnAsk = activeColumnSessionId ? askBySession[activeColumnSessionId]?.screen : undefined;
-  const activeColumnQuestion = activeColumnAsk ?? questionModel(activeColumnCard?.brief, activeColumnTranscriptEvents);
+  const activeColumnQuestion = activeColumnCard?.telemetryHealth !== "ended"
+    && (activeColumnAsk ?? questionModel(activeColumnCard?.brief, activeColumnTranscriptEvents));
+  const inlinePrompt = activeColumnCard && activeColumnCard.telemetryHealth !== "ended" && !activeColumnCard.dormantCompletion
+    && activeColumnCard.tab.type !== "web" && activeColumnCard.tab.type !== "launcher"
+    && (!activeColumnCard.attention || activeColumnCard.attention.kind === "input")
+    ? activeColumnAsk?.question?.trim() : undefined;
   const activeColumnCwd = activeColumnSessionId ? metadataState.metadata[activeColumnSessionId]?.cwd ?? null : null;
   useEffect(() => {
     if (!activeColumnCard || !activeColumnSessionId) {
@@ -441,7 +469,7 @@ function DashboardView({ onClose, trial }: { onClose: () => void; trial?: TrialD
     }
     const columnsRoot = chatColumnsRef.current;
     const hit = document.elementFromPoint(pointer.x, pointer.y);
-    if (!columnsRoot || !hit || !columnsRoot.contains(hit)) {
+    if (!columnsRoot || !hit || !columnsRoot.contains(hit) || !isDashboardChatDropTarget(hit)) {
       setPreview(null);
       return;
     }
@@ -665,14 +693,10 @@ function DashboardView({ onClose, trial }: { onClose: () => void; trial?: TrialD
   const focusComposerForColumn = useCallback((columnIndex: number, sessionId: string) => (questionBrief: DashboardCardModel["brief"]) => {
     viewState.setActiveChatColumn(columnIndex);
     if (sessionId) {
-      const composer = useComposerStore.getState();
-      composer.setCommandKind(sessionId, "answer-forward");
-      composer.setQuestionGuard(sessionId, questionBrief?.promptEventId
-        ? { questionId: questionBrief.promptEventId, revision: questionBrief.ptyInputRevision }
-        : null);
+      useComposerStore.getState().beginAnswer(sessionId, questionBrief);
     }
-    composerRef.current?.focus();
-  }, [viewState]);
+    focusSessionInput(sessionId);
+  }, [viewState, focusSessionInput]);
   const closeChatColumn = useCallback((index: number, slot: ChatSlot) => {
     if (closingColumn || reducedMotion) {
       viewState.removeChatColumn(index);
@@ -931,13 +955,9 @@ function DashboardView({ onClose, trial }: { onClose: () => void; trial?: TrialD
     const target = cardForAttentionSession(session);
     if (!target) throw new Error("attention session is unavailable");
     viewState.focusChatColumn(target.tab.id);
-    const composer = useComposerStore.getState();
-    composer.setCommandKind(target.tab.sessionId, "answer-forward");
-    composer.setQuestionGuard(target.tab.sessionId, target.brief?.promptEventId
-      ? { questionId: target.brief.promptEventId, revision: target.brief.ptyInputRevision }
-      : null);
-    window.requestAnimationFrame(() => composerRef.current?.focus());
-  }, [cardForAttentionSession, viewState]);
+    useComposerStore.getState().beginAnswer(target.tab.sessionId, target.brief);
+    window.requestAnimationFrame(() => focusSessionInput(target.tab.sessionId));
+  }, [cardForAttentionSession, viewState, focusSessionInput]);
   const openAttentionWorkOrder = useCallback((workOrderId: string) => {
     const entry = Object.entries(contractsBySession).find(([, value]) => value?.workOrderId === workOrderId);
     if (!entry) throw new Error("work order card is unavailable");
@@ -1061,6 +1081,8 @@ function DashboardView({ onClose, trial }: { onClose: () => void; trial?: TrialD
       if (actions.includes("dashboard.open")) return;
       if (activeTrialTab && event.key !== "Escape") return;
       const target = event.target as HTMLElement | null;
+      if (target?.closest?.("[data-launcher-pane], [aria-modal=true]")) return;
+      if (event.key === "Escape" && target?.closest?.(".cmux-dashboard-chat-actions[data-open=true]")) return;
       if (!isEditableTarget(target)) {
         const columnAction = actions.find((action) => action.startsWith("dashboard.column."));
         if (columnAction) {
@@ -1095,9 +1117,9 @@ function DashboardView({ onClose, trial }: { onClose: () => void; trial?: TrialD
           return;
         }
       }
-      // Only these named menus own navigation keys; transcript folds keep dashboard shortcuts.
+      // Only the column options menu owns navigation keys; transcript folds keep dashboard shortcuts.
       const menu = typeof target?.closest === "function"
-        ? target.closest<HTMLDetailsElement>(".cmux-dashboard-chat-history, .cmux-dashboard-chat-details, .cmux-dashboard-column-options")
+        ? target.closest<HTMLDetailsElement>(".cmux-dashboard-column-options")
         : null;
       if (!event.altKey && !event.ctrlKey && !event.metaKey && menu && (event.key !== "Escape" || menu.open)) {
         dashboardMenuKeys(event, menu);
@@ -1148,7 +1170,20 @@ function DashboardView({ onClose, trial }: { onClose: () => void; trial?: TrialD
           return;
         }
       }
-      if (editable) {
+      const questionSession = target?.closest?.<HTMLElement>("[data-dashboard-question]")?.dataset.dashboardQuestion;
+      if (questionSession && !askQuestionTarget && !event.isComposing && !event.repeat && numberKey > 0) {
+        const store = useLiveBriefStore.getState();
+        const brief = store.briefsBySession[questionSession];
+        const model = questionModel(brief, store.eventsBySession[questionSession] ?? store.listEventsBySession[questionSession]);
+        const option = model?.canSend && model.options.length <= NUMBER_KEYS.length ? model.options[numberKey - 1] : undefined;
+        if (option) {
+          event.preventDefault();
+          event.stopPropagation();
+          void chooseOption(brief, option.id);
+        }
+        return;
+      }
+      if (editable || questionSession || askQuestionTarget) {
         if (event.isComposing) return;
         if (event.key === "Escape" && viewState.query) {
           event.preventDefault();
@@ -1184,29 +1219,20 @@ function DashboardView({ onClose, trial }: { onClose: () => void; trial?: TrialD
       if (event.key === "Tab") {
         // Allow keyboard focus to continue from the splitter to the minimap toggle.
         if (!urgentCards.length || (target instanceof HTMLElement && target.hasAttribute("data-dashboard-resizer"))) return;
+        if (event.shiftKey && !event.ctrlKey && !event.altKey && !event.metaKey && target === rootRef.current) {
+          const toggle = rootRef.current?.querySelector<HTMLButtonElement>("[data-minimap-toggle]");
+          if (toggle) {
+            event.preventDefault();
+            event.stopPropagation();
+            toggle.focus();
+            return;
+          }
+        }
         event.preventDefault();
         event.stopPropagation();
         const index = selectedCard ? urgentCards.findIndex((card) => card.tab.id === selectedCard.tab.id) : -1;
         viewState.setSelectedTabId(urgentCards[(index + 1 + urgentCards.length) % urgentCards.length].tab.id);
         return;
-      }
-      const numberIndex = NUMBER_KEYS.indexOf(event.key);
-      if (numberIndex >= 0 && selectedCard) {
-        const store = useLiveBriefStore.getState();
-        const brief = store.briefsBySession[selectedCard.tab.sessionId];
-        // An empty fetched detail is authoritative; only an absent slice falls back.
-        const detailEvents = store.eventsBySession[selectedCard.tab.sessionId];
-        const events = detailEvents ?? store.listEventsBySession[selectedCard.tab.sessionId];
-        const model = questionModel(brief, events);
-        const option = model && model.canSend && model.options.length <= NUMBER_KEYS.length
-          ? model.options[numberIndex]
-          : undefined;
-        if (option) {
-          event.preventDefault();
-          event.stopPropagation();
-          void chooseOption(brief, option.id);
-          return;
-        }
       }
       const delta = event.key === "j" || event.key === "ArrowDown" ? 1 : event.key === "k" || event.key === "ArrowUp" ? -1 : 0;
       if (delta && visibleCards.length) {
@@ -1241,38 +1267,31 @@ function DashboardView({ onClose, trial }: { onClose: () => void; trial?: TrialD
     openTabIds: openSessionTabIds,
   } as const;
 
-  const composerDestination = activeColumnIsInbox
-    ? `入力先: ${dashboardStrings.attentionTitle}（${activeChatColumn + 1}/${chatColumnTabIds.length}列）`
-    : activeColumnIsPreview
-      ? `入力先: ${viewState.previewColumn?.label ?? dashboardStrings.previewColumnTitle}（${activeChatColumn + 1}/${chatColumnTabIds.length}列）`
-      : activeColumnCard
-        ? `入力先: ${activeColumnCard.label}（${activeChatColumn + 1}/${chatColumnTabIds.length}列）`
-        : dashboardStrings.detailEmpty;
-
-  return <div ref={rootRef} tabIndex={-1} role="region" aria-label={dashboardStrings.viewAriaLabel} className="cmux-dashboard-view" onPointerDownCapture={beginDashboardPointerDrag} onClickCapture={suppressDashboardListClick}>
+  return <div ref={rootRef} tabIndex={-1} role="region" aria-label={dashboardStrings.viewAriaLabel} className="cmux-dashboard-view"
+    data-dashboard-background={wallpaper.enabled || undefined} data-dashboard-ink={wallpaper.adjustInk || undefined} data-dashboard-thin={wallpaper.thin}
+    style={wallpaper.style} onPointerDownCapture={beginDashboardPointerDrag} onClickCapture={suppressDashboardListClick}>
     {yourTurnCard ? <section className="cmux-your-turn-overlay" aria-label={`あなたの番 — ${yourTurnCard.label}`}>
       <div className="cmux-your-turn-overlay-head"><strong>{yourTurnCard.label} <DashboardStatusMark state={resolveDisplayState(yourTurnCard)} label={stateLabels(resolveDisplayState(yourTurnCard)).tooltip} /></strong>
         <DashboardIconButton icon={ArrowLeft} label="一覧に戻る" className="cmux-your-turn" onClick={() => useDashboardViewStore.setState({ yourTurnTabId: null })} /></div>
       <QuestionCard brief={yourTurnCard.brief} events={eventsBySession[yourTurnCard.tab.sessionId]}
         targetLabel={yourTurnCard.label} sessionId={yourTurnCard.tab.sessionId} attention={yourTurnCard.attention}
         onFocusComposer={(brief) => {
-          const composer = useComposerStore.getState();
-          composer.setCommandKind(yourTurnCard.tab.sessionId, "answer-forward");
-          composer.setQuestionGuard(yourTurnCard.tab.sessionId, brief?.promptEventId
-            ? { questionId: brief.promptEventId, revision: brief.ptyInputRevision } : null);
+          useComposerStore.getState().beginAnswer(yourTurnCard.tab.sessionId, brief);
           yourTurnComposerRef.current?.focus();
         }} />
-      <ReplyComposer card={yourTurnCard} inputRef={yourTurnComposerRef} mentionTargets={cards} questionActive />
+      <ReplyComposer card={yourTurnCard} inputRef={yourTurnComposerRef} mentionTargets={cards}
+        questionActive={yourTurnCard.telemetryHealth !== "ended" && Boolean(askBySession[yourTurnCard.tab.sessionId]?.screen
+          ?? questionModel(yourTurnCard.brief, eventsBySession[yourTurnCard.tab.sessionId]))} />
     </section> : null}
     <div className="cmux-dashboard-toolbar">
       <strong>{dashboardStrings.buttonTitle}</strong>
-      <button type="button" aria-label={dashboardStrings.backToSession} title={dashboardStrings.backToSession} onClick={onClose}>{dashboardStrings.backToSession}</button>
-          <details className="cmux-dashboard-column-options" onKeyDown={dashboardMenuKeys} onToggle={event => syncDashboardMenuPopup(event.currentTarget)}>
-          <summary aria-label="表示" title="表示">表示</summary>
-          <div className="cmux-dashboard-column-limit" data-dashboard-menu-popup="true">
-             {!isDetachedDashboardHost() ? <WatchStatusRow now={now} /> : null}
-             <div role="group" aria-label={dashboardStrings.chatColumnLimitGroupLabel} className="cmux-dashboard-column-choice-group">
-             <strong>{dashboardStrings.chatColumnLimitGroupLabel}</strong>
+      <DashboardIconButton icon={ArrowLeft} label={dashboardStrings.backToSession} onClick={onClose} />
+      <details className="cmux-dashboard-column-options" onKeyDown={dashboardMenuKeys} onToggle={event => syncDashboardMenuPopup(event.currentTarget)}>
+        <summary aria-label="表示" title="表示"><SlidersHorizontal aria-hidden="true" /></summary>
+        <div className="cmux-dashboard-column-limit" data-dashboard-menu-popup="true">
+          {!isDetachedDashboardHost() ? <WatchStatusRow now={now} /> : null}
+          <div role="group" aria-label={dashboardStrings.chatColumnLimitGroupLabel} className="cmux-dashboard-column-choice-group">
+            <strong>{dashboardStrings.chatColumnLimitGroupLabel}</strong>
             {CHAT_COLUMN_LIMIT_CHOICES.map((limit) => <button
               key={limit}
               type="button"
@@ -1281,11 +1300,12 @@ function DashboardView({ onClose, trial }: { onClose: () => void; trial?: TrialD
               data-dashboard-column-limit={limit}
               onClick={() => viewState.setChatColumnLimit(limit)}
             >{limit}</button>)}
-             </div>
           </div>
-          </details>
+        </div>
+      </details>
     </div>
-    <AskStrip items={askItems} onSelect={(item) => selectQuestion(item.tabId, item.sessionId)} />
+    <AskStrip items={inlinePrompt ? askItems.filter(item => item.tabId !== activeColumnTabId || item.prompt !== inlinePrompt) : askItems}
+      onSelect={(item) => selectQuestion(item.tabId, item.sessionId)} />
     <div
       className="cmux-dashboard-shell"
       data-list-collapsed={viewState.sessionListCollapsed ? "true" : "false"}
@@ -1304,7 +1324,7 @@ function DashboardView({ onClose, trial }: { onClose: () => void; trial?: TrialD
         hideWorkspaceBadge={false}
         selectedTabId={selectedCard?.tab.id ?? null}
         now={now}
-        onSelect={trial && activeTrialTab ? id => { trial.select(); viewState.toggleChatColumn(id); } : viewState.toggleChatColumn}
+        onSelect={trial && activeTrialTab ? id => { trial.select(); viewState.selectConversation(id); } : viewState.selectConversation}
         onJump={jumpToCard}
         onHoverChange={setListHovered}
         collapsed={viewState.sessionListCollapsed}
@@ -1313,7 +1333,7 @@ function DashboardView({ onClose, trial }: { onClose: () => void; trial?: TrialD
           viewState.toggleSessionListCollapsed();
         }}
       />
-      <section data-dashboard-center="true" className="cmux-dashboard-chat-pane" style={{ minWidth: DASHBOARD_CHAT_MIN_WIDTH }}>
+      <section data-dashboard-center="true" className="cmux-dashboard-chat-pane" style={{ minWidth: viewState.minimapCollapsed && viewState.sessionListCollapsed ? `min(${DASHBOARD_CHAT_MIN_WIDTH}px, 100% - ${minimapWidth + sessionListWidth}px)` : DASHBOARD_CHAT_MIN_WIDTH }}>
         {trial && trial.tabs.length > 0 && <div className="trial-dashboard-tabs" role="group" aria-label="会話のタブ">
           {activeTrialTab && <button type="button" onClick={() => trial.select()}>一覧の会話へ戻る</button>}
           {trial.tabs.map((tab, index) => <button type="button" key={tab.tabId}
@@ -1400,6 +1420,7 @@ function DashboardView({ onClose, trial }: { onClose: () => void; trial?: TrialD
               }
               if (slot.kind === "inbox") {
                 return <article
+                  onFocusCapture={() => viewState.setActiveChatColumn(index)}
                   key={slotId}
                   data-dashboard-chat-column={slotId}
                   data-dashboard-chat-column-motion={motion ?? "idle"}
@@ -1434,6 +1455,8 @@ function DashboardView({ onClose, trial }: { onClose: () => void; trial?: TrialD
                   <div className="cmux-dashboard-chat-column-body" data-dashboard-inbox-column="true">
                     <AttentionCards {...attentionActions} sessions={attentionFactSources} />
                   </div>
+                  {motion !== "exit" && !activeTrialTab &&
+                    <ColumnComposer card={null} cards={cards} active={index === activeChatColumn} />}
                 </article>;
               }
               const { card } = slot;
@@ -1462,6 +1485,12 @@ function DashboardView({ onClose, trial }: { onClose: () => void; trial?: TrialD
                 onTogglePin={() => viewState.toggleChatColumnPin(card.tab.id)}
                 onClose={() => closeChatColumn(index, slot)}
                 onFocusComposer={focusComposerForColumn(index, card.tab.sessionId)}
+                composer={motion !== "exit" && !activeTrialTab && card.tab.type !== "launcher"
+                  && yourTurnCard?.tab.sessionId !== card.tab.sessionId
+                  ? <ColumnComposer card={card} cards={cards} active={index === activeChatColumn}
+                      questionActive={card.telemetryHealth !== "ended"
+                        && Boolean(askBySession[card.tab.sessionId]?.screen ?? questionModel(card.brief, columnEvents))} />
+                  : null}
                 onJump={() => jumpToCard(card)}
                 onReorderKeyDown={(event) => reorderChatColumnFromHeader(index, event)}
                 onPreviewArtifact={viewState.openOrReloadPreviewColumn}
@@ -1479,22 +1508,6 @@ function DashboardView({ onClose, trial }: { onClose: () => void; trial?: TrialD
             {dashboardChatDropPreview?.kind === "full" ? <span className="cmux-dashboard-chat-drop-capped" role="img" aria-label={dashboardStrings.chatColumnCapLabel(viewState.chatColumnLimit)} title={dashboardStrings.chatColumnCapLabel(viewState.chatColumnLimit)}>{viewState.chatColumnLimit}</span> : null}
           </div>
         </div>
-        {!activeTrialTab && <div className="cmux-dashboard-composer-destination" aria-live="polite">
-          <span hidden={chatColumnTabIds.length === 1 && !!activeColumnCard} title={composerDestination} aria-label={composerDestination}>
-            <DashboardGlyph icon={activeColumnCard || activeColumnIsInbox || activeColumnIsPreview ? CornerDownRight : Info} label={composerDestination} />
-            {activeColumnCard ? <span aria-hidden="true">{activeColumnCard.label}</span> : activeColumnIsPreview && viewState.previewColumn ? <span aria-hidden="true">{viewState.previewColumn.label}</span> : null}
-            {chatColumnTabIds.length > 0 ? <span aria-hidden="true"> {activeChatColumn + 1}/{chatColumnTabIds.length}</span> : null}
-          </span>
-
-        </div>}
-        {!activeTrialTab && <WorkOrderContract
-          card={activeColumnCard}
-          mentionTargets={cards}
-          reportInboxOpen={activeColumnIsInbox}
-          onFix={() => composerRef.current?.focus()}
-        />}
-        {/* インボックスは @ で配る場所なので、入力欄はここでこそ必要になる。 */}
-        {!activeTrialTab && <ReplyComposer card={activeColumnCard} inputRef={composerRef} mentionTargets={cards} questionActive={Boolean(activeColumnQuestion)} />}
       </section>
       {!viewState.minimapCollapsed && <div
         data-dashboard-resizer="true"

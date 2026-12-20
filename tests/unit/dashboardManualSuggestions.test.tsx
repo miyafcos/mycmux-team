@@ -60,9 +60,12 @@ it("keeps preparation of visible unopened sessions",async()=>{
   observeActiveSession(target(1));observeAheadSessions([target(7,'done','fictional-ahead')]);await tick();
   expect(judgeCalls()).toHaveLength(2);expect(useBackgroundAiSuggestionStore.getState().bySession['fictional-ahead']?.status).toBe('ready');
 });
-it.each(['ai','reply'] as const)("shows only a one-line note when %s is disabled",async kind=>{
+it.each(['ai','reply'] as const)("renders neither explanation nor empty panel when %s is disabled",async kind=>{
   if(kind==='ai')useAiSettingsStore.setState({aiEnabled:false});else useSettingsStore.setState({replyDraftSuggestionsEnabled:false});
-  observeActiveSession(target(1));await render();await tick();expect(host.querySelector('button')).toBeNull();expect(host.textContent).toContain('無効');expect(judgeCalls()).toHaveLength(0);
+  observeActiveSession(target(1));await render();await tick();
+  expect(host.textContent).toBe('');
+  expect(host.firstElementChild).toBeNull();
+  expect(judgeCalls()).toHaveLength(0);
 });
 it("shows elapsed time and retry for an in-flight mocked judge",async()=>{
   transport.invoke.mockImplementation((name:string)=>name==='run_next_action_judge'?new Promise(()=>{}):Promise.resolve(true));

@@ -20,7 +20,7 @@ const source: ArchiveItem[] = Array.from({ length: 602 }, (_, index) => ({
 }));
 function page(from: number, to: number): TranscriptPage {
   return { readerId: "instruction-reader", sourceGeneration: "g", snapshotEnd: "6020", items: source.slice(from, to),
-    olderCursor: from === 0 ? null : `older-${from}`, newerCursor: `newer-${to}`, latestCursor: "latest",
+    olderCursor: from === 0 ? null : `older-${from}`, newerCursor: `newer-${to}`, startCursor: "newer-0", latestCursor: "latest",
     scanContinuation: null, reachedStart: from === 0, reachedFence: to === 602, diagnostics: [] };
 }
 let root: Root, host: HTMLDivElement, view: TranscriptHistoryReader;
@@ -87,7 +87,7 @@ describe("explicit archive instruction navigation review", () => {
     await settle(() => root.render(<ArchiveTranscript descriptor={descriptor} prepared={view} />));
     expect(captured).toHaveBeenCalledWith(anchor); // real viewport capture, not a replacement callback
     peer.setAnchor(anchor);
-    if (direction === "older") for (let n = 0; n < 4; n++) {
+    for (let n = 0; n < 4; n++) {
       await settle(() => view.load(direction)); await peer.load(direction);
     }
     expect(view.snapshot.pages).toHaveLength(5); expect(peer.snapshot.pages).toHaveLength(5);

@@ -1248,6 +1248,7 @@ pub(crate) fn sanitize_launch_env(env: &mut HashMap<String, String>) {
         "MYCMUX_ARTIFACTS_DIR",
         "MYCMUX_RUNTIME_DIR",
         "MYCMUX_TEST_PROFILE",
+        "MYCMUX_TEST_LIVE_RECORDS",
         "MYCMUX_HOOK_CAP",
         "MYCMUX_LAUNCH_KIND",
         "MYCMUX_RESUME_FORK",

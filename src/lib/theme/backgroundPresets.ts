@@ -20,6 +20,9 @@ const PRESET_PATCHES: Record<NamedBackgroundPreset, Partial<ThemeBackgroundSetti
   },
   clear: {
     solidSurfaces: false,
+    sceneOpacity: 1,
+    sceneTone: 0,
+    wallpaperTone: 0,
     panelOpacity: CLEAR_PANEL_OPACITY,
     terminalOpacity: CLEAR_TERMINAL_OPACITY,
   },
@@ -30,25 +33,34 @@ function nearly(value: number, target: number): boolean {
   return Math.abs(value - target) <= MATCH_EPSILON + 1e-9;
 }
 
-export function resolveBackgroundPreset(background: ThemeBackgroundSettings): BackgroundPresetId {
+type Standard = Pick<ThemeBackgroundSettings, "panelOpacity" | "terminalOpacity">;
+
+export function resolveBackgroundPreset(background: ThemeBackgroundSettings, standard: Standard = DEFAULT_THEME_BACKGROUND): BackgroundPresetId {
   if (background.solidSurfaces) {
     return "solid";
   }
   if (
-    nearly(background.panelOpacity, DEFAULT_THEME_BACKGROUND.panelOpacity) &&
-    nearly(background.terminalOpacity, DEFAULT_THEME_BACKGROUND.terminalOpacity)
+    nearly(background.panelOpacity, standard.panelOpacity) &&
+    nearly(background.terminalOpacity, standard.terminalOpacity)
   ) {
     return "frosted";
   }
   if (
     nearly(background.panelOpacity, CLEAR_PANEL_OPACITY) &&
-    nearly(background.terminalOpacity, CLEAR_TERMINAL_OPACITY)
+    nearly(background.terminalOpacity, CLEAR_TERMINAL_OPACITY) &&
+    (background.surfacePolicy !== "direct-v2" || (background.mode === "scene"
+      ? !(background.sceneTone ?? 0) && (background.sceneOpacity ?? 1) === 1
+      : !background.wallpaperTone))
   ) {
     return "clear";
   }
   return "custom";
 }
 
-export function applyBackgroundPreset(id: NamedBackgroundPreset): Partial<ThemeBackgroundSettings> {
+export function applyBackgroundPreset(id: NamedBackgroundPreset, standard?: Standard): Partial<ThemeBackgroundSettings> {
+  if (id === "frosted" && standard) return {
+    solidSurfaces: false, panelOpacity: standard.panelOpacity, terminalOpacity: standard.terminalOpacity,
+    wallpaperTone: DEFAULT_THEME_BACKGROUND.wallpaperTone, sceneTone: 0, sceneOpacity: 1,
+  };
   return { ...PRESET_PATCHES[id] };
 }

@@ -30,7 +30,7 @@ vi.mock("../../src/components/dashboard/askQuestionRouting", async () => {
 
 import { QuestionCard } from "../../src/components/dashboard/QuestionCard";
 import { dashboardStrings } from "../../src/components/dashboard/dashboardStrings";
-import { ingestAskQuestionLines, useAskQuestionStore } from "../../src/stores/askQuestionStore";
+import { ingestAskQuestionLines, refreshAskQuestionFromTail, useAskQuestionStore } from "../../src/stores/askQuestionStore";
 import type { SessionAttention } from "../../src/stores/sessionAttentionStore";
 
 const fixtures = JSON.parse(
@@ -168,6 +168,51 @@ describe("AskUserQuestion QuestionCard", () => {
     expect(container.querySelector("[aria-label='回答の送信が止まった理由']")?.querySelector("[role=img]")?.getAttribute("aria-label")).toBe(
       dashboardStrings.askQuestionStopReason("read_failure"),
     );
+  });
+
+  it("keeps a passive first read failure quiet before and after a successful scan with no question", async () => {
+    const readRevision = async () => 0;
+    await refreshAskQuestionFromTail("s-ask", async () => { throw new Error("no terminal buffer for session"); }, readRevision);
+    await act(async () => root.render(<QuestionCard sessionId="s-ask" brief={undefined} events={[]}
+      targetLabel="Worker" onFocusComposer={vi.fn()} preparingConversation />));
+    expect(container.querySelector("[data-ask-question-session]")).toBeNull();
+    expect(useAskQuestionStore.getState().bySession["s-ask"].stopReason).toBe("read_failure");
+    await act(async () => refreshAskQuestionFromTail("s-ask", async () => ["ready"], readRevision));
+    await act(async () => root.render(<QuestionCard sessionId="s-ask" brief={undefined} events={[]}
+      targetLabel="Worker" onFocusComposer={vi.fn()} />));
+    expect(container.childElementCount).toBe(0);
+    expect(useAskQuestionStore.getState().bySession["s-ask"].stopReason).toBe("read_failure");
+    await act(async () => { ingestAskQuestionLines("s-ask", fixtures.single, Date.now() + 1, 0); });
+    expect(container.querySelector("[data-ask-question-option]")).not.toBeNull();
+    expect(routingMocks.submitAskQuestionChoice).not.toHaveBeenCalled();
+  });
+
+  it.each(["input", "approval"] as const)("shows a read-only hint for a pending %s, not a stopped answer", async kind => {
+    useAskQuestionStore.getState().clearScreen("s-ask", "read_failure");
+    await act(async () => root.render(<QuestionCard sessionId="s-ask" brief={undefined} events={[]}
+      targetLabel="Worker" onFocusComposer={vi.fn()} attention={{ ...attention, kind }} />));
+    expect(container.querySelector("[aria-label=\"回答の送信が止まった理由\"]")).toBeNull();
+    expect(container.textContent).toContain("端末で");
+    expect(container.textContent).not.toContain("端末の準備");
+    expect(container.querySelector("button")).toBeNull();
+    expect(routingMocks.submitAskQuestionChoice).not.toHaveBeenCalled();
+  });
+
+  it("never suppresses an in-flight read failure without a screen", async () => {
+    useAskQuestionStore.getState().setInFlight("s-ask", true);
+    useAskQuestionStore.getState().clearScreen("s-ask", "read_failure");
+    await act(async () => root.render(<QuestionCard sessionId="s-ask" brief={undefined} events={[]}
+      targetLabel="Worker" onFocusComposer={vi.fn()} preparingConversation />));
+    expect(container.textContent).toContain(dashboardStrings.askQuestionStopReason("read_failure"));
+  });
+
+  it("keeps a read failure after an observed question visible even while preparing", async () => {
+    ingestAskQuestionLines("s-ask", fixtures.single, 1);
+    useAskQuestionStore.getState().clearScreen("s-ask", "read_failure");
+    await act(async () => root.render(<QuestionCard sessionId="s-ask" brief={undefined} events={[]}
+      targetLabel="Worker" onFocusComposer={vi.fn()} preparingConversation />));
+    expect(container.querySelector("[aria-label=\"回答の送信が止まった理由\"]")).not.toBeNull();
+    expect(routingMocks.submitAskQuestionChoice).not.toHaveBeenCalled();
   });
 
   it.each(["stale_question", "timed_out"] as const)(

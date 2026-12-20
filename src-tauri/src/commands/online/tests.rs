@@ -479,6 +479,54 @@
     }
 
     #[test]
+    fn hybrid_manifest_keeps_compact_identity_strict() {
+        let temp = tempdir().unwrap();
+        let bundle = temp.path().join("hybrid");
+        copy_fixture_bundle(&bundle);
+        let mut manifest: SavepointManifest = read_json(&bundle.join("manifest.json")).unwrap();
+        manifest.agent_kind = Some(SavepointAgentKind::ClaudeCodex);
+        let compact = manifest.claude_session_id.take().unwrap().replace("-", "");
+        manifest.agent_session_id = Some(format!(" {compact} "));
+        assert!(manifest.identity().is_err());
+        manifest.agent_session_id = Some(compact);
+        manifest.claude_session_id = Some(String::new());
+        assert!(manifest.identity().is_err());
+    }
+
+    #[test]
+    fn hybrid_previous_version_can_list_restore_and_join_normalized_ids() {
+        for (padded, legacy) in [(true, None), (false, Some("")), (true, Some("  "))] {
+            let temp = tempdir().unwrap();
+            let home = temp.path();
+            let online = home.join("online");
+            let bundle = online.join("alice_claude-codex_24680000");
+            let config = home.join("savepoint.json");
+            fs::write(&config, serde_json::json!({ "local_dir": online }).to_string()).unwrap();
+            copy_fixture_bundle(&bundle);
+            let path = bundle.join("manifest.json");
+            let mut manifest: serde_json::Value = read_json(&path).unwrap();
+            let id = manifest["claude_session_id"].as_str().unwrap().to_owned();
+            manifest["agent_kind"] = serde_json::json!("claude-codex");
+            manifest["agent_session_id"] = serde_json::json!(if padded { format!(" {id} ") } else { id.clone() });
+            manifest["claude_session_id"] = serde_json::json!(legacy);
+            manifest["cwd"] = serde_json::json!(home);
+            write_json_atomic(&path, &manifest).unwrap();
+            let list = || list_online_savepoints_from_config(&config, home).unwrap();
+            assert_eq!(list()[0].agent_session_id, id);
+            let trashed = trash_online_savepoint_at(
+                &online, &bundle, "2026-12-15T00:00:00Z", SavepointTrashReason::Manual,
+            ).unwrap();
+            let trash = list_trashed_online_savepoints_from_config(&config, home).unwrap();
+            assert_eq!(trash[0].agent_session_id, id);
+            restore_online_savepoint_at(&online, &trashed, trash[0].trash_id.as_deref().unwrap()).unwrap();
+            assert_eq!(list()[0].agent_session_id, id);
+            let joined = join_savepoint_full_in_roots(&bundle, &config, home, &home.join("native"), &[]).unwrap();
+            assert_eq!(joined.agent_kind, SavepointAgentKind::ClaudeCodex);
+            assert!(joined.resume_session_id.is_some());
+        }
+    }
+
+    #[test]
     fn legacy_hybrid_savepoint_survives_trash_restore_and_joins_the_matching_transcript() {
         let temp = tempdir().unwrap();
         let home = temp.path();

@@ -124,6 +124,9 @@ export function getSessionChannelId(sessionId: string, context?: AttachmentConte
   const active = activePtyChannels.get(sessionId);
   return active && (!context || sameAttachmentContext(active.context, context)) ? active.channel.id : undefined;
 }
+export function getSessionClickRevision(sessionId: string): number | null {
+  return activePtyChannels.get(sessionId)?.channel.clickRevision() ?? null;
+}
 export function retireSessionAttachment(sessionId: string, result: SessionAttachmentResult): void {
   const active = activePtyChannels.get(sessionId);
   if (active?.channel.id === result.channelId && sameAttachmentContext(active.context, result.context)) {

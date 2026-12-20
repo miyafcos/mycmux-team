@@ -50,7 +50,8 @@ import { postInboxMessage } from "../../lib/inbox";
 import { usePaneMetadataStore as delegationMetadataStore } from "../../stores/paneMetadataStore";
 import { delegationForCaller } from "../dashboard/delegationModel";
 import { preparePaneMessage, writePaneMessage, verifyPaneMessage, type MessageSendGuard } from "../../lib/livebrief";
-import { resolveComposerTarget } from "../../lib/composerSend";
+import { resolveComposerAgentLabelKind, resolveComposerTarget } from "../../lib/composerSend";
+import { IMAGE_PATH_LINE } from "../../lib/composerMessageMatch";
 import { TERMINAL_IPC_TIMEOUT_MS } from "../../lib/terminalDeadline";
 import type { TerminalScreenSnapshot } from "../terminal/terminalScreenSnapshot";
 
@@ -2209,6 +2210,9 @@ async function renameTab(args: SocketArgs) {
 }
 
 const SEND_CONFIRM_LINES = 24;
+const IMAGE_PASTE_LINES = 160;
+const IMAGE_PASTE_TIMEOUT_MS = 15_000;
+const IMAGE_PASTE_PEER_RESERVE_MS = 4_000;
 const SEND_CONFIRM_POLL_MS = 50;
 const SEND_TEXT_SETTLE_TIMEOUT_MS = 2_000;
 const SEND_ENTER_CONFIRM_TIMEOUT_MS = 1_200;
@@ -2238,12 +2242,14 @@ function socketSendKey(value: unknown): SendKey | null {
   return value as SendKey;
 }
 
-function waitForSendConfirmationPoll(): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, SEND_CONFIRM_POLL_MS));
+function waitForSendConfirmationPoll(delay = SEND_CONFIRM_POLL_MS): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, delay));
 }
 
 interface PaneSnapshot {
   text: string | null;
+  compact?: string;
+  imageIds?: Set<string>;
   targetMounted: boolean;
 }
 
@@ -2256,16 +2262,24 @@ function peerPaneNeedsHeadlessRead(
   return target.workspace.id !== activeWorkspaceId || displayedTab?.id !== target.tab.id;
 }
 
-async function readPaneSnapshot(sessionId: string, preferHeadless = false): Promise<PaneSnapshot> {
+async function readPaneSnapshot(sessionId: string, preferHeadless = false, imageDeadline?: number): Promise<PaneSnapshot> {
   const { hasMountedTerminal } = await import("../terminal/XTermWrapper");
   const targetMounted = hasMountedTerminal(sessionId);
   let timeout: ReturnType<typeof setTimeout> | undefined;
   try {
-    const read = readPaneTail(sessionId, SEND_CONFIRM_LINES, preferHeadless || !targetMounted);
+    const budget = Math.min(SEND_SNAPSHOT_TIMEOUT_MS, (imageDeadline ?? Infinity) - Date.now());
+    if (budget <= 0) return { text: null, targetMounted };
+    const lines = imageDeadline === undefined ? SEND_CONFIRM_LINES : IMAGE_PASTE_LINES;
+    const read = readPaneTail(sessionId, lines, preferHeadless || !targetMounted);
     const deadline = new Promise<never>((_, reject) => {
-      timeout = setTimeout(() => reject(new Error("pane snapshot timed out")), SEND_SNAPSHOT_TIMEOUT_MS);
+      timeout = setTimeout(() => reject(new Error("pane snapshot timed out")), budget);
     });
-    return { text: JSON.stringify(await Promise.race([read, deadline])), targetMounted };
+    const rows = await Promise.race([read, deadline]);
+    if (imageDeadline === undefined) return { text: JSON.stringify(rows), targetMounted };
+    if (!rows.length) return { text: null, targetMounted };
+    const compact = rows.join("").replace(/\s/g, "");
+    const imageIds = new Set(Array.from(compact.matchAll(/\[Image#(\d+)\]/g), match => match[1]));
+    return { text: JSON.stringify(rows), targetMounted, compact, imageIds };
   } catch {
     return { text: null, targetMounted };
   } finally {
@@ -2277,25 +2291,52 @@ async function waitForTypedTextToSettle(
   sessionId: string,
   before: PaneSnapshot,
   preferHeadless: boolean,
-): Promise<{ snapshot: string | null; settled: boolean; targetMounted: boolean }> {
-  if (before.text === null) return { snapshot: null, settled: false, targetMounted: before.targetMounted };
+  imageNames: readonly string[],
+  imageDeadline?: number,
+): Promise<{ snapshot: string | null; settled: boolean; targetMounted: boolean; imageTimeout?: boolean }> {
+  const imageCount = imageNames.length;
+  if (!imageCount && before.text === null) return { snapshot: null, settled: false, targetMounted: before.targetMounted };
 
   let last = before.text;
   let targetMounted = before.targetMounted;
   let observedEcho = false;
   let stableSamples = 0;
-  const polls = Math.ceil(SEND_TEXT_SETTLE_TIMEOUT_MS / SEND_CONFIRM_POLL_MS);
+  let imagesSeen = false;
+  let deadline = imageDeadline;
+  const polls = imageCount ? Infinity : Math.ceil(SEND_TEXT_SETTLE_TIMEOUT_MS / SEND_CONFIRM_POLL_MS);
   for (let poll = 0; poll < polls; poll += 1) {
-    await waitForSendConfirmationPoll();
-    const current = await readPaneSnapshot(sessionId, preferHeadless);
+    const remaining = (deadline ?? Infinity) - Date.now();
+    if (remaining <= 0) break;
+    await waitForSendConfirmationPoll(Math.min(SEND_CONFIRM_POLL_MS, remaining));
+    if (deadline !== undefined && Date.now() >= deadline) break;
+    const current = await readPaneSnapshot(sessionId, preferHeadless, deadline);
     targetMounted = current.targetMounted;
     if (current.text === null) continue;
+    if (imageCount) {
+      // A motionless "Pasting…" is not an echo. Without a readable baseline
+      // none of the visible numbers can be proven to belong to this paste.
+      const previous = before.imageIds;
+      const fresh = previous && current.imageIds
+        ? [...current.imageIds].filter(id => !previous.has(id)).length : 0;
+      // A path that cannot be read comes back as typed text, without a number.
+      const { compact: earlier } = before, shown = current.compact;
+      const typed = earlier !== undefined && shown !== undefined
+        ? imageNames.filter(name => !earlier.includes(name) && shown.includes(name)).length : 0;
+      if (fresh + typed < imageCount) {
+        last = current.text;
+        stableSamples = 0;
+        continue;
+      }
+      // Output from a busy turn may never stand still; the images are already in.
+      if (!imagesSeen && deadline !== undefined) deadline = Math.min(deadline, Date.now() + SEND_TEXT_SETTLE_TIMEOUT_MS);
+      imagesSeen = true;
+    }
     if (current.text !== before.text) observedEcho = true;
     stableSamples = observedEcho && current.text === last ? stableSamples + 1 : 0;
     last = current.text;
     if (stableSamples >= 1) return { snapshot: current.text, settled: true, targetMounted };
   }
-  return { snapshot: last, settled: false, targetMounted };
+  return { snapshot: last, settled: false, targetMounted, imageTimeout: imageCount > 0 && !imagesSeen };
 }
 
 async function waitForPaneToAdvance(
@@ -2570,16 +2611,28 @@ async function sendPaneText(args: SocketArgs, expiresAt?: number, peerRequest = 
         ? "質問・承認への回答待ちです。対象のターミナルか、ダッシュボードの質問カードから回答してください。"
         : "対象の状態が変わったため送信を止めました。再送せず、対象を確認してください。",
     });
+    const imageNames: string[] = [];
     if (ordinaryMessage) {
       paneMessageDrafts.delete(sessionId);
       const meta = delegationMetadataStore.getState().metadata[sessionId];
-      const agentTarget = resolveComposerTarget({ command: target?.tab.commandArgv?.[0] ?? meta?.processTitle ?? "",
+      const launch = { command: target?.tab.commandArgv?.[0] ?? meta?.processTitle ?? "",
         agentKind: target?.tab.agentKind ?? meta?.agentKind, agentId: target?.tab.agentId,
-        launchEnv: target?.tab.launchEnv }) !== "shell";
+        launchEnv: target?.tab.launchEnv };
+      const agentTarget = resolveComposerTarget(launch) !== "shell";
       validateTarget();
       const preparation = await preparePaneMessage(sessionId, agentTarget, guarded);
       if (!preparation?.guard) return messageRejected(preparation?.reason ?? "unknown_session");
       messageGuard = preparation.guard;
+      if ((enter || key === "enter") && textValue.startsWith("\x1b[200~") && textValue.endsWith("\x1b[201~")) {
+        // Grok and other TUIs accept the same paste bytes, but not Claude's image markers.
+        const kind = messageGuard.agentKind ?? resolveComposerAgentLabelKind(launch);
+        if (kind === "claude" || kind === "claude-codex") {
+          const lines = textValue.slice(6, -6).split(/\r?\n/);
+          for (let i = lines.length - 1; i >= 0 && IMAGE_PATH_LINE.test(lines[i]); i--) {
+            imageNames.push(lines[i].split(/[\\/]/).pop()!.replace(/\s/g, ""));
+          }
+        }
+      }
       if (guarded && (messageGuard.attentionId !== expectedAttentionId
         || messageGuard.sessionEpoch !== expectedSessionEpoch
         || messageGuard.sessionRevision !== expectedSessionRevision
@@ -2633,14 +2686,28 @@ async function sendPaneText(args: SocketArgs, expiresAt?: number, peerRequest = 
     const preferHeadless = peerRequest && peerPaneNeedsHeadlessRead(
       sessionId, verificationState.workspaces, verificationState.activeWorkspaceId,
     );
-    const beforeText = await readPaneSnapshot(sessionId, preferHeadless);
+    const imageDeadline = imageNames.length ? Math.min(Date.now() + IMAGE_PASTE_TIMEOUT_MS,
+      (expiresAt ?? Infinity) - IMAGE_PASTE_PEER_RESERVE_MS) : undefined;
+    let beforeText = await readPaneSnapshot(sessionId, preferHeadless, imageDeadline);
+    if (imageDeadline !== undefined) {
+      for (let retry = 0; retry < 2 && beforeText.text === null; retry++) {
+        if (Date.now() + SEND_CONFIRM_POLL_MS >= imageDeadline) break;
+        await waitForSendConfirmationPoll();
+        beforeText = await readPaneSnapshot(sessionId, preferHeadless, imageDeadline);
+      }
+    }
+    let imageNotice: { reason: string; message: string } | undefined;
     let beforeEnter = beforeText.text;
     let canConfirm = beforeEnter !== null;
     let targetMounted = beforeText.targetMounted;
     if (textValue) {
       const rejected = await writeBytes(textValue, messageGuard?.inputRevision ?? expectedInputRevision);
       if (rejected) return rejected;
-      const settled = await waitForTypedTextToSettle(sessionId, beforeText, preferHeadless);
+      const settled = await waitForTypedTextToSettle(sessionId, beforeText, preferHeadless, imageNames, imageDeadline);
+      if (settled.imageTimeout) imageNotice = {
+        reason: "image_load_unconfirmed",
+        message: "画像の読み込みを確認できないまま Enter を送りました。端末の入力欄に文が残っていないか確認してください。自動では再送しません",
+      };
       beforeEnter = settled.snapshot;
       canConfirm = settled.settled && beforeEnter !== null;
       targetMounted = settled.targetMounted;
@@ -2664,7 +2731,7 @@ async function sendPaneText(args: SocketArgs, expiresAt?: number, peerRequest = 
         if (evidence?.confirmed) return { sessionId, bytes, ok: true, confirmed: true, attempts: 1 };
       }
       return { sessionId, bytes, ok: false, confirmed: false, attempts: 1,
-        enterWritten: true, outcome: "unknown", reason: "submit_unconfirmed" };
+        enterWritten: true, outcome: "unknown", reason: "submit_unconfirmed", ...imageNotice };
     }
 
     if (!canConfirm || beforeEnter === null) {
@@ -2684,6 +2751,7 @@ async function sendPaneText(args: SocketArgs, expiresAt?: number, peerRequest = 
         enterWritten: true,
         outcome: "unknown",
         reason: unavailableSendReason(targetMounted),
+        ...imageNotice,
       };
     }
 

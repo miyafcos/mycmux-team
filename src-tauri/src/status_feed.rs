@@ -26,6 +26,8 @@ pub struct SessionStatus {
     pub last_monitor_at: u64,
     pub last_output_at: u64,
     pub ui_state: UiSessionState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hook_turn_active_at: Option<u64>,
 }
 
 impl SessionStatus {
@@ -40,6 +42,7 @@ impl SessionStatus {
             last_evidence_at: view.last_evidence_at,
             last_monitor_at: view.last_monitor_at,
             last_output_at: view.last_output_at,
+            hook_turn_active_at: view.hook_turn_active_at,
             ui_state,
         }
     }

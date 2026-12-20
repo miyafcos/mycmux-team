@@ -1,4 +1,8 @@
 import { create } from "zustand";
+import type { ArchiveImage, LiveSessionBrief } from "../lib/livebrief";
+import { handoffImagePreviews } from "../lib/attachmentPreviews";
+import { matchComposerMessage } from "../lib/composerMessageMatch";
+import { useLiveBriefStore } from "./liveBriefStore";
 import { mentionTokenKey, type MentionToken } from "../lib/mentionModel";
 
 export type ComposerCommandKind = "plain" | "status-request" | "answer-forward" | "continue";
@@ -18,6 +22,8 @@ export interface PaneSendDraft {
 }
 
 interface PaneSend extends PaneSendDraft {
+  // Local recovery only. Never include the question in saved or transferred drafts.
+  answerGuard?: ComposerQuestionGuard;
   moved: boolean;
   transfers?: readonly symbol[];
   provisional?: symbol;
@@ -58,10 +64,28 @@ function updatePaneSends(
  */
 export interface DashboardOptimisticMessage {
   id: string;
+  images?: readonly File[];
+  releasedImageCount?: number;
   text: string;
   createdAt: number;
   state: DashboardOptimisticMessageState;
   error: string | null;
+}
+
+// A failed or unacknowledged send can outlive its column. Bound full-size
+// receipt previews across sessions, retaining the exact send and retry text.
+function appendReceipt(current: Record<string, DashboardOptimisticMessage[]>, session: string, message: DashboardOptimisticMessage) {
+  const next = { ...current, [session]: [...(current[session] ?? []), message] };
+  if (!message.images?.length) return next;
+  let available = 8 - message.images.length;
+  const previous = Object.entries(current).flatMap(([id, messages]) =>
+    messages.filter(m => m.images?.length).map(m => ({ id, m })));
+  for (const { id, m } of previous.reverse().sort((a, b) => b.m.createdAt - a.m.createdAt)) {
+    const count = m.images!.length;
+    if (count <= available) { available -= count; continue; }
+    next[id] = next[id].map(old => old === m ? { ...old, images: undefined, releasedImageCount: count } : old);
+  }
+  return next;
 }
 
 interface DashboardRetryRequest {
@@ -72,11 +96,20 @@ interface DashboardRetryRequest {
 let nextDashboardOptimisticMessageId = 1;
 let nextDashboardRetryRequestId = 1;
 
-/** Captured only by the QuestionCard UI path; free text never creates one. */
+/** A conversation can change without changing its PTY or input revision. */
 export interface ComposerQuestionGuard {
-  questionId: string;
+  agentKind: string;
+  agentSessionId: string;
+  questionId: string | null;
   revision: number;
 }
+
+export function sameAnswerConversation(guard: ComposerQuestionGuard | undefined, brief: LiveSessionBrief | undefined): boolean {
+  return !!guard?.agentKind && !!guard.agentSessionId
+    && guard.agentKind === brief?.agentKind && guard.agentSessionId === brief.agentSessionId;
+}
+
+export const DASHBOARD_IMAGE_DRAFT_WARNING = "ダッシュボードの列に未送信の画像があります。列から送るか、画像を外してください。";
 
 /**
  * Per-session composer drafts, shared by the pane composer and the dashboard's
@@ -96,6 +129,9 @@ export interface ComposerQuestionGuard {
  */
 interface ComposerState {
   draftBySession: Record<string, string>;
+  /** Memory only. Never serialize clipboard images into shared text drafts. */
+  dashboardImagesBySession: Record<string, readonly File[]>;
+  setDashboardImages: (sessionId: string, files: readonly File[]) => void;
   paneSendsBySession: Record<string, readonly PaneSend[]>;
   /** Sessions whose terminal line was moved into the composer: nothing of them is stored in this window. */
   unpersistedBySession: Record<string, true>;
@@ -112,26 +148,64 @@ interface ComposerState {
   mentionTokensBySession: Record<string, MentionToken[]>;
   commandKindBySession: Record<string, ComposerCommandKind>;
   questionGuardBySession: Record<string, ComposerQuestionGuard | undefined>;
+  // In-memory ownership survives a column remount. Never persist IPC state.
+  pendingBySession: Record<string, { owner: symbol; mode: true | "drafting"; draftRevision?: symbol }>;
+  draftRevisionBySession: Record<string, symbol>;
+  setPendingSend: (id: string, owner: symbol, mode: boolean | "drafting") => boolean;
+  dashboardSentAtBySession: Record<string, number>;
+  dashboardEchoesBySession: Record<string, readonly string[]>;
   dashboardOptimisticMessagesBySession: Record<string, DashboardOptimisticMessage[]>;
   dashboardRetryBySession: Record<string, DashboardRetryRequest | undefined>;
-  setDraft: (sessionId: string, text: string) => void;
+  restoredMessageBySession: Record<string, string | undefined>;
+  setDraft: (sessionId: string, text: string, restoredMessageId?: string) => void;
   clearDraft: (sessionId: string) => void;
   addMentionToken: (sessionId: string, token: MentionToken) => void;
   removeMentionToken: (sessionId: string, token: MentionToken) => void;
   clearMentionTokens: (sessionId: string) => void;
   setCommandKind: (sessionId: string, kind: ComposerCommandKind) => void;
+  beginAnswer: (sessionId: string, brief: LiveSessionBrief | undefined) => void;
   setQuestionGuard: (sessionId: string, guard: ComposerQuestionGuard | null) => void;
-  addDashboardOptimisticMessage: (sessionId: string, text: string) => string;
+  addDashboardOptimisticMessage: (sessionId: string, text: string, images?: readonly File[]) => string;
   setDashboardOptimisticMessageState: (sessionId: string, messageId: string, state: DashboardOptimisticMessageState, error?: string | null) => void;
-  collapseDashboardOptimisticMessages: (sessionId: string, transcriptMessages: readonly { text: string; occurredAt: number }[]) => void;
+  collapseDashboardOptimisticMessages: (sessionId: string, transcriptMessages: readonly { text: string; occurredAt: number; occurrenceId?: string; images?: readonly ArchiveImage[] }[]) => void;
   requestDashboardOptimisticRetry: (sessionId: string, messageId: string) => void;
   consumeDashboardOptimisticRetry: (sessionId: string, requestId: number) => void;
 }
 
+// An empty selection is not a draft for the previous conversation. Check
+// before the first edit too, since the dashboard can be closed during a switch.
+export function isStaleEmptyAnswer(state: ComposerState, sessionId: string): boolean {
+  if (state.commandKindBySession[sessionId] !== "answer-forward" || state.draftBySession[sessionId]
+    || state.dashboardImagesBySession[sessionId]?.length) return false;
+  const brief = useLiveBriefStore.getState().briefsBySession[sessionId];
+  return brief?.ptySessionId === sessionId && !!brief.agentKind && !!brief.agentSessionId
+    && !sameAnswerConversation(state.questionGuardBySession[sessionId], brief);
+}
+
+function withoutAnswer(state: ComposerState, sessionId: string) {
+  const questionGuardBySession = { ...state.questionGuardBySession };
+  delete questionGuardBySession[sessionId];
+  return {
+    commandKindBySession: { ...state.commandKindBySession, [sessionId]: "plain" as const },
+    questionGuardBySession,
+  };
+}
+
 const outgoingBySession = new Map<string, Set<symbol>>();
+
+export function dashboardRetryBusy(state: ComposerState, sessionId: string): boolean {
+  return !!state.pendingBySession[sessionId] || !!state.dashboardRetryBySession[sessionId];
+}
 
 export const useComposerStore = create<ComposerState>((set, get) => ({
   draftBySession: {},
+  dashboardImagesBySession: {},
+  setDashboardImages: (sessionId, files) => set(state => {
+    const dashboardImagesBySession = { ...state.dashboardImagesBySession };
+    if (files.length) dashboardImagesBySession[sessionId] = files;
+    else delete dashboardImagesBySession[sessionId];
+    return { dashboardImagesBySession, ...(isStaleEmptyAnswer(state, sessionId) && withoutAnswer(state, sessionId)) };
+  }),
   paneSendsBySession: {},
   unpersistedBySession: {},
   markSessionUnpersisted: (sessionId) => set(state => state.unpersistedBySession[sessionId]
@@ -141,13 +215,18 @@ export const useComposerStore = create<ComposerState>((set, get) => ({
     const draft = { sessionId, id: crypto.randomUUID(), text };
     const transfers = outgoingBySession.get(sessionId);
     const savable = get().unpersistedBySession[sessionId] ? undefined : true;
-    set(state => ({
-      paneSendsBySession: {
-        ...state.paneSendsBySession,
-        [sessionId]: [...(state.paneSendsBySession[sessionId] ?? NO_PANE_SENDS),
-          { ...draft, moved: false, transfers: transfers ? [...transfers] : undefined, savable }],
-      },
-    }));
+    set(state => {
+      const answerGuard = state.commandKindBySession[sessionId] === "answer-forward" && state.draftBySession[sessionId] === text
+        ? state.questionGuardBySession[sessionId] : undefined;
+      return {
+        ...(answerGuard && withoutAnswer(state, sessionId)),
+        paneSendsBySession: {
+          ...state.paneSendsBySession,
+          [sessionId]: [...(state.paneSendsBySession[sessionId] ?? NO_PANE_SENDS),
+            { ...draft, answerGuard, moved: false, transfers: transfers ? [...transfers] : undefined, savable }],
+        },
+      };
+    });
     return draft;
   },
   finishPaneSend: ({ id, sessionId, text }, result) => set(state => {
@@ -164,6 +243,10 @@ export const useComposerStore = create<ComposerState>((set, get) => ({
     const existing = state.draftBySession[sessionId];
     return {
       paneSendsBySession,
+      ...(current.answerGuard && {
+        commandKindBySession: { ...state.commandKindBySession, [sessionId]: "answer-forward" as const },
+        questionGuardBySession: { ...state.questionGuardBySession, [sessionId]: current.answerGuard },
+      }),
       draftBySession: { ...state.draftBySession, [sessionId]: existing ? `${text}\n${existing}` : text },
     };
   }),
@@ -247,15 +330,39 @@ export const useComposerStore = create<ComposerState>((set, get) => ({
   commandKindBySession: {},
   questionGuardBySession: {},
   dashboardOptimisticMessagesBySession: {},
+  pendingBySession: {},
+  draftRevisionBySession: {},
+  setPendingSend: (id, owner, mode) => {
+    const current = get().pendingBySession[id];
+    if (mode ? !!current : current?.owner !== owner) return false;
+    set(state => {
+      const pendingBySession = { ...state.pendingBySession };
+      if (mode) pendingBySession[id] = { owner, mode, draftRevision: state.draftRevisionBySession[id] };
+      else delete pendingBySession[id];
+      return { pendingBySession };
+    });
+    return true;
+  },
+  dashboardSentAtBySession: {},
+  dashboardEchoesBySession: {},
   dashboardRetryBySession: {},
-  setDraft: (sessionId, text) => set((state) => ({
+  restoredMessageBySession: {},
+  setDraft: (sessionId, text, restoredMessageId) => set((state) => ({
+    ...(isStaleEmptyAnswer(state, sessionId) && withoutAnswer(state, sessionId)),
     draftBySession: { ...state.draftBySession, [sessionId]: text },
+    draftRevisionBySession: { ...state.draftRevisionBySession, [sessionId]: Symbol() },
+    restoredMessageBySession: state.restoredMessageBySession[sessionId] === restoredMessageId
+      ? state.restoredMessageBySession : { ...state.restoredMessageBySession, [sessionId]: restoredMessageId },
   })),
   clearDraft: (sessionId) => set((state) => {
     if (!(sessionId in state.draftBySession)) return state;
     const draftBySession = { ...state.draftBySession };
+    const restoredMessageBySession = { ...state.restoredMessageBySession };
     delete draftBySession[sessionId];
-    return { draftBySession };
+    delete restoredMessageBySession[sessionId];
+    const draftRevisionBySession = { ...state.draftRevisionBySession };
+    delete draftRevisionBySession[sessionId];
+    return { draftBySession, restoredMessageBySession, draftRevisionBySession };
   }),
   addMentionToken: (sessionId, token) => set((state) => {
     const current = state.mentionTokensBySession[sessionId] ?? [];
@@ -277,26 +384,35 @@ export const useComposerStore = create<ComposerState>((set, get) => ({
   setCommandKind: (sessionId, kind) => set((state) => ({
     commandKindBySession: { ...state.commandKindBySession, [sessionId]: kind },
   })),
+  beginAnswer: (sessionId, brief) => set(state => ({
+    commandKindBySession: { ...state.commandKindBySession, [sessionId]: "answer-forward" },
+    questionGuardBySession: {
+      ...state.questionGuardBySession,
+      [sessionId]: brief?.ptySessionId === sessionId ? {
+        agentKind: brief.agentKind, agentSessionId: brief.agentSessionId,
+        questionId: brief.promptEventId, revision: brief.ptyInputRevision,
+      } : undefined,
+    },
+  })),
   setQuestionGuard: (sessionId, guard) => set((state) => {
     const questionGuardBySession = { ...state.questionGuardBySession };
     if (guard) questionGuardBySession[sessionId] = guard;
     else delete questionGuardBySession[sessionId];
     return { questionGuardBySession };
   }),
-  addDashboardOptimisticMessage: (sessionId, text) => {
+  addDashboardOptimisticMessage: (sessionId, text, images) => {
     const id = `dashboard-optimistic-${Date.now()}-${nextDashboardOptimisticMessageId++}`;
     const message: DashboardOptimisticMessage = {
       id,
       text,
+      ...(images?.length ? { images } : {}),
       createdAt: Date.now(),
       state: "sending",
       error: null,
     };
     set((state) => ({
-      dashboardOptimisticMessagesBySession: {
-        ...state.dashboardOptimisticMessagesBySession,
-        [sessionId]: [...(state.dashboardOptimisticMessagesBySession[sessionId] ?? []), message],
-      },
+      dashboardSentAtBySession: { ...state.dashboardSentAtBySession, [sessionId]: message.createdAt },
+      dashboardOptimisticMessagesBySession: appendReceipt(state.dashboardOptimisticMessagesBySession, sessionId, message),
     }));
     return id;
   },
@@ -308,29 +424,58 @@ export const useComposerStore = create<ComposerState>((set, get) => ({
     dashboardOptimisticMessagesBySession[sessionId] = current.map((message) => (
       message.id === messageId ? { ...message, state: nextState, error } : message
     ));
+    if (nextState === "failed" && state.dashboardSentAtBySession[sessionId] === current[index].createdAt) {
+      const dashboardSentAtBySession = { ...state.dashboardSentAtBySession };
+      delete dashboardSentAtBySession[sessionId];
+      return { dashboardOptimisticMessagesBySession, dashboardSentAtBySession };
+    }
     return { dashboardOptimisticMessagesBySession };
   }),
   collapseDashboardOptimisticMessages: (sessionId, transcriptMessages) => set((state) => {
     const current = state.dashboardOptimisticMessagesBySession[sessionId] ?? [];
-    const remaining = current.filter((message) => !transcriptMessages.some((transcript) => (
-      transcript.occurredAt >= message.createdAt && transcript.text.trim() === message.text.trim()
-    )));
+    if (!current.length) return state;
+    // Distinct sends can have identical text. Replaying the same history page
+    // must not acknowledge a second send or remove its retry button.
+    const used = new Set(state.dashboardEchoesBySession[sessionId]);
+    const remaining = [...current];
+    for (const [index, transcript] of transcriptMessages.entries()) {
+      const key = transcript.occurrenceId ?? JSON.stringify([transcript.occurredAt, index, transcript.text]);
+      if (used.has(key)) continue;
+      let match = -1;
+      for (const [i, message] of remaining.entries()) {
+        const eligible = message.state !== "failed" && transcript.occurredAt >= message.createdAt;
+        if (!eligible) continue;
+        const kind = matchComposerMessage(message.text, transcript.text);
+        if (kind === "exact") { match = i; break; }
+        if (kind === "rewritten" && match < 0) match = i;
+      }
+      if (match < 0) continue;
+      used.add(key);
+      const files = remaining[match].images;
+      if (files?.length && transcript.images?.length) handoffImagePreviews(transcript.images, files);
+      remaining.splice(match, 1);
+    }
     if (remaining.length === current.length) return state;
     const dashboardOptimisticMessagesBySession = { ...state.dashboardOptimisticMessagesBySession };
+    const dashboardEchoesBySession = { ...state.dashboardEchoesBySession };
     if (remaining.length) dashboardOptimisticMessagesBySession[sessionId] = remaining;
     else delete dashboardOptimisticMessagesBySession[sessionId];
-    return { dashboardOptimisticMessagesBySession };
+    dashboardEchoesBySession[sessionId] = [...used].slice(-512);
+    return { dashboardOptimisticMessagesBySession, dashboardEchoesBySession };
   }),
   requestDashboardOptimisticRetry: (sessionId, messageId) => set((state) => {
+    if (dashboardRetryBusy(state, sessionId)) return state;
     const current = state.dashboardOptimisticMessagesBySession[sessionId] ?? [];
     const message = current.find((item) => item.id === messageId);
     if (!message || message.state !== "failed") return state;
+    const createdAt = Date.now();
     const dashboardOptimisticMessagesBySession = {
       ...state.dashboardOptimisticMessagesBySession,
-      [sessionId]: current.map((item) => item.id === messageId ? { ...item, state: "sending" as const, error: null } : item),
+      [sessionId]: current.map((item) => item.id === messageId ? { ...item, createdAt, state: "sending" as const, error: null } : item),
     };
     return {
       dashboardOptimisticMessagesBySession,
+      dashboardSentAtBySession: { ...state.dashboardSentAtBySession, [sessionId]: createdAt },
       dashboardRetryBySession: {
         ...state.dashboardRetryBySession,
         [sessionId]: { messageId, requestId: nextDashboardRetryRequestId++ },

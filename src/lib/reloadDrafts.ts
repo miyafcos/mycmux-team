@@ -1,4 +1,5 @@
 import { useComposerStore, type PaneSendDraft } from "../stores/composerStore";
+import { DASHBOARD_INBOX_COLUMN_ID } from "../stores/dashboardViewStore";
 import { useWorkspaceListStore } from "../stores/workspaceListStore";
 import type { Workspace } from "../types";
 import { loadReloadDrafts, putReloadDraft } from "./ipc";
@@ -84,6 +85,9 @@ export function installReloadDraftPersistence(): () => void {
   purgeLegacyStorage();
 
   let tabs = new Map<string, string>();
+  // Clipboard files outlive closed tabs in the composer store. Only this
+  // window's current tabs and its inbox participate in reload preparation.
+  let imageSessions = new Set<string>();
   let restoring = false;
   let disposed = false;
   let loaded = false;
@@ -211,6 +215,13 @@ export function installReloadDraftPersistence(): () => void {
   const syncTabs = (workspaces: readonly Workspace[]): void => {
     const previous = tabs;
     tabs = terminalTabs(workspaces);
+    const current = new Set([DASHBOARD_INBOX_COLUMN_ID]);
+    for (const workspace of workspaces) for (const pane of workspace.panes) {
+      for (const tab of pane.tabs) current.add(tab.sessionId);
+    }
+    const images = useComposerStore.getState().dashboardImagesBySession;
+    if (Object.keys(images).some(id => current.has(id) !== imageSessions.has(id))) generation += 1;
+    imageSessions = current;
     for (const [sessionId, tabId] of previous) {
       if (tabs.get(sessionId) === tabId) continue;
       generation += 1;
@@ -232,9 +243,17 @@ export function installReloadDraftPersistence(): () => void {
     if (state.workspaces !== previous.workspaces) syncTabs(state.workspaces);
   });
   const stopComposer = useComposerStore.subscribe((state, previous) => {
-    if (restoring || (state.draftBySession === previous.draftBySession
+    if (restoring) return;
+    const inbox = DASHBOARD_INBOX_COLUMN_ID;
+    if (state.draftBySession[inbox] !== previous.draftBySession[inbox]
+      || state.mentionTokensBySession[inbox] !== previous.mentionTokensBySession[inbox]
+      || (state.dashboardImagesBySession !== previous.dashboardImagesBySession
+        && [...imageSessions].some(id => state.dashboardImagesBySession[id] !== previous.dashboardImagesBySession[id]))) {
+      generation += 1;
+    }
+    if (state.draftBySession === previous.draftBySession
       && state.paneSendsBySession === previous.paneSendsBySession
-      && state.unpersistedBySession === previous.unpersistedBySession)) return;
+      && state.unpersistedBySession === previous.unpersistedBySession) return;
     for (const sessionId of tabs.keys()) {
       const text = state.draftBySession[sessionId];
       const oldText = previous.draftBySession[sessionId];
@@ -288,6 +307,8 @@ export function installReloadDraftPersistence(): () => void {
       await Promise.all(Array.from(outbox, ([tabId, write]) => send(tabId, write)));
       if (latest !== generation) continue;
       const composer = useComposerStore.getState();
+      if (composer.draftBySession[DASHBOARD_INBOX_COLUMN_ID] || composer.mentionTokensBySession[DASHBOARD_INBOX_COLUMN_ID]?.length
+        || [...imageSessions].some(id => composer.dashboardImagesBySession[id]?.length)) return false;
       const excluded = [...tabs.keys()].some(id =>
         (composer.unpersistedBySession[id] && composer.draftBySession[id]) ||
         composer.paneSendsBySession[id]?.some(draft => draft.savable !== true));

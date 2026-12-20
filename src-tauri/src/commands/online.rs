@@ -229,9 +229,10 @@ impl SavepointManifest {
                 session_id: session_id.to_string(),
             }),
             (Some(SavepointAgentKind::ClaudeCodex), Some(session_id), None)
-                if self.agent_session_id.as_deref() == Some(session_id)
-                    && self.claude_session_id.is_none()
-                    && super::online_publish::is_hybrid_manifest_uuid(session_id) =>
+                if super::online_publish::is_hybrid_manifest_uuid(session_id)
+                    && (session_id.len() == 36
+                        || (self.agent_session_id.as_deref() == Some(session_id)
+                            && self.claude_session_id.is_none())) =>
             {
                 Ok(SavepointIdentity {
                     kind: SavepointAgentKind::ClaudeCodex,

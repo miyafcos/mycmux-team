@@ -424,9 +424,7 @@ def main(argv: list[str] | None = None) -> int:
             live = args.home.expanduser() / ".claude" / "skills" / name
             source, dest = (live, PACK / name) if args.from_live else (PACK / name, live)
             if not source.is_dir():
-                if args.from_live:
-                    # Pack-maintained skills (mycmux-collab) may not be installed live;
-                    # keep the bundled copy, as --check does.
+                if args.from_live and name == "mycmux-collab":
                     print(f"SKIP live {name}: not installed; bundled copy kept")
                     continue
                 raise ValueError(f"source missing: {source}")

@@ -9,7 +9,7 @@ const readers:TranscriptHistoryReader[]=[];
 let sequence=0;
 function descriptor():TranscriptDescriptor { return {ptySessionId:`pty-${++sequence}`,tabId:`tab-${sequence}`,expectedAgentKind:"claude",expectedAgentSessionId:`id-${sequence}`}; }
 function item(n:number):ArchiveItem { return {occurrenceId:`g:${n}`,sourceStart:String(n*100),sourceEnd:String(n*100+100),slot:0,kind:"user",timestamp:null,text:`message ${n}`,bodyRef:null,callId:null,tool:null,target:null,aliases:[`native-${n}`]}; }
-function page(from:number,to:number,patch:Partial<TranscriptPage>={}):TranscriptPage { return {readerId:"reader",sourceGeneration:"g",snapshotEnd:"100000",items:Array.from({length:to-from},(_,n)=>item(from+n)),olderCursor:from?`older-${from}`:null,newerCursor:`newer-${to}`,latestCursor:"latest",scanContinuation:null,reachedStart:from===0,reachedFence:to===1000,diagnostics:[],...patch}; }
+function page(from:number,to:number,patch:Partial<TranscriptPage>={}):TranscriptPage { return {readerId:"reader",sourceGeneration:"g",snapshotEnd:"100000",items:Array.from({length:to-from},(_,n)=>item(from+n)),olderCursor:from?`older-${from}`:null,newerCursor:`newer-${to}`,startCursor:"start",latestCursor:"latest",scanContinuation:null,reachedStart:from===0,reachedFence:to===1000,diagnostics:[],...patch}; }
 async function settled(reader:TranscriptHistoryReader):Promise<void> { for(let n=0;n<100;n++){await new Promise((r)=>setTimeout(r,0));if(!reader.snapshot.loading)return;}throw new Error("reader did not settle"); }
 beforeEach(()=>{mocks.invoke.mockReset();mocks.invoke.mockImplementation(async(command:string)=>{if(command==="close_transcript_history")return null;if(command==="open_transcript_history")return page(900,1000);throw new Error(command);});});
 afterEach(()=>{for(const reader of readers.splice(0))reader.dispose();vi.useRealTimers();});
@@ -34,7 +34,7 @@ describe("bounded archive consumers",()=>{
     await r.load("newer");expect(r.snapshot.items[0].text).toBe("message 200");expect(r.snapshot.items[499].text).toBe("message 699");expect(archiveCacheStats().bytes).toBeLessThanOrEqual(16*1024*1024);
   });
   it("continues the same opaque context token without memoizing a partial reply forever",async()=>{
-    let calls=0;mocks.invoke.mockImplementation(async(c:string)=>{if(c==="open_transcript_history")return page(990,1000,{items:[item(999)],olderCursor:null,newerCursor:null,latestCursor:null,scanContinuation:"context"});if(c==="read_transcript_history_page"){calls++;return calls<3?page(990,1000,{items:[item(999)],olderCursor:null,newerCursor:null,latestCursor:null,scanContinuation:"context"}):page(990,1000);}return null;});
+    let calls=0;mocks.invoke.mockImplementation(async(c:string)=>{if(c==="open_transcript_history")return page(990,1000,{items:[item(999)],olderCursor:null,newerCursor:null,startCursor:null,latestCursor:null,scanContinuation:"context"});if(c==="read_transcript_history_page"){calls++;return calls<3?page(990,1000,{items:[item(999)],olderCursor:null,newerCursor:null,startCursor:null,latestCursor:null,scanContinuation:"context"}):page(990,1000);}return null;});
     const r=reader();await settled(r);expect(calls).toBe(3);expect(r.snapshot.items).toHaveLength(10);expect(new Set(r.snapshot.items.map((i)=>i.occurrenceId)).size).toBe(10);
   });
   it("closes a delayed initial response and never revives the disposed view",async()=>{
@@ -73,10 +73,82 @@ describe("bounded archive consumers",()=>{
     expect(r.snapshot.items).toHaveLength(100);expect(r.snapshot.notice).toBeNull();
     expect(mocks.invoke.mock.calls.filter(([c])=>c==="read_transcript_history_page").length).toBeGreaterThan(5);
   });
+  it("validates at the signed end after a start jump and only reuses an unchanged complete tail", async () => {
+    const r = reader();
+    await settled(r);
+    const end = r.snapshot.pages[0];
+    let grew = false;
+    mocks.invoke.mockReset().mockImplementation(async (command: string, args) => {
+      if (command === "refresh_transcript_history_tail") {
+        expect(args.afterCursor).toBe("newer-1000");
+        return grew ? page(1000, 1002, { reachedFence: true, snapshotEnd: "100200", latestCursor: "end-1002" })
+          : page(1000, 1000);
+      }
+      if (command !== "read_transcript_history_page") return null;
+      if (args.request.cursor === "start") return page(0, 100);
+      expect(args.request.cursor).toBe("end-1002");
+      return page(902, 1002, { reachedFence: true, snapshotEnd: "100200", latestCursor: "end-1002" });
+    });
+    expect(await r.first()).toBe(true);
+    await r.latest();
+    expect(mocks.invoke).toHaveBeenCalledTimes(2);
+    expect(r.snapshot.pages[0]).toBe(end);
+    expect(r.snapshot.following).toBe(true);
+    grew = true;
+    expect(await r.first()).toBe(true);
+    await r.latest();
+    expect(r.snapshot.items.at(-1)?.text).toBe("message 1001");
+    expect(r.snapshot.pages).toHaveLength(1);
+    expect(r.snapshot.error).toBeNull();
+  });
+
+  it("does not restore a cached end when validation fails", async () => {
+    const r = reader();
+    await settled(r);
+    mocks.invoke.mockResolvedValueOnce(page(0, 100));
+    expect(await r.first()).toBe(true);
+    mocks.invoke.mockRejectedValueOnce("cursorExpired");
+    await r.latest();
+    expect(r.snapshot.items[0].text).toBe("message 0");
+    expect(r.snapshot.error).toBe("cursorExpired");
+    expect(r.snapshot.status).toBe("frozen");
+  });
+
+  it("replaces a long transcript with just one start-page request", async () => {
+    const d = descriptor();
+    const tail = page(999900, 1000000, { snapshotEnd: "100000000", reachedFence: true });
+    mocks.invoke.mockImplementation(async (command: string) => command === "open_transcript_history" ? tail : null);
+    const r = reader(d), peer = reader(d);
+    await settled(r); await settled(peer);
+    mocks.invoke.mockClear().mockResolvedValue(page(0, 100, { snapshotEnd: tail.snapshotEnd }));
+    expect(await r.first()).toBe(true);
+    expect(mocks.invoke).toHaveBeenCalledTimes(1);
+    expect(mocks.invoke).toHaveBeenCalledWith("read_transcript_history_page", { request: { readerId: "reader", cursor: "start", limit: 100 } });
+    expect(r.snapshot.pages).toHaveLength(1);
+    expect(r.snapshot.items[0].text).toBe("message 0");
+    expect(r.snapshot.following).toBe(false);
+    expect(peer.snapshot.items[0].text).toBe("message 999900");
+    expect(await r.first()).toBe(true);
+    expect(mocks.invoke).toHaveBeenCalledTimes(1);
+  });
+  it("keeps the previous window when the start request is cancelled or expires", async () => {
+    const r = reader(); await settled(r);
+    const items = r.snapshot.items;
+    mocks.invoke.mockResolvedValueOnce(page(0, 100));
+    const pending = r.first(); r.cancelSearch();
+    expect(await pending).toBe(false);
+    expect(r.snapshot.items).toBe(items);
+    expect(r.snapshot.loading).toBeNull();
+    const fresh = reader(); await settled(fresh);
+    mocks.invoke.mockRejectedValueOnce("cursorExpired");
+    expect(await fresh.first()).toBe(false);
+    expect(fresh.snapshot.error).toBe("cursorExpired");
+    expect(fresh.snapshot.items[0].text).toBe("message 900");
+  });
   it("chooses the latest label occurrence and stops a busy first-search without spinning",async()=>{
     const r=reader();await settled(r);expect((await r.find((i)=>i.kind==="user"))?.text).toBe("message 999");
-    mocks.invoke.mockRejectedValue(new Error("readerBusy"));expect(await r.first()).toBe(false);expect(r.snapshot.notice).toBe("searchPaused");
-    expect(mocks.invoke.mock.calls.filter(([c])=>c==="read_transcript_history_page")).toHaveLength(1);
+    mocks.invoke.mockRejectedValue(new Error("readerBusy"));expect(await r.first()).toBe(false);expect(r.snapshot.notice).toBe("readerBusy");
+    expect(mocks.invoke.mock.calls.filter(([c])=>c==="read_transcript_history_page")).toHaveLength(3);
   });
   it("drains bounded body verification before exposing text and aborts when the viewer closes",async()=>{
     const r=reader();await settled(r);let count=0;

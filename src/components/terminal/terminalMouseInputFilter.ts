@@ -10,11 +10,31 @@ export type FilteredTerminalInput = {
 };
 
 const terminalMouseModeOutputTailBySession = new Map<string, string>();
+const resyncMouseTails = new Set<string>();
+
+// xterm selects a tracking protocol and an encoding independently. Wheel
+// forwarding has its own, deliberately more permissive compatibility rules.
+interface ClickMode {
+  tracking?: "9" | "1000" | "1002" | "1003";
+  encoding?: "1006" | "1016";
+  continuity?: symbol;
+}
+const clickModes = new Map<string, ClickMode>();
 const terminalMouseReportModeBySession = new Set<string>();
 const terminalSgrMouseReportBySession = new Set<string>();
 
-registerTerminalCacheEvictionCleanup((sessionId) => {
+export function hasTerminalClickMode(sessionId: string): boolean {
+  return clickModes.get(sessionId)?.continuity !== undefined;
+}
+
+export function resetTerminalMouseModeStream(sessionId: string): void {
   terminalMouseModeOutputTailBySession.delete(sessionId);
+  resyncMouseTails.delete(sessionId);
+  clickModes.delete(sessionId);
+}
+
+registerTerminalCacheEvictionCleanup((sessionId) => {
+  resetTerminalMouseModeStream(sessionId);
   terminalMouseReportModeBySession.delete(sessionId);
   terminalSgrMouseReportBySession.delete(sessionId);
 });
@@ -52,7 +72,7 @@ function stripTerminalFocusInputSequences(data: string): string {
 }
 
 const TERMINAL_MOUSE_MODE_PARAMS = new Set(["9", "1000", "1002", "1003", "1005", "1006", "1007", "1015", "1016"]);
-const TERMINAL_MOUSE_MODE_CONTROL_SEQUENCE_RE = /\x1b\[\?([0-9;]+)([hl])/g;
+const TERMINAL_MOUSE_MODE_CONTROL_SEQUENCE_RE = /\x1b(?:\[\?([0-9;]+)([hl])|c)/g;
 const TERMINAL_MOUSE_MODE_CONTROL_PARTIAL_RE = /\x1b(?:\[\??[0-9;]*)?$/;
 const TERMINAL_MOUSE_REPORT_PARAMS = new Set(["9", "1000", "1002", "1003", "1005", "1006", "1015", "1016"]);
 
@@ -69,10 +89,40 @@ function updateTerminalMouseReportMode(sessionId: string | undefined, parts: str
   terminalSgrMouseReportBySession.delete(sessionId);
 }
 
+function updateClickMode(sessionId: string, parts: string[], enabled: boolean): void {
+  const previous = clickModes.get(sessionId);
+  let { tracking, encoding, continuity } = previous ?? {};
+  for (const part of parts) {
+    switch (part) {
+      case "9": case "1000": case "1002": case "1003":
+        tracking = enabled ? part : undefined;
+        break;
+      case "1006": case "1016":
+        encoding = enabled ? part : undefined;
+        break;
+      default: continue;
+    }
+    if (encoding === "1006" && tracking !== undefined && tracking !== "9") continuity ??= Symbol();
+    else continuity = undefined;
+  }
+  if (tracking !== previous?.tracking || encoding !== previous?.encoding || continuity !== previous?.continuity) {
+    clickModes.set(sessionId, { tracking, encoding, continuity });
+  }
+}
+
 export function stripTerminalMouseModeControlSequences(data: string, sessionId?: string): string {
-  return data.replace(TERMINAL_MOUSE_MODE_CONTROL_SEQUENCE_RE, (sequence, params: string, final: string) => {
+  return stripMouseControls(data, sessionId, 0);
+}
+
+function stripMouseControls(data: string, sessionId: string | undefined, wheelFrom: number): string {
+  return data.replace(TERMINAL_MOUSE_MODE_CONTROL_SEQUENCE_RE, (sequence, params: string, final: string, offset: number) => {
+    if (sequence === "\x1bc") { // RIS resets both mouse settings. Let xterm reset its screen too.
+      if (sessionId) clickModes.delete(sessionId);
+      return sequence;
+    }
     const parts = params.split(";").filter(Boolean);
-    updateTerminalMouseReportMode(sessionId, parts, final);
+    if (sessionId) updateClickMode(sessionId, parts, final === "h");
+    if (offset >= wheelFrom) updateTerminalMouseReportMode(sessionId, parts, final);
     const remaining = parts.filter((part) => !TERMINAL_MOUSE_MODE_PARAMS.has(part));
     if (remaining.length === parts.length) return sequence;
     return remaining.length === 0 ? "" : `\x1b[?${remaining.join(";")}${final}`;
@@ -91,7 +141,25 @@ export function createTerminalMouseModeControlFilter(): (data: string) => string
 }
 
 export function stripTerminalMouseModeControlSequencesForSession(sessionId: string, data: string): string {
+  return stripSessionMouseControls(sessionId, data, true);
+}
+
+export function stripTerminalMouseModeControlSequencesForResync(
+  sessionId: string, data: string, persistedChars = 0,
+): string {
+  if (!persistedChars) return stripSessionMouseControls(sessionId, data, false);
+  // A saved prefix belongs to an earlier process. Even its final incomplete
+  // escape must not be completed by the first bytes from the new process.
+  const replayText = data.slice(0, persistedChars).replace(TERMINAL_MOUSE_MODE_CONTROL_PARTIAL_RE, "");
+  return stripTerminalMouseModeControlSequences(replayText)
+    + stripSessionMouseControls(sessionId, data.slice(persistedChars), false);
+}
+
+function stripSessionMouseControls(sessionId: string, data: string, live: boolean): string {
   const pendingTail = terminalMouseModeOutputTailBySession.get(sessionId) ?? "";
+  // A DECSET/DECRST may straddle the snapshot and the next live batch. Strip
+  // it once, but only wholly live sequences may change the legacy wheel flags.
+  const wheelFrom = !live ? Infinity : resyncMouseTails.has(sessionId) ? pendingTail.length : 0;
   const combined = `${pendingTail}${data}`;
   const partialMatch = TERMINAL_MOUSE_MODE_CONTROL_PARTIAL_RE.exec(combined);
   const partialTail = partialMatch?.[0] ?? "";
@@ -101,7 +169,9 @@ export function stripTerminalMouseModeControlSequencesForSession(sessionId: stri
   } else {
     terminalMouseModeOutputTailBySession.delete(sessionId);
   }
-  return stripTerminalMouseModeControlSequences(ready, sessionId);
+  if (partialTail && ready.length < wheelFrom) resyncMouseTails.add(sessionId);
+  else resyncMouseTails.delete(sessionId);
+  return stripMouseControls(ready, sessionId, wheelFrom);
 }
 
 function hasTerminalUserInput(data: string): boolean {
@@ -210,17 +280,27 @@ function wheelDeltaToTerminalLines(event: WheelEvent, rows: number): number {
   return direction * Math.max(1, Math.round(Math.abs(lines)));
 }
 
+type TerminalSize = Pick<Terminal, "cols" | "rows">;
+type GridRect = Pick<DOMRect, "left" | "top" | "width" | "height">;
+type MousePoint = Pick<MouseEvent, "clientX" | "clientY">;
+
+function sgrMouseCell({ cols, rows }: TerminalSize, rect: GridRect, event: MousePoint): string | null {
+  if (cols <= 0 || rows <= 0 || rect.width <= 0 || rect.height <= 0) return null;
+  // Multiply first: (290 / 1000) * 100 rounds below 29 at the cell boundary.
+  const col = Math.min(cols, Math.max(1, Math.floor((event.clientX - rect.left) * cols / rect.width) + 1));
+  const row = Math.min(rows, Math.max(1, Math.floor((event.clientY - rect.top) * rows / rect.height) + 1));
+  return `${col};${row}`;
+}
+
 function wheelEventToSgrMouseReport(currentTerm: Terminal, event: WheelEvent, lines: number): string | null {
   const element = currentTerm.element;
-  if (!element || currentTerm.cols <= 0 || currentTerm.rows <= 0) return null;
-  const rect = element.getBoundingClientRect();
-  if (rect.width <= 0 || rect.height <= 0) return null;
-  const col = Math.min(currentTerm.cols, Math.max(1, Math.floor(((event.clientX - rect.left) / rect.width) * currentTerm.cols) + 1));
-  const row = Math.min(currentTerm.rows, Math.max(1, Math.floor(((event.clientY - rect.top) / rect.height) * currentTerm.rows) + 1));
+  if (!element) return null;
+  const cell = sgrMouseCell(currentTerm, element.getBoundingClientRect(), event);
+  if (!cell) return null;
   const baseButton = event.deltaY < 0 ? 64 : 65;
   const button = baseButton + (event.shiftKey ? 4 : 0) + (event.altKey ? 8 : 0) + (event.ctrlKey ? 16 : 0);
   const repeats = Math.min(12, Math.max(1, Math.abs(lines)));
-  return `\x1b[<${button};${col};${row}M`.repeat(repeats);
+  return `\x1b[<${button};${cell}M`.repeat(repeats);
 }
 
 export function shouldForwardWheelToApplication(
@@ -306,5 +386,136 @@ export function attachTerminalWheelScroll(container: HTMLElement, currentTerm: T
       window.removeEventListener("pointerup", pointerUp, true); window.removeEventListener("pointercancel", pointerCancel, true);
       if (boundaryFrame !== null) cancelAnimationFrame(boundaryFrame); pointerCancel();
     }
+  };
+}
+
+const MAX_CLICK_DISTANCE_PX = 4;
+
+type ClickModifiers = Pick<MouseEvent, "shiftKey" | "ctrlKey" | "altKey" | "metaKey">;
+
+function isPlainClickMotion(event: ClickModifiers, distance: number): boolean {
+  return distance <= MAX_CLICK_DISTANCE_PX && !event.shiftKey && !event.ctrlKey && !event.altKey && !event.metaKey;
+}
+
+interface TerminalClick {
+  activeBufferType: "normal" | "alternate";
+  mouseReportingEnabled: boolean;
+  sgrEnabled: boolean;
+  event: ClickModifiers & Pick<PointerEvent, "pointerType" | "isPrimary" | "button">;
+  distance: number;
+  hasSelection: boolean;
+  onLink: boolean;
+  insideGrid: boolean;
+}
+
+export function shouldForwardClickToApplication(click: TerminalClick): boolean {
+  const { event } = click;
+  return click.activeBufferType === "alternate" && click.mouseReportingEnabled && click.sgrEnabled
+    && event.pointerType === "mouse" && event.isPrimary && event.button === 0
+    && isPlainClickMotion(event, click.distance) && !click.hasSelection && !click.onLink && click.insideGrid;
+}
+
+export function clickToSgrMouseReport(size: TerminalSize, rect: GridRect, event: MousePoint): string | null {
+  const cell = sgrMouseCell(size, rect, event);
+  return cell ? `\x1b[<0;${cell}M\x1b[<0;${cell}m` : null;
+}
+
+export function attachTerminalClick(
+  currentTerm: Terminal,
+  sessionId: string,
+  currentRevision: () => number | null,
+  send: (report: string) => void,
+): () => void {
+  // Listen on the grid, outside the scrollbar, composer and turn chip. Its width
+  // excludes the space xterm reserves for the scrollbar when fitting columns.
+  const screen = currentTerm.element?.querySelector<HTMLElement>(".xterm-screen");
+  if (!screen) return () => {};
+  const doc = screen.ownerDocument;
+  const view = doc.defaultView;
+  let start: { event: PointerEvent; revision: number; mode: ClickMode; rect: GridRect; cols: number; rows: number } | null = null;
+
+  const cancel = () => {
+    if (!start) return;
+    start = null;
+    doc.removeEventListener("focusin", onFocusIn, true);
+  };
+  const onFocusIn = (event: FocusEvent) => {
+    if (!(event.target instanceof Node) || !currentTerm.element?.contains(event.target)) cancel();
+  };
+  const distance = (a: MousePoint, b: MousePoint) => Math.hypot(b.clientX - a.clientX, b.clientY - a.clientY);
+  const hasSelection = () => {
+    const selection = screen.ownerDocument.getSelection();
+    return currentTerm.hasSelection() || !!(selection && !selection.isCollapsed && selection.containsNode(screen, true));
+  };
+  const clickGrid = (event: PointerEvent, mode: ClickMode, down?: PointerEvent): GridRect | null => {
+    const target = event.target;
+    if (event.defaultPrevented || !(target instanceof Element)
+      || target.closest(".scrollbar, .composition-view, button, [inert]")) return null;
+    const rect = screen.getBoundingClientRect();
+    const eligible = shouldForwardClickToApplication({
+      activeBufferType: currentTerm.buffer.active.type,
+      mouseReportingEnabled: mode.tracking !== undefined && mode.tracking !== "9",
+      sgrEnabled: mode.encoding === "1006",
+      event,
+      distance: down ? distance(down, event) : 0,
+      // A plain mousedown may clear an old selection. Only a selection during this gesture counts.
+      hasSelection: !!down && hasSelection(),
+      // xterm's linkifier marks the screen while the pointer is over a link.
+      onLink: !!target.closest(".xterm-cursor-pointer, .xterm-hover, a"),
+      insideGrid: event.clientX >= rect.left && event.clientX < rect.right
+        && event.clientY >= rect.top && event.clientY < rect.bottom,
+    });
+    return eligible ? rect : null;
+  };
+  const pointerDown = (event: PointerEvent) => {
+    cancel();
+    const mode = clickModes.get(sessionId);
+    if (!mode?.continuity) return;
+    // Sample before xterm's mousedown can move focus out of another control.
+    const active = doc.activeElement;
+    if (active && active !== doc.body && active !== doc.documentElement && !currentTerm.element?.contains(active)) return;
+    const revision = currentRevision();
+    if (revision === null) return;
+    const rect = clickGrid(event, mode);
+    if (!rect) return;
+    start = { event, revision, mode, rect, cols: currentTerm.cols, rows: currentTerm.rows };
+    doc.addEventListener("focusin", onFocusIn, true);
+  };
+  const pointerMove = (event: PointerEvent) => {
+    if (!start || event.pointerId !== start.event.pointerId) return;
+    // A drag that returns to its starting cell is still a drag.
+    if (event.buttons !== 1 || !isPlainClickMotion(event, distance(start.event, event)) || hasSelection()) cancel();
+  };
+  const pointerUp = (event: PointerEvent) => {
+    const down = start;
+    cancel();
+    if (!down || down.event.pointerId !== event.pointerId || down.revision !== currentRevision()) return;
+    const mode = clickModes.get(sessionId);
+    if (!mode || mode.continuity !== down.mode.continuity || mode.tracking !== down.mode.tracking
+      || down.cols !== currentTerm.cols || down.rows !== currentTerm.rows) return;
+    const rect = clickGrid(event, down.mode, down.event);
+    if (!rect || rect.left !== down.rect.left || rect.top !== down.rect.top
+      || rect.width !== down.rect.width || rect.height !== down.rect.height) return;
+    const report = clickToSgrMouseReport(currentTerm, rect, event);
+    if (report) send(report);
+  };
+
+  // Observe only. xterm still owns focus, selection and link activation.
+  const resize = currentTerm.onResize?.(cancel);
+  screen.addEventListener("pointerdown", pointerDown);
+  screen.addEventListener("pointermove", pointerMove);
+  screen.addEventListener("pointerup", pointerUp);
+  screen.addEventListener("pointercancel", cancel);
+  screen.addEventListener("pointerleave", cancel);
+  view?.addEventListener("blur", cancel);
+  return () => {
+    cancel();
+    resize?.dispose();
+    screen.removeEventListener("pointerdown", pointerDown);
+    screen.removeEventListener("pointermove", pointerMove);
+    screen.removeEventListener("pointerup", pointerUp);
+    screen.removeEventListener("pointercancel", cancel);
+    screen.removeEventListener("pointerleave", cancel);
+    view?.removeEventListener("blur", cancel);
   };
 }

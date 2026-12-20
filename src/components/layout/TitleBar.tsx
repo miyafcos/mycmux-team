@@ -135,6 +135,7 @@ export default function TitleBar({
 
   return (
     <div
+      data-cmux-title-bar="true"
       data-tauri-drag-region
       style={{
         height: 36,

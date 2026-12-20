@@ -5,6 +5,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { LiveTailList } from "../../src/components/layout/LiveTailList";
+import { useSessionAttentionStore } from "../../src/stores/sessionAttentionStore";
 import { useLiveBriefStore } from "../../src/stores/liveBriefStore";
 import { liveTailStateLine } from "../../src/lib/liveTail/stateLine";
 import { LIVE_TAIL_KINDS, LIVE_TAIL_TEST_NOW, liveTailFixtureEntry, liveTailFixtureScene } from "../fixtures/liveTailList";
@@ -36,7 +37,31 @@ async function hover(element: HTMLElement) {
 }
 const tooltip = () => host.querySelector<HTMLElement>('[role="tooltip"]')!;
 
+async function receiveUnlinkedBrief() {
+  await act(async () => useLiveBriefStore.setState({ briefsBySession: { "sample-session-0": {
+    ptySessionId: "sample-session-0", agentKind: "", agentSessionId: "", telemetryHealth: "unlinked",
+    lastSuccessfulReadAt: null, lastEventAt: null, operationalState: "unknown",
+  } as LiveSessionBrief } }));
+}
+
 describe("live-tail workspace list", () => {
+  it("surfaces a fresh request in the live list during a read failure", async () => {
+    scene = liveTailFixtureScene(["idle"]);
+    const sid = "sample-session-0", now = LIVE_TAIL_TEST_NOW;
+    const previous = useSessionAttentionStore.getState();
+    try {
+      useLiveBriefStore.setState({ briefsBySession: { [sid]: { ptySessionId: sid, agentKind: "claude", ptyGeneration: 3,
+        telemetryHealth: "ended", telemetryDetail: "readFailed" } as LiveSessionBrief } });
+      useSessionAttentionStore.setState({ attentionBySession: { [sid]: { sessionId: sid, sessionEpoch: 3,
+        kind: "input", attentionId: "question", detail: null, stateSince: now, occurrenceOrder: 1, sessionRevision: 1, uiState: "idle" } },
+        statusSignalsBySession: { [sid]: { health: "fresh", activity: "idle", lastMonitorAt: now, lastOutputAt: now,
+          lastEvidenceAt: now, processStartedAt: now - 1000 } } });
+      await render();
+      expect(row("Sample idle")?.textContent).toContain("回答待ち");
+    } finally {
+      await act(async () => useSessionAttentionStore.setState(previous));
+    }
+  });
   it.each(LIVE_TAIL_KINDS)("renders the %s fact without inventing a badge", async kind => {
     scene = liveTailFixtureScene([kind]); await render();
     if (kind === "idle") { expect(row("Sample idle")).toBeNull(); expect(host.textContent).toContain("ほか 入力待ち 1"); return; }
@@ -73,7 +98,12 @@ describe("live-tail workspace list", () => {
     await render(); expect(host.querySelectorAll("button")).toHaveLength(0);
   });
   it("keeps all three cropped rows verbatim in the hover popup", async () => {
-    scene = liveTailFixtureScene(["cmd"]); await render(); await hover(row("Sample cmd"));
+    scene = liveTailFixtureScene(["cmd"]);
+    useLiveBriefStore.setState({ briefsBySession: { "sample-session-0": {
+      agentKind: scene.targets[0].agentKind, ptySessionId: "sample-session-0", telemetryHealth: "live",
+      lastSuccessfulReadAt: LIVE_TAIL_TEST_NOW, autonomy: { turnState: "active", openToolCount: 1, armedBackgroundCount: 0 },
+    } as LiveSessionBrief } });
+    await render(); await hover(row("Sample cmd"));
     expect([...tooltip().querySelectorAll(".live-tail-popup-rows > div")].map(element => element.textContent))
       .toEqual(scene.entries["sample-session-0"].evidence.observation.crop.rows);
     expect(tooltip().textContent).toContain("コマンド実行中 · 2分4秒");
@@ -85,12 +115,22 @@ describe("live-tail workspace list", () => {
   it("uses the spinner without a running command", async () => {
     scene = liveTailFixtureScene(["progress"]); await render();
     expect(row("Sample progress").querySelector(".live-tail-line")!.textContent).toBe(scene.entries["sample-session-0"].evidence.observation.crop.marker);
-    await hover(row("Sample progress")); expect(tooltip().textContent).toContain("作業中 · 12秒前に進んだ");
+    await hover(row("Sample progress"));
+    expect(tooltip().textContent).toContain("作業中 · 12秒前に進んだ");
+    await receiveUnlinkedBrief();
+    expect(tooltip().textContent).toContain("待機");
+    await act(async () => useLiveBriefStore.setState({ briefsBySession: { "sample-session-0": {
+      agentKind: scene.targets[0].agentKind, ptySessionId: "sample-session-0", telemetryHealth: "live",
+      lastSuccessfulReadAt: LIVE_TAIL_TEST_NOW, autonomy: { turnState: "active", openToolCount: 0, armedBackgroundCount: 0 },
+    } as LiveSessionBrief } }));
+    expect(tooltip().textContent).toContain("作業中 · 12秒前に進んだ");
   });
   it("opens the popup from keyboard focus and jumps on Enter with the exact identity", async () => {
     scene = liveTailFixtureScene(["alive"]); await render();
     await act(async () => row("Sample alive").focus());
     expect(tooltip().textContent).toContain("作業中");
+    await receiveUnlinkedBrief();
+    expect(tooltip().textContent).toContain("待機");
     await act(async () => row("Sample alive").dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true })));
     expect(jump).toHaveBeenCalledExactlyOnceWith({ workspaceId: scene.workspace.id, paneId: "sample-pane", tab: scene.workspace.panes[0].tabs[0] });
     await act(async () => row("Sample alive").dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true })));
@@ -116,6 +156,8 @@ describe("live-tail workspace list", () => {
   it("does not present stale diagnostic rows as a readable screen", async () => {
     scene = liveTailFixtureScene(["unreadable"]); await render(); await hover(row("Sample unreadable"));
     expect(tooltip().querySelector(".live-tail-fact")?.textContent).toBe("作業中");
+    await receiveUnlinkedBrief();
+    expect(tooltip().querySelector(".live-tail-fact")?.textContent).toBe("待機");
     expect(tooltip().textContent).not.toContain("読めない"); expect(tooltip().textContent).not.toContain("開けば最新になります");
     expect(tooltip().querySelector(".live-tail-popup-rows")).toBeNull();
     expect(row("Sample unreadable").querySelector(".live-tail-summary")).toBeNull();
@@ -223,6 +265,8 @@ describe("live-tail workspace list", () => {
     expect(tooltip().querySelector(".live-tail-popup-rows")?.textContent).toBe(scene.entries["sample-session-0"].evidence.observation.crop.rows.join(""));
     expect(tooltip().querySelector(".live-tail-evidence")).toBeNull();
     expect(tooltip().querySelector(".live-tail-fact")?.textContent).toBe("作業中");
+    await receiveUnlinkedBrief();
+    expect(tooltip().querySelector(".live-tail-fact")?.textContent).toBe("待機");
     expect(tooltip().textContent).not.toContain("開けば最新になります");
     expect(host.querySelector(".live-tail-go")).toBeNull();
   });

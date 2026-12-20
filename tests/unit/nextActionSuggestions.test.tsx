@@ -243,6 +243,21 @@ describe("NextActionSuggestions one-line row (N9 plan 1)", () => {
     expect(panel()).toBeNull();
   });
 
+  it("reserves no row when either suggestion setting is off and restores the action when enabled", async () => {
+    await act(async () => {
+      useSettingsStore.setState({ replyDraftSuggestionsEnabled: false });
+      root.render(render("s-disabled"));
+    });
+    expect(container.childNodes).toHaveLength(0);
+    await act(async () => {
+      useSettingsStore.setState({ replyDraftSuggestionsEnabled: true });
+      useAiSettingsStore.setState({ aiEnabled: false });
+    });
+    expect(container.childNodes).toHaveLength(0);
+    await act(async () => useAiSettingsStore.setState({ aiEnabled: true }));
+    expect(container.querySelector("button")?.textContent).toBe("提案を読む");
+  });
+
   it("uses a short wording and a compact row before suggestions are read", async () => {
     await act(async () => root.render(render("s-not-read")));
     const section = container.querySelector("[data-next-action-status='not-requested']")!;
@@ -484,6 +499,7 @@ describe("NextActionSuggestions more panel inside a dashboard root (N9 plan 1 ro
           });
         });
         expect(panel()).toBeNull();
+        expect(host.querySelector(".cmux-dashboard-next-actions")).toBeNull();
         const event = escape();
         await act(async () => { host.dispatchEvent(event); });
         expect(event.defaultPrevented).toBe(false);

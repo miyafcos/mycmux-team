@@ -19,7 +19,18 @@
 /* ワークスペース = カードではなく「区切り線 + 見出し」 (A1 の 10px 14px 12px) */
 .cmux-minimap-workspace { --minimap-ws: var(--cmux-text-tertiary); margin: 0; border: 0; padding: 10px 14px 12px; background: transparent; }
 .cmux-minimap-workspace + .cmux-minimap-workspace { border-top: 1px solid var(--cmux-border-hairline); }
-.cmux-minimap-workspace-header { display: grid; width: 100%; grid-template-columns: auto 1fr auto; align-items: center; gap: 8px; border: 0; padding: 0 0 8px; color: var(--cmux-text); background: transparent; font-size: var(--cmux-font-size-md); text-align: left; cursor: pointer; }
+.cmux-minimap-workspace { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: var(--cmux-space-4); }
+.cmux-minimap-workspace > .cmux-minimap-map { grid-column: 1 / -1; }
+.cmux-minimap-add-tab {
+  display: inline-flex; flex: none; align-items: center; gap: var(--cmux-space-1);
+  min-height: calc(var(--cmux-space-6) * 2); padding-inline: var(--cmux-space-3);
+  color: var(--cmux-text); background: transparent; border: 1px solid var(--cmux-border);
+  border-radius: var(--cmux-radius-sm); font-size: var(--cmux-font-size-sm); cursor: pointer;
+}
+.cmux-minimap-add-tab svg { width: 1em; height: 1em; }
+.cmux-minimap-add-tab:hover:not(:disabled) { background: var(--cmux-hover); }
+.cmux-minimap-add-tab:focus-visible, .cmux-minimap-footer button:focus-visible { outline: 2px solid var(--cmux-accent); outline-offset: 2px; }
+.cmux-minimap-workspace-header { display: grid; min-width: 0; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: 8px; border: 0; padding: 0; color: var(--cmux-text); background: transparent; font-size: var(--cmux-font-size-md); text-align: left; cursor: pointer; }
 .cmux-minimap-workspace-header:hover .cmux-minimap-workspace-name { color: var(--cmux-accent-text); }
 .cmux-minimap-workspace-swatch { width: 8px; height: 8px; flex: none; border-radius: 2px; background: var(--minimap-ws); transform: rotate(45deg); }
 .cmux-minimap-workspace-name { min-width: 0; overflow: hidden; font-size: var(--cmux-font-size-md); font-weight: 600; letter-spacing: .01em; text-overflow: ellipsis; white-space: nowrap; }

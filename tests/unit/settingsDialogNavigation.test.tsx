@@ -410,8 +410,9 @@ describe("SPEC-S1 / S1F: 設定ダイアログのナビゲーション・フォ�
     expect(useThemeStore.getState().themeTweaks.colors["chrome.accent"]).toBe("#ff5500");
     expect(useThemeStore.getState().themeTweaks.background).toMatchObject({
       mode: DEFAULT_THEME_BACKGROUND.mode,
-      panelOpacity: DEFAULT_THEME_BACKGROUND.panelOpacity,
-      terminalOpacity: DEFAULT_THEME_BACKGROUND.terminalOpacity,
+      surfacePolicy: "direct-v2",
+      panelOpacity: 0.89,
+      terminalOpacity: 0.94,
     });
     expect(isDefaultThemeBackground(useThemeStore.getState().themeTweaks.background)).toBe(true);
     expect(useThemeStore.getState().themeTweaks.background).not.toHaveProperty("backgroundCustomized");

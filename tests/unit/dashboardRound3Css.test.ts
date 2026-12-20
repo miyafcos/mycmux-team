@@ -8,21 +8,13 @@ const rules=(text:string)=>[...text.replace(/\/\*[\s\S]*?\*\//g,"").matchAll(/([
 const all=rules(["DashboardView.css","DashboardChatSurface.css","DashboardA.css"].map(source).join("\n"));
 const rank=(s:string)=>(s.match(/\.[\w-]+|\[[^\]]+\]|:only-child/g)||[]).length;
 const width=(e:Element)=>all.filter(r=>/\bwidth\s*:/.test(r.body)&&e.matches(r.selector)).sort((a,b)=>rank(a.selector)-rank(b.selector)).at(-1);
-it("history popup icon buttons override the fixed icon width without changing header icon buttons",()=>{
-  const host=document.createElement('div');host.className='cmux-dashboard-view';
-  host.innerHTML='<header><div class="cmux-archive-actions"><button><svg></svg></button></div></header><details class="cmux-dashboard-chat-history"><div class="cmux-dashboard-chat-navigation"><div class="cmux-archive-actions"><button><svg></svg></button></div><div class="cmux-dashboard-user-turn-nav"><div class="cmux-dashboard-user-turn-nav-buttons"><button><svg></svg></button></div></div></div></details>';
-  const popup=host.querySelector('details button')!,header=host.querySelector('header button')!;
-  const popupWidth=width(popup)!,headerWidth=width(header)!;
-  expect(popupWidth.body).toMatch(/(?:^|;)\s*width:\s*auto\s*;/);
-  expect(popupWidth.body).toMatch(/padding-inline:\s*var\(--cmux-chat-space-4\)/);
-  expect(headerWidth.body).toMatch(/width:\s*var\(--cmux-chat-nav-size\)/);
-  expect(header.matches(popupWidth.selector)).toBe(false);expect(rank(popupWidth.selector)).toBeGreaterThan(rank(headerWidth.selector));
-  const legacy=host.querySelector('.cmux-dashboard-user-turn-nav-buttons button')!;
-  expect(width(legacy)?.body).toBe(popupWidth.body);
-  const layout=all.find(r=>r.selector.includes('.cmux-dashboard-chat-history')&&r.selector.includes('.cmux-dashboard-user-turn-nav-buttons')&&!r.selector.includes('button:'))!;
-  expect(legacy.parentElement!.matches(layout.selector)).toBe(true);
-  expect(legacy.parentElement!.parentElement!.matches(layout.selector)).toBe(true);
-  expect(layout.body).toMatch(/flex-direction:\s*column/);expect(layout.body).toMatch(/overflow-x:\s*hidden/);
+it("pin and close share a square keyboard-focusable control",()=>{
+  const host=document.createElement("div");host.className="cmux-dashboard-view";
+  host.innerHTML='<header class="cmux-dashboard-chat-header"><div class="cmux-dashboard-chat-actions"><button class="cmux-dashboard-chat-header-action cmux-dashboard-chat-header-btn"></button><button class="cmux-dashboard-chat-column-close cmux-dashboard-chat-header-btn"></button></div></header>';
+  const [pin,close]=host.querySelectorAll("button");
+  expect(width(pin)?.body).toBe(width(close)?.body);
+  expect(width(pin)?.body).toContain("padding: 0;");
+  expect(all.find(rule=>rule.selector.endsWith(".cmux-dashboard-chat-header :focus-visible"))?.body).toContain("outline:");
 });
 it("only expanded minimap chips receive the vertical tile layout",()=>{
   const host=document.createElement('div');host.className='cmux-dashboard-view';host.innerHTML='<button class="cmux-minimap-chip is-collapsed"></button><button class="cmux-minimap-chip is-expanded"></button>';
@@ -51,15 +43,9 @@ it("every framed action has disabled styling and enabled read/retry buttons have
   for(const base of framed){const disabled=shared.find(r=>r.selector===base.selector+':disabled')!;expect(disabled).toBeDefined();expect(disabled.body).toMatch(/opacity:\s*0\.5/);expect(disabled.body).toMatch(/cursor:\s*default/);}
   for(const base of framed.filter(r=>r.selector.includes('.cmux-dashboard-next-actions'))){const hover=shared.find(r=>r.selector===base.selector+':hover:not(:disabled)')!;expect(hover.body).toContain('background: var(--cmux-hover)');}
 });
-it("empty history is hidden while its portal destination remains in the DOM",()=>{
-  const host=document.createElement('div');host.className='cmux-dashboard-view';host.innerHTML='<details class="cmux-dashboard-chat-history"><summary>History</summary><div class="cmux-dashboard-chat-navigation"></div></details>';
-  const details=host.querySelector('details')!,destination=host.querySelector('.cmux-dashboard-chat-navigation')!;
-  const rule=rules(source('DashboardA.css')).find(r=>r.selector.includes('.cmux-dashboard-chat-history:has('))!;
-  expect(rule).toBeDefined();expect(rule.body).toMatch(/display:\s*none/);expect(details.matches(rule.selector)).toBe(true);
-  destination.innerHTML='<div class="cmux-archive-actions"><button>First</button></div>';
-  expect(details.matches(rule.selector)).toBe(false);expect(host.querySelector('.cmux-dashboard-chat-navigation')).toBe(destination);
+it("leaves no styles behind for the removed history popup",()=>{
+  expect(all.filter(r=>r.selector.includes(".cmux-dashboard-chat-history"))).toEqual([]);
 });
-
 it("one-column header lane allows popups without affecting multiple-column lanes",()=>{
   const selector='.cmux-dashboard-view .cmux-dashboard-chat-columns[data-visible-columns="1"] .cmux-dashboard-chat-header .cmux-dashboard-chat-header-lane';
   const rule=rules(source('DashboardA.css')).find(r=>r.selector===selector)!;
@@ -83,7 +69,7 @@ it("toolbar display popup clears the old bottom anchor only for column options",
   expect(previous.body).toMatch(/bottom:\s*100%/);
   expect(all.filter(r=>r.selector===selector&&/bottom:/.test(r.body)).at(-1)?.body).toBe(rule.body);
   const host=document.createElement('div');host.className='cmux-dashboard-view';
-  host.innerHTML='<details class="cmux-dashboard-column-options"><div class="cmux-dashboard-column-limit"></div></details><details class="cmux-dashboard-chat-history"><div class="cmux-dashboard-chat-navigation"></div></details><details class="cmux-dashboard-chat-details"><div class="cmux-dashboard-chat-detail-content"></div></details>';
+  host.innerHTML='<details class="cmux-dashboard-column-options"><div class="cmux-dashboard-column-limit"></div></details>';
   expect(host.querySelector('.cmux-dashboard-column-limit')!.matches(rule.selector)).toBe(true);
-  for(const popup of host.querySelectorAll('.cmux-dashboard-chat-navigation,.cmux-dashboard-chat-detail-content'))expect(popup.matches(rule.selector)).toBe(false);
+
 });

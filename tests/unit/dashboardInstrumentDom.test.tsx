@@ -143,7 +143,7 @@ describe("dashboard instrument DOM", () => {
     receiverMock.fragments.mockResolvedValue([{window_label:"mycmux-w2"}]);
     await act(async()=>root.render(<ChatColumn card={peerCard} events={[]} now={now} active={true} pinned={false} dragging={false} dropPreview={false} motion={null} targetEventId={null} targetEventRequest={0} syntheticSource={null} onActivate={()=>{}} onTogglePin={()=>{}} onClose={()=>{}} onFocusComposer={()=>{}} onJump={jumpAction} onReorderKeyDown={()=>{}}/>));
     const jump=host.querySelector<HTMLButtonElement>("button[aria-label='別ウィンドウでこのタブを開く']")!;
-    expect(jump.disabled).toBe(false);expect(jump.title).toBe(jump.textContent);
+    expect(jump.disabled).toBe(false);expect(jump.title).toBe(jump.getAttribute("aria-label"));
     receiverMock.fragments.mockResolvedValue([]);
     await act(async()=>vi.advanceTimersByTimeAsync(3000));
     expect(usePeerWindowTabsStore.getState().index).toHaveLength(1);
@@ -154,17 +154,16 @@ describe("dashboard instrument DOM", () => {
     expect(jump.disabled).toBe(true);expect(jump.title).toContain("確認できません");
     receiverMock.fragments.mockResolvedValue([{window_label:"mycmux-w2",pending:true}]);
     await act(async()=>vi.advanceTimersByTimeAsync(3000));
-    expect(jump.disabled).toBe(false);expect(jump.title).toBe(jump.textContent);
+    expect(jump.disabled).toBe(false);expect(jump.title).toBe(jump.getAttribute("aria-label"));
     act(()=>jump.click());expect(jumpAction).toHaveBeenCalledTimes(1);
   });
 
-  it("renders cost and conversation ID inside Other and outside the visible chat-header lane",()=>{
+  it("keeps the breadcrumb, cost and conversation ID in the name tooltip",()=>{
     act(()=>root.render(<ChatColumn card={card()} events={[]} now={now} active={true} pinned={false} dragging={false} dropPreview={false} motion={null} targetEventId={null} targetEventRequest={0} syntheticSource={null} onActivate={()=>{}} onTogglePin={()=>{}} onClose={()=>{}} onFocusComposer={()=>{}} onJump={()=>{}} onReorderKeyDown={()=>{}}/>));
-    const other=host.querySelector<HTMLDetailsElement>(".cmux-dashboard-chat-details")!;
-    expect(other.querySelector("summary")?.textContent).toBe("その他");
-    act(()=>{other.open=true;});
-    const instrument=other.querySelector("[data-dashboard-instrument='tab-1']")!;
-    expect(instrument.textContent).toContain("$1.23");expect(instrument.textContent).toContain("a1b2c3d4");
+    const name=host.querySelector<HTMLElement>(".cmux-dashboard-chat-identity strong[data-dashboard-instrument='tab-1']")!;
+    expect(name.title).toContain(name.dataset.dashboardBreadcrumb);
+    expect(name.title).toContain("$1.23");
+    expect(name.title).toContain("a1b2c3d4");
     const visibleHeader=host.querySelector(".cmux-dashboard-chat-identity")!;
     expect(visibleHeader.textContent).not.toContain("$1.23");expect(visibleHeader.textContent).not.toContain("a1b2c3d4");
   });

@@ -69,8 +69,9 @@ export function themeTweaksForLoad(input: unknown): unknown {
   return { ...record, background: READABLE_THEME_BACKGROUND };
 }
 
-/** Floor for the stored preferences. The readable sliders show the effective values. */
-export const SURFACE_OPACITY_MIN = 0.1;
+/** Only the old storage scale started at 10%. */
+export const LEGACY_SURFACE_OPACITY_MIN = 0.1;
+export const SURFACE_OPACITY_MIN = 0;
 
 export const THEME_BACKGROUND_PRESETS: ThemeBackgroundPreset[] = [
   { id: "dark_city", label: "Dark City", description: "Night city distance", thumbnailUrl: thumbDarkCity, category: "warp", tone: "dark" },
@@ -110,6 +111,7 @@ export function normalizeThemeBackground(input: unknown): ThemeBackgroundSetting
   // A stored image path that no longer parses leaves nothing to paint. Landing
   // on the default preset would start downloading a wallpaper nobody chose, so
   // this falls through to the shipped background instead.
+  const minimum = record.surfacePolicy === "direct-v2" ? SURFACE_OPACITY_MIN : LEGACY_SURFACE_OPACITY_MIN;
   const mode = rawMode === "image" && !imagePath ? DEFAULT_THEME_BACKGROUND.mode : rawMode;
 
   return {
@@ -121,16 +123,19 @@ export function normalizeThemeBackground(input: unknown): ThemeBackgroundSetting
     imageOpacity: normalizeNumber(record.imageOpacity, 0, 1, DEFAULT_THEME_BACKGROUND.imageOpacity),
     imageBlur: normalizeNumber(record.imageBlur, 0, 32, DEFAULT_THEME_BACKGROUND.imageBlur),
     wallpaperTone: normalizeWallpaperTone(record),
-    panelOpacity: normalizeNumber(record.panelOpacity, SURFACE_OPACITY_MIN, 1, DEFAULT_THEME_BACKGROUND.panelOpacity),
+    ...(typeof record.sceneTone === "number" ? { sceneTone: normalizeNumber(record.sceneTone, -0.85, 0.85, 0) } : {}),
+    ...(typeof record.sceneOpacity === "number" ? { sceneOpacity: normalizeNumber(record.sceneOpacity, 0, 1, 1) } : {}),
+    panelOpacity: normalizeNumber(record.panelOpacity, minimum, 1, DEFAULT_THEME_BACKGROUND.panelOpacity),
     terminalOpacity: normalizeNumber(
       record.terminalOpacity,
-      SURFACE_OPACITY_MIN,
+      minimum,
       1,
       DEFAULT_THEME_BACKGROUND.terminalOpacity,
     ),
     solidSurfaces: record.solidSurfaces === true,
-    ...(record.surfacePolicy === "readable-v1" ? { surfacePolicy: record.surfacePolicy } : {}),
+    ...(record.surfacePolicy === "readable-v1" || record.surfacePolicy === "direct-v2" ? { surfacePolicy: record.surfacePolicy } : {}),
     ...(record.backgroundCustomized === true ? { backgroundCustomized: true } : {}),
+    ...(record.showOnDashboard === true ? { showOnDashboard: true } : {}),
   };
 }
 
@@ -151,15 +156,17 @@ export function isDefaultThemeBackground(background: ThemeBackgroundSettings): b
   return (
     background.mode === DEFAULT_THEME_BACKGROUND.mode &&
     (background.sceneId ?? DEFAULT_THEME_BACKGROUND.sceneId) === DEFAULT_THEME_BACKGROUND.sceneId &&
-    !background.backgroundCustomized &&
+    !background.backgroundCustomized && !background.showOnDashboard &&
     (background.completionFireworks ?? true) === DEFAULT_THEME_BACKGROUND.completionFireworks &&
     background.presetId === DEFAULT_THEME_BACKGROUND.presetId &&
     background.imagePath === DEFAULT_THEME_BACKGROUND.imagePath &&
     background.imageOpacity === DEFAULT_THEME_BACKGROUND.imageOpacity &&
     background.imageBlur === DEFAULT_THEME_BACKGROUND.imageBlur &&
     background.wallpaperTone === DEFAULT_THEME_BACKGROUND.wallpaperTone &&
-    background.panelOpacity === DEFAULT_THEME_BACKGROUND.panelOpacity &&
-    background.terminalOpacity === DEFAULT_THEME_BACKGROUND.terminalOpacity &&
+    (background.sceneOpacity ?? 1) === 1 && (background.sceneTone ?? 0) === 0 &&
+    (background.surfacePolicy === "direct-v2" ||
+      background.panelOpacity === DEFAULT_THEME_BACKGROUND.panelOpacity &&
+      background.terminalOpacity === DEFAULT_THEME_BACKGROUND.terminalOpacity) &&
     background.solidSurfaces === DEFAULT_THEME_BACKGROUND.solidSurfaces
   );
 }
@@ -170,11 +177,11 @@ export function hanabiRecommendedBackground(background: ThemeBackgroundSettings)
   if (background.mode !== "solid") return background;
   // New profiles start with the same standard preference for scenes and
   // wallpapers. Keep manual values and only uncover a hidden scene temporarily.
-  if (background.surfacePolicy === "readable-v1") {
+  if (background.surfacePolicy) {
     return { ...background, mode: "scene", sceneId: "winter-night", solidSurfaces: false };
   }
   const customized = background.backgroundCustomized || !isDefaultThemeBackground({
-    ...background, sceneId: DEFAULT_THEME_BACKGROUND.sceneId, completionFireworks: true,
+    ...background, sceneId: DEFAULT_THEME_BACKGROUND.sceneId, completionFireworks: true, showOnDashboard: false,
   });
   // Opaque surfaces would hide the scene completely, and their stored opacities were never in effect,
   // so they get the theme's recommended glass. Opacities the user set on glass stay as they are.

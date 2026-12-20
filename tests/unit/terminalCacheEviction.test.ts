@@ -280,6 +280,27 @@ describe("terminal scrollback cursor recovery", () => {
     expect([...plan.data]).toEqual([0x5b, 0x32, 0x4a, 0x41]);
   });
 
+  it.each([
+    [undefined, "rebuild-truncated"],
+    [99, "rebuild-truncated"],
+    [100, "initial-replay"],
+    [101, "initial-replay"],
+    [104, "initial-replay"],
+    [105, "rebuild-truncated"],
+  ] as const)("checks whether the live stream starts in the ring (saved end = %s)", (persistedEnd, action) => {
+    const ring = new Uint8Array([10, 11, 12, 13]);
+    const plan = planTerminalScrollbackRecovery(ring, 100, 104, 0, undefined, persistedEnd);
+    expect(plan.action).toBe(action);
+    expect(plan.data).toEqual(ring);
+  });
+
+  it("keeps an exact cursor ahead of the saved boundary without replaying earlier rows", () => {
+    const ring = new Uint8Array([10, 11, 12, 13]);
+    const plan = planTerminalScrollbackRecovery(ring, 100, 104, 103, undefined, 101);
+    expect(plan.action).toBe("append");
+    expect([...plan.data]).toEqual([13]);
+  });
+
   it("allows a full rebuild only when scrollback starts at process byte zero", () => {
     const scrollback = new Uint8Array([0x1b, 0x5b, 0x32, 0x4a]);
     const plan = planTerminalScrollbackRecovery(scrollback, 0, 4, 99);

@@ -1,7 +1,8 @@
+import { ConversationActions, LatestRow } from "./DashboardChatNavigation";
 import { TrialTranscript, type TrialTranscriptProps } from "./TrialTranscript";
 import { memo, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent, type Ref } from "react";
 import { createPortal } from "react-dom";
-import { ChevronDown, ChevronUp } from "lucide-react";
+import { ArrowUpToLine, ChevronDown, ChevronUp } from "lucide-react";
 import { DashboardStatusLabel, DashboardUiScope } from "./DashboardUi";
 import type { SemanticEventEnvelope, TranscriptDescriptor } from "../../lib/livebrief";
 import type { TranscriptHistoryReader } from "../../stores/transcriptHistoryStore";
@@ -68,6 +69,7 @@ function UserTurnNavBar({
   total,
   label,
   followingBottom,
+  onFirst,
   onPrev,
   onNext,
 }: {
@@ -76,15 +78,19 @@ function UserTurnNavBar({
   total: number;
   label: string;
   followingBottom: boolean;
+  onFirst?: () => void;
   onPrev: () => void;
   onNext: () => void;
 }) {
   return <div
     className="cmux-dashboard-user-turn-nav"
     data-dashboard-user-turn-nav=""
-    aria-label={dashboardStrings.userTurnNavAriaLabel(index + 1, total)}
+    aria-label={total ? dashboardStrings.userTurnNavAriaLabel(index + 1, total) : "会話の移動"}
   >
     <span className="cmux-dashboard-user-turn-nav-buttons">
+      {onFirst ? <button type="button" aria-label="最初へ" title="最初へ" onMouseDown={keepComposerFocus} onClick={onFirst}>
+        <ArrowUpToLine aria-hidden="true" />
+      </button> : null}
       <button
         type="button"
         aria-label={dashboardStrings.userTurnPrevAriaLabel}
@@ -95,9 +101,9 @@ function UserTurnNavBar({
       >{compact ? <ChevronUp aria-hidden="true" /> : "▲"}</button>
       <button
         type="button"
-        aria-label={dashboardStrings.userTurnNextAriaLabel}
-        title={dashboardStrings.userTurnNextAriaLabel}
-        disabled={followingBottom}
+        aria-label={onFirst ? "次の指示へ" : dashboardStrings.userTurnNextAriaLabel}
+        title={onFirst ? "次の指示へ" : dashboardStrings.userTurnNextAriaLabel}
+        disabled={!total || followingBottom}
         onMouseDown={keepComposerFocus}
         onClick={onNext}
       >{compact ? <ChevronDown aria-hidden="true" /> : "▼"}</button>
@@ -154,7 +160,7 @@ function ChatActivityFooter({ displayState, agentKind, lastOutputAt }: {
   lastOutputAt: number | null;
 }) {
   const [now, setNow] = useState(() => Date.now());
-  const labels = stateLabels(displayState);
+  const labels = stateLabels(displayState, agentKind !== "none");
   const working = labels.activity === "working";
 
   // 秒を刻むのは動いている間だけ。止まっている相手の経過秒を毎秒書き換えても
@@ -191,6 +197,7 @@ function ChatActivityFooter({ displayState, agentKind, lastOutputAt }: {
 
 export function ChatTranscript(props: { trial: TrialTranscriptProps } | (Parameters<typeof LegacyChatTranscript>[0] & {
   archiveEnabled?: boolean;
+  preparationDeadline?: number | null;
   archiveVisible?: boolean;
   archiveDescriptor?: TranscriptDescriptor | null;
   archiveReader?: TranscriptHistoryReader;
@@ -201,6 +208,8 @@ export function ChatTranscript(props: { trial: TrialTranscriptProps } | (Paramet
 })) {
   if ("trial" in props) return <TrialTranscript {...props.trial} />;
   const transcript = props.archiveEnabled || props.archiveReader || props.archiveDescriptor ? <ArchiveTranscript
+    preparationDeadline={props.preparationDeadline}
+    beforeFirstInstruction={props.beforeFirstInstruction}
     descriptor={props.archiveDescriptor ?? null} prepared={props.archiveReader} visible={props.archiveVisible} retainedState={props.archiveRetainedState}
     tabId={props.tabId} context={props.linkContext} targetEventId={props.targetEventId} targetEventRequest={props.targetEventRequest} onUserMessages={props.onArchiveUserMessages}
     transcriptSearch={props.transcriptSearch}
@@ -208,7 +217,14 @@ export function ChatTranscript(props: { trial: TrialTranscriptProps } | (Paramet
     compact={props.compact}
     navigationTarget={props.navigationTarget}
   /> : <LegacyChatTranscript {...props}/>;
-  return <DashboardUiScope dashboard={Boolean(props.compact)}>{transcript}</DashboardUiScope>;
+  const working = props.compact && !props.navigationTarget && props.telemetryHealth !== "ended"
+    && stateLabels(props.displayState ?? "idle").activity === "working";
+  return <DashboardUiScope dashboard={Boolean(props.compact)}>
+    {transcript}
+    {working ? <div className="cmux-dashboard-thinking" role="status">
+      <span aria-hidden="true" />考え中…
+    </div> : null}
+  </DashboardUiScope>;
 }
 
 function LegacyChatTranscript({
@@ -227,9 +243,13 @@ function LegacyChatTranscript({
   targetEventRequest = 0,
   syntheticSource = null,
   telemetryHealth,
+  beforeFirstInstruction,
+  emptyHint,
   detailLoaded = false,
 }: {
   events: readonly SemanticEventEnvelope[];
+  beforeFirstInstruction?: boolean;
+  emptyHint?: string;
   onFollowingChange?: (following: boolean) => void;
   scrollToBottomRef?: Ref<() => void>;
   compact?: boolean;
@@ -248,6 +268,7 @@ function LegacyChatTranscript({
   /** True only after the detail (max 200) event slice has been fetched. */
   detailLoaded?: boolean;
 }) {
+  const dashboard = compact && !navigationTarget;
   const scrollRef = useRef<HTMLDivElement>(null);
   const eventElements = useRef(new Map<string, HTMLDivElement>());
   const syntheticSourceElement = useRef<HTMLDivElement>(null);
@@ -287,7 +308,7 @@ function LegacyChatTranscript({
       ? { ...current, evictedToolGroups: new Set<string>() }
       : current);
   }, [evictions, evictedToolGroups]);
-  const rows = useMemo(() => toChatTranscriptRows(events, agentKind), [events, agentKind]);
+  const rows = useMemo(() => toChatTranscriptRows(events, agentKind, !dashboard), [events, agentKind, dashboard]);
   const userTurns = useMemo(() => userTurnsFromRows(rows), [rows]);
   const [userTurnNav, setUserTurnNav] = useState<UserTurnNavState | null>(() => {
     if (!userTurns.length) return null;
@@ -338,12 +359,15 @@ function LegacyChatTranscript({
     });
   }, [findEventElement, userTurns]);
 
+  const [pausedAt, setPausedAt] = useState<string | null>(null);
+  const lastEvent = events[events.length - 1]?.eventId ?? "";
   const setFollowing = useCallback((following: boolean) => {
     if (followRef.current === following) return;
     followRef.current = following;
+    if (dashboard) setPausedAt(following ? null : lastEvent);
     onFollowingChange?.(following);
     refreshUserTurnNav();
-  }, [onFollowingChange, refreshUserTurnNav]);
+  }, [onFollowingChange, refreshUserTurnNav, dashboard, lastEvent]);
   const { rememberPosition, readScroll, inputProps } = useTranscriptScrollIntent(setFollowing);
   useLayoutEffect(() => { onFollowingChange?.(followRef.current); }, [onFollowingChange]);
 
@@ -500,6 +524,12 @@ function LegacyChatTranscript({
   // 0行の理由は2種類ある。読めていないだけなのに「記録がありません」と言うと
   // 会話が消えたように読めるので、取得できていない側は別文言+理由を出す。
   if (!rows.length && !syntheticSource) {
+    if (dashboard && events.length && stateLabels(displayState).activity === "working") {
+      return <div className="cmux-dashboard-chat-empty" />;
+    }
+    if (dashboard && beforeFirstInstruction && !events.length) {
+      return <div className="cmux-dashboard-chat-empty" data-dashboard-chat-empty="empty" role="status">{dashboardStrings.chatBeforeFirstInstruction}</div>;
+    }
     const unreadable = telemetryHealth === "unlinked" || telemetryHealth === "unavailable";
     return <><div className="cmux-dashboard-chat-empty" data-dashboard-chat-empty={unreadable ? "unavailable" : "empty"}>
       {unreadable
@@ -509,20 +539,29 @@ function LegacyChatTranscript({
             {telemetryHealth === "unavailable" ? dashboardStrings.telemetryUnavailable : dashboardStrings.telemetryUnlinked}
           </div>
         </>
-        : dashboardStrings.chatEmpty}
+        : emptyHint ?? dashboardStrings.chatEmpty}
     </div>{footer}</>;
   }
-  const navigation = userTurnNav && userTurns.length ? <UserTurnNavBar
+  const scrollToFirst = () => {
+    const node = scrollRef.current;
+    if (!node) return;
+    setFollowing(false);
+    node.scrollTop = 0;
+    rememberPosition(node);
+    refreshUserTurnNav();
+  };
+  const navigation = dashboard || (userTurnNav && userTurns.length) ? <UserTurnNavBar
       compact={compact}
-      index={userTurnNav.index}
-      total={userTurnNav.total}
-      label={userTurnNav.label}
-      followingBottom={userTurnNav.followingBottom}
+      index={userTurnNav?.index ?? 0}
+      total={userTurns.length}
+      label={userTurnNav?.label ?? ""}
+      followingBottom={userTurnNav?.followingBottom ?? true}
+      onFirst={dashboard ? scrollToFirst : undefined}
       onPrev={() => jumpUserTurn(-1)}
       onNext={() => jumpUserTurn(1)}
     /> : null;
   return <div className="cmux-dashboard-chat-transcript">
-    {compact && navigationTarget ? createPortal(navigation, navigationTarget) : navigation}
+    {dashboard ? <ConversationActions>{navigation}</ConversationActions> : compact && navigationTarget ? createPortal(navigation, navigationTarget) : navigation}
     <div ref={scrollRef} tabIndex={0} {...inputProps} onScroll={event => {
       readScroll(event.currentTarget);
       refreshUserTurnNav();
@@ -534,5 +573,6 @@ function LegacyChatTranscript({
     {rowElements}
     {footer}
   </div>
+  {dashboard && <LatestRow away={pausedAt !== null} unread={lastEvent !== pausedAt} onLatest={scrollToBottom} />}
   </div>;
 }

@@ -192,7 +192,7 @@ describe("SocketListener production autosave subscriptions", () => {
     await mountWithBackground({ enabled: false, colors: {} });
     await vi.waitFor(() => {
       const saved = productionRaceMocks.savePersistentData.mock.calls.at(-1)?.[0];
-      expect(saved?.settings.theme_tweaks.background).toMatchObject({ mode: "solid", surfacePolicy: "readable-v1" });
+      expect(saved?.settings.theme_tweaks.background).toMatchObject({ mode: "solid", surfacePolicy: "direct-v2" });
     }, { timeout: 4000 });
   });
 
@@ -210,23 +210,25 @@ describe("SocketListener production autosave subscriptions", () => {
     expect(savedSettings().theme_tweaks.background).toEqual(state.themeTweaks.background);
     expect(savedSettings().theme_tweaks.background.wallpaperTone).toBe(-0.33);
     expect(JSON.stringify(savedSettings())).not.toContain("readable-v1");
+    expect(JSON.stringify(savedSettings())).not.toContain("direct-v2");
     await act(async () => { state.adoptBackgroundPreview(); });
     await vi.waitFor(() => expect(savedSettings().theme_tweaks.background).toMatchObject({
-      surfacePolicy: "readable-v1", mode: "scene", wallpaperTone: -0.33, terminalOpacity: 0.23, panelOpacity: 0.44,
+      surfacePolicy: "direct-v2", mode: "scene", wallpaperTone: -0.33, terminalOpacity: 0.23, panelOpacity: 0.44,
     }), { timeout: 4000 });
     expect(savedSettings()).not.toHaveProperty("backgroundPreview");
   });
 
-  it.each([undefined, "readable-v1"])("hydrates the saved background in a new peer window (%s)", async policy => {
+  it.each([undefined, "readable-v1", "direct-v2"])("hydrates the saved background in a new peer window (%s)", async policy => {
     const background = { mode: "scene", sceneId: "unknown", imageDim: 0.31, terminalOpacity: 0.24, surfacePolicy: policy };
     await mountWithBackground(JSON.parse(JSON.stringify({ background })), "mycmux-w1");
     expect(productionRaceMocks.getAppSettings).toHaveBeenCalled();
     expect(productionRaceMocks.loadPersistentData).not.toHaveBeenCalled();
     const state = useThemeStore.getState();
     expect(state.themeTweaks.background).toMatchObject({
-      mode: "scene", sceneId: "winter-night", wallpaperTone: -0.31, terminalOpacity: 0.24,
+      mode: "scene", sceneId: "winter-night", wallpaperTone: -0.31,
+      terminalOpacity: policy === "readable-v1" ? 0.87 : 0.24,
     });
-    expect(state.themeTweaks.background.surfacePolicy).toBe(policy);
+    expect(state.themeTweaks.background.surfacePolicy).toBe(policy ? "direct-v2" : undefined);
     expect(state.backgroundPreview).toBeNull();
     expect(productionRaceMocks.savePersistentData).not.toHaveBeenCalled();
   });

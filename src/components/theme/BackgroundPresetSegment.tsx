@@ -8,7 +8,8 @@ import {
   resolveBackgroundPreset,
   type BackgroundPresetId,
 } from "../../lib/theme/backgroundPresets";
-import { readingPlan, storedOpacity } from "../../lib/theme/readingSurfaces";
+import { DEFAULT_THEME_BACKGROUND, READABLE_THEME_BACKGROUND } from "../../lib/themeBackgrounds";
+import { migrateSurfaceOpacity, readingPlan } from "../../lib/theme/readingSurfaces";
 import { useThemeStore } from "../../stores/themeStore";
 import { BackgroundRange } from "./BackgroundRange";
 import { moveBackgroundChoice } from "./backgroundChoices";
@@ -17,6 +18,7 @@ import { SurfaceThumbnail } from "./SurfaceThumbnail";
 interface BackgroundPresetSegmentProps {
   background: ThemeBackgroundSettings;
   image?: string;
+  undoLegacy?: () => void;
   onChange: (values: Partial<ThemeBackgroundSettings>) => void;
 }
 
@@ -29,17 +31,19 @@ const PRESET_LABELS: Record<BackgroundPresetId, string> = {
 
 const percent = (value: number) => `${Math.round(value * 100)}%`;
 
-export function BackgroundPresetSegment({ background, image, onChange }: BackgroundPresetSegmentProps) {
+export function BackgroundPresetSegment({ background, image, onChange, undoLegacy }: BackgroundPresetSegmentProps) {
   const theme = useThemeStore(state => state.theme);
   const name = useId();
   const controls = useRef<HTMLDivElement>(null);
   const returnFocus = useRef(false);
-  const current = resolveBackgroundPreset(background);
-  const readable = background.surfacePolicy === "readable-v1";
+  const readable = Boolean(background.surfacePolicy);
+  const standard = migrateSurfaceOpacity(theme, READABLE_THEME_BACKGROUND);
+  const current = resolveBackgroundPreset(migrateSurfaceOpacity(theme, background), readable ? standard : DEFAULT_THEME_BACKGROUND);
   const available = background.mode === "scene" || Boolean(image);
-  const plan = readingPlan(theme, background, available);
+  const direct = { ...background, surfacePolicy: "direct-v2" as const };
+  const plan = readingPlan(theme, background.surfacePolicy === "readable-v1" ? background : direct, available);
   const { paint, panelMin, terminalMin } = plan;
-  const preference = (value: number, min: number) => readable ? storedOpacity(value, min) : value / 100;
+  const thin = paint.panelOpacity * 100 < panelMin || paint.terminalOpacity * 100 < terminalMin;
 
   // These two actions either disappear or become disabled after selection.
   // Keep keyboard focus with the restored choice, or its manual controls.
@@ -61,6 +65,7 @@ export function BackgroundPresetSegment({ background, image, onChange }: Backgro
     <div className="bg-surfaces" ref={controls}>
       <div className="bg-surface-heading">
         <h3><Layers size={15} aria-hidden="true" />文字の面</h3>
+        {undoLegacy && <button type="button" className="bg-link" onClick={undoLegacy}>元に戻す</button>}
         {available && (
           <>
             <span role="status">現在の設定 <strong className="bg-status">{PRESET_LABELS[current]}</strong></span>
@@ -81,10 +86,10 @@ export function BackgroundPresetSegment({ background, image, onChange }: Backgro
             aria-describedby={`${name}-guide`} onKeyDown={moveBackgroundChoice}>
             {NAMED_BACKGROUND_PRESETS.map(id => {
               const active = current === id;
-              const patch = applyBackgroundPreset(id);
+              const patch = applyBackgroundPreset(id, standard);
               // Imported values within the preset tolerance can round to a
               // different 1% step. The checked card shows what is on screen.
-              const example = active ? plan : readingPlan(theme, { ...background, ...patch });
+              const example = active ? plan : readingPlan(theme, { ...direct, ...patch });
               const description = `${name}-${id}`;
               return (
                 <label className="bg-choice" key={id} data-active={active}>
@@ -116,29 +121,25 @@ export function BackgroundPresetSegment({ background, image, onChange }: Backgro
             <>
               <div className="bg-row bg-adjust">
                 <b id={`${name}-opacity`}>不透明度</b>
-                {readable && !plan.limited && <p>左へ動かすほど背景が見えます。下限は配色で変わります。</p>}
                 <button type="button" className="bg-link" title="端末と会話の不透明度を標準に戻す"
-                  onClick={() => restore(applyBackgroundPreset("frosted"))}
+                  onClick={() => restore(applyBackgroundPreset("frosted", standard))}
                   disabled={current === "frosted"}>
                   <RotateCcw size={13} aria-hidden="true" />標準に戻す
                 </button>
               </div>
+              {!readable && <p>初回の調整で背景の見え方が変わります。</p>}
               <div className="bg-sliders" role="group" aria-labelledby={`${name}-opacity`}>
-                <BackgroundRange label="端末" showBounds min={terminalMin} max={100} value={Math.round(paint.terminalOpacity * 100)}
-                  change={v => onChange({ terminalOpacity: preference(v, terminalMin) })} />
-                <BackgroundRange label="会話とパネル" showBounds min={panelMin} max={100} value={Math.round(paint.panelOpacity * 100)}
-                  change={v => onChange({ panelOpacity: preference(v, panelMin) })} />
+                <BackgroundRange label="端末" showBounds min={0} max={100} value={Math.round(paint.terminalOpacity * 100)}
+                  change={v => onChange({ terminalOpacity: v / 100 })} />
+                <BackgroundRange label="会話とパネル" showBounds min={0} max={100} value={Math.round(paint.panelOpacity * 100)}
+                  change={v => onChange({ panelOpacity: v / 100 })} />
               </div>
-              {plan.limited ? (
-                <p role="status">この配色では読みやすさを判定できないため、文字の面を不透明にしています。</p>
-              ) : readable ? (
-                <p className="bg-meta">
-                  <span>サイドバーは会話に合わせて自動調整（<b>{percent(plan.sidebar)}</b>）。</span>
-                  <span>入力欄は <b>100%</b> で固定です。</span>
-                </p>
-              ) : (
-                <p>左へ動かすほど背景が見えます。今の見え方では、面の重なりで実際の濃さが変わります。</p>
-              )}
+              {plan.limited ? <p role="status">この配色では読みやすさを判定できません。</p>
+                : thin && <p role="status">背景によっては文字が読みにくくなります。目安は端末 {terminalMin}%、会話 {panelMin}% です。</p>}
+              {readable && <p className="bg-meta">
+                <span>サイドバーは{plan.sidebar === paint.panelOpacity ? "会話と同じ" : ""} <b>{percent(plan.sidebar)}</b> です。</span>
+                <span>端末の入力欄は <b>100%</b> で固定です。</span>
+              </p>}
               {current === "custom" && (
                 <div className="bg-current">
                   <b>手動調整の見本</b>

@@ -84,16 +84,16 @@ describe("FIX-5 anonymous notification duplicates", () => {
     expect(ended.autonomy).toMatchObject({turnState:"complete", pendingNotificationCount:0});
     expect(resolveDisplayState(card(ended, ended.lastEventAt! + 1000))).toBe("done");
   });
-  it.each(k1Cases)("K1 undelivered B stays working at 1s / 29:59, expires at 30:00 in model, section and row: $name", scenario => {
+  it.each(k1Cases)("K1 undelivered B stays complete at 1s / 29:59 / 30:00 in model, section and row: $name", scenario => {
     expect(scenario.undeliveredPolls!.map(poll => poll.elapsedMs)).toEqual([1000,1_799_000,1_800_000]);
-    expect(scenario.undeliveredPolls!.map(poll => poll.display)).toEqual(["running","running","done"]);
+    expect(scenario.undeliveredPolls!.map(poll => poll.display)).toEqual(["done","done","done"]);
     checkUndeliveredPolls(scenario);
   });
   it("K1 the authorized anonymous J3 correction keeps its name, pending trace and bounded completion", () => {
     const scenario = notificationCases.find(scenario => scenario.name === ANONYMOUS_J3)!;
     expect(scenario.expectationCorrection).toContain("indistinguishable");
     expect(scenario.steps.map(step => step.expected.pendingNotificationCount)).toEqual([1,1,2,1,1,2,2,1,1]);
-    expect(scenario.steps.at(-1)!.display).toBe("running");
+    expect(scenario.steps.at(-1)!.display).toBe("done");
     checkUndeliveredPolls(scenario);
   });
 });

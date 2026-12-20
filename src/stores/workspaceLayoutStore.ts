@@ -579,7 +579,7 @@ interface WorkspaceLayoutState {
   ) => void;
   
   // Tab operations
-  addTabToPane: (workspaceId: string, paneId: string, agentId?: string, type?: PaneTab["type"]) => void;
+  addTabToPane: (workspaceId: string, paneId: string, agentId?: string, type?: PaneTab["type"], options?: { preserveFocus?: boolean }) => void;
   addTabToPaneWithOptions: (
     workspaceId: string,
     paneId: string,
@@ -1085,7 +1085,7 @@ export const useWorkspaceLayoutStore = create<WorkspaceLayoutState>(() => ({
     useUiStore.getState().setZoomedPaneId(null);
   },
 
-  addTabToPane: (workspaceId, paneId, agentId, type = "terminal") => {
+  addTabToPane: (workspaceId, paneId, agentId, type = "terminal", options) => {
     if (isPreparingLayoutQuit()) return;
     const workspace = useWorkspaceListStore.getState().getWorkspace(workspaceId);
     if (!workspace) return;
@@ -1094,7 +1094,7 @@ export const useWorkspaceLayoutStore = create<WorkspaceLayoutState>(() => ({
       if (p.id !== paneId) return p;
       const agId = agentId ?? p.agentId;
       const tab = makeTab(workspaceId, paneId, agId, type);
-      applyStructuralActivation(tab.sessionId);
+      if (!options?.preserveFocus) applyStructuralActivation(tab.sessionId);
       return {
         ...p,
         tabs: [...p.tabs, tab],

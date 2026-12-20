@@ -1,3 +1,16 @@
+import { useLayoutEffect, useRef } from "react";
+
+/** CSS visibility changes leave the intersection rectangle unchanged. Publish
+ * once per shell after the style commits, without signaling a workspace switch. */
+export function useDashboardTerminalVisibility(open: boolean): void {
+  const previous = useRef(open);
+  useLayoutEffect(() => {
+    if (previous.current === open) return;
+    previous.current = open;
+    window.dispatchEvent(new CustomEvent("mycmux:workspace-visibility-change"));
+  }, [open]);
+}
+
 type Entry = {
   workspaceId: string;
   onVisibilityChange: () => void;

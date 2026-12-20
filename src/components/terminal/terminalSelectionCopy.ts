@@ -1,4 +1,5 @@
 import type { Terminal } from "@xterm/xterm";
+import { isNonTerminalEditor } from "../../lib/keybindings";
 import {
   focusTerminalSoon,
   isActiveTerminalInputTarget,
@@ -109,7 +110,8 @@ export function registerSelectionCopyListener(currentTerm: Terminal, sessionId: 
 
   const copySelectedText = (): void => {
     const revision = copyFocusRevision;
-    const selectionStillCurrent = (): boolean => useUiStore.getState().focusRevision === revision;
+    const selectionStillCurrent = (): boolean => useUiStore.getState().focusRevision === revision
+      && !isNonTerminalEditor(currentTerm.element?.ownerDocument.activeElement);
     const restoreSelectionFocus = (): void => {
       if (!selectionStillCurrent()) return;
       if (isActiveTerminalInputTarget(sessionId)) {

@@ -118,6 +118,9 @@ pub(super) fn detect_claude_session_id(
     min_created: Option<std::time::SystemTime>,
     excluded_session_ids: &HashSet<String>,
 ) -> Option<String> {
+    if crate::test_profile::is_active() {
+        return None;
+    }
     let mangled = super::super::path_norm::claude_project_key(cwd);
     let project_dir = crate::test_profile::agent_projects_dir("claude")?.join(&mangled);
     if !project_dir.exists() {
@@ -141,6 +144,9 @@ pub(super) fn detect_claude_codex_session_id(
     min_created: Option<std::time::SystemTime>,
     excluded_session_ids: &HashSet<String>,
 ) -> Option<String> {
+    if crate::test_profile::is_active() {
+        return None;
+    }
     let mangled = super::super::path_norm::claude_project_key(cwd);
     let project_dir = crate::test_profile::agent_projects_dir("claude-codex")?.join(&mangled);
     if !project_dir.exists() {

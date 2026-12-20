@@ -121,7 +121,8 @@ export function samePaneDropTarget(a: PaneDropTarget | null, b: PaneDropTarget |
  * target explicit without extending the layout drag core.
  */
 export function isDashboardChatDropTarget(element: Element | null): boolean {
-  return Boolean(element?.closest("[data-dashboard-chat-drop-target='true']"));
+  return !element?.closest("[data-composer-pane-drop-target='true']")
+    && Boolean(element?.closest("[data-dashboard-chat-drop-target='true']"));
 }
 
 /** Only the horizontal span of a tab pill matters for insertion hit-testing. */

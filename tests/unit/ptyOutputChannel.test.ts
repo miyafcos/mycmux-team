@@ -14,6 +14,28 @@ beforeEach(() => {
 afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals(); });
 
 describe("bounded PTY Channel ordering", () => {
+  it("changes the click revision across a gap and stops it on retirement", () => {
+    const channel = new PtyOutputChannel();
+    channel.onmessage = () => {};
+    const send = callbacks.get(channel.id)!;
+    const before = channel.clickRevision();
+    expect(before).not.toBeNull();
+    send({ index: 1, message: frame(1) });
+    expect(channel.clickRevision()).toBeNull();
+    send({ index: 0, message: frame(0) });
+    expect(channel.clickRevision()).not.toBeNull();
+    expect(channel.clickRevision()).not.toBe(before);
+    channel.retire();
+    expect(channel.clickRevision()).toBeNull();
+    channel.dispose();
+  });
+  it("stays fenced from an early end notification through disposal", async () => {
+    const channel = new PtyOutputChannel();
+    callbacks.get(channel.id)!({ index: 2, end: true });
+    expect(channel.clickRevision()).toBeNull();
+    await vi.advanceTimersByTimeAsync(PTY_CHANNEL_GAP_MS);
+    expect(channel.clickRevision()).toBeNull();
+  });
   it("preserves ordinary out-of-order delivery during the reorder grace", async () => {
     const channel = new PtyOutputChannel(); const seen: number[] = [];
     channel.onmessage = bytes => seen.push(new Uint8Array(bytes)[0]);

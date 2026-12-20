@@ -12,6 +12,14 @@ describe("pane display priority", () => {
     expect(getTabDisplayLabel({ ...tab, label: "", displayName: undefined })).toBe("work");
     expect(getTabDisplayLabel({ ...tab, label: undefined, displayName: undefined }, false)).toBe("work");
   });
+  it("distinguishes the picker from the shell it opened without overriding a name", () => {
+    const picker = { type: "launcher" as const, agentId: "shell-starter" };
+    const terminal = { ...picker, type: "terminal" as const, launchEnv: { MYCMUX_LAUNCH_TARGET: "shell" } };
+    expect(getTabDisplayLabel(picker)).toBe("起動先を選択");
+    expect(getTabDisplayLabel(terminal)).toBe("端末");
+    expect(getTabDisplayLabel({ ...terminal, label: "確認用", labelSource: "user" })).toBe("確認用");
+    expect(getTabDisplayLabel({ ...terminal, cwd: "D:/作業" })).toBe("作業");
+  });
   it("never changes input control fields", () => {
     const before = structuredClone(tab);
     getTabDisplayLabel(tab);

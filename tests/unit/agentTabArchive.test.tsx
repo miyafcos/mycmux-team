@@ -52,7 +52,7 @@ afterEach(async () => {
 });
 
 describe("archive layout confined to a tab", () => {
-  it("groups consecutive calls/results once without changing dashboard compact defaults", async () => {
+  it("groups tab tools, hides them in the dashboard and keeps the full archive intact", async () => {
     await render();
     const groups = host.querySelectorAll<HTMLDetailsElement>(".agent-tab-tool-group");
     expect(groups).toHaveLength(1); expect(groups[0].open).toBe(false);
@@ -62,6 +62,12 @@ describe("archive layout confined to a tab", () => {
     expect(groups[0].textContent).toContain("command 0"); expect(groups[0].textContent).toContain("output 2");
     await render({ tabPresentation: false });
     expect(host.querySelector(".agent-tab-tool-group")).toBeNull();
+    expect(host.querySelectorAll("details.cmux-archive-tool")).toHaveLength(0);
+    expect([...host.querySelectorAll("[data-archive-row]")].map(row => row.getAttribute("data-kind")))
+      .toEqual(["user", "assistant", "assistant"]);
+    expect(host.textContent).not.toContain("command 0");
+    expect(host.textContent).not.toContain("output 2");
+    await render({ tabPresentation: false, compact: false });
     expect(host.querySelectorAll("details.cmux-archive-tool")).toHaveLength(6);
     expect(host.querySelectorAll("[data-archive-row]")).toHaveLength(9);
   });

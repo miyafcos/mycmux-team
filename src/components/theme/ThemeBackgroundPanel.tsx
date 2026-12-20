@@ -9,6 +9,7 @@ import {
   clearWallpaperCache, downloadWallpaper, refreshWallpaperCache, useWallpaperCache,
 } from "../../lib/wallpaperCache";
 import { useThemeStore } from "../../stores/themeStore";
+import { BackgroundRange } from "./BackgroundRange";
 import { ScenePicker } from "./ScenePicker";
 import { WallpaperPicker, pictureNames, wallpaperSize } from "./WallpaperPicker";
 import { BackgroundPresetSegment } from "./BackgroundPresetSegment";
@@ -63,8 +64,15 @@ export function ThemeBackgroundPanel({ background: saved, setThemeBackground }: 
   const cancel = useThemeStore(state => state.cancelBackgroundPreview);
   const adopt = useThemeStore(state => state.adoptBackgroundPreview);
   const reset = useThemeStore(state => state.resetThemeBackground);
+  const restore = useThemeStore(state => state.restoreBackground);
+  const original = useRef({
+    background: saved,
+    hanabiBackgroundRestore: useThemeStore.getState().themeTweaks.hanabiBackgroundRestore,
+  });
+  const dashboardHint = useId();
   const themeName = useThemeStore(state => state.theme.name);
   const background = preview?.background ?? saved;
+  const sceneTone = Math.round((background.sceneTone ?? 0) * 100);
   const selected = background.mode === "image" ? "preset" : background.mode;
   const [browse, show] = useState(selected);
   const [clearing, setClearing] = useState(false);
@@ -168,7 +176,16 @@ export function ThemeBackgroundPanel({ background: saved, setThemeBackground }: 
         {browse === "scene" && (
           <>
             <ScenePicker sceneId={background.mode === "scene" ? background.sceneId : null} onChange={setThemeBackground} />
-            {background.mode === "scene" && <Celebration background={background} setThemeBackground={setThemeBackground} />}
+            {background.mode === "scene" && <>
+              <div className="bg-scene-adjust">
+                <BackgroundRange label="場面の不透明度" min={0} max={100} value={Math.round((background.sceneOpacity ?? 1) * 100)}
+                  change={value => setThemeBackground({ sceneOpacity: value / 100 })} />
+                <BackgroundRange label="明るさ" min={-85} max={85} value={sceneTone}
+                  change={value => setThemeBackground({ sceneTone: value / 100 })}
+                  describe={sceneTone ? `${sceneTone < 0 ? "黒" : "白"}を ${Math.abs(sceneTone)}%` : "そのまま"} />
+              </div>
+              <Celebration background={background} setThemeBackground={setThemeBackground} />
+            </>}
           </>
         )}
         {browse === "solid" && (
@@ -198,7 +215,17 @@ export function ThemeBackgroundPanel({ background: saved, setThemeBackground }: 
         {notice && <small role="status">{notice}</small>}
       </div>
       <BackgroundPresetSegment background={background} onChange={setThemeBackground}
+        undoLegacy={!original.current.background.surfacePolicy && !!saved.surfacePolicy && !previewing
+          ? () => restore(original.current) : undefined}
         image={path ? convertFileSrc(path) : undefined} />
+      <div className="bg-fireworks">
+        <label>
+          <input type="checkbox" checked={background.showOnDashboard === true} aria-describedby={dashboardHint}
+            onChange={event => setThemeBackground({ showOnDashboard: event.target.checked })} />
+          ダッシュボードにも背景を出す
+        </label>
+        <small id={dashboardHint}>会話や配置図にもメイン画面と同じ背景を表示します。濃さは「会話とパネル」で調整できます。</small>
+      </div>
     </section>
   );
 }

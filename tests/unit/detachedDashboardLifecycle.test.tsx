@@ -76,6 +76,22 @@ it("closes and clears a native dashboard when the final tab returns without unmo
   expect(localStorage.getItem("mycmux:dashboard-chat-column-pins")).toBe('["saved"]');
 });
 describe.each(["native", "legacy"] as const)("%s detached dashboard lifecycle", shell => {
+  it("signals each dashboard visibility change once after the terminal style commits", async () => {
+    const states: string[] = [];
+    const record = () => states.push(host.querySelector<HTMLElement>("[data-detached-terminal]")!.style.visibility);
+    window.addEventListener("mycmux:workspace-visibility-change", record);
+    try {
+      await act(async () => root.render(shell === "native" ? <NativePaneShell /> : <DetachedPaneShell workspace={workspace} />));
+      expect(states).toEqual([]);
+      await act(async () => requestDashboard({ tabId: tab.id }));
+      await act(async () => useDashboardViewStore.getState().toggleChatColumnPin(tab.id));
+      await act(async () => useDashboardViewStore.getState().close());
+      expect(states).toEqual(["hidden", "visible"]);
+    } finally {
+      window.removeEventListener("mycmux:workspace-visibility-change", record);
+    }
+  });
+
   it.each(["band", "shortcut", "menu", "history", "dormant"] as const)("opens visibly from %s and restores terminal history and shortcuts after close", async source => {
     await act(async () => root.render(shell === "native" ? <NativePaneShell /> : <DetachedPaneShell workspace={workspace} />));
     const input = host.querySelector<HTMLTextAreaElement>(".xterm textarea")!; input.focus();

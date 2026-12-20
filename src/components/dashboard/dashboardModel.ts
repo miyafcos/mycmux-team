@@ -1,8 +1,8 @@
 import { isManualDoneMarkValid, sessionLastActivityAt } from "../../lib/manualDoneMark";
 export { isManualDoneMarkValid } from "../../lib/manualDoneMark";
-import type { AgentTelemetry, LiveSessionBrief } from "../../lib/livebrief";
+import type { AgentTelemetry, LiveSessionBrief, SemanticEventEnvelope } from "../../lib/livebrief";
 import { deriveDisplayStatus } from "../../lib/notificationStatus";
-import { presentSessionState } from "../../lib/sessionStatePresentation";
+import { hasActiveTurn, presentSessionState } from "../../lib/sessionStatePresentation";
 import type { SessionStatusSignals } from "../../lib/sessionStatusSignals";
 import type { LiveReadObservation } from "../../lib/livebrief";
 import { getTabDisplayLabel } from "../../lib/tabDisplayLabel";
@@ -54,6 +54,8 @@ export interface DashboardCardModel {
   background: boolean;
   attention?: SessionAttention;
   statusSignals?: SessionStatusSignals;
+  dashboardSentAt?: number;
+  beforeFirstInstruction?: boolean;
   readObservation?: LiveReadObservation;
   dormantCompletion?: boolean;
   attentionCategory: AttentionCategory | null;
@@ -98,6 +100,10 @@ export interface DashboardModelInput {
   lastLogAtBySession: Record<string, number | undefined>;
   attentionBySession: Record<string, SessionAttention | undefined>;
   statusSignalsBySession?: Record<string, SessionStatusSignals | undefined>;
+  dashboardSentAtBySession?: Record<string, number>;
+  recentBySession?: Record<string, { at: number }>;
+  eventsBySession?: Record<string, readonly SemanticEventEnvelope[]>;
+  listEventsBySession?: Record<string, readonly SemanticEventEnvelope[]>;
   observationsBySession?: Record<string, LiveReadObservation | undefined>;
   dormantCompletionsBySession?: Record<string, DormantCompletionRecord | undefined>;
   seenAttentionByTab: Map<string, string>;
@@ -142,6 +148,22 @@ function normalizeAgentKind(kind: string | undefined): DashboardAgentKind {
   return kind === "claude" || kind === "codex" || kind === "claude-codex" || kind === "grok" ? kind : "none";
 }
 
+// Startup output and PTY control replies advance the activity clock even
+// before a submission. A send can precede the first readable transcript.
+function beforeFirstInstruction(input: DashboardModelInput, tab: PaneTab, brief: LiveSessionBrief | undefined): boolean {
+  const id = tab.sessionId;
+  const attention = input.attentionBySession[id];
+  if ((attention && (attention.kind !== "none" || attention.uiState === "done")) || input.dormantCompletionsBySession?.[id]) return false;
+  if (input.dashboardSentAtBySession?.[id] || input.recentBySession?.[id] || input.statusSignalsBySession?.[id]?.hookTurnActiveAt
+    || input.eventsBySession?.[id]?.length || input.listEventsBySession?.[id]?.length) return false;
+  const live = input.volatileMetadataBySession[id];
+  if (normalizeAgentKind(brief?.agentKind || live?.liveAgentKind || tab.agentKind) === "none") return false;
+  if (!brief) return !!live?.liveAgentStartedAt && live.ptyAlive === true;
+  return (brief.telemetryHealth === "unlinked" || (brief.telemetryHealth === "unavailable" && brief.telemetryDetail === "recordNotFound"))
+    && brief.eventSeq === 0 && !brief.lastEventAt && !brief.lastSuccessfulReadAt && !brief.task && !brief.latestInstruction
+    && !brief.pendingInputKind && !brief.pendingPrompt && brief.operationalState !== "needsHuman" && !brief.autonomy;
+}
+
 export function groupDashboardCard(
   category: AttentionCategory | null,
   stall: StallEntry | undefined,
@@ -166,13 +188,17 @@ export function resolveDisplayState(card: DashboardCardModel): DashboardDisplayS
   // it explicitly, including unknown entries while the feed is unavailable.
   if (card.statusSignals !== undefined || card.readObservation !== undefined) {
     const presented = presentSessionState({ attention: card.attention, signals: card.statusSignals,
-      brief: card.brief, observation: card.readObservation, now: card.now,
-      identity: { sessionId: card.tab.sessionId, agentKind: card.metadata?.agentKind ?? card.tab.agentKind,
+      ptyAlive: card.stall?.reason !== "pty_dead" && card.volatileMetadata?.ptyAlive !== false,
+      brief: card.brief, observation: card.readObservation, now: card.now, dashboardSentAt: card.dashboardSentAt,
+      identity: { sessionId: card.tab.sessionId, agentKind: card.metadata?.agentKind ?? card.tab.agentKind ?? (card.agentKind === "none" ? undefined : card.agentKind),
         agentSessionId: card.metadata?.agentSessionId ?? card.tab.agentSessionId ?? card.tab.claudeSessionId } });
     if (presented === "needsHuman" || presented === "error") return presented;
     if (card.stall?.reason === "pty_dead" || card.volatileMetadata?.ptyAlive === false) return "stopped";
     if (card.stall?.reason === "queued_input") return "noUpdate";
     if (presented === "done") return completedDisplayState(card);
+    // The optimistic running marker can expire before the first transcript arrives.
+    if (presented === "idle" && card.stall && card.beforeFirstInstruction === false && card.agentKind !== "none"
+      && (card.telemetryHealth === "unlinked" || card.brief?.telemetryDetail === "recordNotFound")) return "noUpdate";
     if (presented !== null) return presented;
     if (!card.neverStarted && card.tab.type !== "web") return "unknown";
   }
@@ -182,11 +208,18 @@ export function resolveDisplayState(card: DashboardCardModel): DashboardDisplayS
     if (card.brief?.autonomy) {
       if (card.stall?.reason === "pty_dead" || card.volatileMetadata?.ptyAlive === false) return "stopped";
       if (card.stall?.reason === "queued_input") return "noUpdate";
-      if (isSelfDriving(card.brief, card.now)) return "running";
+      if (card.brief.autonomy.turnState === "error") return "error";
+      if (hasActiveTurn(card.brief)) return "running";
       if (card.brief.autonomy.turnState === "complete") return completedDisplayState(card);
       if (card.brief.autonomy.turnState === "idle") return "idle";
     }
-    // Without turn boundaries use the baseline rule, including quiet Grok turns.
+    // Grok does not publish turn boundaries. Without the canonical hook
+    // feed its previous quiet / working distinction remains useful.
+    if ((card.brief?.agentKind || card.agentKind) === "grok" && !card.brief?.autonomy) {
+      if ((card.noUpdateMinutes ?? 0) >= NO_UPDATE_THRESHOLD_MINUTES) return "noUpdate";
+      if (card.operationalState === "running") return "running";
+    }
+    if (card.brief?.agentKind || (card.agentKind && card.agentKind !== "none")) return card.attentionCategory === "done" ? completedDisplayState(card) : "idle";
     if ((card.noUpdateMinutes ?? 0) >= NO_UPDATE_THRESHOLD_MINUTES) return "noUpdate";
     if (card.operationalState === "running") return "running";
     if (card.attentionCategory === "done") return completedDisplayState(card);
@@ -199,13 +232,14 @@ export function resolveDisplayState(card: DashboardCardModel): DashboardDisplayS
   if (card.attentionCategory === "done") return completedDisplayState(card);
   if (card.telemetryHealth === "ended" || card.stall?.reason === "pty_dead") return "stopped";
   // まだ一度も開いていないペインに「更新なし」「作業中」を貼らない (未起動はバッジで出す)。
-  if (card.neverStarted) return "idle";
+  if (card.neverStarted || card.beforeFirstInstruction) return "idle";
   if (card.stall) return "noUpdate";
   // まだ一度も動いていないペインを「更新なし」と言い切らない。
-  if (!card.lastActivityAt) return "idle";
+  if (!card.lastActivityAt || (card.agentKind && card.agentKind !== "none")) return "idle";
   return card.group === "idle" ? "noUpdate" : "running";
 }
 
+// Used only to suppress premature quiet alerts, never as evidence of work.
 // Claude Monitor lasts at most 30 minutes. A renewal within the tail window
 // is known work, so omitted history alone need not keep a completed seat busy.
 // Claude immediately resumes a completed turn for a delivered notice. A pending
@@ -267,16 +301,20 @@ export function buildDashboardCards(workspaces: readonly Workspace[], input: Das
         } : input.volatileMetadataBySession[tab.sessionId];
         const attention = input.attentionBySession[tab.sessionId];
         const category = attentionCategory(tab.id, attention, input.seenAttentionByTab);
-        const stall = input.stallsBySession[tab.sessionId];
+        const detected = input.stallsBySession[tab.sessionId];
         const brief = input.briefsBySession?.[tab.sessionId];
+        const untouched = tab.type !== "web" && !category && volatileMetadata?.ptyAlive !== false
+          && detected?.reason !== "queued_input" && detected?.reason !== "pty_dead"
+          && beforeFirstInstruction(input, tab, brief);
+        const stall = untouched ? undefined : detected;
         const lastActivityAt = sessionLastActivityAt(metadata, input.lastLogAtBySession[tab.sessionId]);
         // A Web tab has no terminal buffer and never will: judging it by one
         // labelled every ChatGPT tab "未観測・未起動" while the page was open
         // and readable. Its conversation is read from the pane instead.
         const isWebTab = tab.type === "web";
         const unobserved = !isWebTab && (declaredPeer || (!peer && !input.hasTerminalBuffer(tab.sessionId)));
-        const group = groupDashboardCard(category, stall, lastActivityAt, input.now);
-        const status: DashboardStatus = category === "error"
+        const group = untouched ? "idle" : groupDashboardCard(category, stall, lastActivityAt, input.now);
+        const status: DashboardStatus = untouched ? "idle" : category === "error"
           ? "error"
           : category ?? (stall ? "stalled" : (unobserved ? "unobserved" : deriveDisplayStatus(metadata, volatileMetadata)));
         const activityMinutes = lastActivityAt
@@ -284,7 +322,7 @@ export function buildDashboardCards(workspaces: readonly Workspace[], input: Das
           : null;
         const card: DashboardCardModel = {
           windowLabel: peer?.windowLabel,
-          now: input.now,
+          now: Math.max(input.now, input.dashboardSentAtBySession?.[tab.sessionId] ?? 0),
           workspace,
           workspaceId: workspace.id,
           workspaceIndex,
@@ -295,6 +333,8 @@ export function buildDashboardCards(workspaces: readonly Workspace[], input: Das
           tabIndex,
           background: tab.id !== pane.activeTabId,
           attention,
+          beforeFirstInstruction: untouched,
+          dashboardSentAt: input.dashboardSentAtBySession?.[tab.sessionId],
           statusSignals: input.statusSignalsBySession?.[tab.sessionId]
             ?? (input.statusSignalsBySession && !isWebTab ? UNKNOWN_STATUS_SIGNALS : undefined),
           readObservation: input.observationsBySession?.[tab.sessionId],
@@ -327,11 +367,11 @@ export function buildDashboardCards(workspaces: readonly Workspace[], input: Das
           latestInstruction: brief?.latestInstruction ?? null,
           activityText: brief?.activityText ?? null,
           checkpoint: brief?.checkpoint ?? null,
-          noUpdateMinutes: noUpdateMinutes(brief, input.now) ?? activityMinutes,
+          noUpdateMinutes: untouched ? null : noUpdateMinutes(brief, input.now) ?? activityMinutes,
           telemetry: brief?.telemetry ?? null,
         };
         const markedAt = input.doneMarkByTab.get(tab.id);
-        if (markedAt !== undefined && isManualDoneMarkValid(card, markedAt)) {
+        if (markedAt !== undefined && (card.dashboardSentAt ?? 0) <= markedAt && isManualDoneMarkValid(card, markedAt)) {
           card.manualDoneAt = markedAt;
         }
         cards.push(card);

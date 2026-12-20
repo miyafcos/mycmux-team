@@ -8,6 +8,7 @@ export interface SessionStatusSignals {
   lastMonitorAt: number | null;
   lastEvidenceAt: number | null;
   processStartedAt: number | null;
+  hookTurnActiveAt?: number | null;
 }
 
 function record(value: unknown): Record<string, unknown> | null {
@@ -48,5 +49,6 @@ export function readSessionStatusSignals(raw: unknown): SessionStatusSignals {
     lastMonitorAt: timestamp(status?.last_monitor_at),
     lastEvidenceAt: timestamp(status?.last_evidence_at),
     processStartedAt: timestamp(process?.started_at),
+    hookTurnActiveAt: timestamp(status?.hook_turn_active_at),
   };
 }

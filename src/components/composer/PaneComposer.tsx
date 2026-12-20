@@ -14,7 +14,8 @@ import {
 import { eraseSequenceFor, resetSessionDraft, restorableText, sessionDraft } from "../../lib/inputLineDraft";
 import { focusController } from "../../lib/focusController";
 import { handleSocketCommand } from "../layout/socketCommands";
-import { isRecoverablePaneSend, useComposerStore, type PaneSendResult } from "../../stores/composerStore";
+import { DASHBOARD_IMAGE_DRAFT_WARNING, isRecoverablePaneSend, sameAnswerConversation, useComposerStore, type PaneSendResult } from "../../stores/composerStore";
+import { useLiveBriefStore } from "../../stores/liveBriefStore";
 import { useToastStore } from "../../stores/toastStore";
 import { COMPOSER_LINE_HEIGHT, COMPOSER_MAX_ROWS, COMPOSER_PLACEHOLDER, TARGET_LABEL } from "./composerLook";
 import "./composer.css";
@@ -163,6 +164,16 @@ export function PaneComposer({ sessionId, target, presendVisible = true }: PaneC
 
   const send = (): void => {
     if (!canSend) return;
+    const composer = useComposerStore.getState();
+    if (composer.dashboardImagesBySession[sessionId]?.length) {
+      useToastStore.getState().pushToast(DASHBOARD_IMAGE_DRAFT_WARNING, "warning");
+      return;
+    }
+    if (composer.commandKindBySession[sessionId] === "answer-forward"
+      && !sameAnswerConversation(composer.questionGuardBySession[sessionId], useLiveBriefStore.getState().briefsBySession[sessionId])) {
+      useToastStore.getState().pushToast("回答先を確認できません。ダッシュボードの列で宛先と文を確認してください。", "warning");
+      return;
+    }
     if (payload.body.length > MAX_SEND_CHARS) {
       useToastStore.getState().pushToast(
         `長すぎて送れません (${payload.body.length.toLocaleString()}文字・上限 ${MAX_SEND_CHARS.toLocaleString()})`,

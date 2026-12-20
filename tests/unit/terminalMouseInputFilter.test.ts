@@ -2,7 +2,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   attachGlobalFontZoom,
   attachTerminalWheelScroll,
+  clickToSgrMouseReport,
+  filterTerminalMouseInputSequences,
   resetFontZoomQueueForTests,
+  shouldForwardClickToApplication,
   shouldForwardWheelToApplication,
   wheelDeltaToZoomAmount,
 } from "../../src/components/terminal/terminalMouseInputFilter";
@@ -182,6 +185,78 @@ describe("attachGlobalFontZoom", () => {
     const detach = attachGlobalFontZoom(target);
     detach();
     expect(removeEventListener).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("terminal click routing", () => {
+  const event = {
+    pointerType: "mouse", isPrimary: true, button: 0,
+    shiftKey: false, ctrlKey: false, altKey: false, metaKey: false,
+  };
+  const click = {
+    activeBufferType: "alternate" as const, mouseReportingEnabled: true, sgrEnabled: true,
+    event, distance: 0, hasSelection: false, onLink: false, insideGrid: true,
+  };
+
+  it("forwards a plain primary click in the alternate buffer, including small jitter", () => {
+    expect(shouldForwardClickToApplication(click)).toBe(true);
+    expect(shouldForwardClickToApplication({ ...click, distance: 4 })).toBe(true);
+  });
+
+  it.each([
+    ["normal buffer", { activeBufferType: "normal" }],
+    ["no request for mouse reports", { mouseReportingEnabled: false }],
+    ["no SGR encoding", { sgrEnabled: false }],
+    ["drag", { distance: 4.01 }],
+    ["text selection", { hasSelection: true }],
+    ["xterm link", { onLink: true }],
+    ["outside the grid", { insideGrid: false }],
+  ] as const)("rejects a click with %s", (_label, overrides) => {
+    expect(shouldForwardClickToApplication({ ...click, ...overrides })).toBe(false);
+  });
+
+  it.each([
+    { shiftKey: true }, { ctrlKey: true }, { altKey: true }, { metaKey: true },
+    { button: 1 }, { button: 2 }, { isPrimary: false }, { pointerType: "touch" },
+  ])("rejects modified or non-primary mouse input %j", (overrides) => {
+    expect(shouldForwardClickToApplication({ ...click, event: { ...event, ...overrides } })).toBe(false);
+  });
+});
+
+describe("clickToSgrMouseReport", () => {
+  const size = { cols: 80, rows: 24 };
+  const rect = { left: 30, top: 20, width: 800, height: 480 };
+
+  it("encodes the press and release at the same one-based cell with no extra bytes", () => {
+    const report = clickToSgrMouseReport(size, rect, { clientX: 155, clientY: 119 });
+    expect(report).toBe("\x1b[<0;13;5M\x1b[<0;13;5m");
+    expect(filterTerminalMouseInputSequences(`a${report}b`)).toEqual({ data: "ab", hasNonWheelInput: true });
+  });
+
+  it.each([
+    [30, 20, "\x1b[<0;1;1M\x1b[<0;1;1m"],
+    [29, 19, "\x1b[<0;1;1M\x1b[<0;1;1m"],
+    [829.9, 499.9, "\x1b[<0;80;24M\x1b[<0;80;24m"],
+    [830, 500, "\x1b[<0;80;24M\x1b[<0;80;24m"],
+  ] as const)("clamps the encoded cell at (%s, %s)", (clientX, clientY, expected) => {
+    expect(clickToSgrMouseReport(size, rect, { clientX, clientY })).toBe(expected);
+  });
+
+  it.each([
+    [-0.001, 29],
+    [0, 30],
+    [0.001, 30],
+  ])("maps a 125% grid at offset %s from a fractional cell boundary", (delta, cell) => {
+    const scaled = { left: 5.25, top: 7.5, width: 1250, height: 625 };
+    const point = { clientX: scaled.left + 362.5 + delta, clientY: scaled.top + 362.5 + delta };
+    expect(clickToSgrMouseReport({ cols: 100, rows: 50 }, scaled, point))
+      .toBe(`\x1b[<0;${cell};${cell}M\x1b[<0;${cell};${cell}m`);
+  });
+
+  it("cannot encode a missing grid", () => {
+    const point = { clientX: 50, clientY: 60 };
+    expect(clickToSgrMouseReport({ ...size, cols: 0 }, rect, point)).toBeNull();
+    expect(clickToSgrMouseReport(size, { ...rect, height: 0 }, point)).toBeNull();
   });
 });
 

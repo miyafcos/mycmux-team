@@ -6,6 +6,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { PaneComposer } from "../../src/components/composer/PaneComposer";
 import { observeSessionInput, resetSessionDraft } from "../../src/lib/inputLineDraft";
 import { useComposerStore } from "../../src/stores/composerStore";
+import { useLiveBriefStore } from "../../src/stores/liveBriefStore";
+import type { LiveSessionBrief } from "../../src/lib/livebrief";
 
 const mocks = vi.hoisted(() => ({
   handleSocketCommand: vi.fn(),
@@ -83,6 +85,106 @@ afterEach(() => {
 });
 
 describe("pane composer send", () => {
+  describe("empty answer protection", () => {
+    const question = { ptySessionId: SESSION, agentKind: "claude", agentSessionId: "A",
+      operationalState: "needsHuman", promptEventId: "q", ptyInputRevision: 1 } as LiveSessionBrief;
+    const switchConversation = () => act(() => {
+      useLiveBriefStore.setState({ briefsBySession: { [SESSION]: { ...question, agentSessionId: "B",
+        operationalState: "ready", promptEventId: null } } });
+    });
+    beforeEach(() => {
+      useLiveBriefStore.setState({ briefsBySession: { [SESSION]: question } });
+      useComposerStore.getState().beginAnswer(SESSION, question);
+    });
+    afterEach(() => {
+      useComposerStore.getState().setCommandKind(SESSION, "plain");
+      useComposerStore.getState().setQuestionGuard(SESSION, null);
+      useLiveBriefStore.getState().reset();
+    });
+
+    it("sends the first pane draft once after switching conversations without typing an answer", async () => {
+      switchConversation();
+      type("new task");
+      await act(async () => pressEnter());
+      expect(mocks.handleSocketCommand).toHaveBeenCalledTimes(1);
+      expect(mocks.handleSocketCommand).toHaveBeenCalledWith("pane.send_text", expect.objectContaining({
+        sessionId: SESSION, text: expect.stringContaining("new task"), enter: true,
+      }));
+      expect(mocks.pushToast).not.toHaveBeenCalled();
+      expect(textarea().value).toBe("");
+    });
+
+    it("retires the pane answer on send and sends the next conversation's draft once", async () => {
+      type("answer A");
+      await act(async () => pressEnter());
+      expect(textarea().value).toBe("");
+      expect(useComposerStore.getState().commandKindBySession[SESSION]).toBe("plain");
+      expect(useComposerStore.getState().questionGuardBySession[SESSION]).toBeUndefined();
+      switchConversation();
+      type("task B");
+      await act(async () => pressEnter());
+      expect(mocks.handleSocketCommand.mock.calls.map(([, args]) => args.text))
+        .toEqual([expect.stringContaining("answer A"), expect.stringContaining("task B")]);
+    });
+
+    it.each(["refused", "rejected"])("restores the answer guard with a %s pane write after a switch", async failure => {
+      let finish!: () => void;
+      mocks.handleSocketCommand.mockReturnValueOnce(new Promise((resolve, reject) => {
+        finish = () => failure === "refused" ? resolve({ sent: false, textWritten: false }) : reject(new Error("offline"));
+      }));
+      type("answer A");
+      const guard = useComposerStore.getState().questionGuardBySession[SESSION];
+      pressEnter();
+      switchConversation();
+      await act(async () => finish());
+      expect(textarea().value).toBe("answer A");
+      expect(useComposerStore.getState().commandKindBySession[SESSION]).toBe("answer-forward");
+      expect(useComposerStore.getState().questionGuardBySession[SESSION]).toEqual(guard);
+      pressEnter();
+      expect(mocks.handleSocketCommand).toHaveBeenCalledTimes(1);
+      expect(textarea().value).toBe("answer A");
+    });
+  });
+
+  it("holds an answer across a conversation switch in the pane", () => {
+    const store = useComposerStore.getState();
+    type("前の質問への回答");
+    store.setCommandKind(SESSION, "answer-forward");
+    store.setQuestionGuard(SESSION, { agentKind: "claude", agentSessionId: "previous", questionId: "q", revision: 1 });
+    useLiveBriefStore.setState({ briefsBySession: { [SESSION]: {
+      ptySessionId: SESSION, agentKind: "claude", agentSessionId: "next",
+    } as LiveSessionBrief } });
+    try {
+      pressEnter();
+      act(() => container.querySelector<HTMLButtonElement>(".cmux-composer-send")!.click());
+      expect(mocks.handleSocketCommand).not.toHaveBeenCalled();
+      expect(textarea().value).toBe("前の質問への回答");
+      expect(mocks.pushToast).toHaveBeenCalledWith(expect.stringContaining("回答先"), "warning");
+    } finally {
+      store.setCommandKind(SESSION, "plain");
+      store.setQuestionGuard(SESSION, null);
+      useLiveBriefStore.getState().reset();
+    }
+  });
+
+  it("keeps the shared draft in the pane when a column has an unsent image", async () => {
+    const image = new File(["image"], "sample.png");
+    type("見本の文");
+    act(() => useComposerStore.getState().setDashboardImages(SESSION, [image]));
+    try {
+      pressEnter();
+      act(() => container.querySelector<HTMLButtonElement>(".cmux-composer-send")!.click());
+      expect(mocks.handleSocketCommand).not.toHaveBeenCalled();
+      expect(textarea().value).toBe("見本の文");
+      expect(useComposerStore.getState().dashboardImagesBySession[SESSION]).toEqual([image]);
+      expect(mocks.pushToast).toHaveBeenCalledWith(expect.stringContaining("未送信の画像"), "warning");
+    } finally {
+      act(() => useComposerStore.getState().setDashboardImages(SESSION, []));
+    }
+    await act(async () => pressEnter());
+    expect(mocks.handleSocketCommand).toHaveBeenCalledTimes(1);
+  });
+
   it("hands the body to pane.send_text and lets it own the submit key", async () => {
     // The raw route wrote the body and the CR into the shared input queue, which
     // batches whatever is pending into one PTY write. With another write already

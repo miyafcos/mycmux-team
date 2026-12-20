@@ -4,13 +4,14 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({
-  invoke: vi.fn(), nextContext: 0,
-  terminalInstances: [] as Array<{ dispose: ReturnType<typeof vi.fn> }>,
+  invoke: vi.fn(), nextContext: 0, nextChannel: 0,
+  terminalInstances: [] as Array<{ dispose: ReturnType<typeof vi.fn>; buffer: { active: { type: string } } }>,
   observers: [] as Array<{ disconnect: ReturnType<typeof vi.fn>; target?: Element }>,
 }));
 
 vi.mock("@tauri-apps/api/core", () => ({
   Channel: class<T> {
+    id = ++mocks.nextChannel;
     onmessage?: (message: T) => void;
   },
   invoke: async (command: string, ...parameters: any[]) => {
@@ -68,6 +69,7 @@ vi.mock("@xterm/xterm", () => {
     };
     buffer = {
       active: {
+        type: "normal",
         length: 0,
         baseY: 0,
         cursorY: 0,
@@ -90,7 +92,9 @@ vi.mock("@xterm/xterm", () => {
       this.element = document.createElement("div");
       this.textarea = document.createElement("textarea");
       this.textarea.className = "xterm-helper-textarea";
-      this.element.appendChild(this.textarea);
+      const screen = document.createElement("div");
+      screen.className = "xterm-screen";
+      this.element.append(this.textarea, screen);
       container.appendChild(this.element);
     }
 
@@ -102,6 +106,7 @@ vi.mock("@xterm/xterm", () => {
     write(_data: string | Uint8Array, callback?: () => void): void { callback?.(); }
     writeln(): void {}
     getSelection(): string { return ""; }
+    hasSelection(): boolean { return false; }
     onBinary(): { dispose: () => void } { return disposable(); }
     onData(callback: (data: string) => void): { dispose: () => void } { this.onDataCallback = callback; return disposable(); }
     onRender(): { dispose: () => void } { return disposable(); }
@@ -137,7 +142,8 @@ vi.mock("@xterm/addon-webgl", () => ({ WebglAddon: class { activate(): void {} d
 
 
 import XTermWrapper from "../../src/components/terminal/XTermWrapper";
-import { evictTerminalCache } from "../../src/components/terminal/terminalCache";
+import { evictTerminalCache, isTerminalParsingCurrentOutput } from "../../src/components/terminal/terminalCache";
+import { stripTerminalMouseModeControlSequencesForSession } from "../../src/components/terminal/terminalMouseInputFilter";
 import { useWorkspaceListStore } from "../../src/stores/workspaceListStore";
 import { useSettingsStore } from "../../src/stores/settingsStore";
 import { useAgentTabViewStore, AGENT_TAB_VIEW_KEY } from "../../src/stores/agentTabViewStore";
@@ -174,6 +180,14 @@ beforeEach(() => {
   mocks.terminalInstances.length = 0; mocks.invoke.mockReset();
   mocks.invoke.mockImplementation(async (command: string) => {
     if (command === "get_terminal_config") return { font_size: 14, shell: "powershell.exe", background: "#000000", foreground: "#ffffff", ansi: [], windows_build_number: null };
+    if (command === "get_session_scrollback") {
+      // One byte of current output gives this terminal a real parse callback.
+      const frame = new ArrayBuffer(49);
+      new Uint8Array(frame).set([0x4d, 0x43, 0x53, 0x32]);
+      new DataView(frame).setBigUint64(16, 1n, true);
+      new Uint8Array(frame)[48] = 0x50;
+      return frame;
+    }
     return undefined;
   });
   useSettingsStore.setState({ agentTabContent: "terminal", conversationHistoryMode: "legacy", terminalRenderer: "dom", notificationsEnabled: false });
@@ -206,6 +220,9 @@ describe("conversation overlay keeps the running terminal", () => {
     expect(input.isConnected).toBe(true);
     expect(input.parentElement!.parentElement!.getAttribute("style")).toBe(box);
     expect(input.parentElement!.parentElement!.hasAttribute("inert")).toBe(true);
+    // The panel can render before its lazy reply controls. Mount them before testing focus routing.
+    await act(async () => { await import("../../src/components/terminal/AgentTabConversationControls"); });
+    await vi.waitFor(() => expect(host.querySelector(".cmux-dashboard-composer-input")).not.toBeNull(), { timeout: 5000 });
     await act(async () => focusController.request("tab-click", { sessionId, focus: true }));
     await act(async () => new Promise(resolve => setTimeout(resolve, 100)));
     expect(document.activeElement).toBe(host.querySelector(".cmux-dashboard-composer-input"));
@@ -249,6 +266,45 @@ describe("conversation overlay keeps the running terminal", () => {
     expect(mocks.terminalInstances).toHaveLength(1);
     expect(mocks.invoke.mock.calls.filter(([command]) => command === "create_session")).toHaveLength(1);
     expect(send).toHaveBeenCalledTimes(1);
+  });
+  it("routes a click through the PTY queue only when the running terminal accepts input", async () => {
+    await render();
+    await vi.waitFor(() => expect(isTerminalParsingCurrentOutput(sessionId)).toBe(true), { timeout: 5000 });
+    const screen = host.querySelector<HTMLElement>(".xterm-screen")!;
+    mocks.terminalInstances[0].buffer.active.type = "alternate";
+    const point = { bubbles: true, clientX: 94, clientY: 150 };
+    const click = () => {
+      const init = { ...point, pointerType: "mouse", isPrimary: true, button: 0 };
+      screen.dispatchEvent(new PointerEvent("pointerdown", { ...init, buttons: 1 }));
+      screen.dispatchEvent(new PointerEvent("pointerup", init));
+    };
+    const writes = () => mocks.invoke.mock.calls.filter(([command]) => command === "write_to_session");
+    const data = "\x1b[<0;11;5M\x1b[<0;11;5m";
+
+    // The agent fallback still forwards a wheel tick, but cannot enable clicks.
+    await act(async () => {
+      click();
+      screen.dispatchEvent(new WheelEvent("wheel", { ...point, deltaY: 40, cancelable: true }));
+    });
+    expect(writes()).toEqual([["write_to_session", { sessionId, data: "\x1b[<65;11;5M" }]]);
+    mocks.invoke.mockClear();
+
+    stripTerminalMouseModeControlSequencesForSession(sessionId, "\x1b[?1000;1006h");
+    const defer = vi.spyOn(focusController, "deferHoverFocusReport").mockReturnValueOnce(true);
+    const accept = vi.spyOn(focusController, "shouldAcceptTerminalInput").mockReturnValueOnce(false);
+    click();
+    expect(defer).toHaveBeenCalledWith(sessionId, data, expect.any(Function));
+    expect(accept).not.toHaveBeenCalled();
+    click();
+    expect(accept).toHaveBeenCalledWith(sessionId);
+    expect(writes()).toEqual([]);
+
+    await act(async () => click());
+    expect(writes()).toEqual([["write_to_session", { sessionId, data }]]);
+    await act(async () => { publishConversation(); useSettingsStore.getState().setAgentTabContent("conversation"); });
+    expect(host.querySelector(".terminal-transcript-panel--tab")).not.toBeNull();
+    click();
+    expect(writes()).toHaveLength(1);
   });
   it("writes a real ESC byte through the terminal queue, blocks hidden-terminal data, and never sends Ctrl+C", async () => {
     publishConversation(); useSettingsStore.setState({ agentTabContent: "conversation" });

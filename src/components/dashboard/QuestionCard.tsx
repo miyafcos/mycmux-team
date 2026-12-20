@@ -7,6 +7,7 @@ import { targetKey, type LiveSessionBrief, type SemanticEventEnvelope } from "..
 import type { AskOption, AskScreen } from "../../lib/askQuestionScan";
 import type { SessionAttention } from "../../stores/sessionAttentionStore";
 import {
+  type AskQuestionSessionState,
   checkedOptionIndexes,
   questionKey,
   useAskQuestionStore,
@@ -32,6 +33,11 @@ const NUMBER_KEY_LIMIT = 3;
 
 function stop(event: MouseEvent) {
   event.stopPropagation();
+}
+
+export function isInitialQuestionReadFailure(session: AskQuestionSessionState | undefined): boolean {
+  return session?.stopReason === "read_failure" && session.revision === 0 && !session.screen
+    && !session.inFlight && session.confirmedStage === "idle";
 }
 
 function optionAriaName(option: AskOption): string {
@@ -185,6 +191,8 @@ export function QuestionCard({
   sessionId,
   attention: _attention,
   onChooseOption,
+  preparingConversation = false,
+  terminalActionShown = false,
 }: {
   brief: LiveSessionBrief | undefined;
   events: readonly SemanticEventEnvelope[] | undefined;
@@ -194,6 +202,8 @@ export function QuestionCard({
   sessionId?: string;
   attention?: SessionAttention;
   onChooseOption?: (index: number) => void;
+  preparingConversation?: boolean;
+  terminalActionShown?: boolean;
 }) {
   const resolvedSessionId = sessionId ?? brief?.ptySessionId;
   const askSession = useAskQuestionStore((state) => (
@@ -224,25 +234,41 @@ export function QuestionCard({
   }
 
   if (resolvedSessionId && askSession?.stopReason) {
+    const initialReadFailure = isInitialQuestionReadFailure(askSession);
+    if (initialReadFailure && !model) {
+      const pending = brief?.pendingInputKind || _attention?.kind === "input" || _attention?.kind === "approval";
+      if (!pending || preparingConversation || terminalActionShown) return null;
+    }
     return <section
       id={!compact ? `dashboard-question-${resolvedSessionId}` : undefined}
       data-dashboard-question={!compact ? resolvedSessionId : undefined}
       data-ask-question-session={resolvedSessionId}
       className={`cmux-dashboard-qcard${compact ? " is-compact" : ""}`}
     >
-      <div className="cmux-dashboard-qcard-result is-error" role="status" aria-label="回答の送信が止まった理由">
+      {initialReadFailure ? <div role="status">
+        {model ? <div className="cmux-dashboard-qcard-prompt">{model.prompt}</div> : null}
+        {!terminalActionShown ? <div className="cmux-dashboard-qcard-result">{dashboardStrings.askQuestionUseTerminal}</div> : null}
+      </div> : <div className="cmux-dashboard-qcard-result is-error" role="status" aria-label="回答の送信が止まった理由">
         <DashboardStatusMark state="error" label={dashboardStrings.askQuestionStopReason(askSession.stopReason)} />
-      </div>
+      </div>}
     </section>;
   }
 
   if (!model) return null;
   const disabled = inFlight || !model.canSend;
   const resultText = result ? interventionResultText(result) : null;
+  // Blurring this column's editor shrinks its hint row and can move the
+  // answer button out from under the pointer between mousedown and click.
+  const keepComposerFocus = (event: MouseEvent<HTMLButtonElement>) => {
+    const field = document.activeElement;
+    if (event.button === 0 && !compact && resolvedSessionId && field instanceof HTMLTextAreaElement
+      && field.dataset.dashboardComposerSession === resolvedSessionId) event.preventDefault();
+  };
 
   return <section
     id={!compact && brief ? `dashboard-question-${brief.ptySessionId}` : undefined}
     data-dashboard-question={!compact ? brief?.ptySessionId : undefined}
+    tabIndex={compact ? undefined : 0}
     data-livebrief-interactive="true"
     className={`cmux-dashboard-qcard${compact ? " is-compact" : ""}`}
     onDoubleClick={stop}
@@ -259,6 +285,7 @@ export function QuestionCard({
         disabled={disabled}
         className="cmux-dashboard-qcard-option"
         style={{ opacity: disabled ? 0.55 : 1, ...(compact ? { maxWidth: "100%", flexWrap: "wrap", overflowWrap: "anywhere" } as const : {}) }}
+        onMouseDown={keepComposerFocus}
         onClick={(event) => { stop(event); event.currentTarget.blur(); void chooseOption(brief, option.id); }}
       >
         <span className="cmux-dashboard-qcard-badge">{index + 1}</span>
@@ -270,6 +297,7 @@ export function QuestionCard({
         disabled={inFlight}
         className="cmux-dashboard-qcard-other"
         style={{ opacity: inFlight ? 0.55 : 1 }}
+        onMouseDown={keepComposerFocus}
         onClick={(event) => { stop(event); onFocusComposer(brief); }}
       />
       {model.options.length && model.options.length <= NUMBER_KEY_LIMIT

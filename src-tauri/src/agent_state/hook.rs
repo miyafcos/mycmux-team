@@ -803,7 +803,7 @@ impl Worker {
         let mapping_event_id = parsed.source_event_id.clone();
         let event_kind = match parsed.event {
             HookEvent::Lifecycle(kind) => kind,
-            HookEvent::ClaudeSessionStart { clear } => {
+            HookEvent::ClaudeSessionStart { clear, compact } => {
                 if record.launch.provider() != Provider::Claude {
                     return self.reject(id, "wrong_provider", false);
                 }
@@ -814,6 +814,16 @@ impl Worker {
                     hook_cap, source, &mapping_session_id, &mapping_event_id, NormalizedState::TurnActive, true,
                 ) {
                     return self.reject(id, reason, reason == "queue_dropped");
+                }
+                if let Some(state) = self.session_state.as_ref().filter(|_| !compact) {
+                    let record = self
+                        .capabilities
+                        .get(hook_cap)
+                        .expect("validated capability");
+                    state.clear_hook_turn(
+                        record.launch.terminal_session_id().as_str(),
+                        source_epoch,
+                    );
                 }
                 // SessionStart updates identity before the first prompt. It does
                 // not create a turn or change the attention reducer.
@@ -898,7 +908,7 @@ impl Worker {
                             record.launch.launch_id().as_str(),
                             reserved.canonical.canonical_event_id,
                         );
-                        session_state.ingest(
+                        session_state.ingest_with_turn(
                             session_id.clone(),
                             Evidence {
                                 observed_at: session_state::unix_epoch_millis(),
@@ -914,6 +924,14 @@ impl Worker {
                                     stale_after: HOOK_ATTENTION_STALE_AFTER_MS,
                                 },
                             },
+                            Some(event_kind == NormalizedState::TurnActive),
+                        );
+                    }
+                } else if is_current_session && attention.is_none() {
+                    if let Some(state) = &self.session_state {
+                        state.clear_hook_turn(
+                            record.launch.terminal_session_id().as_str(),
+                            source_epoch,
                         );
                     }
                 }
@@ -1098,7 +1116,7 @@ impl Worker {
 #[derive(Clone, Copy)]
 enum HookEvent {
     Lifecycle(NormalizedState),
-    ClaudeSessionStart { clear: bool },
+    ClaudeSessionStart { clear: bool, compact: bool },
 }
 
 struct ObserveBody {
@@ -1126,12 +1144,13 @@ impl ObserveBody {
         }
         let kind = required_string(object, "event_kind")?;
         let event = if kind == "session_start" {
-            let clear = match required_string(object, "source")? {
-                "clear" => true,
-                "startup" | "resume" | "compact" | "fork" => false,
+            let (clear, compact) = match required_string(object, "source")? {
+                "clear" => (true, false),
+                "compact" => (false, true),
+                "startup" | "resume" | "fork" => (false, false),
                 _ => return Err("malformed"),
             };
-            HookEvent::ClaudeSessionStart { clear }
+            HookEvent::ClaudeSessionStart { clear, compact }
         } else {
             HookEvent::Lifecycle(parse_state(kind).ok_or("malformed")?)
         };
@@ -1412,6 +1431,34 @@ mod tests {
     }
 
     #[test]
+    fn compaction_preserves_the_active_turn_but_clear_resets_it() {
+        let state = SessionStateStore::new();
+        let mut worker = worker();
+        worker.session_state = Some(state.clone());
+        let grant = issue(&mut worker, "terminal-a", Provider::Claude);
+        let send = |worker: &mut Worker, at, event| {
+            let result = worker.handle(at, &grant.hook_cap, "hook.observe", event, at);
+            assert!(result.ok, "{:?}", result.reason);
+        };
+        send(&mut worker, 1, body("turn_active", "working"));
+        let active = || {
+            state
+                .current_view("terminal-a")
+                .unwrap()
+                .hook_turn_active_at
+        };
+        let started = active().unwrap();
+        let mut compact = body("session_start", "compact-event");
+        compact["source"] = json!("compact");
+        send(&mut worker, 2, compact);
+        assert_eq!(active(), Some(started));
+        let mut clear = body("session_start", "clear-event");
+        clear["source"] = json!("clear");
+        send(&mut worker, 3, clear);
+        assert_eq!(active(), None);
+    }
+
+    #[test]
     fn accepted_hook_lifecycle_updates_attention_and_deduplicated_events_do_not() {
         for provider in [Provider::Claude, Provider::Codex] {
             let state = SessionStateStore::new();
@@ -1438,6 +1485,7 @@ mod tests {
                     );
                     let view = state.current_view("terminal-a").unwrap();
                     assert_eq!(view.attention.kind, expected);
+                    assert_eq!(view.hook_turn_active_at.is_some(), kind == "turn_active");
                     assert_eq!(view.attention.stale_after, HOOK_ATTENTION_STALE_AFTER_MS);
                     if expected == AttentionKind::None {
                         assert_eq!(view.attention.attention_id, None);

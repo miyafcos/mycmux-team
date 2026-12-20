@@ -29,13 +29,13 @@
         "nowOffsetMs": 0,
         "expectedLastEventAtOffsetMs": 0,
         "expectedTurnState": "complete",
-        "display": "running"
+        "display": "done"
       },
       {
         "nowOffsetMs": -3600000,
         "expectedLastEventAtOffsetMs": -3600000,
         "expectedTurnState": "complete",
-        "display": "running"
+        "display": "done"
       },
       {
         "nowOffsetMs": -3599000,
@@ -46,19 +46,19 @@
         "eventAtOffsetMs": -3599000,
         "expectedLastEventAtOffsetMs": -3600000,
         "expectedTurnState": "complete",
-        "display": "running"
+        "display": "done"
       },
       {
         "nowOffsetMs": -2700000,
         "expectedLastEventAtOffsetMs": -3600000,
         "expectedTurnState": "complete",
-        "display": "running"
+        "display": "done"
       },
       {
         "nowOffsetMs": -1801000,
         "expectedLastEventAtOffsetMs": -3600000,
         "expectedTurnState": "complete",
-        "display": "running"
+        "display": "done"
       },
       {
         "nowOffsetMs": -1800000,
@@ -104,25 +104,25 @@
         "nowOffsetMs": 0,
         "expectedLastEventAtOffsetMs": 0,
         "expectedTurnState": "unknown",
-        "display": "running"
+        "display": "idle"
       },
       {
         "nowOffsetMs": -3600000,
         "expectedLastEventAtOffsetMs": -3600000,
         "expectedTurnState": "unknown",
-        "display": "running"
+        "display": "idle"
       },
       {
         "nowOffsetMs": -1801000,
         "expectedLastEventAtOffsetMs": -3600000,
         "expectedTurnState": "unknown",
-        "display": "running"
+        "display": "idle"
       },
       {
         "nowOffsetMs": -1800000,
         "expectedLastEventAtOffsetMs": -3600000,
         "expectedTurnState": "unknown",
-        "display": "noUpdate"
+        "display": "idle"
       }
     ]
   },
@@ -156,13 +156,13 @@
         "nowOffsetMs": 0,
         "expectedLastEventAtOffsetMs": 0,
         "expectedTurnState": "complete",
-        "display": "running"
+        "display": "done"
       },
       {
         "nowOffsetMs": -3600000,
         "expectedLastEventAtOffsetMs": -3600000,
         "expectedTurnState": "complete",
-        "display": "running"
+        "display": "done"
       },
       {
         "nowOffsetMs": -3000000,
@@ -189,13 +189,13 @@
         "eventAtOffsetMs": -2999000,
         "expectedLastEventAtOffsetMs": -2999000,
         "expectedTurnState": "complete",
-        "display": "running"
+        "display": "done"
       },
       {
         "nowOffsetMs": -1200000,
         "expectedLastEventAtOffsetMs": -2999000,
         "expectedTurnState": "complete",
-        "display": "running"
+        "display": "done"
       },
       {
         "nowOffsetMs": -1199000,
@@ -235,7 +235,7 @@
         "nowOffsetMs": 0,
         "expectedLastEventAtOffsetMs": 0,
         "expectedTurnState": "complete",
-        "display": "running"
+        "display": "done"
       },
       {
         "nowOffsetMs": -2999500,
@@ -262,7 +262,7 @@
         "eventAtOffsetMs": -2999000,
         "expectedLastEventAtOffsetMs": -2999000,
         "expectedTurnState": "complete",
-        "display": "running"
+        "display": "done"
       },
       {
         "nowOffsetMs": -1199000,
@@ -322,13 +322,13 @@
         "nowOffsetMs": -59999,
         "expectedLastEventAtOffsetMs": 0,
         "expectedTurnState": "complete",
-        "display": "running"
+        "display": "done"
       },
       {
         "nowOffsetMs": 1799999,
         "expectedLastEventAtOffsetMs": 0,
         "expectedTurnState": "complete",
-        "display": "running"
+        "display": "done"
       },
       {
         "nowOffsetMs": 1800000,
@@ -368,13 +368,13 @@
         "nowOffsetMs": -60000,
         "expectedLastEventAtOffsetMs": -60000,
         "expectedTurnState": "complete",
-        "display": "running"
+        "display": "done"
       },
       {
         "nowOffsetMs": 1739999,
         "expectedLastEventAtOffsetMs": -60000,
         "expectedTurnState": "complete",
-        "display": "running"
+        "display": "done"
       },
       {
         "nowOffsetMs": 1740000,

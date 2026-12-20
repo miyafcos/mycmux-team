@@ -84,6 +84,17 @@ describe("MCS2 scrollback frames", () => {
     const input = frame(); new DataView(input).setUint32(4, 0, true);
     expect(decodeScrollbackSnapshot(input)).toMatchObject({ isDelta: false });
   });
+  it("distinguishes a legacy unknown prefix from a known zero or absolute byte boundary", () => {
+    const input = frame();
+    const view = new DataView(input);
+    expect(decodeScrollbackSnapshot(input).persistedEnd).toBeUndefined();
+    for (const end of [0, 95, 100, 102, 103]) {
+      view.setUint32(44, end + 1, true);
+      expect(decodeScrollbackSnapshot(input).persistedEnd).toBe(end);
+    }
+    view.setUint32(44, 105, true);
+    expect(() => decodeScrollbackSnapshot(input)).toThrow("persisted");
+  });
   it("rejects incomplete headers, inconsistent offsets and unsafe metadata", () => {
     expect(() => decodeScrollbackSnapshot(frame().slice(0, 47))).toThrow("Truncated");
     const badOffsets = frame(); writeU64(new DataView(badOffsets), 16, 99);

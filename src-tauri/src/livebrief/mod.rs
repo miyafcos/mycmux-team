@@ -5,6 +5,9 @@
 //! its source, binding and PTY input revision all still match.
 
 mod adapter;
+mod display_records;
+pub(crate) use display_records::init_display_records;
+mod archive_images;
 pub(crate) mod archive_projection;
 pub(crate) mod archive_scan;
 pub(crate) mod archive;
@@ -154,6 +157,8 @@ pub struct LiveSessionEvents {
     pub pty_session_id: String,
     pub brief_revision: u64,
     pub telemetry_health: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub read_observation: Option<LiveReadObservation>,
     pub events: Vec<SemanticEventEnvelope>,
     #[serde(skip_serializing_if = "Option::is_none")]
     presend_reply_source: Option<crate::ai::presend::PresendReplySource>,
@@ -674,6 +679,28 @@ impl LiveBriefService {
             }
         }
         let binding = self.base_binding(pty_session_id, kind, &mapping.session_id, pty_generation, pty_input_revision);
+        let preview = display_records::enabled();
+        if preview
+            && display_records::authorize(
+                &self.manager,
+                pty_session_id,
+                kind,
+                &mapping.session_id,
+                Some(mapping),
+            )
+            .is_err()
+        {
+            return Some(unavailable_snapshot(
+                binding,
+                "unavailable",
+                &self.service_epoch,
+            ));
+        }
+        let prior = prior.filter(|snapshot| {
+            !preview
+                || snapshot.cursor.path.as_os_str().is_empty()
+                || display_records::allowed_path(&snapshot.cursor.path)
+        });
         let (history_cwd, history_branch) = self
             .metadata
             .get(pty_session_id)
@@ -688,7 +715,12 @@ impl LiveBriefService {
         let prior = prior.filter(|snapshot| scoped_roots.as_ref().is_none_or(|roots| roots.as_ref().is_ok_and(|roots|
             snapshot.cursor.path.as_os_str().is_empty() || (roots.iter().any(|root| snapshot.cursor.path.starts_with(&root.path)) && crate::agent_home_roots::record_path_allowed(&snapshot.cursor.path)))));
         let mut history = TranscriptHistory {
-            round: Some(history_round),
+            // Profile display access must not ingest live records into the journal.
+            sink: if preview {
+                HistorySink::Disabled
+            } else {
+                HistorySink::Round(history_round)
+            },
             cwd: history_cwd.as_deref(),
             branch: history_branch.as_deref(),
         };
@@ -699,7 +731,15 @@ impl LiveBriefService {
             &mapping.session_id,
             &self.service_epoch,
             &mut history,
-            |kind,id| locate_transcript_for_session(kind, id, pty_session_id).ok().flatten(),
+            |kind, id| {
+                if preview {
+                    display_records::locate(kind, id, pty_session_id, history_cwd.as_deref()).ok()
+                } else {
+                    locate_transcript_for_session(kind, id, pty_session_id)
+                        .ok()
+                        .flatten()
+                }
+            },
         );
         let now = unix_ms();
         let identity = self.manager.trusted_agent_identity(pty_session_id)
@@ -755,6 +795,15 @@ impl LiveBriefService {
                     pty_session_id: pty_session_id.clone(),
                     brief_revision: snapshot.brief.brief_revision,
                     telemetry_health: snapshot.brief.telemetry_health.clone(),
+                    read_observation: snapshot
+                        .brief
+                        .last_successful_read_at
+                        .filter(|_| !include_source && snapshot.brief.telemetry_health == "live")
+                        .map(|last_successful_read_at| LiveReadObservation {
+                            binding: snapshot.brief.binding.clone(),
+                            last_successful_read_at,
+                            service_epoch: snapshot.brief.service_epoch.clone(),
+                        }),
                     events: snapshot.events.iter().skip(skip).cloned().collect(),
                     presend_reply_source: (include_source && presend_snapshot_recent(&state))
                         .then(|| self.verified_presend_reply_source(&state, pty_session_id)).flatten(),
@@ -878,6 +927,8 @@ fn keep_last_picture(previous: Option<&SessionSnapshot>, next: SessionSnapshot) 
     if previous.brief.telemetry_health == "ended" && !session_changed {
         let mut kept = previous.clone();
         kept.brief.binding.pty_input_revision = next.brief.binding.pty_input_revision;
+        kept.brief.telemetry_detail =
+            (next.brief.telemetry_health == "unavailable").then(|| "readFailed".into());
         return kept;
     }
     if previous.brief.telemetry_health != "live" && previous.brief.telemetry_health != "ended" {
@@ -890,6 +941,8 @@ fn keep_last_picture(previous: Option<&SessionSnapshot>, next: SessionSnapshot) 
         merged.reducer.reset_telemetry();
     }
     merged.brief.telemetry_health = "ended".to_string();
+    merged.brief.telemetry_detail =
+        (next.brief.telemetry_health == "unavailable").then(|| "readFailed".into());
     merged.brief.operational_state = "ended".to_string();
     merged.brief.pending_input_kind = None;
     merged.brief.pending_prompt = None;
@@ -1546,8 +1599,14 @@ pub(crate) fn write_dormancy_record(
 pub(crate) fn read_dormancy_record_events(path: &Path, kind: &str, session_id: &str, pty: &str) -> Result<LiveSessionEvents, String> {
     let binding = dormancy_binding(kind, session_id, pty);
     let snapshot = bootstrap_transcript(path, kind, &binding, "dormant-record")?;
-    Ok(LiveSessionEvents { pty_session_id: pty.into(), brief_revision: snapshot.brief.brief_revision,
-        telemetry_health: "ended".into(), events: snapshot.events.into_iter().collect(), presend_reply_source: None })
+    Ok(LiveSessionEvents {
+        pty_session_id: pty.into(),
+        brief_revision: snapshot.brief.brief_revision,
+        telemetry_health: "ended".into(),
+        read_observation: None,
+        events: snapshot.events.into_iter().collect(),
+        presend_reply_source: None,
+    })
 }
 
 #[cfg(test)]
@@ -1584,7 +1643,8 @@ fn bootstrap_transcript_seeded(
     let mut events = VecDeque::new();
     let mut history_events = Vec::new();
     let parsed = complete_line_records(&bytes, base_offset);
-    reducer.naming_source(base_offset, base_offset.saturating_add(bytes.len() as u64), base_offset > 0 || parsed.skipped > 0, !parsed.pending_bytes.is_empty());
+    let observed_end = base_offset.saturating_add(bytes.len() as u64);
+    reducer.naming_source(base_offset, observed_end, base_offset > 0 || parsed.skipped > 0, parsed.committed_end < observed_end);
     let (source_revision, decode_skipped) = apply_decoded_records(
         &mut adapter,
         &mut reducer,
@@ -1617,9 +1677,9 @@ fn bootstrap_transcript_seeded(
         path: path.to_path_buf(),
         file_identity,
         stream_generation: 1,
-        // Absolute end of the bounded bootstrap bytes. Appends after the stat
+        // A deferred image restarts at the last LF. Appends after the stat
         // are left for the next tail read.
-        read_offset: base_offset.saturating_add(bytes.len() as u64),
+        read_offset: parsed.committed_end.saturating_add(parsed.pending_bytes.len() as u64),
         committed_offset: parsed.committed_end,
         pending_bytes: parsed.pending_bytes,
         committed_anchor: transcript_anchor(path, parsed.committed_end)?,
@@ -1648,7 +1708,8 @@ fn transcript_user_prompts(
     let mut source_revision = 0u64;
     for (raw, range) in parsed.records {
         source_revision = source_revision.saturating_add(1);
-        let Ok(decoded) = adapter.decode_record(raw, range, source_revision) else {
+        let Some(input) = live_record(raw) else { continue; };
+        let Ok(decoded) = adapter.decode_record(&input, range, source_revision) else {
             continue;
         };
         for event in decoded {
@@ -1741,7 +1802,9 @@ fn apply_decoded_records(
         source_revision = source_revision.saturating_add(1);
         // Keep the naming reader's existing 1 MiB whole-line bound, including its newline.
         if range.end.saturating_sub(range.start) > MAX_LINE_BYTES as u64 { reducer.naming_unknown(); }
-        match adapter.decode_for_refresh(raw, range, source_revision)? {
+        let Some(input) = live_record(raw) else { reducer.naming_unknown(); skipped += 1; continue; };
+        // Journal hashes still refer to the exact original bytes on disk.
+        match adapter.decode_for_refresh(&input, range, source_revision)? {
             Some(decoded) => {
                 if let Some(delta) = adapter.take_telemetry_delta() {
                     reducer.apply_telemetry(delta);
@@ -1802,10 +1865,16 @@ fn advance_transcript_with_history(
     // replay the same bytes next tick (duplicate events, a torn anchor, and a
     // needless full bootstrap to recover).
     let read_end = snapshot.cursor.read_offset.saturating_add(appended.len() as u64);
-    let mut bytes = std::mem::take(&mut snapshot.cursor.pending_bytes);
-    bytes.extend_from_slice(&appended);
+    // Reuse the tail allocation for a complete record or a deferred image.
+    let bytes = if snapshot.cursor.pending_bytes.is_empty() {
+        appended
+    } else {
+        let mut pending = std::mem::take(&mut snapshot.cursor.pending_bytes);
+        pending.extend_from_slice(&appended);
+        pending
+    };
     let parsed = complete_line_records(&bytes, snapshot.cursor.committed_offset);
-    snapshot.reducer.naming_source(0, read_end, parsed.skipped > 0, !parsed.pending_bytes.is_empty());
+    snapshot.reducer.naming_source(0, read_end, parsed.skipped > 0, parsed.committed_end < read_end);
     let mut history_events = Vec::new();
     let committed_offset = parsed.committed_end;
     let (source_revision, decode_skipped) = apply_decoded_records(
@@ -1825,7 +1894,7 @@ fn advance_transcript_with_history(
     snapshot.brief = snapshot.reducer.to_brief(binding, "live", service_epoch, now);
     apply_autonomy(&snapshot.adapter, &mut snapshot.brief, now, None);
     snapshot.cursor.file_identity = file_identity(&snapshot.cursor.path, metadata);
-    snapshot.cursor.read_offset = read_end;
+    snapshot.cursor.read_offset = committed_offset.saturating_add(pending_bytes.len() as u64);
     snapshot.cursor.committed_offset = committed_offset;
     snapshot.cursor.pending_bytes = pending_bytes;
     snapshot.cursor.committed_anchor = transcript_anchor(&snapshot.cursor.path, committed_offset)?;
@@ -1898,15 +1967,23 @@ impl HistoryRound {
 }
 
 #[derive(Default)]
+enum HistorySink<'a> {
+    Disabled,
+    Round(&'a mut HistoryRound),
+    #[default]
+    Immediate,
+}
+
+#[derive(Default)]
 struct TranscriptHistory<'a> {
-    round: Option<&'a mut HistoryRound>,
+    sink: HistorySink<'a>,
     cwd: Option<&'a str>,
     branch: Option<&'a str>,
 }
 
 impl TranscriptHistory<'_> {
     fn record(&mut self, path: &Path, binding: &LiveBinding, events: Vec<JournalEvent>) {
-        if events.is_empty() {
+        if matches!(self.sink, HistorySink::Disabled) || events.is_empty() {
             return;
         }
         let record = HistoryRecord {
@@ -1918,10 +1995,12 @@ impl TranscriptHistory<'_> {
             branch: self.branch.map(str::to_owned),
             events,
         };
-        if let Some(round) = &mut self.round {
-            round.push(record);
-        } else {
-            crate::history::try_ingest(&[record.input()]);
+        match &mut self.sink {
+            HistorySink::Round(round) => round.push(record),
+            HistorySink::Immediate => {
+                crate::history::try_ingest(&[record.input()]);
+            }
+            HistorySink::Disabled => {}
         }
     }
 }
@@ -1936,6 +2015,18 @@ struct ParsedRecords<'a> {
     committed_end: u64,
     /// Lines dropped because they were oversized or not valid UTF-8.
     skipped: usize,
+}
+
+/// Keep source hashes and offsets over the original borrowed slice. Only the
+/// compact, structurally verified image envelope may bypass MAX_LINE_BYTES.
+fn live_record(raw: &str) -> Option<std::borrow::Cow<'_, str>> {
+    if raw.contains(r#""image""#) && raw.contains(r#""data""#) {
+        if let Some(record) = archive_images::compact(raw.as_bytes()) {
+            return serde_json::to_string(&record.value).ok()
+                .filter(|text| text.len() <= MAX_LINE_BYTES).map(std::borrow::Cow::Owned);
+        }
+    }
+    (raw.len() <= MAX_LINE_BYTES).then_some(std::borrow::Cow::Borrowed(raw))
 }
 
 /// Never fails: an oversized or non-UTF-8 line is dropped and counted instead
@@ -1957,34 +2048,27 @@ fn complete_line_records(bytes: &[u8], base_offset: u64) -> ParsedRecords<'_> {
         if line.is_empty() {
             continue;
         }
-        if line.len() > MAX_LINE_BYTES {
-            skipped += 1;
-            continue;
-        }
         match std::str::from_utf8(line) {
-            Ok(text) => records.push((text, range)),
-            Err(_) => skipped += 1,
+            Ok(text) if line.len() <= MAX_LINE_BYTES || (line.len() as u64 <= archive_images::MAX_IMAGE_LINE
+                && text.contains(r#""image""#) && text.contains(r#""data""#)) => records.push((text, range)),
+            _ => skipped += 1,
         }
     }
-    let mut parsed =
-        ParsedRecords { records, pending_bytes: bytes[start..].to_vec(), committed_end, skipped };
-    parsed.discard_overlong_pending();
-    parsed
-}
-
-impl ParsedRecords<'_> {
-    /// An unterminated fragment longer than `MAX_LINE_BYTES` can never become a
-    /// line we would accept, so it is dropped instead of being carried (and
-    /// grown) in the tail cursor forever. The committed offset skips past it so
-    /// the cursor stays aligned with the file.
-    fn discard_overlong_pending(&mut self) {
-        if self.pending_bytes.len() <= MAX_LINE_BYTES {
-            return;
+    // A write may pause inside data, before the block's type or even the end
+    // of a UTF-8 character. Remember the last LF, not a copy of the payload.
+    let tail = &bytes[start..];
+    let pending_bytes = if tail.len() <= MAX_LINE_BYTES {
+        tail.to_vec()
+    } else {
+        let deferred = (tail.len() as u64) < MAX_BOOTSTRAP_BYTES
+            && tail[..MAX_LINE_BYTES].windows(6).any(|w| w == br#""data""#);
+        if !deferred {
+            committed_end = committed_end.saturating_add(tail.len() as u64);
+            skipped += 1;
         }
-        self.committed_end = self.committed_end.saturating_add(self.pending_bytes.len() as u64);
-        self.pending_bytes = Vec::new();
-        self.skipped = self.skipped.saturating_add(1);
-    }
+        Vec::new()
+    };
+    ParsedRecords { records, pending_bytes, committed_end, skipped }
 }
 
 fn transcript_anchor(path: &Path, committed_offset: u64) -> Result<String, String> {
@@ -2430,6 +2514,7 @@ mod tests {
         let prior = bootstrap_transcript(&path, "codex", &test_binding(), "epoch").unwrap();
         let ended = keep_last_picture(Some(&prior), unavailable_snapshot(test_binding(), "unavailable", "epoch"));
         assert_eq!(ended.brief.telemetry_health, "ended");
+        assert_eq!(ended.brief.telemetry_detail.as_deref(), Some("readFailed"));
         append_codex_line(&path, "after");
         let recovered = poll_transcript(Some(&ended), &test_binding(), "codex", "agent-1", dir.path(), &Cell::new(0), &Cell::new(0)).unwrap();
         assert_eq!(recovered.brief.telemetry_health, "live");
@@ -2596,6 +2681,43 @@ mod tests {
         assert_eq!(user_message_texts(&snapshot), vec!["first".to_string(), "second".to_string()]);
         assert_eq!(snapshot.brief.telemetry_health, "live");
         assert_eq!(snapshot.cursor.committed_offset, file_len);
+    }
+
+    #[test]
+    fn image_message_over_one_mib_keeps_text_and_original_byte_range() {
+        let image = "A".repeat(MAX_LINE_BYTES + 32);
+        let line = format!(r#"{{"type":"user","message":{{"content":[{{"type":"text","text":"[Image #1] test"}},{{"type":"image","source":{{"type":"base64","media_type":"image/png","data":"{image}"}}}}]}}}}"#);
+        let bytes = format!("{line}\n");
+        let parsed = complete_line_records(bytes.as_bytes(), 101);
+        assert_eq!(parsed.skipped, 0);
+        let (text, range) = &parsed.records[0];
+        assert_eq!((range.start, range.end), (101, 101 + bytes.len() as u64));
+        assert!(text.contains("[Image #1] test"));
+        assert!(live_record(text).unwrap().len() < 1024);
+    }
+
+    #[test]
+    fn image_live_tail_resumes_a_large_unterminated_record_without_carrying_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let _unit_home = crate::unit_test_dirs::fixture_home(&dir);
+        let path = dir.path().join("session.jsonl");
+        let record = serde_json::json!({"type":"user","message":{"content":[
+            {"type":"text","text":"[Image #1] hello"},
+            {"type":"image","source":{"type":"base64","media_type":"image/png","data":"A".repeat(MAX_LINE_BYTES+128)}}
+        ]}}).to_string();
+        let split = MAX_LINE_BYTES + 32;
+        std::fs::write(&path, &record.as_bytes()[..split]).unwrap();
+        let mut binding = test_binding();
+        binding.agent_kind = "claude".into();
+        let snapshot = bootstrap_transcript(&path, "claude", &binding, "epoch").unwrap();
+        assert!(snapshot.cursor.pending_bytes.is_empty());
+        assert_eq!(snapshot.cursor.read_offset, 0);
+        assert!(reuses_prior_snapshot(Some(&snapshot), &path, &path.metadata().unwrap(), &binding));
+        let mut file = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+        writeln!(file, "{}", &record[split..]).unwrap();
+        let full = advance_transcript_with_history(snapshot, &path.metadata().unwrap(), &binding, "epoch", &mut TranscriptHistory::default()).unwrap();
+        assert_eq!(user_message_texts(&full), vec!["[Image #1] hello"]);
+        assert_eq!(full.cursor.committed_offset, record.len() as u64 + 1);
     }
 
     #[test]
@@ -3611,6 +3733,29 @@ mod tests {
     }
 
     #[test]
+    fn event_poll_reports_an_unchanged_read_without_updating_the_clock() {
+        let service = LiveBriefService::new(
+            Arc::new(SessionManager::new()),
+            crate::pty::monitor::new_metadata_store(),
+        );
+        let mut snapshot = unavailable_snapshot(test_binding(), "live", &service.service_epoch);
+        snapshot.brief.last_successful_read_at = Some(123);
+        let id = snapshot.brief.binding.pty_session_id.clone();
+        {
+            let mut state = service.state.lock().unwrap();
+            state.sessions_mut().insert(id.clone(), snapshot);
+            state.last_refresh_finished_at = Some(std::time::Instant::now());
+        }
+        for _ in 0..2 {
+            let page = service.events(std::slice::from_ref(&id), 5);
+            let proof = page[0].read_observation.as_ref().unwrap();
+            assert_eq!(proof.last_successful_read_at, 123);
+            assert_eq!(proof.binding.pty_session_id, id);
+            assert!(page[0].events.is_empty());
+        }
+    }
+
+    #[test]
     fn attention_reads_question_and_file_evidence_from_cache_without_a_sweep() {
         let service = LiveBriefService::new(Arc::new(SessionManager::new()), crate::pty::monitor::new_metadata_store());
         let mut snapshot = unavailable_snapshot(test_binding(), "live", &service.service_epoch);
@@ -3635,6 +3780,42 @@ mod tests {
         assert_eq!(cached[0].question_excerpt.as_deref(), Some("What should run?"));
         assert_eq!(cached[0].file_changes, vec![("change:0".into(), "src/test.rs".into())]);
         assert!(service.state.lock().unwrap().last_refresh_finished_at.is_none());
+    }
+
+    #[test]
+    fn preview_transcript_never_opens_history_for_bootstrap_or_delta() {
+        let home = tempfile::tempdir().unwrap();
+        let _owned_home = crate::unit_test_dirs::fixture_home(&home);
+        crate::history::with_fixture_store(|| {
+            let binding = test_binding();
+            let path = home.path().join("fixture.jsonl");
+            let events = || {
+                vec![JournalEvent::from_raw_line(
+                    SemanticEventEnvelope {
+                        event_id: "fixture-1:0".into(),
+                        source_revision: 1,
+                        occurred_at: 1,
+                        source_byte_start: 0,
+                        source_byte_end: 1,
+                        kind: SemanticEventKind::UserMessage {
+                            kind: UserMessageKind::TaskStart,
+                            text: "fixture".into(),
+                            digest: "fixture".into(),
+                        },
+                    },
+                    "fixture",
+                )]
+            };
+            let mut display = TranscriptHistory {
+                sink: HistorySink::Disabled,
+                ..Default::default()
+            };
+            display.record(&path, &binding, events());
+            display.record(&path, &binding, events());
+            assert_eq!(crate::history::fixture_open_turn_count(), None);
+            TranscriptHistory::default().record(&path, &binding, events());
+            assert_eq!(crate::history::fixture_open_turn_count(), Some(1));
+        });
     }
 
     #[test]

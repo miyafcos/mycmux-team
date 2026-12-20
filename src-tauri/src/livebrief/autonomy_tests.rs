@@ -915,6 +915,128 @@ fn t2_tool_result_does_not_end_the_model_response_wait() {
 }
 
 #[test]
+fn synthetic_resume_after_tool_result_is_idle_until_the_next_input() {
+    for kind in ["claude", "claude-codex"] {
+        let mut d = Driver::new(kind);
+        d.user("inspect");
+        d.tool("read", "Read", json!({}));
+        d.result("read", json!({}));
+        let restart = d.at + 500;
+        let placeholder = json!({"type":"assistant","message":{"model":"<synthetic>",
+            "stop_reason":"stop_sequence","content":[{"type":"text","text":"No response requested."}]}});
+        d.add(placeholder.clone());
+        for start in [Some(restart), None] {
+            let state = d.brief(60_000, start).autonomy.unwrap();
+            assert_eq!(state.turn_state, TurnState::Idle, "{kind}");
+            assert_eq!(state.turn_started_at, None);
+            assert_eq!(state.open_tool_count, 0);
+        }
+        d.add(json!({"type":"system","subtype":"turn_duration","durationMs":1000}));
+        assert_eq!(d.autonomy(0).turn_state, TurnState::Idle);
+        d.user("continue");
+        let next = d.brief(0, Some(restart)).autonomy.unwrap();
+        assert_eq!(next.turn_state, TurnState::Active);
+        assert_eq!(next.turn_started_at, Some(d.at));
+
+        let mut error = placeholder;
+        error["isApiErrorMessage"] = json!(true);
+        d.add(error);
+        assert_eq!(d.autonomy(0).turn_state, TurnState::Error);
+    }
+}
+
+#[test]
+fn synthetic_resume_marker_requires_the_model_stop_reason_and_exact_text() {
+    let mut d = Driver::new("claude");
+    let record = json!({"type":"assistant","message":{"model":"<synthetic>",
+        "stop_reason":"stop_sequence","content":[{"type":"text","text":"No response requested."}]}});
+    for (key, other) in [
+        ("model", json!("real-model")),
+        ("stop_reason", json!(null)),
+        ("content", json!([{"type":"text","text":"different"}])),
+    ] {
+        let mut normal = record.clone();
+        normal["message"][key] = other;
+        d.add(normal);
+        assert_eq!(d.autonomy(0).turn_state, TurnState::Active);
+        d.tool("open", "Read", json!({}));
+        d.add(record.clone());
+        assert_eq!(d.autonomy(0).turn_state, TurnState::Idle);
+        assert_eq!(d.autonomy(0).open_tool_count, 0);
+    }
+}
+
+#[test]
+fn api_error_stops_without_success_even_with_late_duration() {
+    for kind in ["claude", "claude-codex"] {
+        let mut d = Driver::new(kind);
+        d.user("check");
+        d.tool("open", "Read", json!({}));
+        d.add(json!({"type":"assistant","isApiErrorMessage":true,
+            "message":{"stop_reason":"stop_sequence","content":[{"type":"text","text":"failure"}]}}));
+        let state = d.autonomy(0);
+        assert_eq!(serde_json::to_value(&state).unwrap()["turnState"], "error");
+        assert_eq!(state.open_tool_count, 0);
+        d.add(json!({"type":"system","subtype":"turn_duration","durationMs":1000}));
+        assert_eq!(
+            serde_json::to_value(d.autonomy(60_000)).unwrap()["turnState"],
+            "error"
+        );
+        d.user("retry");
+        assert_eq!(d.autonomy(0).turn_state, TurnState::Active);
+        d.complete();
+        assert_eq!(d.autonomy(0).turn_state, TurnState::Complete);
+    }
+}
+
+#[test]
+fn compact_summary_preserves_idle_completed_and_active_turns() {
+    for kind in ["claude", "claude-codex"] {
+        let mut d = Driver::new(kind);
+        let summary = json!({"type":"user","isCompactSummary":true,
+            "message":{"role":"user","content":"summary"}});
+        d.add(summary.clone());
+        assert_eq!(d.autonomy(0).turn_state, TurnState::Idle);
+        d.user("inspect");
+        let active = d.autonomy(0);
+        d.add(summary.clone());
+        assert_eq!(d.autonomy(0), active);
+        d.complete();
+        let done = d.autonomy(0);
+        d.add(summary);
+        assert_eq!(d.autonomy(60_000), done);
+    }
+}
+
+#[test]
+fn latest_work_uses_open_and_live_start_times_only() {
+    let mut d = Driver::new("claude");
+    let started = |d: &Driver, elapsed| {
+        serde_json::to_value(d.autonomy(elapsed)).unwrap()["latestWorkStartedAt"].clone()
+    };
+    d.user("inspect");
+    d.tool("t", "Read", json!({}));
+    assert_eq!(started(&d, 0), d.at);
+    d.complete();
+    assert!(started(&d, 0).is_null());
+    d.user("again");
+    assert!(started(&d, 0).is_null());
+    d.tool("bg", "Monitor", json!({}));
+    d.result(
+        "bg",
+        json!({"taskId":"watch","persistent":true,"timeoutMs":5000}),
+    );
+    let armed = d.at;
+    d.complete();
+    assert_eq!(started(&d, 0), armed);
+    assert!(started(&d, 70_000).is_null());
+    assert!(
+        serde_json::to_value(d.brief(0, Some(armed + 1)).autonomy).unwrap()["latestWorkStartedAt"]
+            .is_null()
+    );
+}
+
+#[test]
 fn t3_end_turn_and_turn_duration_complete_immediately_in_either_order() {
     for duration_first in [false, true] {
         let mut d = Driver::new("claude");

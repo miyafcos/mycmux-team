@@ -695,7 +695,8 @@ describe("review fixes 3 and 4: rendered session state", () => {
         agentSessionId: "conversation", serviceEpoch: "service", lastSuccessfulReadAt: Date.now() };
       await act(async () => useLiveBriefStore.getState().applyObservations([observation], new Set(["pty-0"])));
       if (scenario === "first-subscription-paused") await mount(pane(1, { agentKind: "codex", agentSessionId: "conversation" }));
-      expect(presentSessionState({ brief: current, observation, now: at })).toBe("unknown");
+      expect(presentSessionState({ brief: current, observation, now: at })).toBe("running");
+      expect(presentSessionState({ brief: current, observation, now: at - 16_000 })).toBe("unknown");
       expect(presentSessionState({ brief: current, observation, now: Date.now() })).toBe("running");
       expect(stateText()).toBe(SESSION_STATE_LABELS.running);
     } finally { act(() => endTearoutOperation()); }
@@ -712,17 +713,22 @@ describe("review fixes 3 and 4: rendered session state", () => {
       if (scenario === "first-subscription-paused") await mount(pane(1, { agentKind: "codex", agentSessionId: "conversation" }));
       const feed = useSessionAttentionStore.getState();
       const evidence = { attention: feed.attentionBySession["pty-0"], signals: feed.statusSignalsBySession["pty-0"] };
-      expect(presentSessionState({ ...evidence, now: at })).toBe("unknown");
+      expect(presentSessionState({ ...evidence, now: at })).toBe("running");
+      expect(presentSessionState({ ...evidence, now: at - 16_000 })).toBe("unknown");
       expect(presentSessionState({ ...evidence, now: Date.now() })).toBe("running");
-      expect(stateText()).toBe(SESSION_STATE_LABELS.running);
+      expect(stateText()).toBe(SESSION_STATE_LABELS.idle);
     } finally { act(() => endTearoutOperation()); }
   });
-  it("expires the header without store updates, then recovers without the removed button", async () => {
+  it("keeps a quiet question, rejects a stopped sender, then recovers without the removed button", async () => {
     vi.useFakeTimers(); vi.setSystemTime(now); publish();
     await mount(pane(1, { agentKind: "codex", agentSessionId: "conversation" }));
     await act(async () => root.render(<><Harness /><DashboardButton /></>));
     expect(stateText()).toBe("要回答"); expect(host.querySelector(".cmux-your-turn")).toBeNull();
     await act(async () => { await vi.advanceTimersByTimeAsync(31_000); });
+    expect(stateText()).toBe("要回答");
+    await act(async () => useSessionAttentionStore.setState(state => ({ statusSignalsBySession: {
+      "pty-0": { ...state.statusSignalsBySession["pty-0"], health: "stale" },
+    } })));
     expect(stateText()).toBe("状態確認不能"); expect(host.querySelector(".cmux-your-turn")).toBeNull();
     await act(async () => publish());
     expect(stateText()).toBe("要回答"); expect(host.querySelector(".cmux-your-turn")).toBeNull();
@@ -741,7 +747,7 @@ describe("review fixes 3 and 4: rendered session state", () => {
     await act(async () => { await vi.advanceTimersByTimeAsync(31_000); });
     vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
     await act(async () => document.dispatchEvent(new Event("visibilitychange")));
-    expect(stateText()).toBe("状態確認不能"); expect(host.querySelector(".cmux-your-turn")).toBeNull();
+    expect(stateText()).toBe("要回答"); expect(host.querySelector(".cmux-your-turn")).toBeNull();
     const current = useWorkspaceListStore.getState().workspaces[0].panes[0];
     await act(async () => root.render(<PaneTabBar pane={current} workspaceId="w" isVisible={false} hasTerminalBuffer={() => true} />));
     const lastTick = intervals.mock.results.at(-1)!.value;
@@ -785,19 +791,19 @@ describe("review fixes 3 and 4: rendered session state", () => {
       "pty-0": { ...state.statusSignalsBySession["pty-0"], health: "stale" },
     } }));
     await mount(pane(1, { agentKind: "codex", agentSessionId: "conversation" }));
-    expect(stateText()).toBe(operationalState === "needsHuman" ? "要回答" : "作業中");
+    expect(stateText()).toBe(operationalState === "needsHuman" ? "要回答" : "待機");
     const workspace = useWorkspaceListStore.getState().workspaces[0];
     const [card] = buildDashboardCards([workspace], { metadataBySession: {}, volatileMetadataBySession: {},
       lastLogBySession: {}, lastLogAtBySession: {}, attentionBySession: useSessionAttentionStore.getState().attentionBySession,
       statusSignalsBySession: useSessionAttentionStore.getState().statusSignalsBySession,
       briefsBySession: { "pty-0": current }, seenAttentionByTab: new Map(), doneMarkByTab: new Map(),
       stallsBySession: {}, now, hasTerminalBuffer: () => true });
-    expect(resolveDisplayState(card)).toBe(operationalState === "needsHuman" ? "needsHuman" : "running");
+    expect(resolveDisplayState(card)).toBe(operationalState === "needsHuman" ? "needsHuman" : "idle");
   });
 
   it.each([
     ["input", "waiting", "要回答"],
-    ["none", "working", "作業中"],
+    ["none", "working", "完了"],
     ["error", "waiting", "エラー"],
   ] as const)("keeps canonical %s priority over same-turn manual completion", async (kind, uiState, label) => {
     vi.useFakeTimers(); vi.setSystemTime(now); publish("done", "done");

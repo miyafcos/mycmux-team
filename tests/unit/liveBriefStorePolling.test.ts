@@ -105,6 +105,64 @@ afterEach(() => {
 });
 
 describe("syncDashboardEvents", () => {
+  it("uses the read clock in the existing dashboard polls, even when the ring has not changed", async () => {
+    const binding = { ptySessionId: "s-1", agentSessionId: "agent-1", agentKind: "claude",
+      ptyGeneration: 1, ptyInstanceId: "pty-1", serviceEpoch: "service" };
+    const brief = { ...binding, telemetryHealth: "live", lastSuccessfulReadAt: 100,
+      operationalState: "running", briefRevision: 1 } as import("../../src/lib/livebrief").LiveSessionBrief;
+    useLiveBriefStore.getState().applyBrief(brief);
+    let readAt = 200;
+    let generation = 1;
+    mocks.invoke.mockImplementation(async (cmd: string) => cmd === "get_live_events" ? [{
+      ptySessionId: "s-1", events: [], telemetryHealth: "live", briefRevision: 1,
+      readObservation: { ...binding, ptyGeneration: generation, lastSuccessfulReadAt: readAt },
+    }] : cmd === "get_live_briefs" ? [brief] : []);
+    syncDashboardEvents({ selectedId: "s-1", visibleIds: ["s-1"] });
+    await settle();
+    const stamp = () => useLiveBriefStore.getState().observationsBySession["s-1"]?.lastSuccessfulReadAt;
+    expect(stamp()).toBe(200);
+    readAt = 500;
+    await vi.advanceTimersByTimeAsync(6000);
+    expect(stamp()).toBe(500);
+    readAt = 900;
+    generation = 2;
+    await vi.advanceTimersByTimeAsync(6000);
+    expect(stamp()).toBe(500);
+    expect(useLiveBriefStore.getState().briefsBySession["s-1"].lastSuccessfulReadAt).toBe(100);
+    expect(mocks.invoke.mock.calls.filter(c => c[0] === "get_live_read_observations")).toHaveLength(0);
+  });
+
+  it("drops only dashboard read times on close, including late list replies", async () => {
+    const bindings = ["list", "selected", "held"].map(ptySessionId => ({
+      ptySessionId, agentSessionId: "agent", agentKind: "claude", ptyGeneration: 1,
+      ptyInstanceId: "pty", serviceEpoch: "service", lastSuccessfulReadAt: 100,
+    }));
+    for (const binding of bindings) useLiveBriefStore.getState().applyBrief({ ...binding, telemetryHealth: "live",
+      briefRevision: 1 } as import("../../src/lib/livebrief").LiveSessionBrief);
+    let finish!: (rows: unknown[]) => void;
+    const late = new Promise<unknown[]>(resolve => { finish = resolve; });
+    let delay = false;
+    const rows = bindings.map(readObservation => ({ ...sessionEvents(readObservation.ptySessionId, 0), readObservation }));
+    mocks.invoke.mockImplementation(async (cmd: string, args: { ptySessionIds: string[], limit: number }) =>
+      cmd !== "get_live_events" ? [] : delay && args.limit === LIVE_EVENT_LIST_LIMIT
+        ? late : rows.filter(row => args.ptySessionIds.includes(row.ptySessionId)));
+    const release = holdDetailSession("held");
+    await settle();
+    syncDashboardEvents({ selectedId: "selected", visibleIds: ["list", "selected", "held"] });
+    await settle();
+    const observed = () => Object.keys(useLiveBriefStore.getState().observationsBySession).sort();
+    expect(observed()).toEqual(["held", "list", "selected"]);
+    delay = true;
+    await vi.advanceTimersByTimeAsync(LIVE_EVENT_LIST_POLL_MS);
+    stopEventPolling();
+    expect(observed()).toEqual(["held"]);
+    finish(rows);
+    await settle();
+    expect(observed()).toEqual(["held"]);
+    release();
+    expect(observed()).toEqual([]);
+  });
+
   it("polls the visible list shallow and the selected session deep", async () => {
     syncDashboardEvents({ selectedId: "s-1", visibleIds: ["s-1", "s-2", "s-3"] });
     await settle();

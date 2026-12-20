@@ -477,6 +477,39 @@ def test_resolver_priority_and_missing_exit7(tmp_path, monkeypatch, capsys, rela
     assert "python scripts/install_claude_skills.py install" in capsys.readouterr().err
 
 
+@pytest.mark.parametrize("missing", [(), *[(name,) for name in NAMES], NAMES],
+                         ids=["all-present", *NAMES, "all-missing"])
+def test_from_live_requires_inputs_before_writing(tmp_path: Path, missing: tuple[str, ...]) -> None:
+    checkout = tmp_path / "checkout"
+    script = checkout / "scripts/sync_claude_skills.py"
+    script.parent.mkdir(parents=True)
+    shutil.copyfile(ROOT / "scripts/sync_claude_skills.py", script)
+    (script.parent / "mycmux_agent_cli.py").write_bytes(b"pass\n")
+    home = tmp_path / "example"
+    pack = checkout / "skills/claude"
+    for name in NAMES:
+        (pack / name).mkdir(parents=True)
+        (pack / name / "SKILL.md").write_bytes(b"bundled\n")
+        if name not in missing:
+            live = home / ".claude/skills" / name
+            live.mkdir(parents=True)
+            (live / "SKILL.md").write_bytes(b"updated\n")
+    before = sync.files(pack)
+    result = run("-I", "-B", "-X", "utf8", script, "--from-live", "--write-manifest", "--home", home)
+    if set(missing) - {"mycmux-collab"}:
+        assert result.returncode == 1 and "source missing" in result.stderr, result
+        assert sync.files(pack) == before
+    else:
+        assert result.returncode == 0, result.stderr
+        manifest = json.loads((pack / "manifest.json").read_text(encoding="utf-8"))
+        expected = {}
+        for name in NAMES:
+            content = b"bundled\n" if name in missing else b"updated\n"
+            assert (pack / name / "SKILL.md").read_bytes() == content
+            expected[name] = {"SKILL.md": hashlib.sha256(content).hexdigest()}
+        assert {entry["name"]: entry["files"] for entry in manifest["skills"]} == expected
+
+
 def test_sync_roundtrip_and_stale_destination_refusal(tmp_path):
     for name in NAMES:
         # Portable transformation must be idempotent for --to-live round trips.

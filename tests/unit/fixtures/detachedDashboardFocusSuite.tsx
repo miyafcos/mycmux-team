@@ -146,18 +146,21 @@ describe.each(["native", "legacy"] as const)(`D1R-001 ${IS_MAC ? "Mac" : "Window
     const { minimapWidth, minimapCollapsed } = useDashboardViewStore.getState();
     const savedWidth = localStorage.getItem("mycmux:dashboard-minimap-width");
     const savedFold = localStorage.getItem("mycmux:dashboard-minimap-collapsed");
-    useDashboardViewStore.setState({ minimapWidth: 400, minimapCollapsed: true });
+    useDashboardViewStore.setState({ minimapWidth: 400, minimapCollapsed: false });
     try {
       await open(shell);
       const view = host.querySelector<HTMLElement>(".cmux-dashboard-view")!;
       view.getBoundingClientRect = () => new DOMRect(0, 0, 958, 640);
       await act(async () => window.dispatchEvent(new Event("resize")));
+      expect(useDashboardViewStore.getState()).toMatchObject({ minimapWidth: null, minimapCollapsed: true });
+      expect(view.querySelector("[data-dashboard-resizer]")).toBeNull();
+      const toggle = view.querySelector<HTMLButtonElement>("[data-minimap-toggle]")!;
+      await act(async () => toggle.click());
       const handle = view.querySelector<HTMLElement>("[data-dashboard-resizer]")!;
       expect(handle?.getAttribute("aria-valuenow")).toBe("208");
       handle.focus();
       await act(async () => key("ArrowLeft"));
       expect(handle.getAttribute("aria-valuenow")).toBe("224");
-      const toggle = view.querySelector<HTMLButtonElement>("[data-minimap-toggle]")!;
       await act(async () => toggle.click());
       expect(view.querySelector("[data-dashboard-resizer]")).toBeNull();
       expect(view.querySelector<HTMLElement>(".cmux-dashboard-shell")!.style.getPropertyValue("--dashboard-minimap-width")).toBe("32px");
@@ -166,7 +169,7 @@ describe.each(["native", "legacy"] as const)(`D1R-001 ${IS_MAC ? "Mac" : "Window
       expect(localStorage.getItem("mycmux:dashboard-minimap-width")).toBe(savedWidth);
       expect(localStorage.getItem("mycmux:dashboard-minimap-collapsed")).toBe(savedFold);
       await act(async () => root.render(null));
-      expect(useDashboardViewStore.getState()).toMatchObject({ minimapWidth: 400, minimapCollapsed: true });
+      expect(useDashboardViewStore.getState()).toMatchObject({ minimapWidth: 400, minimapCollapsed: false });
     } finally {
       useDashboardViewStore.setState({ minimapWidth, minimapCollapsed });
     }

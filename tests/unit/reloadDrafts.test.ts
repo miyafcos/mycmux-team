@@ -1,7 +1,8 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { restorableText, sessionDraft, forgetSessionDraft, observeSessionInput } from "../../src/lib/inputLineDraft";
-import { flushReloadDrafts, installReloadDraftPersistence } from "../../src/lib/reloadDrafts";
+import { DASHBOARD_INBOX_COLUMN_ID } from "../../src/stores/dashboardViewStore";
+import { flushReloadDrafts, reloadDraftGeneration, installReloadDraftPersistence } from "../../src/lib/reloadDrafts";
 import { isRecoverablePaneSend, useComposerStore } from "../../src/stores/composerStore";
 import { useWorkspaceListStore } from "../../src/stores/workspaceListStore";
 import type { Workspace } from "../../src/types";
@@ -34,7 +35,7 @@ function newDocument(): void {
   stop?.();
   stop = undefined;
   forgetSessionDraft(SESSION);
-  useComposerStore.setState({ draftBySession: {}, paneSendsBySession: {}, unpersistedBySession: {} });
+  useComposerStore.setState({ draftBySession: {}, mentionTokensBySession: {}, dashboardImagesBySession: {}, paneSendsBySession: {}, unpersistedBySession: {} });
   useWorkspaceListStore.setState({ workspaces: [] });
 }
 
@@ -61,6 +62,49 @@ afterEach(() => {
 });
 
 describe("drafts across a renderer reload", () => {
+  it.each(["text", "recipient", "image"] as const)("protects an inbox %s without persisting it", async kind => {
+    stop = installReloadDraftPersistence();
+    await settle();
+    const initial = reloadDraftGeneration();
+    const inbox = DASHBOARD_INBOX_COLUMN_ID;
+    const composer = useComposerStore.getState();
+    if (kind === "text") composer.setDraft(inbox, "未送信の見本");
+    if (kind === "recipient") composer.addMentionToken(inbox, { kind: "session", logicalSessionId: TAB, sessionId: SESSION, labelSnapshot: "Sample" });
+    if (kind === "image") composer.setDashboardImages(inbox, [new File(["demo"], "example.png")]);
+    expect(await flushReloadDrafts()).toBe(false);
+    const changed = reloadDraftGeneration();
+    expect(changed).toBeGreaterThan(initial);
+    composer.clearDraft(inbox);
+    composer.clearMentionTokens(inbox);
+    composer.setDashboardImages(inbox, []);
+    expect(reloadDraftGeneration()).toBeGreaterThan(changed);
+    expect(await flushReloadDrafts()).toBe(true);
+    expect(memory.calls).toHaveLength(0);
+  });
+
+  it("counts only images of tabs in this window and releases a closed tab", async () => {
+    stop = installReloadDraftPersistence();
+    await settle();
+    const composer = useComposerStore.getState();
+    const image = new File(["demo"], "example.png");
+    const initial = reloadDraftGeneration();
+    composer.setDashboardImages("elsewhere", [image]);
+    expect(reloadDraftGeneration()).toBe(initial);
+    expect(await flushReloadDrafts()).toBe(true);
+    composer.setDashboardImages(SESSION, [image]);
+    expect(await flushReloadDrafts()).toBe(false);
+    expect(reloadDraftGeneration()).toBeGreaterThan(initial);
+    const changed = reloadDraftGeneration();
+    composer.setDashboardImages(SESSION, []);
+    expect(reloadDraftGeneration()).toBeGreaterThan(changed);
+    expect(await flushReloadDrafts()).toBe(true);
+    composer.setDashboardImages(SESSION, [image]);
+    useWorkspaceListStore.setState({ workspaces: [] });
+    expect(await flushReloadDrafts()).toBe(true);
+    expect(useComposerStore.getState().dashboardImagesBySession[SESSION]).toEqual([image]);
+    expect(memory.calls).toHaveLength(0);
+  });
+
   it("batches edits and restores the composer text and queued sends without storing the terminal line", async () => {
     stop = installReloadDraftPersistence();
     await settle();

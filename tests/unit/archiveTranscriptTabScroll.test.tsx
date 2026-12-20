@@ -328,11 +328,28 @@ describe("tab archive startup bottom position", () => {
     expect(reader.snapshot.following).toBe(false);
   });
 
-  it("leaves dashboard resize behavior unchanged", async () => {
+  it("keeps the last line in view when a dashboard reply shrinks the viewport", async () => {
     await open(false); await finishLoading();
+    expect(reader.snapshot.following).toBe(true);
     const position = logNode().scrollTop;
     viewport -= 112; await resize();
-    expect(logNode().scrollTop).toBe(position);
-    expect(bottomGap()).toBe(112);
+    expect(logNode().scrollTop).toBe(position + 112);
+    expect(bottomGap()).toBe(0);
+  });
+
+  it("keeps the paragraph being read when the viewport shrinks and new output arrives", async () => {
+    await open(false); await finishLoading();
+    await scrollTo(170);
+    expect(reader.snapshot.following).toBe(false);
+    const row = logNode().querySelector<HTMLElement>(`[data-archive-row="${item(2).occurrenceId}"]`)!;
+    const top = row.getBoundingClientRect().top;
+    viewport -= 112; await resize();
+    await act(async () => reader.markTail());
+    await resize();
+    expect(row.getBoundingClientRect().top).toBe(top);
+    expect(logNode().scrollTop).toBe(170);
+    expect(reader.snapshot.following).toBe(false);
+    expect(host.querySelector(".cmux-dashboard-chat-latest [aria-label=最新へ]")?.textContent).toContain("新しい返答");
+    expect(host.querySelector("[aria-label=新しい記録へ]")).toBeNull();
   });
 });

@@ -1,4 +1,4 @@
-import { clipIdentityName, displayNameForWorkspace, type PaneIdentityResult, type ProjectRegistration } from "../../lib/paneIdentity";
+import { clipIdentityName, displayNameForWorkspace, distinctGroupingName, normalizeIdentityText, type PaneIdentityResult, type ProjectRegistration } from "../../lib/paneIdentity";
 import { identitiesForScan, paneRegistry, readEvidenceScan } from "../../lib/paneEvidence";
 import { getTabDisplayLabel } from "../../lib/tabDisplayLabel";
 import { reconcileSplitColumnsForPanes } from "../../lib/layoutColumns";
@@ -6,7 +6,7 @@ import { familyUnits, roleBuckets, layoutFor, roleNames } from "./jevGrouping";
 import { buildJevRoleRequests, readJevJudgements, validateJevResponse, type JevJudgements } from "./jevGroupingDecisions";
 import { uniqueGroupingName, type GroupingAnalysisDependencies, type GroupingAnalysisResult, type GroupingScan, type GroupingPlan, type GroupingLayout, type GroupingPaneRole, type GroupingGroup } from "./tabGrouping";
 
-export const EVIDENCE_GROUPING_VERSION = "evidence-grouping-v1";
+export const EVIDENCE_GROUPING_VERSION = "evidence-grouping-v2";
 export function evidenceRole(scan: GroupingScan, index: number): GroupingPaneRole {
   const tab = scan.tabs[index];
   if (scan.tabs.some(t => t.origin?.parentTabId === tab.id)) return "mother";
@@ -68,8 +68,48 @@ function rationale(scan: GroupingScan, groups: GroupingGroup[], identity: PaneId
   }));
   return moves.length ? moves.length + " タブを動かします: " + moves.slice(0, 3).join("、") + (moves.length > 3 ? "、ほか " + (moves.length - 3) + " 件" : "") : "すべてのタブを今の場所に残します。";
 }
+// A manually named workspace and a resident tab below a folder of exactly
+// that name can identify an unregistered case. Require the same entire root
+// path on the guest; the last word or a similar-looking folder is insufficient.
+function localFolderHomes(scan: GroupingScan, identity: PaneIdentityResult): Map<string, string[]> {
+  const folders = new Map<string, Set<string>>();
+  const byId = new Map(scan.tabs.map(tab => [tab.id, tab]));
+  const parts = (cwd: string) => cwd.replace(/\\/g, "/").split("/").map(normalizeIdentityText);
+  for (const workspace of scan.workspaces) {
+    if (workspace.nameSource === "auto" || !distinctGroupingName(workspace.name)) continue;
+    const name = normalizeIdentityText(workspace.name.trim());
+    for (const pane of workspace.panes) for (const tab of pane.tabs) {
+      const resident = byId.get(tab.id);
+      if (!resident || identity.tabs.get(tab.id)?.project) continue;
+      const path = parts(resident.cwd);
+      const index = path.lastIndexOf(name);
+      if (index < 1 || path[index - 1] === "users" || path[index - 1] === "home") continue;
+      const key = path.slice(0, index + 1).join("/");
+      const homes = folders.get(key) ?? new Set<string>();
+      homes.add(workspace.id);
+      folders.set(key, homes);
+    }
+  }
+  const result = new Map<string, string[]>();
+  if (!folders.size) return result;
+  for (const tab of scan.tabs) {
+    if (identity.tabs.get(tab.id)?.project) continue;
+    const path = parts(tab.cwd);
+    for (let i = path.length; i > 1; i--) {
+      const homes = folders.get(path.slice(0, i).join("/"));
+      if (!homes) continue;
+      const [home] = homes;
+      if (homes.size === 1 && home !== tab.workspaceId) result.set(home, [...(result.get(home) ?? []), tab.id]);
+      break;
+    }
+  }
+  return result;
+}
+
 export function composeEvidencePlans(scan: GroupingScan, registry: readonly ProjectRegistration[] = paneRegistry(), roleOverrides?: GroupingPaneRole[]): GroupingPlan[] {
   const identity = identitiesForScan(scan, [...registry]);
+  const byId = new Map(scan.tabs.map(tab => [tab.id, tab]));
+  const pinned = new Set(scan.workspaces.flatMap(w => w.panes.flatMap(p => p.pinnedTabId ? [p.pinnedTabId] : [])));
   const projects = new Map<string, string[]>();
   for (const tab of scan.tabs) {
     const p = identity.tabs.get(tab.id)?.project;
@@ -80,6 +120,26 @@ export function composeEvidencePlans(scan: GroupingScan, registry: readonly Proj
     const home = identity.homes.get(key);
     if (home && ![...claims.values()].includes(home)) claims.set(key, home);
   }
+  // In the low-move plan, prefer the largest existing concentration of the
+  // same case. On a tie, prefer its parent tab. Never borrow a different
+  // registered project's home or infer a destination from two weak aliases.
+  const residentHome = (key: string, ids: string[]) => {
+    const occupants = new Map<string, number>();
+    const parents = new Set(ids.map(id => byId.get(id)?.origin?.parentTabId).filter(Boolean));
+    for (const id of ids) {
+      const workspace = byId.get(id)!.workspaceId;
+      occupants.set(workspace, (occupants.get(workspace) ?? 0) + 1);
+    }
+    const candidates = [...occupants].filter(([workspace]) =>
+      ![...identity.homes].some(([other, home]) => other !== key && home === workspace)
+      && ids.some(id => byId.get(id)?.workspaceId === workspace
+        && !["lineage", "alias", "workspace_name"].includes(identity.tabs.get(id)?.projectReason ?? "")))
+      .map(([workspace, count]) => ({ workspace, count, parent: ids.some(id => parents.has(id) && byId.get(id)?.workspaceId === workspace) }))
+      .sort((a, b) => b.count - a.count || Number(b.parent) - Number(a.parent));
+    const [first, second] = candidates;
+    if (!first || (first.count < 2 && !first.parent) || (first.count === second?.count && first.parent === second.parent)) return;
+    return first.workspace;
+  };
   const plans: GroupingPlan[] = [];
   for (const strategy of ["minimal_move", "project", "role"] as const) {
     const groups: GroupingGroup[] = [];
@@ -102,7 +162,7 @@ export function composeEvidencePlans(scan: GroupingScan, registry: readonly Proj
         const title = names[attempt] ?? uniqueGroupingName(names[names.length - 1], taken);
         const matching = home ? scan.workspaces.find(w => w.id === home)
           : scan.workspaces.find(w => w.nameSource !== "auto" && (w.name === title || (attempt === 0 && w.name === name)));
-        const movingIds = matching ? ids.filter(id => scan.tabs.find(t => t.id === id)!.workspaceId !== matching.id) : ids;
+        const movingIds = ids.filter(id => !pinned.has(id) && byId.get(id)?.workspaceId !== matching?.id);
         if (!movingIds.length) return;
         const existing = groups.find(g => matching
           ? g.destination.kind === "existing_workspace" && g.destination.workspaceId === matching.id
@@ -143,9 +203,21 @@ export function composeEvidencePlans(scan: GroupingScan, registry: readonly Proj
       }
     } else for (const [key, ids] of projects) {
       const project = identity.tabs.get(ids[0])!.project!;
-      const home = strategy === "project" ? claims.get(key) : identity.homes.get(key);
-      if (strategy === "minimal_move" && !home && (ids.length < 2 || new Set(ids.map(id => scan.tabs.find(t => t.id === id)!.workspaceId)).size < 2)) continue;
+      let home = strategy === "project" ? claims.get(key) : identity.homes.get(key);
+      if (strategy === "minimal_move") {
+        const named = scan.workspaces.filter(w => w.nameSource !== "auto"
+          && normalizeIdentityText(w.name.trim()) === normalizeIdentityText(project.display));
+        if (named.length === 1) home = named[0].id;
+        if (!home && new Set(ids.map(id => byId.get(id)!.workspaceId)).size < 2) continue;
+        home ??= residentHome(key, ids);
+        if (!home && (named.length > 1 || ids.some(id => pinned.has(id)))) continue;
+      }
       add(project.display, ids, home);
+    }
+    if (strategy === "minimal_move") {
+      for (const [home, ids] of localFolderHomes(scan, identity)) {
+        add(scan.workspaces.find(w => w.id === home)!.name, ids, home);
+      }
     }
     const kept = scan.tabs.filter(t => !used.has(t.id)).map(t => t.id);
     if (kept.length) groups.push({ groupId: strategy + "-keep", title: "今のまま", disposition: "keep", destination: { kind: "current_locations" }, layout: null, tabIds: kept, adopted: true });

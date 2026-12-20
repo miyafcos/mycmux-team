@@ -46,7 +46,7 @@ export function useTerminalArchiveEntry(sessionId: string, tabId: string | null,
   }, [sessionId, visible, mode, alive, liveKind]);
   useEffect(() => {
     const old = preparedRef.current;
-    if (panelOpen && mode !== "legacy") { old?.setVisible(visible); if (old && visible && descriptor && descriptorKey(old.snapshot.descriptor) !== descriptorKey(descriptor)) old.freeze(); return; }
+    if (panelOpen && mode !== "legacy") { old?.setVisible(visible); if (old && visible && descriptor) old.bind(descriptor); return; }
     const automatic = mode === "boundary" || mode === "agent-wheel";
     const currentAgent = !!descriptor && alive && liveKind === descriptor.expectedAgentKind;
     if (!visible || mode === "legacy" || !descriptor || automatic && !currentAgent) { old?.dispose(); preparedRef.current = null; setPrepared(null); return; }

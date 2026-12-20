@@ -34,7 +34,10 @@ export function SurfaceThumbnail({ theme, plan, id, image }: SurfaceThumbnailPro
   return (
     <span className="bg-sample" data-surface-thumbnail={id} aria-hidden="true" style={{ background: chrome.background }}>
       <span className="bg-sample-art">
-        {bg.mode === "scene" && <Still sceneId={normalizeHanabiSceneId(bg.sceneId)} />}
+        {bg.mode === "scene" && <span style={{ opacity: bg.sceneOpacity ?? 1 }}>
+          <Still sceneId={normalizeHanabiSceneId(bg.sceneId)} />
+          {bg.sceneTone ? <span style={{ background: bg.sceneTone > 0 ? "#fff" : "#000", opacity: Math.abs(bg.sceneTone) }} /> : null}
+        </span>}
         {image && (
           <>
             <img alt="" draggable={false} src={image} style={{

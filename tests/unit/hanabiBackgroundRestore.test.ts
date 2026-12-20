@@ -19,6 +19,21 @@ async function freshStore(saved: ReturnType<typeof save>) {
 }
 
 describe("Hanabi automatic background restoration", () => {
+  it("preserves just the dashboard preference on exit without changing the automatic recommendation", () => {
+    const original = background();
+    const store = useThemeStore.getState();
+    store.setTheme("hanabi");
+    store.setThemeBackground({ showOnDashboard: true });
+    expect(memo()).toEqual(original);
+    store.setTheme("kyokuya");
+    expect(background()).toEqual({ ...original, showOnDashboard: true });
+    store.setTheme("hanabi");
+    expect(background().mode).toBe("scene");
+    store.setThemeBackground({ showOnDashboard: false });
+    store.setTheme("kyokuya");
+    expect(background()).toEqual(original);
+  });
+
   it.each([
     ["default", null],
     ["opaque with saved glass values", { solidSurfaces: true, panelOpacity: 0.31, terminalOpacity: 0.19 }],

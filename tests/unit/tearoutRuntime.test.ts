@@ -1096,6 +1096,74 @@ describe("idle spare refill", () => {
     expect(warms()).toEqual([["tearout_warm", { idleOnly: true }]]);
   });
 
+  it.each(["keydown", "beforeinput"])("postpones the Windows spare while %s is arriving", async eventName => {
+    await tearoutTab(item, gap, { x: 10, y: 10 });
+    await vi.advanceTimersByTimeAsync(2000);
+    const event = new Event(eventName, { bubbles: true, cancelable: true });
+    document.body.dispatchEvent(event);
+    expect(event.defaultPrevented).toBe(false);
+    await vi.advanceTimersByTimeAsync(TEAROUT_SPARE_IDLE_MS - 1);
+    expect(warms()).toHaveLength(0);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(warms()).toEqual([["tearout_warm", { idleOnly: true }]]);
+  });
+
+  it("does not refill during a Windows IME composition or immediately after commit", async () => {
+    await tearoutTab(item, gap, { x: 10, y: 10 });
+    document.body.dispatchEvent(new Event("compositionstart", { bubbles: true }));
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(warms()).toHaveLength(0);
+    document.body.dispatchEvent(new Event("compositionend", { bubbles: true }));
+    await vi.advanceTimersByTimeAsync(TEAROUT_SPARE_IDLE_MS - 1);
+    expect(warms()).toHaveLength(0);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(warms()).toEqual([["tearout_warm", { idleOnly: true }]]);
+  });
+
+  it("waits after blur if Windows composition started before detaching", async () => {
+    document.body.dispatchEvent(new Event("compositionstart", { bubbles: true }));
+    await tearoutTab(item, gap, { x: 10, y: 10 });
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(warms()).toHaveLength(0);
+    window.dispatchEvent(new Event("blur"));
+    await vi.advanceTimersByTimeAsync(TEAROUT_SPARE_IDLE_MS - 1);
+    expect(warms()).toHaveLength(0);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(warms()).toEqual([["tearout_warm", { idleOnly: true }]]);
+  });
+
+  it("does not revive an expired refill when Windows composition ends", async () => {
+    const warning = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      await tearoutTab(item, gap, { x: 10, y: 10 });
+      document.body.dispatchEvent(new Event("compositionstart", { bubbles: true }));
+      await vi.advanceTimersByTimeAsync(30000);
+      expect(warning).toHaveBeenCalledWith("[tearout] refill abandoned", expect.stringContaining("deadline"));
+      document.body.dispatchEvent(new Event("compositionend", { bubbles: true }));
+      await vi.advanceTimersByTimeAsync(TEAROUT_SPARE_IDLE_MS);
+      expect(warms()).toHaveLength(0);
+    } finally { warning.mockRestore(); }
+  });
+
+  it("keeps the original refill timing during Mac composition", async ({ onTestFinished }) => {
+    stop();
+    Object.defineProperty(navigator, "platform", { configurable: true, value: "MacIntel" });
+    const { macNativePaneTearoutEnabled } = useSettingsStore.getState();
+    onTestFinished(() => useSettingsStore.setState({ macNativePaneTearoutEnabled }));
+    useSettingsStore.setState({ macNativePaneTearoutEnabled: true });
+    stop = installTearoutRuntime({ serialize: config, publish: async () => {} });
+    expect(warms()).toEqual([["tearout_warm"]]);
+    mocks.invoke.mockClear();
+    await tearoutTab(item, gap, { x: 10, y: 10 });
+    await vi.advanceTimersByTimeAsync(2000);
+    document.body.dispatchEvent(new Event("compositionstart", { bubbles: true }));
+    document.body.dispatchEvent(new Event("keydown", { bubbles: true }));
+    await vi.advanceTimersByTimeAsync(TEAROUT_SPARE_IDLE_MS - 2000 - 1);
+    expect(warms()).toHaveLength(0);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(warms()).toEqual([["tearout_warm", { idleOnly: true }]]);
+  });
+
   it("retries only a deferred warm once per second and stops at the original thirty-second deadline", async () => {
     const warning = vi.spyOn(console, "warn").mockImplementation(() => {});
     try {

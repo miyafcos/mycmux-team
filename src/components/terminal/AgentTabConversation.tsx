@@ -1,3 +1,5 @@
+import { useRecentInputStore } from "../../stores/recentInputStore";
+import { useComposerStore } from "../../stores/composerStore";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from "react";
 import { useDashboardViewStore } from "../../stores/dashboardViewStore";
 import { createPortal } from "react-dom";
@@ -7,6 +9,7 @@ import { usePaneMetadataStore } from "../../stores/paneMetadataStore";
 import { useSessionAttentionStore } from "../../stores/sessionAttentionStore";
 import { useLiveBriefStore } from "../../stores/liveBriefStore";
 import { useStallStore } from "../../stores/stallStore";
+import { useSessionStateTick } from "../../hooks/useSessionStateClock";
 import { getAgentTabCards } from "./agentTabCards";
 import { TerminalTranscriptPanel } from "./TerminalTranscriptPanel";
 import "../dashboard/DashboardView.css";
@@ -48,12 +51,17 @@ export function AgentTabConversation({ sessionId, tabId, agentKind, visible, act
     attentionBySession: s.attentionBySession, statusSignalsBySession: s.statusSignalsBySession,
     dormantCompletionsBySession: s.dormantCompletionsBySession, seenAttentionByTab: s.seenAttentionByTab, doneMarkByTab: s.doneMarkByTab,
   })));
-  const briefsBySession = useLiveBriefStore(s => s.briefsBySession);
-  const observationsBySession = useLiveBriefStore(s => s.observationsBySession);
+  const recentBySession = useRecentInputStore(state => state.recentBySession);
+  const dashboardSentAtBySession = useComposerStore(s => s.dashboardSentAtBySession);
+  const history = useLiveBriefStore(useShallow(s => ({
+    briefsBySession: s.briefsBySession, observationsBySession: s.observationsBySession,
+    eventsBySession: s.eventsBySession, listEventsBySession: s.listEventsBySession,
+  })));
   const stallsBySession = useStallStore(s => s.entries);
+  const tick = useSessionStateTick(live);
   const cards = useMemo(() => live ? getAgentTabCards(workspaces, {
-    ...metadata, ...attention, briefsBySession, observationsBySession, stallsBySession,
-  }) : [], [live, workspaces, metadata, attention, briefsBySession, observationsBySession, stallsBySession]);
+    ...metadata, ...attention, ...history, dashboardSentAtBySession, recentBySession, stallsBySession,
+  }, tick) : [], [live, tick, workspaces, metadata, attention, history, dashboardSentAtBySession, recentBySession, stallsBySession]);
   const card = cards.find(candidate => candidate.tab.id === tabId && candidate.tab.sessionId === sessionId) ?? null;
   return <><span hidden ref={anchor} />{surface && live ? createPortal(<TerminalTranscriptPanel
     sessionId={sessionId} tabId={tabId} agentKind={agentKind} visible={visible} focusRequest={focusRequest} onClose={onTerminal}

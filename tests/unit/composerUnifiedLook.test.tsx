@@ -20,6 +20,7 @@ import { ReplyComposer } from "../../src/components/dashboard/ReplyComposer";
 import type { DashboardCardModel } from "../../src/components/dashboard/dashboardModel";
 import type { ComposerTargetInput } from "../../src/lib/composerSend";
 import { resetSessionDraft } from "../../src/lib/inputLineDraft";
+import { observeRendererInput } from "../../src/lib/rendererInputDiagnostics";
 import { useComposerStore } from "../../src/stores/composerStore";
 import { useLiveBriefStore } from "../../src/stores/liveBriefStore";
 import { useAskQuestionStore } from "../../src/stores/askQuestionStore";
@@ -66,12 +67,22 @@ function required<T extends Element>(selector: string): T {
   expect(element, selector).not.toBeNull();
   return element!;
 }
-function expectReplyStructure() {
+function expectReplyStructure(surface: "tab" | "dashboard") {
   expect(host.querySelectorAll(".cmux-composer-shell.cmux-dashboard-composer-row")).toHaveLength(1);
   const shell = required<HTMLElement>(".cmux-composer-shell");
-  expect([...shell.children].map(child => child.tagName)).toEqual(["SPAN", "TEXTAREA", "BUTTON"]);
-  expect(shell.children[0].matches("span.cmux-composer-badge")).toBe(true);
-  expect(shell.children[0].textContent).toBe("Codex");
+  const controls = [...shell.children];
+  if (surface === "dashboard") {
+    const picker = required<HTMLInputElement>(".cmux-composer-shell > input[type=file][hidden][multiple]");
+    const attach = required<HTMLButtonElement>(".cmux-composer-shell > button.cmux-dashboard-reply-attach");
+    expect(controls.shift()).toBe(picker);
+    expect(controls.shift()).toBe(attach);
+    expect(picker.accept.split(",").sort()).toEqual(["image/gif", "image/jpeg", "image/png", "image/webp"]);
+    expect(attach.type).toBe("button");
+    expect(attach.getAttribute("aria-label")).toBe("画像を添付");
+  }
+  expect(controls.map(child => child.tagName)).toEqual(["SPAN", "TEXTAREA", "BUTTON"]);
+  expect(controls[0].matches("span.cmux-composer-badge")).toBe(true);
+  expect(controls[0].textContent).toBe("Codex");
   const field = required<HTMLTextAreaElement>("textarea.cmux-composer-field.cmux-dashboard-composer-input");
   expect(field.placeholder).toBe(PLACEHOLDER);
   expect(field.rows).toBe(1);
@@ -109,16 +120,15 @@ afterEach(async () => {
 describe("unified composer look", () => {
   it("U-1 shares the pane shell structure in the conversation tab", async () => {
     await renderReply();
-    expectReplyStructure();
+    expectReplyStructure("tab");
     expect(host.querySelector(".cmux-dashboard-composer-target")).toBeNull();
   }, TIMEOUT);
 
-  it("U-2 shares the same structure and retains the dashboard destination line", async () => {
+  it("U-2 shares the same structure without repeating the current chat above the field", async () => {
     await renderReply(composerCard(), false);
-    expectReplyStructure();
-    const target = required<HTMLElement>(".cmux-dashboard-composer-target");
-    expect(target.textContent).toBe("送信先：このタブ（Target）");
-    expect(target.nextElementSibling?.classList.contains("cmux-composer-shell")).toBe(true);
+    expectReplyStructure("dashboard");
+    expect(host.querySelector(".cmux-dashboard-composer-target")).toBeNull();
+    expect(required("textarea").getAttribute("aria-description")).toBe("送信先：Target");
   }, TIMEOUT);
 
   it("U-3 replaces pane visual inline styles without changing its attributes or hint", async () => {
@@ -230,6 +240,24 @@ describe("unified composer look", () => {
     expect(shell.nextElementSibling).toBe(hint);
   }, TIMEOUT);
 
+  it.each(["pane", "tab", "dashboard"] as const)("reports only the %s reply field as a composer in input diagnostics", async surface => {
+    useComposerStore.getState().setDraft(SESSION, "private-draft");
+    if (surface === "pane") await renderPane();
+    else await renderReply(composerCard(), surface === "tab");
+    const input = observeRendererInput()!;
+    try {
+      const field = required<HTMLTextAreaElement>(".cmux-composer-shell > textarea");
+      const send = required<HTMLButtonElement>(".cmux-composer-shell > button.cmux-composer-send");
+      await act(async () => field.focus());
+      const snapshot = input.take();
+      expect(snapshot?.active).toBe("composer");
+      expect(JSON.stringify(snapshot)).not.toContain(SESSION);
+      expect(JSON.stringify(snapshot)).not.toContain("private-draft");
+      await act(async () => send.focus());
+      expect(input.take()?.active).toBe("button");
+    } finally { input.stop(); }
+  }, TIMEOUT);
+
   it.each(["pane", "tab", "dashboard"] as const)("U-6 disables the empty %s send without inline opacity", async surface => {
     if (surface === "pane") await renderPane();
     else await renderReply(composerCard(), surface === "tab");
@@ -294,7 +322,9 @@ describe("unified composer look", () => {
       expect(names).toContain("COMPOSER_PLACEHOLDER");
       expect(names).toContain("TARGET_LABEL");
       expect(names).toContain(file.includes("PaneComposer") ? "COMPOSER_LINE_HEIGHT" : "COMPOSER_MIN_HEIGHT");
-      expect(source).toContain("placeholder={COMPOSER_PLACEHOLDER}");
+      expect(source).toContain(file.includes("PaneComposer")
+        ? "placeholder={COMPOSER_PLACEHOLDER}"
+        : 'placeholder={inbox && !hasMentions ? "@で宛先を選択" : COMPOSER_PLACEHOLDER}');
     }
   }, TIMEOUT);
 });

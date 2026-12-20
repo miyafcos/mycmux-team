@@ -2,7 +2,6 @@ import { dashboardText } from "../helpers/dashboardA11y";
 // @vitest-environment jsdom
 
 import { act } from "react";
-import { createPortal } from "react-dom";
 import { createRoot, type Root } from "react-dom/client";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
@@ -41,7 +40,7 @@ vi.mock("../../src/lib/focusController", async () => {
 
 vi.mock("../../src/lib/ipc", async () => {
   const actual = await vi.importActual<typeof import("../../src/lib/ipc")>("../../src/lib/ipc");
-  return { ...actual, onSessionStatusChanged: mocks.onSessionStatusChanged, readAgentSessionMappings:mocks.mappings, getWindowFragments:async()=>usePeerWindowTabsStore.getState().index.map(entry=>({window_label:entry.window_label,pending:entry.pending,workspaces:[]})) };
+  return { ...actual, crsmListSessions: async () => [], onSessionStatusChanged: mocks.onSessionStatusChanged, readAgentSessionMappings:mocks.mappings, getWindowFragments:async()=>usePeerWindowTabsStore.getState().index.map(entry=>({window_label:entry.window_label,pending:entry.pending,workspaces:[]})) };
 });
 
 const panelProbe = vi.hoisted(() => ({
@@ -105,6 +104,7 @@ import type { LiveSessionBrief } from "../../src/lib/livebrief";
 import {
   DASHBOARD_CHAT_COLUMN_LIMIT_DEFAULT,
   DASHBOARD_INBOX_COLUMN_ID,
+  DASHBOARD_PREVIEW_COLUMN_ID,
   DASHBOARD_MINIMAP_COLLAPSED_STORAGE_KEY,
   DASHBOARD_MINIMAP_DEFAULT_WIDTH,
   DASHBOARD_MINIMAP_MIN_WIDTH,
@@ -113,6 +113,8 @@ import {
   dashboardMinimapMaxWidth,
   useDashboardViewStore,
 } from "../../src/stores/dashboardViewStore";
+import { useThemeStore } from "../../src/stores/themeStore";
+import { resolveTheme } from "../../src/lib/theme/resolveTheme";
 import { useSettingsStore } from "../../src/stores/settingsStore";
 import { useAiSettingsStore } from "../../src/stores/aiSettingsStore";
 import { useLiveBriefStore } from "../../src/stores/liveBriefStore";
@@ -122,7 +124,7 @@ import { useRecentInputStore } from "../../src/stores/recentInputStore";
 import { usePaneDragStore } from "../../src/stores/paneDragStore";
 import { useSessionAttentionStore, type SessionAttention } from "../../src/stores/sessionAttentionStore";
 import { ingestAskQuestionLines, useAskQuestionStore } from "../../src/stores/askQuestionStore";
-import { useStallStore } from "../../src/stores/stallStore";
+import { classifyStallCandidate, useStallStore } from "../../src/stores/stallStore";
 import { useWorkspaceListStore } from "../../src/stores/workspaceListStore";
 import type { PaneTab, Workspace } from "../../src/types";
 import { usePeerWindowTabsStore } from "../../src/components/dashboard/peerWindowTabsStore";
@@ -247,7 +249,7 @@ function seedDashboard(input: {
 }
 
 function centerBreadcrumb(container: HTMLElement): string | null {
-  return container.querySelector<HTMLElement>("[data-dashboard-chat-column][data-active='true'] [data-dashboard-breadcrumb]")?.textContent ?? null;
+  return container.querySelector<HTMLElement>("[data-dashboard-chat-column][data-active='true'] [data-dashboard-breadcrumb]")?.dataset.dashboardBreadcrumb ?? null;
 }
 
 function setViewportWidth(width: number): void {
@@ -369,6 +371,101 @@ async function renderDashboard(onClose = vi.fn()): Promise<void> {
     await Promise.resolve();
   });
 }
+
+describe("dashboard before the first instruction", () => {
+  const item = { ...tab("tab-new", "s-new", "New"), agentKind: "claude" as const, agentId: "claude" };
+  const sid = item.sessionId;
+  const started = NOW - 5 * 60_000;
+  beforeEach(() => {
+    seedDashboard({ workspace: workspace([item]), selectedTabId: item.id, briefs: [brief({
+      ptySessionId: sid, agentKind: "claude", task: null, activityText: null,
+      pendingInputKind: null, pendingPrompt: null, pendingOptions: [], promptEventId: null, promptHash: null,
+      operationalState: "running", telemetryHealth: "unavailable", telemetryDetail: "recordNotFound",
+      eventSeq: 0, lastEventAt: null, lastSuccessfulReadAt: null, updatedAt: started,
+    })] });
+    usePaneMetadataStore.setState({ lastLogAt: { [sid]: started }, lastLog: { [sid]: "Welcome" },
+      volatileMetadata: { [sid]: { ptyAlive: true, liveAgentKind: "claude", liveAgentStartedAt: started } } });
+    useDashboardViewStore.setState({ minimapCollapsed: false });
+    mocks.mappings.mockResolvedValue({ [sid]: { agent_kind: "claude", session_id: "agent-ask" } });
+    mocks.invoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "open_transcript_history") throw "recordMissing";
+      return null;
+    });
+  });
+
+  it.each(["❯ ", '❯ Try "explain this example"'])("does not flag a startup prompt or its footer as a draft: %s", async prompt => {
+    const entry = classifyStallCandidate({ sessionId: sid, since: started, ptyDead: false, processActivity: "idle" },
+      ["Welcome", "─────────", prompt, "─────────", "Example status line"]);
+    useStallStore.getState().replaceEntries(entry ? { [sid]: entry } : {});
+    await renderDashboard();
+    expect(container.querySelector("[data-dashboard-row='tab-new']")?.getAttribute("data-dashboard-state")).toBe("idle");
+    expect(container.querySelector("[data-minimap-tab='tab-new']")?.getAttribute("title")).toContain("待機");
+    expect(container.querySelector(".cmux-dashboard-chat-header-stall")).toBeNull();
+  });
+
+  it.each(["silent", "no_output"] as const)("keeps an untouched session idle despite %s", async reason => {
+    useStallStore.getState().replaceEntries({ [sid]: { sessionId: sid, reason, since: started } });
+    await renderDashboard();
+    const row = container.querySelector("[data-dashboard-row='tab-new']");
+    expect(row?.getAttribute("data-dashboard-state")).toBe("idle");
+    expect(row?.classList.contains("is-error")).toBe(false);
+    expect(container.querySelector(".cmux-dashboard-chat-header-stall")).toBeNull();
+    expect(container.textContent).not.toContain("出力なし");
+    await act(async () => container.querySelector<HTMLButtonElement>("[data-attention-nav='true']")?.click());
+    expect(mocks.attentionCards.mock.calls.at(-1)?.[0].sessions).toContainEqual(
+      expect.objectContaining({ sessionId: sid, noUpdateMinutes: null }));
+  });
+
+  it("shows only the empty message without archive arrows until a terminal submission", async () => {
+    await renderDashboard();
+    await act(async () => vi.advanceTimersByTimeAsync(30_000));
+    const emptyText = () => container.querySelector("[data-dashboard-chat-empty]")?.textContent;
+    expect(emptyText()).toBe("まだ会話はありません");
+    expect(container.querySelector(".cmux-dashboard-telemetry-fallback")).toBeNull();
+    expect(container.querySelector(".cmux-archive-boundary")).toBeNull();
+    await act(async () => useRecentInputStore.getState().recordCommittedText(sid, "見本の指示"));
+    expect(emptyText()).toBe("この会話の記録はまだ見つかりません");
+    expect(container.querySelector(".cmux-archive-boundary")).toBeNull();
+  });
+
+  it("keeps a hook submission and the first instruction distinct from a new conversation", async () => {
+    useSessionAttentionStore.setState({ statusSignalsBySession: {
+      [sid]: { activity: "idle", health: "fresh", lastMonitorAt: NOW, lastOutputAt: started, lastEvidenceAt: NOW,
+        hookTurnActiveAt: NOW, processStartedAt: started },
+    } });
+    await renderDashboard();
+    expect(container.querySelector("[data-dashboard-row='tab-new']")?.getAttribute("data-dashboard-state")).toBe("running");
+    expect(container.textContent).toContain("この会話の記録はまだ見つかりません");
+    await act(async () => {
+      useLiveBriefStore.getState().applyEvents(sid, [{
+        eventId: "example", sourceRevision: 1, occurredAt: NOW, sourceByteStart: 0, sourceByteEnd: 1,
+        kind: { type: "userMessage", text: "見本の依頼" },
+      }], NOW);
+      useSessionAttentionStore.setState({ statusSignalsBySession: {} });
+    });
+    expect(container.textContent).toContain("この会話の記録はまだ見つかりません");
+  });
+
+  it("preserves a dashboard submission before a record exists, even after the running indicator expires", async () => {
+    useComposerStore.setState({ dashboardSentAtBySession: { [sid]: started } });
+    useStallStore.getState().replaceEntries({ [sid]: { sessionId: sid, reason: "silent", since: started } });
+    try {
+      await renderDashboard();
+      expect(container.querySelector("[data-dashboard-row='tab-new']")?.getAttribute("data-dashboard-state")).toBe("noUpdate");
+      expect(container.querySelector(".cmux-dashboard-chat-header-stall")).not.toBeNull();
+      expect(container.querySelector("[data-dashboard-chat-empty]")?.textContent).toBe("この会話の記録はまだ見つかりません");
+    } finally {
+      await act(async () => useComposerStore.setState({ dashboardSentAtBySession: {} }));
+    }
+  });
+
+  it.each([["queued_input", "noUpdate"], ["pty_dead", "stopped"]] as const)("retains %s without history", async (reason, state) => {
+    useStallStore.getState().replaceEntries({ [sid]: { sessionId: sid, reason, since: started, detail: "見本の下書き" } });
+    await renderDashboard();
+    expect(container.querySelector("[data-dashboard-row='tab-new']")?.getAttribute("data-dashboard-state")).toBe(state);
+    expect(container.querySelector(".cmux-dashboard-chat-header-stall")).not.toBeNull();
+  });
+});
 
 describe("main dashboard peer windows", () => {
   it("keeps the selected compact conversation visible when a preceding peer column arrives late", async () => {
@@ -604,18 +701,24 @@ describe("DashboardView active AI target", () => {
 });
 
 describe("DashboardView split3 selection", () => {
-  it("omits a redundant single-chat destination but preserves the active target for multiple chats", async () => {
+  it("keeps an accessible destination and an independent field under each chat", async () => {
     const first = tab("tab-target-first", "s-target-first", "First target");
     const second = tab("tab-target-second", "s-target-second", "Second target");
     seedDashboard({ workspace: workspace([first, second]), selectedTabId: first.id });
     await renderDashboard();
-    const destination = () => container.querySelector<HTMLSpanElement>(".cmux-dashboard-composer-destination > span")!;
-    expect(destination().hidden).toBe(true);
+    const input = (id: string) => container.querySelector<HTMLTextAreaElement>(`[data-dashboard-chat-column="${id}"] .cmux-dashboard-composer textarea`)!;
+    expect(container.querySelector(".cmux-dashboard-composer-destination")).toBeNull();
+    expect(container.querySelector(".cmux-dashboard-composer-target")).toBeNull();
+    expect(input(first.id).getAttribute("aria-description")).toBe("送信先：First target");
     await act(async () => useDashboardViewStore.setState({ chatColumnTabIds: [first.id, second.id], activeChatColumn: 1 }));
-    expect(destination().hidden).toBe(false);
-    expect(destination().textContent).toContain("Second target");
-    await act(async () => useDashboardViewStore.getState().setActiveChatColumn(0));
-    expect(destination().textContent).toContain("First target");
+    expect(container.querySelectorAll(".cmux-dashboard-composer")).toHaveLength(2);
+    expect(container.querySelector(".cmux-dashboard-composer-destination")).toBeNull();
+    expect(input(second.id).getAttribute("aria-description")).toBe("送信先：Second target");
+    expect(container.querySelector(".cmux-dashboard-composer-target")).toBeNull();
+    await act(async () => input(first.id).focus());
+    expect(useDashboardViewStore.getState().activeChatColumn).toBe(0);
+    expect(input(first.id).getAttribute("aria-description")).toBe("送信先：First target");
+    expect(input(second.id).getAttribute("aria-description")).toBe("送信先：Second target");
   });
 
   it("toggles the per-card manual done mark and clears the attention seen state together", async () => {
@@ -629,14 +732,14 @@ describe("DashboardView split3 selection", () => {
     await renderDashboard();
 
     const markButton = container.querySelector<HTMLButtonElement>(`[data-dashboard-manual-done-toggle='${target.id}']`);
-    expect(markButton?.textContent).toBe(dashboardStrings.markDoneButton);
+    expect(markButton?.getAttribute("aria-label")).toBe(dashboardStrings.markDoneButton);
     await act(async () => markButton?.click());
 
     expect(useSessionAttentionStore.getState().doneMarkByTab.get(target.id)).toBe(NOW);
     expect(useSessionAttentionStore.getState().seenAttentionByTab.get(target.id)).toBe(attention.attentionId);
     expect(container.querySelector(`[data-dashboard-manual-done='${target.id}']`)?.querySelector("[role=img]")?.getAttribute("aria-label"))
       .toBe(dashboardStrings.manualDoneBadge);
-    expect(container.querySelector<HTMLButtonElement>(`[data-dashboard-manual-done-toggle='${target.id}']`)?.textContent)
+    expect(container.querySelector<HTMLButtonElement>(`[data-dashboard-manual-done-toggle='${target.id}']`)?.getAttribute("aria-label"))
       .toBe(dashboardStrings.unmarkDoneButton);
 
     await act(async () => container.querySelector<HTMLButtonElement>(`[data-dashboard-manual-done-toggle='${target.id}']`)?.click());
@@ -729,6 +832,24 @@ describe("DashboardView split3 selection", () => {
     expect(anchors[0].closest("[data-dashboard-center='true']")).not.toBeNull();
   });
 
+  it("switches a single conversation without closing it on a second click and preserves its draft", async () => {
+    const first = tab("talk-a", "session-a", "First");
+    const second = tab("talk-b", "session-b", "Second");
+    seedDashboard({ workspace: workspace([first, second]), selectedTabId: first.id });
+    useDashboardViewStore.setState({ minimapCollapsed: true });
+    useComposerStore.getState().setDraft(first.sessionId, "続き");
+    await renderDashboard();
+    const select = (id: string) => act(async () => container.querySelector<HTMLButtonElement>(`[data-dashboard-row="${id}"]`)!.click());
+    await select(second.id);
+    await select(second.id);
+    expect(useDashboardViewStore.getState().chatColumnTabIds).toEqual([second.id]);
+    await select(first.id);
+    expect(container.querySelector<HTMLTextAreaElement>(".cmux-dashboard-composer textarea")?.value).toBe("続き");
+    await act(async () => useDashboardViewStore.getState().toggleChatColumnPin(first.id));
+    await select(second.id);
+    expect(useDashboardViewStore.getState().chatColumnTabIds).toEqual([first.id,second.id]);
+  });
+
   it("selects the same tab from the minimap and the left session list", async () => {
     const first = tab("tab-first", "s-first", "First");
     const second = tab("tab-second", "s-second", "Second");
@@ -791,11 +912,47 @@ describe("DashboardView split3 selection", () => {
     await renderDashboard();
 
     const fallback = container.querySelector<HTMLElement>("[aria-label='端末で確認できた情報']");
-    expect(dashboardText(fallback)).toContain("履歴を読み取れません");
+    expect(dashboardText(fallback)).not.toContain("履歴を読み取れません");
     expect(dashboardText(fallback)).toContain("Check the log");
     expect(dashboardText(fallback)).toContain("last terminal output");
     expect(fallback?.closest("[data-dashboard-center='true']")).not.toBeNull();
     expect(Array.from(container.querySelectorAll("button")).some((button) => button.textContent === "端末" || button.textContent === "チャット")).toBe(false);
+  });
+
+  it("keeps a first terminal warning quiet when an instruction arrives before the archive", async () => {
+    const item = { ...tab("tab-starting", "s-starting", "Starting"), agentKind: "claude" as const, agentId: "claude" };
+    seedDashboard({ workspace: workspace([item]), selectedTabId: item.id,
+      briefs: [brief({ ptySessionId: item.sessionId, agentKind: "claude", telemetryHealth: "unlinked", pendingInputKind: null, pendingPrompt: null, pendingOptions: [], operationalState: "running" })] });
+    usePaneMetadataStore.setState({ volatileMetadata: { [item.sessionId]: { ptyAlive: true, liveAgentKind: "claude", liveAgentStartedAt: NOW } } });
+    useAskQuestionStore.getState().clearScreen(item.sessionId, "read_failure");
+    mocks.invoke.mockImplementation(async (command: string) => { if (command === "open_transcript_history") throw "recordMissing"; return null; });
+    await renderDashboard();
+    await act(async () => useLiveBriefStore.getState().applyEvents(item.sessionId, [{
+      eventId: "first-instruction", sourceRevision: 1, occurredAt: NOW, sourceByteStart: 0, sourceByteEnd: 1,
+      kind: { type: "userMessage", text: "見本の指示です" },
+    }], NOW));
+    expect(container.querySelector("[data-dashboard-chat-empty=loading]")).not.toBeNull();
+    expect(container.querySelector("[aria-label=\"回答の送信が止まった理由\"]")).toBeNull();
+    expect(useAskQuestionStore.getState().bySession[item.sessionId].stopReason).toBe("read_failure");
+    await act(async () => vi.advanceTimersByTimeAsync(30_000));
+    expect(container.querySelector("[data-dashboard-chat-empty=unavailable]")).not.toBeNull();
+    expect(container.querySelector("[aria-label=\"回答の送信が止まった理由\"]")).toBeNull();
+    expect(container.textContent).not.toContain("端末の準備を確認できません");
+    expect(useAskQuestionStore.getState().bySession[item.sessionId].stopReason).toBe("read_failure");
+    expect(mocks.handleSocketCommand).not.toHaveBeenCalled();
+  });
+
+  it("shows a known prompt without enabling answer controls after a first read failure", async () => {
+    const item = { ...tab("tab-pending", "s-pending", "Pending"), agentKind: "claude" as const, agentId: "claude" };
+    seedDashboard({ workspace: workspace([item]), selectedTabId: item.id,
+      briefs: [brief({ ptySessionId: item.sessionId, agentKind: "claude", pendingPrompt: "続けますか？", pendingInputKind: "choice" })] });
+    useAskQuestionStore.getState().clearScreen(item.sessionId, "read_failure");
+    await renderDashboard();
+    const card = container.querySelector(`[data-ask-question-session="${item.sessionId}"]`);
+    expect(card?.textContent).toContain("続けますか？");
+    expect(card?.querySelector("button")).toBeNull();
+    expect(card?.textContent).not.toContain("端末の準備を確認できません");
+    expect(mocks.handleSocketCommand).not.toHaveBeenCalled();
   });
 
   it.each(["agent-wheel","legacy"] as const)("tells a transcript it could not read apart from one that is genuinely empty (%s)", async mode => {
@@ -810,8 +967,8 @@ describe("DashboardView split3 selection", () => {
 
     const empty = container.querySelector<HTMLElement>(".cmux-dashboard-chat-empty")!;
     expect(empty.dataset.dashboardChatEmpty).toBe("unavailable");
-    expect(empty.textContent).toContain("会話の記録を読み込めていません");
-    expect(dashboardText(empty)).toContain("履歴を読み取れません");
+    expect(empty.textContent).toContain(mode === "agent-wheel" ? "この会話の記録を読み取れません" : "会話の記録を読み込めていません");
+    if (mode === "legacy") expect(dashboardText(empty)).toContain("履歴を読み取れません");
     expect(empty.textContent).not.toContain("まだ会話の記録がありません");
 
     await act(async () => root.unmount());
@@ -829,7 +986,7 @@ describe("DashboardView split3 selection", () => {
 
     const liveEmpty = container.querySelector<HTMLElement>(".cmux-dashboard-chat-empty")!;
     expect(liveEmpty.dataset.dashboardChatEmpty).toBe("empty");
-    expect(liveEmpty.textContent).toContain("まだ会話の記録がありません");
+    expect(liveEmpty.textContent).toContain(mode === "agent-wheel" ? "メッセージを送ると、ここに会話が表示されます" : "まだ会話の記録がありません");
   });
 
 
@@ -856,6 +1013,137 @@ describe("DashboardView split3 selection", () => {
     expect(mocks.observeActiveSession).toHaveBeenLastCalledWith(expect.objectContaining({ sessionId: item.sessionId, questionActive: false }));
   });
 
+  it("keeps the original opaque view until opted in and never mounts a second wallpaper in the main dashboard", async () => {
+    const first = tab("tab-shade", "s-shade", "Shade");
+    seedDashboard({ workspace: workspace([first]), selectedTabId: first.id });
+    await renderDashboard();
+    const view = container.querySelector<HTMLElement>(".cmux-dashboard-view")!;
+    expect(view.hasAttribute("data-dashboard-background")).toBe(false);
+    expect(view.getAttribute("style")).toBeNull();
+    try {
+      await act(async () => { useThemeStore.getState().setThemeBackground({ showOnDashboard: true }); });
+      expect(view.dataset.dashboardBackground).toBe("true");
+      expect(view.style.getPropertyValue("--dashboard-panel")).toBe("");
+      expect(view.style.getPropertyValue("--dashboard-shade")).toBe("");
+      expect(view.querySelector("[data-cmux-app-background]")).toBeNull();
+    } finally {
+      await act(async () => { useThemeStore.getState().setThemeBackground({ showOnDashboard: false }); });
+    }
+    expect(view.hasAttribute("data-dashboard-background")).toBe(false);
+    expect(view.style.getPropertyValue("--dashboard-shade")).toBe("");
+  });
+
+  it.each([undefined, "readable-v1"] as const)("tracks the home panel slider in a detached dashboard (%s)", async surfacePolicy => {
+    const previous = useThemeStore.getState();
+    const release = mountDetachedDashboardHost();
+    const item = tab("panel", "s-panel", "Panel");
+    try {
+      previous.hydrateSettings({ themeId: "hanabi", themeTweaks: { background: {
+        mode: "scene", showOnDashboard: true, surfacePolicy, panelOpacity: 0.1,
+      } } });
+      seedDashboard({ workspace: workspace([item]), selectedTabId: item.id });
+      await renderDashboard();
+      const view = container.querySelector<HTMLElement>(".cmux-dashboard-view")!;
+      const panel = () => view.style.getPropertyValue("--dashboard-panel");
+      const homePanel = (panelOpacity: number) => {
+        const { theme, themeTweaks } = useThemeStore.getState();
+        return resolveTheme({ theme, background: { ...themeTweaks.background, panelOpacity }, mediaActive: true }).resolved.surface;
+      };
+      const change = async (patch: Parameters<typeof previous.setThemeBackground>[0]) => {
+        await act(async () => { previous.setThemeBackground(patch); });
+      };
+      expect(panel()).toBe(homePanel(surfacePolicy ? 0.73 : 0.1));
+      const minimum = panel();
+      await change({ terminalOpacity: 1 });
+      expect(panel()).toBe(minimum);
+      await change({ panelOpacity: 0.55 });
+      expect(panel()).toBe(homePanel(0.55));
+      expect(useThemeStore.getState().themeTweaks.background.surfacePolicy).toBe("direct-v2");
+      await change({ panelOpacity: 0 });
+      expect(panel()).toBe(homePanel(0));
+      await change({ solidSurfaces: true });
+      expect(panel()).toBe(homePanel(1));
+      await change({ solidSurfaces: false, mode: "preset", presetId: "snowy" });
+      expect(panel()).toBe(homePanel(1));
+      await change({ mode: "scene", panelOpacity: 1 });
+      expect(panel()).toBe(homePanel(1));
+      await change({ showOnDashboard: false });
+      expect(panel()).toBe("");
+      expect(view.hasAttribute("data-dashboard-background")).toBe(false);
+    } finally {
+      await act(async () => { release(); useThemeStore.setState(previous); });
+    }
+  });
+
+  it("does not create hidden tabs or workspaces when every column is pinned", async () => {
+    const first = tab("fixed", "s-fixed", "Fixed");
+    seedDashboard({ workspace: workspace([first]), selectedTabId: first.id });
+    useDashboardViewStore.setState({ pinnedChatColumnTabIds: [first.id], chatColumnLimit: 1 });
+    await renderDashboard();
+    const original = useWorkspaceListStore.getState().workspaces;
+    for (const selector of ["[data-minimap-add-tab]", "[data-minimap-create-workspace]"]) {
+      await act(async () => container.querySelector<HTMLButtonElement>(selector)!.click());
+      expect(useWorkspaceListStore.getState().workspaces).toBe(original);
+      expect(useDashboardViewStore.getState().selectedTabId).toBe(first.id);
+    }
+  });
+
+  it("replaces only the pinned launcher column with the selected terminal", async () => {
+    const first = tab("tab-first", "session-first", "First");
+    const launcher: PaneTab = { id: "tab-launcher", sessionId: "session-launcher", type: "launcher", agentId: "shell-starter", cwd: "D:/working" };
+    seedDashboard({ workspace: workspace([first, launcher], launcher.id), selectedTabId: launcher.id,
+      chatColumnTabIds: [first.id, launcher.id], activeChatColumn: 1 });
+    useDashboardViewStore.setState({ pinnedChatColumnTabIds: [launcher.id], chatColumnLimit: 2 });
+    await renderDashboard();
+    const launch = container.querySelector<HTMLButtonElement>(`[data-dashboard-launcher] button[title="端末"]`)!;
+    expect(launch).not.toBeNull();
+    await act(async () => { launch.click(); launch.click(); });
+    const pane = useWorkspaceListStore.getState().getWorkspace("ws-a")!.panes[0];
+    expect(pane.tabs).toHaveLength(2);
+    expect(pane.tabs[0].id).toBe(first.id);
+    expect(pane.tabs[1].type).toBe("terminal");
+    expect(pane.tabs[1].cwd).toBe("D:/working");
+    expect(useDashboardViewStore.getState()).toMatchObject({ open: true, activeChatColumn: 1,
+      selectedTabId: pane.tabs[1].id, chatColumnTabIds: [first.id, pane.tabs[1].id], pinnedChatColumnTabIds: [pane.tabs[1].id] });
+  });
+
+  it("cancels a named tab close without hiding the column or changing the tabs", async () => {
+    const first = tab("close-first", "s-close-first", "First");
+    const second = tab("close-second", "s-close-second", "Second");
+    seedDashboard({ workspace: workspace([first,second]), selectedTabId: first.id });
+    const leave = vi.fn();
+    await renderDashboard(leave);
+    await act(async () => container.querySelector<HTMLButtonElement>("[data-dashboard-tab-close]")!.click());
+    const modal = document.querySelector<HTMLElement>(`[role="dialog"][aria-modal="true"]`)!;
+    expect(modal.textContent).toContain("Workspace A › First");
+    await act(async () => modal.querySelector<HTMLButtonElement>("button")!.click());
+    expect(leave).not.toHaveBeenCalled();
+    expect(useWorkspaceListStore.getState().getWorkspace("ws-a")!.panes[0].tabs).toEqual([first,second]);
+    expect(useDashboardViewStore.getState().chatColumnTabIds).toEqual([first.id]);
+  });
+
+  it("keeps the dashboard open when the map creates a tab and then a workspace", async () => {
+    const first = tab("tab-creation", "s-creation", "Creation");
+    seedDashboard({ workspace: workspace([first]), selectedTabId: first.id });
+    const close = vi.fn();
+    await renderDashboard(close);
+    for (const selector of ["[data-minimap-add-tab]", "[data-minimap-create-workspace]"]) {
+      await act(async () => container.querySelector<HTMLButtonElement>(selector)!.click());
+      const state = useWorkspaceListStore.getState();
+      const created = state.getWorkspace(state.activeWorkspaceId!)!.panes[0].activeTabId;
+      expect(created).not.toBe(first.id);
+      expect(useDashboardViewStore.getState().open).toBe(true);
+      expect(useDashboardViewStore.getState().selectedTabId).toBe(created);
+      const column = container.querySelector(`[data-dashboard-chat-column="${created}"]`)!;
+      expect(column.querySelector("[data-dashboard-launcher] [data-launcher-pane]")).not.toBeNull();
+      expect(column.textContent).not.toContain("まだ会話の記録がありません");
+      expect(column.querySelector(".cmux-dashboard-composer-input")).toBeNull();
+      expect(container.querySelector("[data-dashboard-composer-session='s-creation']")).not.toBeNull();
+      expect(container.querySelector('[data-minimap-tab][aria-pressed="true"]')?.getAttribute("data-minimap-tab")).toBe(created);
+      expect(close).not.toHaveBeenCalled();
+    }
+  });
+
   it("keeps status, elapsed time, and controls on the single chat header without the old detail band", async () => {
     const asking = tab("tab-header", "s-header", "Header session");
     seedDashboard({ workspace: workspace([asking]), selectedTabId: asking.id, briefs: [brief({ ptySessionId: asking.sessionId })] });
@@ -864,8 +1152,8 @@ describe("DashboardView split3 selection", () => {
     const header = container.querySelector<HTMLElement>("[data-dashboard-chat-column][data-active='true'] > header");
     expect(dashboardText(header)).toContain("Header session");
     expect(dashboardText(header)).toContain("要回答");
-    expect(dashboardText(header)).toContain("0分");
-    expect(header?.querySelector("button[aria-pressed]:not([data-dashboard-chat-column-pin])")).toBeNull();
+    expect(header?.querySelector("strong")?.title).toContain("0分");
+    expect(header?.querySelector("[data-dashboard-manual-done-toggle]")?.getAttribute("aria-pressed")).toBe("false");
     expect(header?.querySelector("[data-dashboard-chat-column-pin]")).not.toBeNull();
     expect(container.querySelector(".cmux-dashboard-detail-drawer")).toBeNull();
     expect(container.querySelector("[data-dashboard-center='true'] nav")).toBeNull();
@@ -1307,6 +1595,175 @@ describe("DashboardView Q1 chat columns", () => {
     expect(container.querySelector<HTMLElement>(`[data-minimap-tab='${first.id}']`)?.classList.contains("is-selected")).toBe(true);
   });
 
+  it("uses the last intersection of a column for archive polling", async () => {
+    const callbacks = new Map<Element, (values: boolean[]) => void>();
+    vi.stubGlobal("IntersectionObserver", class {
+      constructor(private callback: IntersectionObserverCallback) {}
+      observe(target: Element) {
+        callbacks.set(target, values => this.callback(values.map(isIntersecting =>
+          ({ target, isIntersecting }) as IntersectionObserverEntry), this as unknown as IntersectionObserver));
+      }
+      unobserve(target: Element) { callbacks.delete(target); }
+      disconnect() {}
+    });
+    const item = { ...tab("watched", "active-pty", "Active"), agentKind: "codex" as const, agentId: "codex" };
+    seedDashboard({ workspace: workspace([item]), selectedTabId: item.id, chatColumnTabIds:[item.id], activeChatColumn:0 });
+    await renderDashboard();
+    const column = container.querySelector("[data-dashboard-chat-column]")!;
+    const notify = callbacks.get(column)!;
+    await act(async () => notify([false, true]));
+    mocks.mappings.mockClear();
+    await act(async () => vi.advanceTimersByTimeAsync(3100));
+    expect(mocks.mappings).toHaveBeenCalledWith([item.sessionId]);
+    await act(async () => notify([true, false]));
+    mocks.mappings.mockClear();
+    await act(async () => vi.advanceTimersByTimeAsync(6100));
+    expect(mocks.mappings).not.toHaveBeenCalled();
+  });
+
+  it.each(["column", "dashboard"])("keeps one pending send and the next draft across a %s remount", async surface => {
+    const a = tab("sending", "sending-a", "A"), b = tab("other", "other-b", "B");
+    seedDashboard({ workspace: workspace([a,b]), selectedTabId: a.id, chatColumnTabIds:[a.id,b.id], activeChatColumn:0 });
+    const id = a.sessionId;
+    const store = useComposerStore.getState();
+    store.setDraft(id, "依頼A");
+    let release!: () => void;
+    const wait = new Promise(resolve => { release = () => resolve({ confirmed:true }); });
+    mocks.handleSocketCommand.mockClear().mockImplementation(() => wait);
+    await renderDashboard();
+    const field = () => container.querySelector<HTMLTextAreaElement>(`[data-dashboard-chat-column="${a.id}"] textarea`)!;
+    const enter = () => { field().dispatchEvent(new KeyboardEvent("keydown", { key:"Enter", bubbles:true, cancelable:true })); };
+    await act(async () => enter());
+    const view = useDashboardViewStore.getState();
+    await act(async () => { if (surface === "dashboard") root.render(null); else view.removeChatColumn(0); });
+    expect(field()).toBeNull();
+    store.setDraft(id, "次の依頼");
+    if (surface === "dashboard") await renderDashboard();
+    else await act(async () => view.addChatColumn(a.id));
+    expect(field()?.value).toBe("次の依頼");
+    await act(async () => enter());
+    await act(async () => release());
+    expect(mocks.handleSocketCommand.mock.calls.filter(([cmd]) => cmd === "pane.send_text")).toHaveLength(1);
+    expect(field().value).toBe("次の依頼");
+    expect(field().disabled).toBe(false);
+  });
+
+  it("preserves edited text, attachments and recipients when an older mention batch finishes", async () => {
+    const a = tab("source", "batch-a", "A"), b = tab("recipient", "batch-b", "B");
+    seedDashboard({ workspace: workspace([a,b]), selectedTabId:a.id, chatColumnTabIds:[a.id], activeChatColumn:0 });
+    const store = useComposerStore.getState(), id = a.sessionId;
+    store.setDraft(id, "最初の依頼");
+    store.addMentionToken(id,{kind:"session",logicalSessionId:b.id,sessionId:b.sessionId,labelSnapshot:"B"});
+    let release!: () => void;
+    const wait = new Promise(resolve => { release = () => resolve({ confirmed:true }); });
+    mocks.handleSocketCommand.mockClear().mockImplementation(() => wait);
+    await renderDashboard();
+    await act(async () => container.querySelector<HTMLButtonElement>(".cmux-dashboard-composer-send")!.click());
+    expect(mocks.handleSocketCommand).toHaveBeenCalledTimes(1);
+    await act(async () => root.render(null));
+    store.setDraft(id, "書き直し");
+    store.clearMentionTokens(id);
+    store.addMentionToken(id,{kind:"session",logicalSessionId:a.id,sessionId:id,labelSnapshot:"A"});
+    const image = new File(["fixture"], "next.png", {type:"image/png"});
+    store.setDashboardImages(id,[image]);
+    await act(async () => release());
+    const after = useComposerStore.getState();
+    expect(after.draftBySession[id]).toBe("書き直し");
+    expect(after.dashboardImagesBySession[id]).toEqual([image]);
+    expect(after.mentionTokensBySession[id]?.[0].sessionId).toBe(id);
+  });
+
+  it("sends once from the originating column and preserves the draft and IME in its neighbor", async () => {
+    mocks.handleSocketCommand.mockClear();
+    const a = tab("col-a", "draft-a", "A");
+    const b = tab("col-b", "draft-b", "B");
+    mocks.handleSocketCommand.mockResolvedValue({ confirmed: true });
+    seedDashboard({ workspace: workspace([a, b]), selectedTabId: b.id, chatColumnTabIds: [a.id, b.id], activeChatColumn: 1 });
+    const store = useComposerStore.getState();
+    store.setDraft(a.sessionId, "依頼A");
+    store.setDraft(b.sessionId, "要確認B");
+    await renderDashboard();
+    const [left, right] = container.querySelectorAll<HTMLTextAreaElement>("[data-dashboard-chat-column] .cmux-dashboard-composer textarea");
+    expect([left?.value, right?.value]).toEqual(["依頼A", "要確認B"]);
+    const enter = (field: HTMLTextAreaElement, isComposing: boolean) => field.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true, isComposing }));
+    await act(async () => { enter(right, true); });
+    expect(mocks.handleSocketCommand).not.toHaveBeenCalledWith("pane.send_text", expect.anything());
+    await act(async () => { enter(left, false); enter(left, false); });
+    expect(mocks.handleSocketCommand.mock.calls.filter(([cmd]) => cmd === "pane.send_text"))
+      .toEqual([["pane.send_text", { sessionId: a.sessionId, text: "依頼A", enter: true }]]);
+    expect(left.value).toBe("");
+    expect(right.value).toBe("要確認B");
+    expect(useComposerStore.getState().draftBySession[b.sessionId]).toBe("要確認B");
+    await act(async () => left.focus());
+    expect(useDashboardViewStore.getState().activeChatColumn).toBe(0);
+    await act(async () => right.focus());
+    expect(useDashboardViewStore.getState().activeChatColumn).toBe(1);
+  });
+
+  it("enables the inbox field for mentions but never routes plain Enter to a tab", async () => {
+    mocks.handleSocketCommand.mockClear();
+    const a = tab("col-inbox", "inbox-a", "A");
+    seedDashboard({ workspace: workspace([a]), selectedTabId: a.id, chatColumnTabIds: [a.id, DASHBOARD_INBOX_COLUMN_ID], activeChatColumn: 0 });
+    await renderDashboard();
+    const field = container.querySelector<HTMLTextAreaElement>(`[data-dashboard-chat-column="${DASHBOARD_INBOX_COLUMN_ID}"] textarea`)!;
+    expect(field?.disabled).toBe(false);
+    expect(field.placeholder).toContain("@");
+    await act(async () => { field.focus(); useComposerStore.getState().setDraft(DASHBOARD_INBOX_COLUMN_ID, "宛先はこれから"); });
+    expect(useDashboardViewStore.getState().activeChatColumn).toBe(1);
+    await act(async () => { field.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true })); });
+    expect(mocks.handleSocketCommand).not.toHaveBeenCalledWith("pane.send_text", expect.anything());
+    expect(field.value).toBe("宛先はこれから");
+  });
+
+  it("keeps pasted and dropped images in their own columns and leaves a preview without an editor", async () => {
+    const first = tab("paste-left", "s-paste-left", "左");
+    const second = tab("drop-right", "s-drop-right", "右");
+    const urls = class extends URL {
+      static createObjectURL() { return "blob:fixture"; }
+      static revokeObjectURL() {}
+    };
+    vi.stubGlobal("URL", urls);
+    try {
+      seedDashboard({ workspace: workspace([first, second]), selectedTabId: first.id,
+        chatColumnTabIds: [first.id, second.id, DASHBOARD_PREVIEW_COLUMN_ID], activeChatColumn: 0 });
+      await renderDashboard();
+      const [left, right, preview] = container.querySelectorAll<HTMLElement>("[data-dashboard-chat-column]");
+      expect(preview.querySelector("[data-dashboard-preview-column]")).not.toBeNull();
+      expect(preview.querySelector(".cmux-dashboard-composer")).toBeNull();
+      const add = (col: HTMLElement, kind: "paste" | "drop", file: string) => {
+        const event = new Event(kind, { bubbles: true, cancelable: true });
+        Object.defineProperty(event, kind === "paste" ? "clipboardData" : "dataTransfer",
+          { value: { files: [new File(["synthetic"], file, { type: "image/png" })] } });
+        col.querySelector("textarea")!.dispatchEvent(event);
+      };
+      await act(async () => { add(left, "paste", "left.png"); add(right, "drop", "right.png"); });
+      expect(left.querySelector("img")?.alt).toBe("left.png");
+      expect(right.querySelector("img")?.alt).toBe("right.png");
+      await act(async () => right.querySelector<HTMLButtonElement>("button[aria-label='画像1を外す']")!.click());
+      expect(left.querySelector("img")?.alt).toBe("left.png");
+      expect(right.querySelector(".cmux-dashboard-reply-images")).toBeNull();
+      await act(async () => useComposerStore.getState().setDashboardImages(first.sessionId, []));
+    } finally { vi.stubGlobal("URL", Object.getPrototypeOf(urls)); }
+  });
+
+  it("routes inbox mentions to their named tab and preserves the tab's own draft", async () => {
+    const a = tab("mention-name", "mention-a", "Review");
+    seedDashboard({ workspace: workspace([a]), selectedTabId: a.id, chatColumnTabIds: [a.id, DASHBOARD_INBOX_COLUMN_ID], activeChatColumn: 0 });
+    const store = useComposerStore.getState();
+    store.setDraft(a.sessionId, "別の下書き");
+    store.setDraft(DASHBOARD_INBOX_COLUMN_ID, "確認してください");
+    store.addMentionToken(DASHBOARD_INBOX_COLUMN_ID, { kind: "session", logicalSessionId: a.id, sessionId: a.sessionId, labelSnapshot: "Review" });
+    mocks.handleSocketCommand.mockClear().mockResolvedValue({ confirmed: true });
+    await renderDashboard();
+    const [left, inbox] = container.querySelectorAll<HTMLElement>("[data-dashboard-chat-column]");
+    expect(left.querySelector(".cmux-dashboard-mention-token")).toBeNull();
+    expect(inbox.querySelector(".cmux-dashboard-mention-token")?.textContent).toContain("@Review");
+    await act(async () => inbox.querySelector<HTMLButtonElement>(".cmux-dashboard-composer-send")!.click());
+    expect(mocks.handleSocketCommand).toHaveBeenCalledExactlyOnceWith("pane.send_text", { sessionId: a.sessionId, text: "確認してください", enter: true });
+    expect(left.querySelector("textarea")!.value).toBe("別の下書き");
+    expect(inbox.querySelector("textarea")!.value).toBe("");
+  });
+
   it("routes direct composer input to the active column", async () => {
     const first = tab("tab-first", "s-first", "First");
     const second = tab("tab-second", "s-second", "Second");
@@ -1319,8 +1776,8 @@ describe("DashboardView Q1 chat columns", () => {
     });
     await renderDashboard();
 
-    expect(container.querySelector(".cmux-dashboard-composer-destination > span")?.getAttribute("aria-label")).toContain("入力先: Second（2/2列）");
-    const textarea = container.querySelector<HTMLTextAreaElement>("textarea")!;
+    const textarea = container.querySelector<HTMLTextAreaElement>("[data-dashboard-chat-column][data-active='true'] textarea")!;
+    expect(textarea.getAttribute("aria-description")).toBe("送信先：Second");
     await act(async () => {
       const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")?.set;
       setter?.call(textarea, "active column only");
@@ -1401,11 +1858,11 @@ describe("DashboardView Q1 chat columns", () => {
     await renderDashboard();
     const pin = container.querySelector<HTMLButtonElement>(`[data-dashboard-chat-column-pin='${first.id}']`)!;
     expect(pin.getAttribute("aria-pressed")).toBe("false");
-    expect(pin.getAttribute("aria-label")).toBe("この列を固定");
+    expect(pin.getAttribute("aria-label")).toBe("固定する");
     await act(async () => pin.click());
     expect(useDashboardViewStore.getState().pinnedChatColumnTabIds).toEqual([first.id]);
     expect(pin.getAttribute("aria-pressed")).toBe("true");
-    expect(pin.getAttribute("aria-label")).toBe("この列の固定を解除");
+    expect(pin.getAttribute("aria-label")).toBe("固定を解除");
     await act(async () => pin.click());
     expect(useDashboardViewStore.getState().pinnedChatColumnTabIds).toEqual([]);
   });
@@ -1511,7 +1968,7 @@ describe("DashboardView minimap resize", () => {
     expect(window.localStorage.getItem(DASHBOARD_MINIMAP_STORAGE_KEY)).toBe("209");
   });
 
-  it.each([".cmux-dashboard-column-options",".cmux-dashboard-chat-history",".cmux-dashboard-chat-details",".cmux-dashboard-toolfold"])("lets Escape close the dashboard from a closed %s summary", async selector=>{
+  it.each([".cmux-dashboard-column-options",".cmux-dashboard-toolfold"])("lets Escape close the dashboard from a closed %s summary", async selector=>{
     const item=tab("esc-closed","esc-closed-session","Fictional Escape review");
     seedDashboard({workspace:workspace([item]),selectedTabId:item.id});const close=vi.fn();await renderDashboard(close);
     let menu=container.querySelector<HTMLDetailsElement>(selector);
@@ -1525,6 +1982,30 @@ describe("DashboardView minimap resize", () => {
     const item=tab("esc-tool","esc-tool-session","Fictional open tool");seedDashboard({workspace:workspace([item]),selectedTabId:item.id});const close=vi.fn();await renderDashboard(close);
     const tool=document.createElement("details");tool.className="cmux-dashboard-toolfold";tool.open=true;tool.innerHTML="<summary>Fictional tool output</summary><p>Fictional detail</p>";container.querySelector(".cmux-dashboard-chat-column-body")!.append(tool);
     await act(async()=>tool.querySelector("summary")!.dispatchEvent(new KeyboardEvent("keydown",{key:"Escape",bubbles:true,cancelable:true})));
+    expect(close).toHaveBeenCalledTimes(1);
+  });
+
+  it("returns via the named arrow and keeps display options keyboard accessible", async () => {
+    const item = tab("toolbar", "s-toolbar", "Toolbar");
+    const close = vi.fn();
+    seedDashboard({ workspace: workspace([item]), selectedTabId: item.id });
+    await renderDashboard(close);
+    const toolbar = container.querySelector(".cmux-dashboard-toolbar")!;
+    const back = toolbar.querySelector<HTMLButtonElement>(":scope > button")!;
+    const menu = toolbar.querySelector("details")!;
+    const summary = menu.querySelector("summary")!;
+    expect(back.title).toBe(dashboardStrings.backToSession);
+    expect(back.getAttribute("aria-label")).toBe(dashboardStrings.backToSession);
+    expect(back.querySelector("svg[aria-hidden=true]")).not.toBeNull();
+    expect(summary.querySelector("svg[aria-hidden=true]")).not.toBeNull();
+    expect(summary.textContent).toBe("");
+    await act(async () => { summary.click(); });
+    expect(menu.open).toBe(true);
+    await act(async () => { summary.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })); });
+    expect(menu.open).toBe(false);
+    expect(document.activeElement).toBe(summary);
+    expect(close).not.toHaveBeenCalled();
+    await act(async () => { back.click(); });
     expect(close).toHaveBeenCalledTimes(1);
   });
 
@@ -1636,28 +2117,17 @@ describe("DashboardView minimap resize", () => {
     expect(useDashboardViewStore.getState().selectedTabId).toBe(item.id);
   });
 
-  it("routes history portal button keys through their native menu", async () => {
-    const item = tab("portal-keys", "portal-keys-session", "Fictional portal target");
+  it("clears the search with Escape on a direct header action", async () => {
+    const item = tab("header-keys", "header-keys-session", "Fictional header target");
     seedDashboard({ workspace: workspace([item]), selectedTabId: item.id });
-    await renderDashboard();
-    const menu = container.querySelector<HTMLDetailsElement>(".cmux-dashboard-chat-history")!;
-    const portalRoot = createRoot(document.createElement("div"));
-    try {
-      await act(async () => portalRoot.render(createPortal(<><button>Fictional first</button><button data-native-history-last>Fictional last</button></>, menu)));
-      menu.open = true;
-      const last = menu.querySelector<HTMLButtonElement>("[data-native-history-last]")!;
-      last.focus();
-      await act(async () => last.dispatchEvent(new KeyboardEvent("keydown", { key: "Home", bubbles: true, cancelable: true })));
-      expect(document.activeElement).toBe(menu.querySelector("button:not([disabled])"));
-      await act(async () => document.activeElement!.dispatchEvent(new KeyboardEvent("keydown", { key: "End", bubbles: true, cancelable: true })));
-      expect(document.activeElement).toBe(last);
-      await act(async () => useDashboardViewStore.getState().setQuery("Fictional"));
-      await act(async () => last.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true })));
-      expect(menu.open).toBe(false);
-      expect(document.activeElement).toBe(menu.querySelector("summary"));
-      expect(useDashboardViewStore.getState().open).toBe(true);
-      expect(useDashboardViewStore.getState().query).toBe("Fictional");
-    } finally { await act(async () => portalRoot.unmount()); }
+    const close = vi.fn();
+    await renderDashboard(close);
+    const pin = container.querySelector<HTMLButtonElement>("[data-dashboard-chat-column-pin]")!;
+    await act(async () => useDashboardViewStore.getState().setQuery("Fictional"));
+    pin.focus();
+    await act(async () => pin.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true })));
+    expect(close).not.toHaveBeenCalled();
+    expect(useDashboardViewStore.getState().query).toBe("");
   });
 
   it("persists the width across overlay remounts and keeps all three content panes", async () => {
@@ -1844,6 +2314,58 @@ describe("DashboardView compact minimap and independent side panels", () => {
     expect(useDashboardViewStore.getState().selectedTabId).toBe(second.id);
   });
 
+  it("finds a fresh request on Tab during a read failure without restoring the old question card", async () => {
+    const first = tab("failed-read", "failed-read-session", "Request");
+    const second = tab("current", "other-session", "Current");
+    const sid = first.sessionId;
+    seedDashboard({ workspace: workspace([first, second]), selectedTabId: second.id, chatColumnTabIds: [first.id, second.id], activeChatColumn: 1,
+      attention: { [sid]: { ...inputAttention(sid, 1), stateSince: NOW, sessionEpoch: 1 } },
+      briefs: [brief({ ptySessionId: sid, telemetryHealth: "ended", telemetryDetail: "readFailed" })] });
+    useSessionAttentionStore.setState({ statusSignalsBySession: { [sid]: { activity: "idle", health: "fresh", lastMonitorAt: NOW,
+      lastEvidenceAt: NOW, lastOutputAt: NOW, processStartedAt: NOW - 1000 } } });
+    await renderDashboard();
+    expect(container.querySelector("[data-dashboard-row='failed-read']")?.getAttribute("data-dashboard-state")).toBe("needsHuman");
+    const view = container.querySelector<HTMLElement>(".cmux-dashboard-view")!;
+    await act(async () => { view.focus(); view.dispatchEvent(new KeyboardEvent("keydown", { key: "Tab", bubbles: true, cancelable: true })); });
+    expect(useDashboardViewStore.getState().selectedTabId).toBe(first.id);
+    expect(container.querySelector("[data-dashboard-chat-column='failed-read'] .cmux-dashboard-qcard-other")).toBeNull();
+  });
+
+  it("lets Shift+Tab reopen the collapsed map without losing urgent Tab navigation", async () => {
+    const first = tab("map-urgent", "map-question", "Waiting");
+    const second = tab("map-selected", "map-current", "Selected");
+    seedDashboard({
+      workspace: workspace([first, second]), selectedTabId: second.id,
+      attention: { [first.sessionId]: inputAttention(first.sessionId, 1) },
+    });
+    useSessionAttentionStore.setState({
+      statusSignalsBySession: { [first.sessionId]: {
+        activity: "idle", health: "fresh", lastMonitorAt: NOW, lastEvidenceAt: NOW,
+        lastOutputAt: NOW, processStartedAt: NOW - 1000,
+      } },
+    });
+    useDashboardViewStore.setState({ minimapCollapsed: true });
+    await renderDashboard();
+    const view = container.querySelector<HTMLElement>(".cmux-dashboard-view")!;
+    const toggle = view.querySelector<HTMLButtonElement>("[data-minimap-toggle]")!;
+    expect(view.querySelector("[data-dashboard-resizer]")).toBeNull();
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+    view.focus();
+    const reverse = new KeyboardEvent("keydown", { key: "Tab", shiftKey: true, bubbles: true, cancelable: true });
+    await act(async () => view.dispatchEvent(reverse));
+    expect(document.activeElement).toBe(toggle);
+    expect(reverse.defaultPrevented).toBe(true);
+    expect(useDashboardViewStore.getState().selectedTabId).toBe(second.id);
+    const enter = new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true });
+    await act(async () => toggle.dispatchEvent(enter));
+    expect(enter.defaultPrevented).toBe(false);
+    await act(async () => toggle.click());
+    expect(toggle.getAttribute("aria-expanded")).toBe("true");
+    view.focus();
+    await act(async () => view.dispatchEvent(new KeyboardEvent("keydown", { key: "Tab", bubbles: true, cancelable: true })));
+    expect(useDashboardViewStore.getState().selectedTabId).toBe(first.id);
+  });
+
   it("drops an unfinished drag when collapsed and restores only the previous width", async () => {
     const item = tab("tab-rail", "s-rail", "Minimap rail");
     seedDashboard({ workspace: workspace([item]), selectedTabId: item.id });
@@ -1918,6 +2440,233 @@ describe("DashboardView session list collapse", () => {
   });
 });
 
+describe("Enter in a dashboard question column", () => {
+  const item = tab("answer-column", "answer-session", "Answer");
+  const send = () => mocks.invoke.mock.calls.filter(([cmd]) => cmd === "send_intervention");
+  const enter = async (field: HTMLElement) => {
+    const event = new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true });
+    await act(async () => { field.dispatchEvent(event); });
+    expect(event.defaultPrevented).toBe(true);
+  };
+  const setup = async (ended = false) => {
+    const base = mocks.invoke.getMockImplementation()!;
+    mocks.invoke.mockClear();
+    mocks.invoke.mockImplementation(async (cmd: string, args: unknown) => cmd === "send_intervention" ? { type: "confirmed" } : base(cmd, args));
+    mocks.handleSocketCommand.mockClear();
+    mocks.handleSocketCommand.mockResolvedValue({ confirmed: true });
+    useComposerStore.setState({ draftBySession: {}, commandKindBySession: {}, questionGuardBySession: {} });
+    seedDashboard({ workspace: workspace([item]), selectedTabId: item.id, chatColumnTabIds: [item.id], activeChatColumn: 0,
+      briefs: [brief({ ptySessionId: item.sessionId, operationalState: ended ? "ended" : "running",
+        telemetryHealth: ended ? "ended" : "live", pendingPrompt: null, pendingInputKind: null, pendingOptions: [],
+        promptEventId: null, promptHash: null })] });
+    if (ended) useLiveBriefStore.setState({ eventsBySession: { [item.sessionId]: [{
+      eventId: "old", sourceRevision: 1, occurredAt: NOW, sourceByteStart: 0, sourceByteEnd: 1,
+      kind: { type: "question", provider_call_id: "old", prompt_event_id: "old", prompt: "Previous question", kind: "freeText", options: [] },
+    }] } });
+    await renderDashboard();
+    const field = container.querySelector<HTMLTextAreaElement>(".cmux-dashboard-composer textarea")!;
+    await act(async () => field.focus());
+    return field;
+  };
+  const ask = async (id = "q") => act(async () => useLiveBriefStore.setState({ briefsBySession: {
+    [item.sessionId]: brief({ ptySessionId: item.sessionId, promptEventId: id, pendingInputKind: "freeText" }),
+  } }));
+  const type = async (text: string) => act(async () => useComposerStore.getState().setDraft(item.sessionId, text));
+  const other = async () => act(async () => {
+    container.querySelector<HTMLButtonElement>(".cmux-dashboard-qcard-other")!.click();
+    vi.advanceTimersByTime(50);
+  });
+  const resolved = () => brief({ ptySessionId: item.sessionId, operationalState: "running", pendingInputKind: null,
+    pendingPrompt: null, pendingOptions: [], promptEventId: null, promptHash: null, ptyInputRevision: 2, briefRevision: 2 });
+  const publish = async (next?: LiveSessionBrief) => act(async () =>
+    useLiveBriefStore.setState({ briefsBySession: next ? { [item.sessionId]: next } : {} }));
+  it("reopens a column without a warning and sends once after an empty answer and a switch", async () => {
+    await setup();
+    await ask();
+    await other();
+    expect(useComposerStore.getState().commandKindBySession[item.sessionId]).toBe("answer-forward");
+    await act(async () => root.render(null));
+    await publish(resolved());
+    await publish({ ...resolved(), agentSessionId: "B" });
+    await renderDashboard();
+    const field = container.querySelector<HTMLTextAreaElement>(".cmux-dashboard-composer textarea")!;
+    expect(field.value).toBe("");
+    expect(container.textContent).not.toContain("会話が替わりました");
+    expect(container.querySelector('[aria-label="通常の文に戻す"]')).toBeNull();
+    await type("task B");
+    await enter(field);
+    const writes = mocks.handleSocketCommand.mock.calls.filter(([command]) => command === "pane.send_text");
+    expect(writes).toHaveLength(1);
+    expect(writes[0][1]).toMatchObject({ sessionId: item.sessionId, text: expect.stringContaining("task B"), enter: true });
+    expect(send()).toHaveLength(0);
+  });
+
+  it("keeps an image-only answer guarded across a conversation switch", async () => {
+    vi.stubGlobal("URL", class extends URL {
+      static createObjectURL() { return "blob:fixture"; }
+      static revokeObjectURL() {}
+    });
+    const field = await setup();
+    await ask();
+    await other();
+    const image = new File(["fixture"], "example.png", { type: "image/png" });
+    const store = useComposerStore.getState();
+    try {
+      await act(async () => store.setDashboardImages(item.sessionId, [image]));
+      await publish({ ...resolved(), agentSessionId: "B" });
+      expect(container.querySelector('[aria-label="通常の文に戻す"]')).not.toBeNull();
+      await type("caption");
+      await enter(field);
+      expect(useComposerStore.getState().dashboardImagesBySession[item.sessionId]).toEqual([image]);
+      expect(field.value).toBe("caption");
+      expect(mocks.invoke).not.toHaveBeenCalledWith("save_dashboard_attachment", expect.anything());
+      expect(mocks.handleSocketCommand).not.toHaveBeenCalledWith("pane.send_text", expect.anything());
+      expect(send()).toHaveLength(0);
+    } finally {
+      await act(async () => store.setDashboardImages(item.sessionId, []));
+    }
+  });
+
+  it.each(["agentSessionId", "agentKind", "no prompt id"])("holds an answer across a conversation switch: %s", async change => {
+    const field = await setup();
+    await ask(change === "no prompt id" ? "" : "q");
+    await other();
+    await type("前の質問への回答");
+    const replacement = { ...resolved(), ...(change === "agentKind" ? { agentKind: "claude" } : { agentSessionId: "another-session" }) };
+    await publish(replacement);
+    await enter(field);
+    await act(async () => container.querySelector<HTMLButtonElement>(".cmux-dashboard-composer-send")!.click());
+    expect(mocks.handleSocketCommand).not.toHaveBeenCalledWith("pane.send_text", expect.anything());
+    expect(send()).toHaveLength(0);
+    expect(field.value).toBe("前の質問への回答");
+    expect(useComposerStore.getState().commandKindBySession[item.sessionId]).toBe("answer-forward");
+    const release = container.querySelector<HTMLButtonElement>('[aria-label="通常の文に戻す"]')!;
+    expect(release).not.toBeNull();
+    await act(async () => release.click());
+    expect(field.value).toBe("前の質問への回答");
+    expect(mocks.handleSocketCommand).not.toHaveBeenCalledWith("pane.send_text", expect.anything());
+    await enter(field);
+    expect(mocks.handleSocketCommand.mock.calls.filter(([cmd]) => cmd === "pane.send_text")).toHaveLength(1);
+  });
+
+  it("sends the next instruction once after Other and a choice in the column", async () => {
+    const field = await setup();
+    await type("earlier");
+    await ask();
+    await enter(field);
+    expect(send()).toHaveLength(0);
+    await other();
+    expect(useComposerStore.getState().questionGuardBySession[item.sessionId]?.questionId).toBe("q");
+    expect(container.querySelector(".cmux-dashboard-composer-note")?.textContent ?? "").not.toContain("入力欄を選び直");
+    await act(async () => container.querySelector<HTMLButtonElement>(".cmux-dashboard-qcard-option")!.click());
+    expect(send()[0][1].action).toEqual({ type: "choose", optionId: "yes" });
+    await publish(resolved());
+    expect(field.value).toBe("earlier");
+    await type("next task");
+    await enter(field);
+    const sends = mocks.handleSocketCommand.mock.calls.filter(([cmd]) => cmd === "pane.send_text");
+    expect(sends).toHaveLength(1);
+    expect(sends[0][1]).toMatchObject({ sessionId: item.sessionId, text: expect.stringContaining("next task"), enter: true });
+    expect(send()).toHaveLength(1);
+    expect(field.value).toBe("");
+  });
+  it("keeps the draft, attachment and mentions when only the answer mode ends", async () => {
+    vi.stubGlobal("URL", class extends URL {
+      static createObjectURL() { return "blob:fixture"; }
+      static revokeObjectURL() {}
+    });
+    const field = await setup();
+    const id = item.sessionId;
+    const image = new File(["fixture"], "example.png", { type: "image/png" });
+    await ask();
+    await other();
+    await act(async () => {
+      const store = useComposerStore.getState();
+      store.setDraft(id, "draft");
+      store.setDashboardImages(id, [image]);
+      store.addMentionToken(id, { kind: "session", logicalSessionId: item.id, sessionId: id, labelSnapshot: "Answer" });
+    });
+    try {
+      await publish(resolved());
+      const after = useComposerStore.getState();
+      expect(after.commandKindBySession[id]).toBe("plain");
+      expect(after.questionGuardBySession[id]).toBeUndefined();
+      expect(field.value).toBe("draft");
+      expect(after.dashboardImagesBySession[id]).toEqual([image]);
+      expect(after.mentionTokensBySession[id]?.[0].sessionId).toBe(id);
+      expect(mocks.handleSocketCommand).not.toHaveBeenCalledWith("pane.send_text", expect.anything());
+    } finally {
+      await act(async () => {
+        useComposerStore.getState().setDashboardImages(id, []);
+        useComposerStore.getState().clearMentionTokens(id);
+      });
+    }
+  });
+  it("keeps an answer guarded during a missing binding, failed read and replacement question", async () => {
+    const field = await setup();
+    await ask();
+    await other();
+    await type("private answer");
+    const old = useComposerStore.getState().questionGuardBySession[item.sessionId];
+    for (const temporary of [undefined, { ...resolved(), telemetryHealth: "unavailable", telemetryDetail: "readFailed" },
+      { ...resolved(), telemetryHealth: "unlinked", agentSessionId: "" }, { ...resolved(), agentSessionId: "" },
+      { ...resolved(), lastSuccessfulReadAt: null }, { ...resolved(), telemetryDetail: "readFailed" }]) {
+      await publish(temporary);
+      await enter(field);
+      expect(useComposerStore.getState().commandKindBySession[item.sessionId]).toBe("answer-forward");
+      expect(useComposerStore.getState().questionGuardBySession[item.sessionId]).toBe(old);
+    }
+    await ask("replacement");
+    await act(async () => { field.blur(); field.focus(); });
+    await enter(field);
+    expect(useComposerStore.getState().questionGuardBySession[item.sessionId]).toBe(old);
+    expect(field.value).toBe("private answer");
+    expect(send()).toHaveLength(0);
+    expect(mocks.handleSocketCommand).not.toHaveBeenCalledWith("pane.send_text", expect.anything());
+  });
+  it("protects an earlier draft across window focus, then accepts an explicit click", async () => {
+    const field = await setup();
+    await type("before");
+    await ask();
+    await type("before123");
+    await act(async () => {
+      field.dispatchEvent(new FocusEvent("focusout", { bubbles: true }));
+      field.dispatchEvent(new FocusEvent("focusin", { bubbles: true }));
+    });
+    await enter(field);
+    expect(send()).toHaveLength(0);
+    expect(field.value).toBe("before123");
+    expect(container.querySelector(".cmux-dashboard-composer-note")?.textContent).toContain("入力欄を選び直");
+    await act(async () => field.click());
+    await enter(field);
+    expect(send()).toHaveLength(1);
+    expect(field.value).toBe("");
+  });
+  it("accepts new text but protects it again on a different question until Other is chosen", async () => {
+    const field = await setup();
+    await ask();
+    await type("first");
+    await enter(field);
+    expect(send()).toHaveLength(1);
+    await type("another");
+    await ask("q2");
+    await enter(field);
+    expect(send()).toHaveLength(1);
+    await act(async () => { container.querySelector<HTMLButtonElement>(".cmux-dashboard-qcard-other")!.click(); vi.advanceTimersByTime(50); });
+    await enter(field);
+    expect(send()).toHaveLength(2);
+    expect(mocks.handleSocketCommand).not.toHaveBeenCalledWith("pane.send_text", expect.anything());
+  });
+  it("ignores unresolved events after the conversation ended", async () => {
+    const field = await setup(true);
+    await type("next");
+    await enter(field);
+    expect(send()).toHaveLength(0);
+    expect(mocks.handleSocketCommand).toHaveBeenCalledWith("pane.send_text", expect.objectContaining({ sessionId: item.sessionId }));
+    expect(mocks.observeActiveSession).toHaveBeenLastCalledWith(expect.objectContaining({ questionActive: false }));
+  });
+});
+
 describe("DashboardView AskUserQuestion screen questions", () => {
   const askTab = (id: string, sessionId: string, label: string): PaneTab => ({
     ...tab(id, sessionId, label),
@@ -1934,14 +2683,60 @@ describe("DashboardView AskUserQuestion screen questions", () => {
     mocks.isAskQuestionBusy.mockReturnValue(false);
   });
 
-  it("shows an AskStrip chip from the screen store when transcript data is empty", async () => {
+  it("shows a question once in the conversation and keeps other pending questions in the strip", async () => {
     const asking = askTab("tab-screen", "s-screen", "Screen session");
-    seedDashboard({ workspace: workspace([asking]), selectedTabId: asking.id, briefs: [] });
+    const other = askTab("tab-other", "s-other", "Other session");
+    seedDashboard({ workspace: workspace([asking, other]), selectedTabId: asking.id, briefs: [] });
     ingestAskQuestionLines(asking.sessionId, fixtures.single, NOW);
+    ingestAskQuestionLines(other.sessionId, fixtures.single, NOW);
     await renderDashboard();
+    expect(container.querySelector("[data-dashboard-question=s-screen] .cmux-dashboard-qcard-prompt")?.textContent).toBe("Which layout do you prefer?");
+    expect(container.querySelectorAll(".cmux-dashboard-askchip")).toHaveLength(1);
     const chip = container.querySelector(".cmux-dashboard-askchip");
-    expect(chip?.textContent).toContain("Screen session");
+    expect(chip?.textContent).toContain("Other session");
     expect(chip?.textContent).toContain("Which layout do you prefer?");
+  });
+
+  it("keeps the Ask draft focused across a window switch and consumes Enter locally", async () => {
+    const item = askTab("switch-window", "ask-window", "A");
+    seedDashboard({ workspace: workspace([item]), selectedTabId: item.id, chatColumnTabIds: [item.id], activeChatColumn: 0 });
+    await renderDashboard();
+    const field = container.querySelector<HTMLTextAreaElement>(".cmux-dashboard-composer textarea")!;
+    await act(async () => { field.focus(); useComposerStore.getState().setDraft(item.sessionId, "draft"); });
+    await act(async () => { ingestAskQuestionLines(item.sessionId, fixtures.single, NOW); });
+    await act(async () => { field.dispatchEvent(new FocusEvent("focusout", { bubbles: true })); });
+    expect(field.disabled).toBe(false);
+    await act(async () => { field.dispatchEvent(new FocusEvent("focusin", { bubbles: true })); });
+    expect(document.activeElement).toBe(field);
+    const event = new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true });
+    await act(async () => { field.dispatchEvent(event); });
+    expect(event.defaultPrevented).toBe(true);
+    expect(field.value).toBe("draft");
+    expect(mocks.submitAskQuestionChoice).not.toHaveBeenCalled();
+    expect(useDashboardViewStore.getState().selectedTabId).toBe(item.id);
+  });
+
+  it("keeps typing in the column when an Ask card appears and accepts digits only in that card", async () => {
+    mocks.handleSocketCommand.mockClear();
+    const a = askTab("ask-edit", "ask-editing", "A");
+    seedDashboard({ workspace: workspace([a]), selectedTabId:a.id, chatColumnTabIds:[a.id], activeChatColumn:0 });
+    useComposerStore.getState().setDraft(a.sessionId,"書きかけ");
+    await renderDashboard();
+    const field = container.querySelector<HTMLTextAreaElement>(".cmux-dashboard-composer textarea")!;
+    await act(async () => field.focus());
+    await act(async () => { ingestAskQuestionLines(a.sessionId,fixtures.single,NOW); });
+    const card = container.querySelector<HTMLElement>(`[data-ask-question-session="${a.sessionId}"]`)!;
+    expect(card).toBeTruthy();
+    expect(field.disabled).toBe(false);
+    expect(document.activeElement).toBe(field);
+    const key = (target:HTMLElement, value:string) => { target.dispatchEvent(new KeyboardEvent("keydown",{key:value,bubbles:true,cancelable:true})); };
+    await act(async () => { for (const value of ["1","2","3","Enter"]) key(field,value); });
+    expect(mocks.submitAskQuestionChoice).not.toHaveBeenCalled();
+    expect(mocks.handleSocketCommand).not.toHaveBeenCalledWith("pane.send_text",expect.anything());
+    expect(useDashboardViewStore.getState().selectedTabId).toBe(a.id);
+    expect(field.value).toBe("書きかけ");
+    await act(async () => { card.focus(); key(card,"2"); });
+    expect(mocks.submitAskQuestionChoice).toHaveBeenCalledWith(a.sessionId,2);
   });
 
   it("does not route a global number key without focus inside the Ask card", async () => {
@@ -2084,9 +2879,8 @@ describe("D1R-002 compact scroll destination", () => {
       });
       expect(useDashboardViewStore.getState()).toMatchObject({ activeChatColumn: 0, selectedTabId: first.id });
       expect(columns.querySelector<HTMLElement>("[data-dashboard-chat-column][data-active='true']")?.dataset.dashboardChatColumn).toBe(first.id);
-      const destination = container.querySelector<HTMLElement>(".cmux-dashboard-composer-destination > span")!;
-      expect(destination.getAttribute("aria-label") ?? destination.textContent).toBe("入力先: Scroll A（1/2列）");
-      const textarea = container.querySelector<HTMLTextAreaElement>("textarea")!;
+      const textarea = columns.querySelector<HTMLTextAreaElement>("[data-dashboard-chat-column][data-active='true'] textarea")!;
+      expect(textarea.getAttribute("aria-description")).toBe("送信先：Scroll A");
       await act(async () => {
         Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")?.set?.call(textarea, "for the visible column");
         textarea.dispatchEvent(new Event("input", { bubbles: true }));

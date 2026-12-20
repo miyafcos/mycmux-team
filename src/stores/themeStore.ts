@@ -1,4 +1,5 @@
 import { create } from "zustand";
+import { migrateSurfaceOpacity } from "../lib/theme/readingSurfaces";
 import {
   DEFAULT_THEME_BACKGROUND,
   READABLE_THEME_BACKGROUND,
@@ -243,6 +244,7 @@ interface ThemeState {
   applyThemeTweakPreset: (colors: Partial<Record<ThemeTweakColorKey, string>>) => void;
   setThemeBackground: (background: Partial<ThemeBackgroundSettings>) => void;
   resetThemeBackground: () => void;
+  restoreBackground: (selection: BackgroundSelection) => void;
   previewReadableBackground: () => void;
   adoptBackgroundPreview: () => void;
   cancelBackgroundPreview: () => void;
@@ -282,8 +284,8 @@ export function displayedBackground(state: ThemeState): ThemeBackgroundSettings 
   return state.backgroundPreview?.background ?? state.themeTweaks.background;
 }
 
-function initialBackground(background: ThemeBackgroundSettings): ThemeBackgroundSettings {
-  return background.surfacePolicy === "readable-v1" ? READABLE_THEME_BACKGROUND : DEFAULT_THEME_BACKGROUND;
+function initialBackground(background: ThemeBackgroundSettings, theme: ThemeDefinition): ThemeBackgroundSettings {
+  return background.surfacePolicy ? migrateSurfaceOpacity(theme, READABLE_THEME_BACKGROUND) : DEFAULT_THEME_BACKGROUND;
 }
 
 // Never copy colours into the preview. Changes elsewhere in the dialog survive
@@ -420,7 +422,7 @@ export const useThemeStore = create<ThemeState>((set) => ({
           background = recommended;
         }
       } else if (state.themeId === "hanabi" && nextThemeId !== "hanabi" && restore) {
-        background = { ...restore, completionFireworks: background.completionFireworks };
+        background = { ...restore, completionFireworks: background.completionFireworks, showOnDashboard: background.showOnDashboard };
         restore = undefined;
       }
       const themeTweaks = normalizeStoredThemeTweaks({
@@ -543,10 +545,12 @@ export const useThemeStore = create<ThemeState>((set) => ({
   setThemeBackground: (patch) => {
     set((state) => {
       const selection = state.backgroundPreview ?? state.themeTweaks;
-      const edited = Object.keys(patch).some(key => key !== "completionFireworks" && key !== "backgroundCustomized");
+      const edited = Object.keys(patch).some(key => key !== "completionFireworks" && key !== "showOnDashboard" && key !== "backgroundCustomized");
       return updateBackground(state, {
         background: normalizeThemeBackground({
           ...selection.background,
+          ...(patch.panelOpacity !== undefined || patch.terminalOpacity !== undefined
+            ? { ...migrateSurfaceOpacity(state.theme, selection.background), surfacePolicy: "direct-v2" } : {}),
           ...patch,
           ...(edited ? { backgroundCustomized: true } : {}),
         }),
@@ -555,8 +559,12 @@ export const useThemeStore = create<ThemeState>((set) => ({
     });
   },
 
+  restoreBackground: (selection) => set(state => ({
+    themeTweaks: commitBackground(state.themeTweaks, selection),
+    backgroundPreview: null,
+  })),
   resetThemeBackground: () => {
-    set((state) => updateBackground(state, { background: initialBackground(displayedBackground(state)) }));
+    set((state) => updateBackground(state, { background: initialBackground(displayedBackground(state), state.theme) }));
   },
 
   previewReadableBackground: () => {
@@ -565,9 +573,9 @@ export const useThemeStore = create<ThemeState>((set) => ({
       if (state.backgroundPreview || background.surfacePolicy) return state;
       return {
         backgroundPreview: {
-          background: { ...background, surfacePolicy: "readable-v1" },
+          background: migrateSurfaceOpacity(state.theme, { ...background, surfacePolicy: "readable-v1" }),
           hanabiBackgroundRestore: hanabiBackgroundRestore
-            ? { ...hanabiBackgroundRestore, surfacePolicy: "readable-v1" }
+            ? migrateSurfaceOpacity(state.theme, { ...hanabiBackgroundRestore, surfacePolicy: "readable-v1" })
             : undefined,
         },
       };
@@ -602,7 +610,7 @@ export const useThemeStore = create<ThemeState>((set) => ({
 
   resetThemeTweaks: () => {
     set((state) => ({
-      themeTweaks: { ...DEFAULT_THEME_TWEAKS, background: initialBackground(state.themeTweaks.background) },
+      themeTweaks: { ...DEFAULT_THEME_TWEAKS, background: initialBackground(state.themeTweaks.background, getTheme(state.themeId)) },
       theme: resolveTheme(state.themeId, DEFAULT_THEME_TWEAKS),
       backgroundPreview: null,
     }));
@@ -613,7 +621,15 @@ export const useThemeStore = create<ThemeState>((set) => ({
     const hydratedTweaks = migrateLegacyThemeSettings(settings.themeId, settings.themeTweaks);
     // A restore memo belongs only to the saved Hanabi scene, never to an old
     // unrelated theme or the previous in-memory snapshot of this window.
-    const themeTweaks = nextThemeId === "hanabi" ? hydratedTweaks : normalizeThemeTweaks(hydratedTweaks);
+    const stored = nextThemeId === "hanabi" ? hydratedTweaks : normalizeThemeTweaks(hydratedTweaks);
+    const theme = resolveTheme(nextThemeId, stored);
+    const themeTweaks = {
+      ...stored,
+      background: migrateSurfaceOpacity(theme, stored.background, true),
+      ...(stored.hanabiBackgroundRestore ? {
+        hanabiBackgroundRestore: migrateSurfaceOpacity(theme, stored.hanabiBackgroundRestore, true),
+      } : {}),
+    };
     const nextFont = normalizeFontSize(settings.fontSize);
     const savedFontFamily = normalizeFontFamily(settings.fontFamily);
     // Two ways a saved stack stops working as a terminal font, both of which the
@@ -633,7 +649,7 @@ export const useThemeStore = create<ThemeState>((set) => ({
     const nextLineHeight = normalizeLineHeight(settings.lineHeight);
     set({
       themeId: nextThemeId,
-      theme: resolveTheme(nextThemeId, themeTweaks),
+      theme,
       fontSize: nextFont,
       fontFamily: nextFontFamily,
       lineHeight: nextLineHeight,

@@ -53,7 +53,7 @@ describe("N9 plan 1 shipped CSS", () => {
     expect(plan.length).toBeGreaterThan(20);
   });
 
-  it("shrinks the three header controls to 24px while keeping the 12px text and the thin frame", () => {
+  it("shrinks the four header controls to 24px while keeping the 12px text and the thin frame", () => {
     const body = one(`${V}.cmux-dashboard-chat-actions .cmux-dashboard-chat-header-btn`);
     expect(metric(body, "min-height")).toBe(24);
     expect(metric(body, "height")).toBe(24);
@@ -75,7 +75,7 @@ describe("N9 plan 1 shipped CSS", () => {
   it("scales every 24/28/40px control with density while preserving standard dimensions (DB-R-010)", () => {
     const controls = [
       [".cmux-dashboard-chat-header", ["min-height"], 40],
-      [".cmux-dashboard-chat-actions .cmux-dashboard-chat-header-btn", ["min-height", "height", "min-width"], 24],
+      [".cmux-dashboard-chat-actions .cmux-dashboard-chat-header-btn", ["min-height", "height", "min-width", "width"], 24],
       [".cmux-dashboard-next-actions.is-balanced", ["min-height"], 24],
       ['.cmux-dashboard-next-actions.is-balanced[data-next-action-status="ready"]', ["min-height"], 28],
       [".cmux-dashboard-next-actions.is-balanced button", ["min-height", "height"], 24],
@@ -173,12 +173,10 @@ describe("N9 plan 1 shipped CSS", () => {
 });
 
 describe("N9 plan 1 component source", () => {
-  it("marks the history, more and pin controls of the column header", () => {
+  it("gives all five local actions the same geometry", () => {
     const source = dashboard("ChatColumn.tsx");
-    expect(source).toContain('<summary className="cmux-dashboard-chat-header-btn">履歴</summary>');
-    expect(source).toMatch(/<summary className="cmux-dashboard-chat-header-btn" aria-label="その他" title="その他">/);
-    expect(source).toMatch(/data-dashboard-chat-column-pin=\{card\.tab\.id\} className="cmux-dashboard-chat-header-action cmux-dashboard-chat-header-btn"/);
-    expect(source.match(/cmux-dashboard-chat-header-btn/g)).toHaveLength(3);
+    expect(source).not.toContain("<details");
+    expect(source.match(/cmux-dashboard-chat-header-btn/g)).toHaveLength(5);
   });
 
   it("keeps the new wording in dashboardStrings", () => {

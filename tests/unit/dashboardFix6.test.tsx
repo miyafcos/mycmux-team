@@ -79,7 +79,7 @@ describe("FIX-6 provisional remove IDs", () => {
       expect(groupCardsByAttentionSection([item]).needsReview).toEqual(step.display === "done" ? [item] : []);
     }
   });
-  it.each(notificationCases)("L1 final polls preserve immediate done or the anonymous 30-minute limit in model, section and row: $name", scenario => {
+  it.each(notificationCases)("L1 final polls preserve immediate done even for anonymous notifications in model, section and row: $name", scenario => {
     expect(scenario.polls.map(poll => poll.elapsedMs)).toEqual([1000,1_799_000,1_800_000]);
     checkFinalPolls(scenario);
   });
@@ -91,7 +91,7 @@ describe("FIX-6 provisional remove IDs", () => {
     }
     const anonymous = notificationCases[3];
     expect(anonymous.steps.map(step => step.expected.pendingNotificationCount)).toEqual([1,1,2,1,1,1]);
-    expect(anonymous.polls.map(poll => poll.display)).toEqual(["running","running","done"]);
+    expect(anonymous.polls.map(poll => poll.display)).toEqual(["done","done","done"]);
     expect(anonymous.answerCorrection).toContain("ANSWER-FIX6-1");
   });
 });

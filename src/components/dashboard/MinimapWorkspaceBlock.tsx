@@ -1,3 +1,4 @@
+import { Plus } from "lucide-react";
 import { useMemo, type CSSProperties, type MouseEvent as ReactMouseEvent } from "react";
 import { useShallow } from "zustand/react/shallow";
 import type { DashboardDisplayState } from "./dashboardModel";
@@ -58,7 +59,7 @@ export function minimapMapHeightPx(columnChipCounts: readonly (readonly number[]
   return MINIMAP_MAP_PADDING_Y * 2 + maxColumn;
 }
 
-export function MinimapWorkspaceBlock({ workspace, selectedTabId, selectedTabIds, openColumnByTabId, groupPulseTabIds, displayStateByTabId, expanded, activePaneId, now, onToggle, onSelect, onSelectGroup, onJump }: {
+export function MinimapWorkspaceBlock({ workspace, selectedTabId, selectedTabIds, openColumnByTabId, groupPulseTabIds, displayStateByTabId, expanded, activePaneId, now, onToggle, onAddTab, onSelect, onSelectGroup, onJump }: {
   workspace: Workspace;
   selectedTabId: string | null;
   selectedTabIds: ReadonlySet<string>;
@@ -71,6 +72,7 @@ export function MinimapWorkspaceBlock({ workspace, selectedTabId, selectedTabIds
   /** Panel clock, so elapsed values re-evaluate without a PTY subscription. */
   now: number;
   onToggle: () => void;
+  onAddTab?: () => void;
   onSelect: (tabId: string, event: ReactMouseEvent<HTMLButtonElement>) => void;
   onSelectGroup: (tabId: string) => void;
   onJump?: (workspaceId: string, paneId: string, tabId: string) => void;
@@ -118,6 +120,10 @@ export function MinimapWorkspaceBlock({ workspace, selectedTabId, selectedTabIds
       <span className="cmux-minimap-workspace-name" title={workspace.name}>{workspace.name}</span>
       <span className="cmux-minimap-workspace-summary"><span className="cmux-minimap-workspace-count">タブ {strip.tabCount}</span><span className="cmux-minimap-workspace-collapse" aria-hidden="true">{expanded ? "▾" : "▸"}</span></span>
     </button>
+    {onAddTab ? <button type="button" className="cmux-minimap-add-tab" data-minimap-add-tab={workspace.id}
+      aria-label={workspace.name + " にタブを追加"} title="＋タブ" onClick={onAddTab} disabled={!workspace.panes.length}>
+      <Plus aria-hidden="true" />タブ
+    </button> : null}
     <div className={`cmux-minimap-map${expanded ? " is-expanded" : ""}`} data-minimap-expanded={expanded || undefined} data-minimap-row-count={rowCount} data-minimap-column-count={model.columns.length} data-minimap-density={uiDensity} data-minimap-tight-columns={unevenColumns || model.columns.length >= 5 || (uiDensity === "relaxed" && model.columns.length === 4) || undefined} style={mapStyle}>
       {model.columns.map((column) => <div key={column.index} className="cmux-minimap-column" style={{ flexGrow: column.widthShare }}>
         {column.cells.map((cell) => <MinimapPaneCell key={cell.paneId} cell={cell} workspaceId={workspace.id} selectedTabId={selectedTabId} selectedTabIds={selectedTabIds} openColumnByTabId={openColumnByTabId} groupPulseTabIds={groupPulseTabIds} displayStateByTabId={displayStateByTabId} expanded={expanded} now={now} minHeight={minimapCellHeightPx(cell.chips.length, expanded)} onSelect={onSelect} onSelectGroup={onSelectGroup} onJump={onJump} />)}

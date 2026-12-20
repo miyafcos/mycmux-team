@@ -80,6 +80,7 @@ import { TERMINAL_SEARCH_EVENT } from "../terminal/XTermWrapper";
 import { TerminalHistoryEntry } from "../terminal/TerminalHistoryEntry";
 import { displayedPaneShortcutSource } from "./webPaneShortcuts";
 import { useLiveBriefStore } from "../../stores/liveBriefStore";
+import { useComposerStore } from "../../stores/composerStore";
 import { useSessionStateClock } from "../../hooks/useSessionStateClock";
 import { isManualDoneMarkValid, sessionLastActivityAt } from "../../lib/manualDoneMark";
 import { useStallStore } from "../../stores/stallStore";
@@ -1110,9 +1111,11 @@ const PaneTabBar = memo(function PaneTabBar({
   const activeLastLogAt = usePaneMetadataStore((state) => state.lastLogAt[activeSessionId]);
   const activeStall = useStallStore((state) => state.entries[activeSessionId]);
   const stateNow = useSessionStateClock(isVisible && Boolean(activeTab) && !activeTabDeclared);
-  const activePresentation = presentSessionState({ attention: activeAttention, signals: activeSignals,
-    brief: activeBrief, observation: activeObservation, now: stateNow,
-    identity: { sessionId: activeSessionId, agentKind: activeMeta?.agentKind ?? activeTab?.agentKind,
+  const dashboardSentAt = useComposerStore(state => state.dashboardSentAtBySession[activeSessionId]);
+  const activePresentation = presentSessionState({ attention: activeAttention, signals: activeSignals, dashboardSentAt,
+    ptyAlive: activeStall?.reason !== "pty_dead" && activeVolatileMeta?.ptyAlive !== false,
+    brief: activeBrief, observation: activeObservation, now: Math.max(stateNow, dashboardSentAt ?? 0),
+    identity: { sessionId: activeSessionId, agentKind: activeMeta?.agentKind ?? activeTab?.agentKind ?? activeVolatileMeta?.liveAgentKind ?? undefined,
       agentSessionId: activeMeta?.agentSessionId ?? activeTab?.agentSessionId ?? activeTab?.claudeSessionId } });
   const humanCompleted = activeDoneMark !== undefined
     && activePresentation !== "running" && activePresentation !== "needsHuman" && activePresentation !== "error"

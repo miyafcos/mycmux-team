@@ -26,7 +26,7 @@ export function DashboardGlyph({ icon: Icon, label, className = "" }: { icon: Lu
   return <span className={`cmux-dashboard-glyph ${className}`} role="img" aria-label={label} title={label}><Icon aria-hidden="true" /></span>;
 }
 
-export function DashboardStatusMark({ state, label, className = "", hasElapsed = false }: { state: DashboardStatus; label?: string; className?: string; hasElapsed?: boolean }) {
+export function DashboardStatusMark({ state, label, className = "", hasElapsed = false, showUnknown = false }: { state: DashboardStatus; showUnknown?: boolean; label?: string; className?: string; hasElapsed?: boolean }) {
   if (!useContext(DashboardUiScopeContext)) return <LegacyDashboardStatusMark state={state} label={label} className={className} />;
   const text = label ?? (state === "notStarted" ? dashboardStrings.stateNotStarted
     : state === "needsReview" ? dashboardStrings.stateNeedsReview
@@ -35,7 +35,7 @@ export function DashboardStatusMark({ state, label, className = "", hasElapsed =
           : state === "failed" ? dashboardStrings.composerMessageFailed
             : state === "dormant" ? dashboardStrings.stateStopped : stateLabels(state).tooltip);
   const Icon = dashboardStatusIcons[state];
-  const hidden = state === "unknown" || (state === "noUpdate" && hasElapsed);
+  const hidden = (state === "unknown" && !showUnknown) || (state === "noUpdate" && hasElapsed);
   return <span className={`cmux-dashboard-status-mark is-${state}${hidden ? " cmux-dashboard-sr-only" : ""} ${className}`} data-dashboard-status={state} role="img" aria-label={text} title={text}>
     {Icon ? <Icon aria-hidden="true" /> : null}
     <span className="cmux-dashboard-status-text" aria-hidden="true">{text}</span>

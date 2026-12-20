@@ -6,6 +6,7 @@ import {
   selectStallCandidates,
   type StallStageOneSession,
 } from "../../src/stores/stallStore";
+import { forgetSessionDraft, observeSessionInput } from "../../src/lib/inputLineDraft";
 import { TAB_SWEEP_IDLE_MS } from "../../src/components/layout/tabSweep";
 
 const NOW = 1_000_000;
@@ -65,6 +66,24 @@ describe("classifyStallCandidate", () => {
     expect(classifyStallCandidate({ sessionId: "queued", since: 10, ptyDead: false }, ["❯ typed text"])).toEqual({
       sessionId: "queued", reason: "queued_input", since: 10, detail: "typed text",
     });
+  });
+
+  it("keeps a draft matching the input example and wrapped text above a Claude footer", () => {
+    const sessionId = "edited-prompt";
+    const candidate = { sessionId, since: 10, ptyDead: false, processActivity: "idle" as const };
+    const example = 'Try "explain this example"';
+    const footer = ["────────", "Example status line"];
+    expect(classifyStallCandidate(candidate, ["❯", "見本の下書き", ...footer])).toMatchObject({
+      reason: "queued_input", detail: "見本の下書き",
+    });
+    try {
+      observeSessionInput(sessionId, example);
+      expect(classifyStallCandidate(candidate, [`❯ ${example}`, ...footer])).toMatchObject({
+        reason: "queued_input", detail: example,
+      });
+    } finally {
+      forgetSessionDraft(sessionId);
+    }
   });
 
   it("clips a queued preview and avoids a finding without a prompt", () => {

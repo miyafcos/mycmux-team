@@ -234,6 +234,18 @@ describe("evidence production integration", () => {
     expect(payload.requests[0].state.grouping_context.instructions.join("\n")).toContain("1本目の案は必ずこの strategy");
   });
 
+  it("invalidates the plan when the case title or a resident pin changes", async () => {
+    const scan = await workingScan();
+    const renamed = structuredClone(scan);
+    renamed.tabs[0].taskTitle = "北斗学院 春号";
+    const pinned = structuredClone(scan);
+    pinned.workspaces[0].panes[0].pinnedTabId = scan.tabs[0].id;
+    for (const changed of [renamed, pinned]) {
+      expect(groupingFingerprints(changed).structural).not.toBe(groupingFingerprints(scan).structural);
+      expect(groupingFingerprints(changed).exact).not.toBe(groupingFingerprints(scan).exact);
+    }
+  });
+
   it("treats attention as exact freshness rather than a layout change", async () => {
     const scan = await workingScan();
     const changed = structuredClone(scan);

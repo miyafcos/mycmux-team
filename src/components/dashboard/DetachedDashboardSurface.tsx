@@ -1,5 +1,7 @@
 import { lazy, Suspense, useLayoutEffect, useRef, type ReactNode } from "react";
+import { displayedBackground, useThemeStore } from "../../stores/themeStore";
 import { useDashboardViewStore } from "../../stores/dashboardViewStore";
+import { useDashboardTerminalVisibility } from "../../lib/terminalVisibilityTracker";
 import { useUiStore } from "../../stores/uiStore";
 import { useWorkspaceListStore } from "../../stores/workspaceListStore";
 import { focusController } from "../../lib/focusController";
@@ -8,12 +10,15 @@ import { dashboardStrings } from "./dashboardStrings";
 import "./DashboardView.css";
 import "./DetachedDashboardSurface.css";
 
+const DetachedDashboardBackground = lazy(() => import("./DetachedDashboardBackground"));
 const DashboardView = lazy(() => import("./DashboardView").then(module => ({ default: module.DashboardView })));
 
 /** Keep terminals mounted while the shared dashboard occupies this shell. */
 export function DetachedDashboardSurface({ children }: { children: ReactNode }) {
   const open = useDashboardViewStore(state => state.open);
+  useDashboardTerminalVisibility(open);
   const close = useDashboardViewStore(state => state.close);
+  const wallpaper = useThemeStore(state => displayedBackground(state).showOnDashboard === true);
   const wasOpen = useRef(false);
   const returnSession = useRef<string | null>(null);
   useLayoutEffect(() => {
@@ -35,10 +40,11 @@ export function DetachedDashboardSurface({ children }: { children: ReactNode }) 
     if (target) focusController.focusEligibleTerminal(target);
   }, [open]);
   return <div className="cmux-detached-dashboard-host" style={{ flex: 1, minHeight: 0, minWidth: 0, position: "relative", overflow: "hidden" }}>
-    <div data-detached-terminal="true" aria-hidden={open} inert={open} style={{ position: "absolute", inset: 0, display: "flex", flexDirection: "column",
+    <div data-detached-terminal="true" data-dashboard-terminals="true" aria-hidden={open} inert={open} style={{ position: "absolute", inset: 0, display: "flex", flexDirection: "column",
       visibility: open ? "hidden" : "visible", pointerEvents: open ? "none" : "auto" }}>
       <LauncherCoveredContext.Provider value={open}>{children}</LauncherCoveredContext.Provider>
     </div>
+    {open && wallpaper && <Suspense fallback={null}><DetachedDashboardBackground /></Suspense>}
     {open && <Suspense fallback={<div role="region" aria-label={dashboardStrings.viewAriaLabel} className="cmux-dashboard-view">{dashboardStrings.buttonTitle}</div>}>
       <DashboardView onClose={close} />
     </Suspense>}

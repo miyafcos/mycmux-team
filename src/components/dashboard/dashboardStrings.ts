@@ -100,8 +100,8 @@ export const dashboardStrings = {
   chatColumnLimitButtonLabel: (n: number): string => `会話を ${n} 件まで`,
   chatColumnCapLabel: (n: number): string => `${n}列まで`,
   chatColumnPin: "固定",
-  chatColumnPinAriaLabel: "この列を固定",
-  chatColumnUnpinAriaLabel: "この列の固定を解除",
+  chatColumnPinAriaLabel: "固定する",
+  chatColumnUnpinAriaLabel: "固定を解除",
   chatColumnOpenBlocked: "全ての列が固定されています。固定を外すか上限を上げてください",
   listEmpty: "該当するセッションがありません",
   // ライブ要約 (LiveBrief) — 英語ハードコード全廃 (2026-08-12)
@@ -133,6 +133,7 @@ export const dashboardStrings = {
   numberKeyHint: "1 / 2 / 3 キーでも選択",
   askQuestionSubmit: "送信",
   askQuestionSending: "送信中",
+  askQuestionUseTerminal: "端末で回答してください。",
   askQuestionTabProgress: (done: number, total: number): string => `${done}/${total}`,
   askQuestionStopReason: (code: string): string => {
     if (code === "superseded_launch") return "Prompt belongs to a superseded launch.";
@@ -153,6 +154,7 @@ export const dashboardStrings = {
   },
   // チャット (ChatTranscript)
   chatEmpty: "まだ会話の記録がありません",
+  chatBeforeFirstInstruction: "まだ会話はありません",
   // 読み込み失敗と「本当に空」を区別する (2026-08-17 FB)。理由の詳細は telemetryUnlinked / telemetryUnavailable を併記
   chatUnavailable: "会話の記録を読み込めていません",
   chatAriaLabel: "会話ログ (整形表示)",

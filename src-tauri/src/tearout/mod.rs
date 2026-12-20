@@ -758,6 +758,8 @@ pub async fn tearout_warm(
                 registry.set_close_intent(reservation.label(), false);
                 e.to_string()
             })?;
+            // Initial focus can precede observer registration during build().
+            crate::watchdog::NATIVE_FOCUS.spare_created();
             crate::watchdog::register_process_failed(window.as_ref());
             window
                 .set_size(tauri::LogicalSize::new(720.0, 520.0))
@@ -862,7 +864,10 @@ pub async fn tearout_take_spare(
         .window_registry
         .claim_tearout_spare(label, window.label(), &rollback_token)?;
     state.activity();
-    Ok(spare.take().map(|(label, _)| label))
+    Ok(spare.take().map(|(label, _)| {
+        crate::watchdog::NATIVE_FOCUS.spare_adopted();
+        label
+    }))
 }
 
 #[tauri::command]

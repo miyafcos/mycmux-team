@@ -336,6 +336,10 @@ export function isEditableTarget(target: EventTarget | null): boolean {
   return tag === "input" || tag === "textarea" || tag === "select";
 }
 
+export function isNonTerminalEditor(element: Element | null | undefined): boolean {
+  return !!element && isEditableTarget(element) && !element.matches(".xterm-helper-textarea");
+}
+
 /** Keys macOS writes as a glyph rather than a word. */
 const MAC_KEY_GLYPHS: Record<string, string> = {
   arrowleft: "←",

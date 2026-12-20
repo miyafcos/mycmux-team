@@ -152,7 +152,7 @@ describe("review fix 2: stale canonical fallback", () => {
     ptyInstanceId: "instance", agentKind: "codex", agentSessionId: "current-conversation", serviceEpoch: "service",
     telemetryHealth: "live", operationalState, lastSuccessfulReadAt: now, lastEventAt: now,
     updatedAt: now, sourceRevision: 1, ptyInputRevision: 1 } as LiveSessionBrief);
-  it.each([["needsHuman", "needsHuman"], ["running", "running"]] as const)("uses a fresh bound %s brief", (state, expected) => {
+  it.each([["needsHuman", "needsHuman"], ["running", "idle"]] as const)("uses a fresh bound %s brief", (state, expected) => {
     expect(presentSessionState({ attention: attention(), signals: { ...signals, health: "stale" },
       brief: brief(state), identity, now })).toBe(expected);
   });

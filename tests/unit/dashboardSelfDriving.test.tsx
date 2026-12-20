@@ -172,8 +172,8 @@ describe("self-driving dashboard acceptance", () => {
   });
   it("keeps unknown transcript state out of review and preserves unlinked no-output facts", () => {
     const item = card({ ...active, turnState: "unknown" }, { noUpdateMinutes: 90 });
-    expect(resolveDisplayState(item)).toBe("running");
-    expect(dashboardActivity(item)).toBe(dashboardStrings.turnStateUnknown);
+    expect(resolveDisplayState(item)).toBe("idle");
+    expect(dashboardActivity(item)).toBeNull();
     expect(facts(item, 90)).toEqual([]);
     const fallback = card(active, { telemetryHealth: "unlinked", brief: { ...brief(active), telemetryHealth: "unlinked" }, lastActivityAt: NOW - 45 * 60_000, group: "idle" });
     expect(resolveDisplayState(fallback)).toBe("noUpdate");

@@ -237,6 +237,9 @@ pub struct SessionView {
     pub last_evidence_at: u64,
     pub last_monitor_at: u64,
     pub last_output_at: u64,
+    /// Display proof only. The notification reducer still uses the original evidence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hook_turn_active_at: Option<u64>,
 }
 
 impl SessionView {
@@ -253,6 +256,7 @@ impl SessionView {
             last_evidence_at: 0,
             last_monitor_at: 0,
             last_output_at: 0,
+            hook_turn_active_at: None,
         }
     }
 }

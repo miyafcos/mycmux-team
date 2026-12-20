@@ -60,7 +60,7 @@ function registeredAt(cwd: string, registry: readonly ProjectRegistration[]): Pr
 /** Request IDs follow the scan order; persistent IDs and source order are unchanged. */
 export function collectAttributeTabs(scan: GroupingScan, registry: readonly ProjectRegistration[]): AttributeTab[] {
   const identities = resolvePaneIdentities({
-    registry, workspaces: scan.workspaces, tabs: scan.tabs.map(tab => ({ ...tab, parentTabId: tab.origin?.parentTabId })),
+    registry, grouping: true, workspaces: scan.workspaces, tabs: scan.tabs.map(tab => ({ ...tab, parentTabId: tab.origin?.parentTabId })),
   });
   const pinned = new Set(scan.workspaces.flatMap(workspace => workspace.panes.flatMap(pane =>
     pane.pinnedTabId ? [pane.pinnedTabId] : [])));

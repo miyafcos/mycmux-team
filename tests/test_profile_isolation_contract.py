@@ -182,3 +182,62 @@ def test_profile_gets_its_own_webview2_browser_process() -> None:
     # keeps running afterwards.
     assert "$previousWebviewFolder" in script
     assert r"Remove-Item -LiteralPath 'Env:\WEBVIEW2_USER_DATA_FOLDER'" in script
+
+
+def test_live_record_display_requires_explicit_profile_opt_in_before_environment_scrub() -> None:
+    lib = read_repo_text("src-tauri/src/lib.rs")
+    assert lib.index("livebrief::init_display_records()") < lib.index("for &key in EPHEMERAL_LAUNCH_ENV_KEYS")
+    for target in ("src-tauri/src/lib.rs", "src-tauri/src/commands/terminal.rs",
+                   "src/components/layout/SocketListener.tsx", "src/lib/spawnLaunchEnv.ts"):
+        assert '"MYCMUX_TEST_LIVE_RECORDS",' in read_repo_text(target)
+    policy = read_repo_text("src-tauri/src/livebrief/display_records/policy.rs")
+    assert 'active && opt_in == Some(OsStr::new("1"))' in policy
+    display = read_repo_text("src-tauri/src/livebrief/display_records.rs")
+    assert 'std::env::var_os("MYCMUX_TEST_LIVE_RECORDS")' in display
+    assert "unwrap_or(false)" in display
+
+
+def test_live_record_readers_require_the_current_pty_and_exact_identity() -> None:
+    code = read_repo_text("src-tauri/src/livebrief/archive_commands.rs")
+    assert "display_records::authorize" in code
+    assert code.index("display_records::authorize") < code.index("archive::accepted")
+    assert code.count("authorize_reader(") >= 5  # declaration, page, body, heartbeat and tail
+    display = read_repo_text("src-tauri/src/livebrief/display_records.rs")
+    assert "trusted_agent_identity(pty)" in display
+    assert "requested_conversation" not in display
+    assert "mapping" in display and "archive::safe_id" in display
+    policy = read_repo_text("src-tauri/src/livebrief/display_records/policy.rs")
+    assert "trusted == Some((kind, id))" in policy
+    assert "mapped == Some((kind, id))" in policy
+    assert 'name == format!("{id}.jsonl")' in policy
+    assert 'name.ends_with(&format!("-{id}.jsonl"))' in policy
+    assert "mtime" not in display and "cwd" not in display
+    live = read_repo_text("src-tauri/src/livebrief/mod.rs")
+    refresh = live[live.index("fn refresh_one("):live.index("fn base_binding(")]
+    assert refresh.index("display_records::authorize") < refresh.index("refresh_bound_transcript(")
+    assert "display_records::locate" in refresh
+    assert "display_records::locate" in code
+
+
+def test_live_record_opt_in_never_changes_discovery_restore_hooks_or_cleanup() -> None:
+    for path in ("session_retention.rs", "commands/terminal/agent_restore.rs",
+                 "commands/terminal/claude_launch.rs", "agent_state/hook.rs", "pty/monitor/transcripts.rs"):
+        code = read_repo_text("src-tauri/src/" + path)
+        assert "test_profile::agent_projects_dir" in code
+        assert "display_records" not in code
+        assert "MYCMUX_TEST_LIVE_RECORDS" not in code
+    profile = read_repo_text("src-tauri/src/test_profile.rs")
+    assert "display_records" not in profile and "MYCMUX_TEST_LIVE_RECORDS" not in profile
+    discovery = read_repo_text("src-tauri/src/pty/monitor/transcripts.rs")
+    for kind in ("claude", "claude_codex", "codex"):
+        fn = discovery.split(f"fn detect_{kind}_session_id(", 1)[1].split("\n}", 1)[0]
+        assert contains_ignoring_layout(fn, "if crate::test_profile::is_active() { return None; }")
+
+
+def test_preview_livebrief_has_an_explicit_no_ingest_path() -> None:
+    code = read_repo_text("src-tauri/src/livebrief/mod.rs")
+    assert "HistorySink::Disabled" in code
+    assert "HistorySink::Round" in code and "HistorySink::Immediate" in code
+    assert "if let Some(round) = &mut self.round" not in code
+    record = code.split("fn record(&mut self, path: &Path", 1)[1].split("\n}", 1)[0]
+    assert record.index("HistorySink::Disabled") < record.index("HistoryRecord {")

@@ -71,12 +71,18 @@ function card(id: string, sessionId: string, label: string, running = true): Das
     neverStarted: false,
     telemetryHealth: "live",
     operationalState: running ? "running" : "idle",
+    brief: running ? activeBrief(sessionId) : undefined,
     task: null,
     latestInstruction: null,
     activityText: null,
     checkpoint: null,
     noUpdateMinutes: 0,
   };
+}
+
+function activeBrief(sessionId: string): LiveSessionBrief {
+  return { ptySessionId: sessionId, agentKind: "codex", telemetryHealth: "live",
+    autonomy: { turnState: "active", openToolCount: 0, armedBackgroundCount: 0 } } as LiveSessionBrief;
 }
 
 const first = card("tab-a", "session-a", "設計", true);
@@ -145,8 +151,15 @@ describe("ReplyComposer mentions", () => {
     target.now = NOW;
     if (state === "needsHuman") target.operationalState = "needsHuman";
     if (state === "error") target.attentionCategory = "error";
-    if (state === "running") target.operationalState = "running";
-    if (state === "noUpdate") target.noUpdateMinutes = 45;
+    if (state === "running") {
+      target.operationalState = "running";
+      target.brief = activeBrief(target.tab.sessionId);
+    }
+    if (state === "noUpdate") {
+      target.noUpdateMinutes = 45;
+      target.stall = { reason: "queued_input", since: NOW - 45 * 60000 };
+      target.brief = activeBrief(target.tab.sessionId);
+    }
     if (state === "acknowledged") target.manualDoneAt = NOW;
     if (state === "stopped") target.telemetryHealth = "ended";
     if (state === "done" || state === "delegated" || state === "delegationUnknown") {
@@ -158,6 +171,8 @@ describe("ReplyComposer mentions", () => {
         };
       }
     }
+    // A different session's status cannot prove a turn in this one.
+    if (state === "unknown") target.brief = activeBrief("foreign");
     if (state === "unknown") target.statusSignals = {
       activity: "unknown", health: "unknown", lastOutputAt: null, lastMonitorAt: null,
       lastEvidenceAt: null, processStartedAt: null,
@@ -166,7 +181,8 @@ describe("ReplyComposer mentions", () => {
     const candidates = buildDashboardMentionCandidates([target]);
     const candidate = candidates.find((item) => item.kind === "session")!;
     expect(candidate.displayState).toBe(state);
-    expect(candidate.statusLabel).toBe(stateLabels(state).tooltip);
+    const expectedLabel = state === "stopped" ? "終了済み" : stateLabels(state).tooltip;
+    expect(candidate.statusLabel).toBe(expectedLabel);
 
     const textarea = await renderComposer([target]);
     await input(textarea, "@State");
@@ -175,12 +191,12 @@ describe("ReplyComposer mentions", () => {
     expect(glyph.dataset.dashboardStatus).toBe(state);
     if (state === "unknown" || state === "noUpdate") {
       expect(glyph.querySelector("svg,[data-status-shape]")).toBeNull();
-      expect(option.querySelector("small")?.getAttribute("title")).toBe(stateLabels(state).tooltip);
+      expect(option.querySelector("small")?.getAttribute("title")).toBe(expectedLabel);
     } else {
       expect(glyph.querySelector("svg")).not.toBeNull();
     }
-    expect(glyph.getAttribute("title")).toBe(stateLabels(state).tooltip);
-    expect(glyph.getAttribute("aria-label")).toBe(stateLabels(state).tooltip);
+    expect(glyph.getAttribute("title")).toBe(expectedLabel);
+    expect(glyph.getAttribute("aria-label")).toBe(expectedLabel);
 
     const rowHost = document.createElement("div");
     const rowRoot = createRoot(rowHost);
@@ -193,8 +209,8 @@ describe("ReplyComposer mentions", () => {
       const selected = container.querySelector<HTMLElement>(".cmux-dashboard-mention-token [data-dashboard-status]")!;
       expect(selected.dataset.dashboardStatus).toBe(state);
       expect(selected.querySelector("svg")?.innerHTML).toBe(rowGlyph.querySelector("svg")?.innerHTML);
-      expect(selected.getAttribute("title")).toBe(stateLabels(state).tooltip);
-      expect(selected.getAttribute("aria-label")).toBe(stateLabels(state).tooltip);
+      expect(selected.getAttribute("title")).toBe(expectedLabel);
+      expect(selected.getAttribute("aria-label")).toBe(expectedLabel);
     } finally {
       await act(async () => rowRoot.unmount());
     }
@@ -248,7 +264,8 @@ describe("ReplyComposer mentions", () => {
   it("keeps no-@ input on the selected session's existing direct route", async () => {
     mocks.handleSocketCommand.mockResolvedValue({ confirmed: true });
     const textarea = await renderComposer();
-    expect(container.querySelector(".cmux-dashboard-composer-target")?.textContent).toContain("送信先：このタブ（");
+    expect(container.querySelector(".cmux-dashboard-composer-target")).toBeNull();
+    expect(textarea.getAttribute("aria-description")).toBe(`送信先：${first.label}`);
     await input(textarea, "直接送信");
     await key(textarea, "Enter");
     expect(mocks.handleSocketCommand).toHaveBeenCalledWith("pane.send_text", {
@@ -354,7 +371,7 @@ describe("ReplyComposer mentions", () => {
       draftBySession: { "session-a": "古い回答" },
       mentionTokensBySession: {},
       commandKindBySession: { "session-a": "answer-forward" },
-      questionGuardBySession: { "session-a": { questionId: "question-old", revision: 3 } },
+      questionGuardBySession: { "session-a": { agentKind: "codex", agentSessionId: "agent-a", questionId: "question-old", revision: 3 } },
     });
     const textarea = await renderComposer();
     await key(textarea, "Enter");
@@ -380,6 +397,7 @@ describe("ReplyComposer mentions", () => {
     const textarea = await renderComposer();
     expect(textarea.getAttribute("placeholder")).toBe("メッセージを入力");
     expect(container.querySelector(".cmux-dashboard-composer-target")?.textContent).toBe("送信先：@で指定したタブ（2 件）");
+    expect(container.querySelector("textarea")?.hasAttribute("aria-description")).toBe(false);
     const preview = container.querySelector<HTMLElement>(".cmux-dashboard-dispatch-preview");
     expect(preview?.querySelector("[role=img]")?.getAttribute("aria-label")).toBe("2件へ送ります");
     expect(container.querySelectorAll(".cmux-dashboard-mention-token")).toHaveLength(2);
@@ -534,11 +552,11 @@ describe("tab composer note space", () => {
 });
 
 describe("destination display in a tab", () => {
-  it("omits only this tab's resolved destination and keeps dashboard defaults", async () => {
+  it("omits a resolved local destination but preserves a mismatched tab target", async () => {
     await act(async () => root.render(<ReplyComposer card={first} inputRef={createRef()} mentionTargets={[first, second]} tabSessionId="session-a" />));
     expect(container.querySelector(".cmux-dashboard-composer-target")).toBeNull();
-    await renderComposer();
-    expect(container.querySelector(".cmux-dashboard-composer-target")!.textContent).toContain("送信先：このタブ");
+    await act(async () => root.render(<ReplyComposer card={second} inputRef={createRef()} mentionTargets={[first, second]} tabSessionId="session-a" />));
+    expect(container.querySelector(".cmux-dashboard-composer-target")?.textContent).toBe(`送信先：${second.label}`);
   });
   it("shows another tab's destination when mentioned", async () => {
     const candidates = buildMentionCandidates([{ logicalSessionId: "tab-b", sessionId: "session-b", label: "校正", workspaceName: "WS b", statusLabel: "待機", isWorking: false }]);
@@ -1139,7 +1157,7 @@ describe("C1a-B16 disabled composer focus", () => {
     expect(container.querySelector(".cmux-composer-hint")?.classList.contains("is-visible")).toBe(false);
   };
 
-  it("removes focus decoration during sending and does not restore it without a new focus", async () => {
+  it("keeps typing and focus during a direct send without dispatching the next draft", async () => {
     let complete!: (value: unknown) => void;
     mocks.handleSocketCommand.mockImplementationOnce(() => new Promise(resolve => { complete = resolve; }));
     const textarea = await renderComposer();
@@ -1147,23 +1165,52 @@ describe("C1a-B16 disabled composer focus", () => {
     await act(async () => textarea.focus());
     expect(container.querySelector(".cmux-composer-shell")?.classList.contains("is-focused")).toBe(true);
     await key(textarea, "Enter");
-    expect(textarea.disabled).toBe(true);
-    expectUnfocused();
-    await act(async () => complete({ confirmed: true }));
     expect(textarea.disabled).toBe(false);
-    expectUnfocused();
-    await act(async () => { textarea.blur(); textarea.focus(); });
+    expect(document.activeElement).toBe(textarea);
+    await input(textarea, "次の下書き");
+    await key(textarea, "Enter");
+    expect(mocks.handleSocketCommand).toHaveBeenCalledTimes(1);
+    expect(container.querySelector<HTMLButtonElement>(".cmux-dashboard-composer-send")?.disabled).toBe(true);
+    await act(async () => complete({ confirmed: true }));
+    expect(textarea.value).toBe("次の下書き");
+    expect(document.activeElement).toBe(textarea);
+    expect(container.querySelector<HTMLButtonElement>(".cmux-dashboard-composer-send")?.disabled).toBe(false);
     expect(container.querySelector(".cmux-composer-shell")?.classList.contains("is-focused")).toBe(true);
   });
 
-  it("removes focus decoration when a question blocks the focused editor", async () => {
+  it("does not put a late refusal on the next conversation or overwrite its draft", async () => {
+    let complete!: (value: unknown) => void;
+    mocks.handleSocketCommand.mockImplementationOnce(() => new Promise(resolve => { complete = resolve; }));
+    const textarea = await renderComposer();
+    await input(textarea, "送る文");
+    await key(textarea, "Enter");
+    await act(async () => root.render(<ReplyComposer card={second} inputRef={createRef()} mentionTargets={[first, second]} />));
+    expect(textarea.disabled).toBe(false);
+    await input(textarea, "別の下書き");
+    await act(async () => complete({sent:false, textWritten:false, message:"前の会話の失敗"}));
+    expect(textarea.value).toBe("別の下書き");
+    expect(container.textContent).not.toContain("前の会話の失敗");
+    expect(useComposerStore.getState().draftBySession["session-a"]).toBe("送る文");
+  });
+
+  it("keeps typing and focus when a question blocks sending, and clears decoration on blur", async () => {
     const textarea = await renderComposer();
     await act(async () => textarea.focus());
+    await input(textarea, "書きかけ");
     await act(async () => ingestAskQuestionLines(first.tab.sessionId, askFixture, NOW, 1));
-    expect(textarea.disabled).toBe(true);
-    expectUnfocused();
+    expect(textarea.disabled).toBe(false);
+    expect(document.activeElement).toBe(textarea);
+    expect(container.querySelector(".cmux-composer-shell")?.classList.contains("is-focused")).toBe(true);
+    await input(textarea, "書きかけ123");
+    await key(textarea, "Enter");
+    expect(textarea.value).toBe("書きかけ123");
+    expect(mocks.handleSocketCommand).not.toHaveBeenCalled();
+    expect(container.querySelector<HTMLButtonElement>(".cmux-dashboard-composer-send")?.disabled).toBe(true);
     await act(async () => useAskQuestionStore.getState().resetForTests());
     expect(textarea.disabled).toBe(false);
+    expect(document.activeElement).toBe(textarea);
+    expect(textarea.value).toBe("書きかけ123");
+    await act(async () => textarea.blur());
     expectUnfocused();
   });
 });

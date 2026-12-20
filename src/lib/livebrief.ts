@@ -10,6 +10,7 @@ export interface TranscriptDescriptor {
   expectedAgentKind: ArchiveAgentKind;
   expectedAgentSessionId: string;
 }
+export interface ArchiveImage { id: string; mime: string; index?: number }
 export interface ArchiveItem {
   occurrenceId: string;
   sourceStart: string;
@@ -19,6 +20,8 @@ export interface ArchiveItem {
   timestamp: number | null;
   text: string;
   bodyRef: string | null;
+  wrappedPaste?: boolean;
+  images?: ArchiveImage[];
   callId: string | null;
   tool: string | null;
   target: string | null;
@@ -31,6 +34,7 @@ export interface TranscriptPage {
   items: ArchiveItem[];
   olderCursor: string | null;
   newerCursor: string | null;
+  startCursor?: string | null;
   latestCursor: string | null;
   scanContinuation: string | null;
   reachedStart: boolean;
@@ -41,6 +45,8 @@ export interface TranscriptBodyPage { text: string; cursor: string | null; sourc
 export const openTranscriptHistory = (request: TranscriptDescriptor): Promise<TranscriptPage> => invoke("open_transcript_history", { request });
 export const readTranscriptHistoryPage = (readerId: string, cursor: string, limit = 100): Promise<TranscriptPage> => invoke("read_transcript_history_page", { request: { readerId, cursor, limit } });
 export const refreshTranscriptHistoryTail = (readerId: string, afterCursor: string): Promise<TranscriptPage> => invoke("refresh_transcript_history_tail", { readerId, afterCursor });
+export const readTranscriptHistoryImage = (request: TranscriptDescriptor, itemId: string): Promise<ArrayBuffer> =>
+  invoke("read_transcript_history_image", { request, itemId });
 export const readTranscriptHistoryBody = (readerId: string, bodyRef: string, cursor: string | null = null): Promise<TranscriptBodyPage> => invoke("read_transcript_history_body", { readerId, bodyRef, cursor });
 export const closeTranscriptHistory = (readerId: string): Promise<void> => invoke("close_transcript_history", { readerId });
 export const heartbeatTranscriptHistory = (readerId: string): Promise<{hasNewBytes:boolean}> => invoke("heartbeat_transcript_history", { readerId });
@@ -116,8 +122,9 @@ export interface LiveSessionBrief extends LiveBinding {
   eventSeq: number;
   operationalState: string;
   /** Transcript turn boundaries and work that can resume without human input. */
-  autonomy?: { turnState: "unknown" | "idle" | "active" | "complete"; openToolCount: number; armedBackgroundCount: number;
-    backgroundState?: "known" | "unknown"; pendingNotificationCount?: number; turnStartedAt?: number | null } | null;
+  autonomy?: { turnState: "unknown" | "idle" | "active" | "complete" | "error"; openToolCount: number; armedBackgroundCount: number;
+    backgroundState?: "known" | "unknown"; pendingNotificationCount?: number; turnStartedAt?: number | null;
+    latestWorkStartedAt?: number | null } | null;
   telemetryHealth: string;
   telemetryDetail?: string | null;
   lastEventAt: number | null;
@@ -172,6 +179,7 @@ export interface SemanticEventEnvelope {
 }
 
 export interface LiveSessionEvents {
+  readObservation?: LiveReadObservation;
   ptySessionId: string;
   briefRevision: number;
   telemetryHealth: string;

@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({
   invoke: vi.fn(), nextContext: 0, nextChannel: 0, seq: 0, backendAt: 0, blockPaint: false,
@@ -10,6 +10,7 @@ const mocks = vi.hoisted(() => ({
   observeWrite: undefined as ((term: import("@xterm/xterm").Terminal, data: string | Uint8Array) => void) | undefined,
   terminalInstances: [] as any[], probeFails: false, attachFails: false, holdCallbacks: false, held: [] as Array<() => void>,
   channels: new Map<string, any>(), raw: "P\r\n", offset: 0, producerEpoch: 1, alive: true,
+  persistedEnd: 0 as number | undefined,
 }));
 
 vi.mock("@tauri-apps/api/core", () => ({
@@ -108,6 +109,9 @@ vi.mock("@xterm/addon-webgl", () => ({ WebglAddon: class {
   dispose() { if (this.term) mocks.webglOwners.delete(this.term); }
 } }));
 
+vi.mock("../../src/components/dashboard/DashboardView", () => ({ DashboardView: () => null }));
+import { DetachedDashboardSurface } from "../../src/components/dashboard/DetachedDashboardSurface";
+import * as resync from "../../src/components/terminal/terminalResyncScheduler";
 import TerminalPane from "../../src/components/workspace/TerminalPane";
 import { terminalPaneStrings } from "../../src/components/workspace/terminalPaneStrings";
 import { useToastStore } from "../../src/stores/toastStore";
@@ -115,6 +119,8 @@ import { sessionDraft, eraseSequenceFor, restorableText } from "../../src/lib/in
 import { MAX_CACHED_TERMINALS, cacheOrDisposeOnUnmount, type CachedTerm } from "../../src/components/terminal/terminalCache";
 import { TerminalStreamHealth, terminalHealthMonitor } from "../../src/lib/terminalStreamHealth";
 import { observePtyEpoch, ptyReadGeneration } from "../../src/lib/ptyReadGeneration";
+import { PtyRecorder, serializePtyRecording } from "../../src/lib/ptyReplay";
+import { expectTearoutAttachments } from "../../src/lib/tearout/sessionAttachment";
 import { reportTerminalDiagnostic } from "../../src/lib/terminalDiagnostics";
 import { admitPaintRepair } from "../../src/components/terminal/terminalPaintBudget";
 import XTermWrapper, { TERMINAL_SEARCH_EVENT } from "../../src/components/terminal/XTermWrapper";
@@ -126,10 +132,10 @@ import { usePaneMetadataStore } from "../../src/stores/paneMetadataStore";
 import { useDashboardViewStore } from "../../src/stores/dashboardViewStore";
 
 let host: HTMLDivElement, root: Root, sequence = 0, sessionId: string;
-async function mount(withHeader = false, initialReplay?: string[], requireCurrent = true) {
+async function mount(withHeader = false, initialReplay?: string[], requireCurrent = true, command = "synthetic-shell") {
   await act(async () => root.render(withHeader
     ? <TerminalPane pane={useWorkspaceListStore.getState().workspaces[0].panes[0]} workspaceId="w" />
-    : <XTermWrapper workspaceId="w" sessionId={sessionId} command="synthetic-shell" args={[]} initialReplay={initialReplay} />));
+    : <XTermWrapper workspaceId="w" sessionId={sessionId} command={command} args={[]} initialReplay={initialReplay} />));
   await vi.waitFor(() => expect(liveTerms.has(sessionId)).toBe(true));
   if (requireCurrent) await vi.waitFor(() => expect(isTerminalParsingCurrentOutput(sessionId)).toBe(true));
 }
@@ -142,6 +148,7 @@ function snapshot(): ArrayBuffer {
   new Uint8Array(frame).set([0x4d, 0x43, 0x53, 0x32]);
   view.setBigUint64(8, BigInt(mocks.offset), true); view.setBigUint64(16, BigInt(mocks.offset + data.length), true);
   view.setBigUint64(24, BigInt(mocks.producerEpoch), true);
+  if (mocks.persistedEnd !== undefined) view.setUint32(44, mocks.persistedEnd + 1, true);
   new Uint8Array(frame, 48).set(data); return frame;
 }
 function output(data: string): void {
@@ -150,13 +157,16 @@ function output(data: string): void {
   deliverFrame(data, start);
 }
 function deliverFrame(data: string, start: number, resync = false): void {
+  mocks.channels.get(sessionId).onmessage(dataFrame(data, start, resync));
+}
+function dataFrame(data: string, start: number, resync = false): ArrayBuffer {
   const bytes = new TextEncoder().encode(data);
   const frame = new ArrayBuffer(40 + bytes.length), view = new DataView(frame);
   new Uint8Array(frame).set([0x4d, 0x43, 0x58, 0x31]);
   view.setUint32(4, Number(resync), true);
   view.setBigUint64(8, 1n, true); view.setBigUint64(16, BigInt(++mocks.seq), true);
   view.setBigUint64(24, BigInt(start), true); view.setBigUint64(32, BigInt(start + bytes.length), true);
-  new Uint8Array(frame, 40).set(bytes); mocks.channels.get(sessionId).onmessage(frame);
+  new Uint8Array(frame, 40).set(bytes); return frame;
 }
 beforeEach(() => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
@@ -177,6 +187,7 @@ beforeEach(() => {
   mocks.seq = 0; mocks.backendAt = 0; mocks.blockPaint = mocks.blockDomPaint = false;
   mocks.webglOwners.clear(); mocks.exit = undefined; mocks.channelMismatch = false;
   mocks.probeFails = mocks.attachFails = false;
+  mocks.persistedEnd = 0;
   useToastStore.setState({ toasts: [] });
   mocks.holdCallbacks = false; mocks.channels.clear(); mocks.raw = "P\r\n"; mocks.offset = 0; mocks.producerEpoch = 1; mocks.alive = true;
   mocks.invoke.mockImplementation(async (command: string) => {
@@ -266,6 +277,39 @@ it("paintRepair fails when the product's full refresh throws after WebGL disposa
   await stallWebgl({ failRefresh: true });
   expect(recovery("paint").map(row => row.event)).toContain("failed");
   expect(recovery("paint").map(row => row.event)).not.toContain("end");
+});
+
+it.each([true, false])("resumes the terminal once on dashboard close (output while covered = %s)", async changed => {
+  await act(async () => root.render(<DetachedDashboardSurface>
+    <XTermWrapper workspaceId="w" sessionId={sessionId} command="synthetic-shell" args={[]} />
+  </DetachedDashboardSurface>));
+  await vi.waitFor(() => expect(isTerminalParsingCurrentOutput(sessionId)).toBe(true));
+  const request = vi.spyOn(resync, "requestTerminalResync");
+  const snapshots = () => mocks.invoke.mock.calls.filter(([cmd]) => cmd === "get_session_scrollback").length;
+  const visibility = () => mocks.invoke.mock.calls.filter(([cmd]) => cmd === "set_frontend_visible").map(([, args]) => args.visible);
+  const before = text();
+  mocks.invoke.mockClear();
+
+  await act(async () => useDashboardViewStore.getState().openView());
+  // While parked, the PTY appends to scrollback without delivering a frontend frame.
+  if (changed) mocks.raw += "finished while covered\r\n";
+  expect(text()).toEqual(before);
+  expect(snapshots()).toBe(0);
+  expect(request).not.toHaveBeenCalled();
+  await act(async () => useDashboardViewStore.getState().close());
+  expect(request).toHaveBeenCalledExactlyOnceWith(sessionId, expect.any(Boolean), expect.any(Function));
+  await vi.waitFor(() => expect(isTerminalParsingCurrentOutput(sessionId)).toBe(true));
+  if (changed) expect(text().filter(line => line === "finished while covered")).toHaveLength(1);
+  else expect(text()).toEqual(before);
+  // An unchanged store render and the usual focus notification must not replay twice.
+  await act(async () => {
+    useDashboardViewStore.getState().close();
+    window.dispatchEvent(new Event("focus"));
+  });
+  expect(visibility()).toEqual([false, true]);
+  expect(request).toHaveBeenCalledTimes(1);
+  expect(snapshots()).toBe(1);
+  expect(recovery("channel")).toHaveLength(0);
 });
 
 it("paintRepair discards evidence when the terminal hides and returns between polls", async () => {
@@ -1373,6 +1417,745 @@ it("aborts pending paint recovery when a poll sees a hidden ancestor before the 
 });
 
 const scrollbackReads = () => mocks.invoke.mock.calls.filter(([cmd]) => cmd === "get_session_scrollback").length;
+
+describe("clicks on a running alternate screen", () => {
+  const alternate = "\x1b[?1049h";
+  const enable = "\x1b[?1000;1006h";
+  const disable = "\x1b[?1000;1006l";
+  const report = "\x1b[<0;2;2M\x1b[<0;2;2m";
+  const current = () => vi.waitFor(() => expect(isTerminalParsingCurrentOutput(sessionId)).toBe(true));
+  const terminal = () => liveTerms.get(sessionId)!;
+  const reports = () => sent().match(/\x1b\[<[^Mm]*[Mm]/g)?.join("") ?? "";
+  async function live(data: string) {
+    await act(async () => output(data));
+    await current();
+  }
+  async function startApp(withHeader = false, command?: string) {
+    await mount(withHeader, undefined, true, command);
+    await live(alternate + enable + "\x1b[Hlive");
+    expect(terminal().buffer.active.type).toBe("alternate");
+    expect(text()[0]).toBe("live");
+    terminal().focus();
+    return terminal();
+  }
+  type PointerPhase = "pointerdown" | "pointerup";
+  async function pointerAt(target: HTMLElement, ...events: PointerPhase[]) {
+    await act(async () => {
+      for (const type of events) target.dispatchEvent(new PointerEvent(type, {
+        bubbles: true, cancelable: true, pointerId: 7, pointerType: "mouse", isPrimary: true,
+        button: 0, buttons: type === "pointerdown" ? 1 : 0, clientX: 20, clientY: 30,
+      }));
+    });
+  }
+  const pointer = (...events: PointerPhase[]) =>
+    pointerAt(terminal().element!.querySelector<HTMLElement>(".xterm-screen")!, ...events);
+  const click = () => pointer("pointerdown", "pointerup");
+  const requestSync = () => deliverFrame("", mocks.offset + new TextEncoder().encode(mocks.raw).length, true);
+  async function sync() {
+    const before = scrollbackReads();
+    await act(async () => requestSync());
+    await vi.waitFor(() => expect(scrollbackReads()).toBeGreaterThan(before));
+    await current();
+  }
+  function pauseCommand(name: string) {
+    const invoke = mocks.invoke.getMockImplementation()!;
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const started = vi.fn();
+    mocks.invoke.mockImplementation(async (command, ...args) => {
+      if (command === name) { started(); await gate; }
+      return invoke(command, ...args);
+    });
+    return { release, wait: () => vi.waitFor(() => expect(started).toHaveBeenCalled()) };
+  }
+
+  it("rejects the stale cached grid before reconnect and the normal shell after catch-up", async () => {
+    const old = await startApp();
+    await act(async () => root.render(null));
+    mocks.raw += disable + "\x1b[?1049lshell";
+    const pending = pauseCommand("create_session");
+    try {
+      await mount(false, undefined, false);
+      await pending.wait();
+      expect(terminal()).toBe(old);
+      expect(old.buffer.active.type).toBe("alternate");
+      expect(text()[0]).toBe("live");
+      expect(isTerminalParsingCurrentOutput(sessionId)).toBe(false);
+      old.focus();
+      await click();
+      expect(sent()).toBe("");
+    } finally { pending.release(); }
+    await current();
+    expect(old.buffer.active.type).toBe("normal");
+    expect(text()).toContain("shell");
+    await click();
+    expect(sent()).toBe("");
+  });
+
+  it("reuses an idle click only after the same parsed PTY tail is verified, without granting reads", async () => {
+    const term = await startApp();
+    const before = scrollbackReads();
+    await act(async () => root.render(null));
+    await mount(false, undefined, false);
+    await vi.waitFor(() => expect(scrollbackReads()).toBeGreaterThan(before));
+    expect(terminal()).toBe(term);
+    expect(isTerminalParsingCurrentOutput(sessionId)).toBe(false);
+    term.focus();
+    await vi.waitFor(async () => {
+      await click();
+      expect(sent()).toBe(report);
+    });
+    expect(isTerminalParsingCurrentOutput(sessionId)).toBe(false);
+  });
+
+  it("does not reuse the same byte position across a producer change", async () => {
+    const term = await startApp();
+    const before = scrollbackReads();
+    await act(async () => root.render(null));
+    mocks.producerEpoch++;
+    await mount(false, undefined, false);
+    await vi.waitFor(() => expect(scrollbackReads()).toBeGreaterThan(before));
+    term.focus();
+    await click();
+    expect(sent()).toBe("");
+  });
+
+  it("does not let a failed reattachment send from the old alternate buffer", async () => {
+    const old = await startApp();
+    await act(async () => root.render(null));
+    mocks.attachFails = true;
+    await mount(false, undefined, false);
+    await vi.waitFor(() => expect(feedback()).toContain("Terminal reattach failed"));
+    expect(terminal()).toBe(old);
+    expect(old.buffer.active.type).toBe("alternate");
+    old.focus();
+    await click();
+    expect(sent()).toBe("");
+  });
+
+  it("drops both a press spanning resync and clicks made while the old screen awaits scrollback", async () => {
+    await startApp();
+    await pointer("pointerdown");
+    mocks.raw += "\x1b[Hcaught up";
+    const pending = pauseCommand("get_session_scrollback");
+    try {
+      await act(async () => requestSync());
+      await pending.wait();
+      expect(isTerminalParsingCurrentOutput(sessionId)).toBe(false);
+      expect(text()[0]).toBe("live");
+    } finally { pending.release(); }
+    await current();
+    expect(text()[0]).toBe("caught up");
+    await pointer("pointerup");
+    expect(sent()).toBe("");
+
+    const next = pauseCommand("get_session_scrollback");
+    try {
+      mocks.raw += "\x1b[Hcontinued";
+      await act(async () => requestSync());
+      await next.wait();
+      expect(terminal().buffer.active.type).toBe("alternate");
+      expect(text()[0]).toBe("caught up");
+      await click();
+      expect(sent()).toBe("");
+      await pointer("pointerdown");
+    } finally { next.release(); }
+    await current();
+    await pointer("pointerup");
+    expect(sent()).toBe("");
+    await click();
+    expect(sent()).toBe(report);
+  });
+
+  it("keeps a failed scrollback read fenced until the retry succeeds", async () => {
+    await startApp();
+    const original = mocks.invoke.getMockImplementation()!;
+    const before = scrollbackReads();
+    mocks.invoke.mockImplementation(async (command, ...args) => {
+      if (command === "get_session_scrollback") throw Error("synthetic ring failure");
+      return original(command, ...args);
+    });
+    mocks.raw += "\x1b[Hrecovered";
+    await act(async () => requestSync());
+    await vi.waitFor(() => expect(scrollbackReads()).toBeGreaterThan(before));
+    expect(isTerminalParsingCurrentOutput(sessionId)).toBe(false);
+    expect(text()[0]).toBe("live");
+    await click();
+    expect(sent()).toBe("");
+    mocks.invoke.mockImplementation(original);
+    await act(async () => { window.dispatchEvent(new Event("mycmux:terminal-layout-change")); });
+    await current();
+    expect(text()[0]).toBe("recovered");
+    await click();
+    expect(sent()).toBe(report);
+  });
+
+  it("requires the current channel, parsed writes and generation without discarding ordinary completed draws", async () => {
+    await startApp();
+    mocks.channelMismatch = true;
+    await click();
+    mocks.channelMismatch = false;
+    mocks.holdCallbacks = true;
+    try {
+      await act(async () => output("\x1b[Hpaint"));
+      await vi.waitFor(() => expect(mocks.held).toHaveLength(1));
+      expect(isTerminalParsingCurrentOutput(sessionId)).toBe(false);
+      await click();
+      expect(sent()).toBe("");
+    } finally {
+      mocks.holdCallbacks = false;
+      mocks.held.splice(0).forEach(done => done());
+    }
+    await current();
+    await pointer("pointerdown");
+    await live("\x1b[Hnext frame");
+    await pointer("pointerup");
+    expect(sent()).toBe(report);
+    await pointer("pointerdown");
+    observePtyEpoch(sessionId, ++mocks.producerEpoch);
+    await pointer("pointerup");
+    await click();
+    expect(sent()).toBe(report);
+  });
+
+  it("rejects a click across PTY exit even while the old alternate grid is mounted", async () => {
+    await startApp();
+    await pointer("pointerdown");
+    await act(async () => { mocks.exit!(); });
+    await pointer("pointerup");
+    await click();
+    expect(reports()).toBe("");
+  });
+
+  it("applies hidden disables and enables in order, including controls split across live and snapshot bytes", async () => {
+    await startApp();
+    const visibility = async (hidden: boolean) => {
+      await act(async () => {
+        host.style.visibility = hidden ? "hidden" : "visible";
+        window.dispatchEvent(new Event("mycmux:workspace-visibility-change"));
+      });
+      if (hidden) expect(isTerminalParsingCurrentOutput(sessionId)).toBe(false);
+      else await current();
+    };
+    await visibility(true);
+    mocks.raw += disable + "\x1b[Hdisabled";
+    await visibility(false);
+    expect(terminal().buffer.active.type).toBe("alternate");
+    expect(text()[0]).toBe("disabled");
+    await click();
+    expect(sent()).toBe("");
+
+    await visibility(true);
+    mocks.raw += enable + "\x1b[Hrestored";
+    await visibility(false);
+    expect(text()[0]).toBe("restored");
+    await click();
+    expect(sent()).toBe(report);
+    const offset = mocks.raw.length;
+    await live("\x1b[?100");
+    mocks.raw += "0l\x1b[?10";
+    await sync();
+    await click();
+    expect(sent()).toBe(report);
+    await live("02h\x1b[Hcomplete");
+    expect(text()[0]).toBe("complete");
+    // A delayed duplicate must not undo the resumed tracking mode.
+    await act(async () => deliverFrame("\x1b[?1000l", offset));
+    await current();
+    await click();
+    expect(sent()).toBe(report.repeat(2));
+  });
+
+  it("rejects clicks during and across real channel reordering and after channel end", async () => {
+    const callbacks = new Map<number, (packet: unknown) => void>();
+    vi.stubGlobal("__TAURI_INTERNALS__", {
+      transformCallback(callback: (packet: unknown) => void) {
+        callbacks.set(++mocks.nextChannel, callback);
+        return mocks.nextChannel;
+      },
+      unregisterCallback: (id: number) => callbacks.delete(id),
+    });
+    await startApp();
+    const send = callbacks.get(mocks.channels.get(sessionId).id)!;
+    const start = new TextEncoder().encode(mocks.raw).length;
+    const first = dataFrame("a", start);
+    const second = dataFrame("b", start + 1);
+    mocks.raw += "ab";
+    await pointer("pointerdown");
+    send({ index: 1, message: second });
+    await act(async () => { send({ index: 0, message: first }); });
+    await current();
+    await pointer("pointerup");
+    expect(sent()).toBe("");
+    await click();
+    expect(sent()).toBe(report);
+    const third = dataFrame("c", start + 2);
+    const fourth = dataFrame("d", start + 3);
+    mocks.raw += "cd";
+    send({ index: 3, message: fourth });
+    await click();
+    expect(sent()).toBe(report);
+    await act(async () => { send({ index: 2, message: third }); });
+    await current();
+    await click();
+    expect(sent()).toBe(report.repeat(2));
+    send({ index: 4, end: true });
+    await click();
+    expect(sent()).toBe(report.repeat(2));
+  });
+
+  it("does not fetch scrollback on window return for a plain shell", async () => {
+    await mount();
+    const before = scrollbackReads();
+    const state = vi.spyOn(document, "visibilityState", "get");
+    state.mockReturnValue("hidden");
+    await act(async () => { document.dispatchEvent(new Event("visibilitychange")); });
+    await act(async () => output("parked-shell"));
+    state.mockReturnValue("visible");
+    await act(async () => { document.dispatchEvent(new Event("visibilitychange")); });
+    await current();
+    expect(text()).toContain("parked-shell");
+    expect(scrollbackReads()).toBe(before);
+  });
+
+  it.each([false, true])("waits for a retried window visibility update before trusting the tail (queued = %s)", async queued => {
+    const term = await startApp();
+    const state = vi.spyOn(document, "visibilityState", "get");
+    state.mockReturnValue("hidden");
+    await act(async () => { document.dispatchEvent(new Event("visibilitychange")); });
+    if (queued) await act(async () => output("\x1b[Hparked"));
+    const before = scrollbackReads();
+    const invoke = mocks.invoke.getMockImplementation()!;
+    let attempts = 0;
+    let resume!: () => void;
+    const blocked = new Promise<void>(resolve => { resume = resolve; });
+    mocks.invoke.mockImplementation(async (command, ...args) => {
+      if (command === "set_frontend_visible" && args[0]?.visible) {
+        if (++attempts === 1) throw new Error("synthetic visibility failure");
+        await blocked;
+      }
+      return invoke(command, ...args);
+    });
+    try {
+      state.mockReturnValue("visible");
+      await act(async () => { document.dispatchEvent(new Event("visibilitychange")); });
+      await vi.waitFor(() => expect(attempts).toBe(2));
+      expect(scrollbackReads()).toBe(before);
+      term.focus();
+      await click();
+      expect(sent()).toBe("");
+      mocks.raw += disable + "\x1b[?1049lshell";
+    } finally { resume(); }
+    await current();
+    expect(term.buffer.active.type).toBe("normal");
+    await click();
+    expect(sent()).toBe("");
+  });
+
+  it.each([true, false])("checks the final hidden output before allowing clicks (missing exit = %s)", async missing => {
+    const term = await startApp();
+    const state = vi.spyOn(document, "visibilityState", "get");
+    const show = async (visible: boolean) => {
+      state.mockReturnValue(visible ? "visible" : "hidden");
+      await act(async () => { document.dispatchEvent(new Event("visibilitychange")); });
+    };
+    await show(false);
+    await act(async () => output("\x1b[Hparked"));
+    if (missing) mocks.raw += disable + "\x1b[?1049lshell";
+    const pending = pauseCommand("get_session_scrollback");
+    try {
+      await show(true);
+      await pending.wait();
+      term.focus();
+      await click();
+      expect(sent()).toBe("");
+    } finally { pending.release(); state.mockRestore(); }
+    await current();
+    expect(term.buffer.active.type).toBe(missing ? "normal" : "alternate");
+    await click();
+    expect(sent()).toBe(missing ? "" : report);
+  });
+
+  it.each([true, false])("drains the full hidden budget before checking a truncated ring (lost tail = %s)", async missing => {
+    const term = await startApp();
+    const state = vi.spyOn(document, "visibilityState", "get");
+    state.mockReturnValue("hidden");
+    await act(async () => { document.dispatchEvent(new Event("visibilitychange")); });
+    const block = "\x00".repeat(64 * 1024);
+    await act(async () => { for (let index = 0; index < 16; index++) output(block); });
+    if (missing) mocks.raw += disable + "\x1b[?1049lshell";
+    mocks.offset = mocks.raw.length - 256 * 1024;
+    mocks.raw = mocks.raw.slice(mocks.offset);
+    const before = scrollbackReads();
+    state.mockReturnValue("visible");
+    await act(async () => { document.dispatchEvent(new Event("visibilitychange")); });
+    await vi.waitFor(() => expect(scrollbackReads()).toBeGreaterThan(before), { timeout: 3000 });
+    await current();
+    expect(term.buffer.active.type).toBe(missing ? "normal" : "alternate");
+    term.focus();
+    await click();
+    expect(sent()).toBe(missing ? "" : report);
+  });
+
+  it("does not grant clicks from an unknown legacy replay", async () => {
+    mocks.persistedEnd = undefined;
+    mocks.raw = alternate + enable + "old";
+    await mount();
+    terminal().focus();
+    await click();
+    expect(sent()).toBe("");
+    await live(enable);
+    await click();
+    expect(sent()).toBe(report);
+  });
+
+  it.each([true, false])("separates saved mouse requests in a new tearout window (live = %s)", async enabled => {
+    const prefix = alternate + enable + "\u65e5\u672c\u8a9e\x1b[?1000;100";
+    mocks.persistedEnd = new TextEncoder().encode(prefix).length;
+    mocks.raw = prefix + "6h" + alternate + (enabled ? enable : "") + "new";
+    const transfer = expectTearoutAttachments([sessionId]);
+    try {
+      await transfer.prepared;
+      await mount();
+      await transfer.ready;
+      expect(terminal().buffer.active.type).toBe("alternate");
+      terminal().focus();
+      await click();
+      expect(sent()).toBe(enabled ? report : "");
+    } finally { transfer.dispose(); }
+  });
+
+  it("restores a background-started shell outside the saved alternate screen", async () => {
+    const saved = alternate + enable + "previous";
+    mocks.persistedEnd = new TextEncoder().encode(saved).length;
+    mocks.raw = saved + "shell";
+    await mount();
+    expect(terminal().buffer.active.type).toBe("normal");
+    expect(text()).toContain("shell");
+    terminal().focus();
+    await click();
+    expect(sent()).toBe("");
+  });
+
+  it("preserves an incomplete live alternate screen request after a saved screen", async () => {
+    const saved = alternate + enable + "previous";
+    mocks.persistedEnd = new TextEncoder().encode(saved).length;
+    mocks.raw = saved + "\x1b[?104";
+    await mount();
+    await live("9h" + enable);
+    expect(terminal().buffer.active.type).toBe("alternate");
+    terminal().focus();
+    await click();
+    expect(sent()).toBe(report);
+  });
+
+  it("keeps the live part of a split control after a saved prefix", async () => {
+    const invoke = mocks.invoke.getMockImplementation()!;
+    mocks.invoke.mockImplementation(async (cmd, ...args) => cmd === "has_persisted_scrollback" || invoke(cmd, ...args));
+    mocks.alive = false;
+    mocks.raw = "saved";
+    mocks.persistedEnd = new TextEncoder().encode(mocks.raw).length;
+    mocks.raw += "\x1b[2";
+    await mount();
+    await live("J\x1b[Hnew");
+    expect(text()[0]).toBe("new");
+  });
+
+  it("recovers the live request from the first full snapshot in a tearout destination", async () => {
+    mocks.raw = alternate + enable + "\x1b[Hfirst";
+    const transfer = expectTearoutAttachments([sessionId]);
+    try {
+      await transfer.prepared;
+      await mount();
+      await transfer.ready;
+      expect(attached().map(([command]) => command)).toEqual(["tearout_attach"]);
+      terminal().focus();
+      await click();
+      expect(sent()).toBe(report);
+    } finally { transfer.dispose(); }
+  });
+
+  it("recovers an enable found only in scrollback after LRU eviction", async () => {
+    const first = await startApp();
+    await removeThroughLru();
+    await mount();
+    expect(terminal()).not.toBe(first);
+    expect(terminal().buffer.active.type).toBe("alternate");
+    terminal().focus();
+    await click();
+    expect(sent()).toBe(report);
+  });
+
+  it.each([true, false])("inherits a cached mouse request only for the same producer (same = %s)", async same => {
+    const old = await startApp();
+    await act(async () => root.render(null));
+    if (!same) mocks.producerEpoch++;
+    mocks.raw += "\x1b[Hreattached";
+    await mount();
+    expect(terminal()).toBe(old);
+    expect(text()[0]).toBe("reattached");
+    old.focus();
+    await click();
+    expect(sent()).toBe(same ? report : "");
+  });
+
+  it("drops old permission and a pending escape on a full replacement", async () => {
+    await startApp();
+    await live("\x1b[?1000;100");
+    mocks.raw = alternate + "short";
+    await sync();
+    expect(terminal().buffer.active.type).toBe("alternate");
+    await click();
+    expect(sent()).toBe("");
+    await live("6h");
+    await click();
+    expect(sent()).toBe("");
+    await live(enable);
+    await click();
+    expect(sent()).toBe(report);
+  });
+
+  it("does not use saved scrollback as an enable for the next live alternate screen", async () => {
+    const invoke = mocks.invoke.getMockImplementation()!;
+    mocks.invoke.mockImplementation(async (cmd, ...args) => cmd === "has_persisted_scrollback" || invoke(cmd, ...args));
+    mocks.alive = false;
+    mocks.raw = alternate + enable + "saved";
+    mocks.persistedEnd = new TextEncoder().encode(mocks.raw).length;
+    await mount();
+    expect(terminal().buffer.active.type).toBe("normal");
+    await live(alternate + "live");
+    terminal().focus();
+    await click();
+    expect(sent()).toBe("");
+
+    // The backend still has that saved prefix, even after xterm is evicted.
+    mocks.alive = true;
+    await removeThroughLru();
+    await mount();
+    terminal().focus();
+    expect(terminal().buffer.active.type).toBe("alternate");
+    await click();
+    expect(sent()).toBe("");
+    await live(enable);
+    await click();
+    expect(sent()).toBe(report);
+    await removeThroughLru();
+    await mount();
+    terminal().focus();
+    await click();
+    expect(sent()).toBe(report.repeat(2));
+  });
+
+  it("clears a pending press and cannot grant live mouse input from diagnostic replay", async () => {
+    vi.useFakeTimers();
+    await startApp();
+    const recorder = new PtyRecorder(sessionId, { now: () => 0 });
+    const data = new TextEncoder().encode(alternate + enable + "\x1b[Hdiagnostic");
+    recorder.record({ generation: 1, seq: 1, resync: false, scrollbackStart: 0, scrollbackEnd: data.length, data });
+    await pointer("pointerdown");
+    const replay = window.__mycmuxPtyReplay!(serializePtyRecording(recorder.finish()), sessionId);
+    await act(async () => { await vi.advanceTimersByTimeAsync(150); });
+    expect(text()[0]).toBe("diagnostic");
+    expect(isTerminalParsingCurrentOutput(sessionId)).toBe(false);
+    await pointer("pointerup");
+    await click();
+    expect(reports()).toBe("");
+    await act(async () => { await vi.advanceTimersByTimeAsync(1500); await replay; });
+    await current();
+    expect(terminal().buffer.active.type).toBe("alternate");
+    await click();
+    expect(reports()).toBe("");
+    await live(enable);
+    await click();
+    expect(reports()).toBe(report);
+  });
+
+  it.each([
+    ["saved alternate screen", "part\r\nsaved\r\n" + alternate + enable + "old", "shell", "normal", "shell"],
+    ["first live line", "fragment", "first\r\nsecond", "normal", "first"],
+    ["saved control fragment", "part\r\nsaved\r\n\x1b[?104", "9hshell", "normal", "9hshell"],
+    ["live alternate screen", "part\r\nsaved\r\n" + alternate + enable, alternate + "\x1b[Hnew", "alternate", "new"],
+  ] as const)("separates a truncated saved prefix from current bytes: %s", async (_label, saved, fresh, screen, row) => {
+    mocks.offset = 1;
+    mocks.persistedEnd = mocks.offset + new TextEncoder().encode(saved).length;
+    mocks.raw = saved + fresh;
+    await mount();
+    expect(terminal().buffer.active.type).toBe(screen);
+    expect(text()).toContain(row);
+    terminal().focus();
+    await click();
+    expect(sent()).toBe("");
+  });
+
+  it("keeps a live split control after the saved ring has been truncated", async () => {
+    const saved = "partial\r\n\u65e5\u672c\u8a9e\r\n";
+    mocks.offset = 1;
+    mocks.persistedEnd = mocks.offset + new TextEncoder().encode(saved).length;
+    mocks.raw = saved + "\x1b[?104";
+    await mount();
+    await live("9h" + enable + "\x1b[Hlive");
+    expect(terminal().buffer.active.type).toBe("alternate");
+    expect(text()[0]).toBe("live");
+    terminal().focus();
+    await click();
+    expect(sent()).toBe(report);
+  });
+
+  it("blocks the grid below a frozen recovery frame and waits for a fresh request after truncation", async () => {
+    const term = await startApp();
+    await pointer("pointerdown");
+    mocks.offset = mocks.raw.length + 1;
+    mocks.raw = "fragment\n" + alternate + enable + "\x1b[Htruncated";
+    mocks.holdCallbacks = true;
+    try {
+      await act(async () => requestSync());
+      await vi.waitFor(() => expect(mocks.held).toHaveLength(1));
+      expect(term.element!.style.opacity).toBe("0");
+      expect(host.querySelector('.xterm[aria-hidden="true"]')).not.toBeNull();
+      expect(text()[0]).toBe("truncated");
+      await pointer("pointerup");
+      await click();
+      expect(sent()).toBe("");
+    } finally {
+      mocks.holdCallbacks = false;
+      mocks.held.splice(0).forEach(done => done());
+    }
+    await current();
+    expect(term.element!.style.opacity).not.toBe("0");
+    expect(term.buffer.active.type).toBe("alternate");
+    await click();
+    expect(sent()).toBe("");
+    await live(enable);
+    await click();
+    expect(sent()).toBe(report);
+  });
+
+  it("uses the first click only to activate the pane, before the parent's pointerup capture", async () => {
+    const term = await startApp(true);
+    await act(async () => { useUiStore.setState({ activePaneId: "another-pane" }); });
+    await pointer("pointerdown");
+    expect(useUiStore.getState().activePaneId).toBe("another-pane");
+    await pointer("pointerup");
+    expect(useUiStore.getState().activePaneId).toBe(sessionId);
+    expect(reports()).toBe("");
+    term.focus();
+    await click();
+    expect(reports()).toBe(report);
+  });
+
+  it("uses the first click only to return focus from a different control", async () => {
+    const term = await startApp();
+    const control = document.createElement("input");
+    host.append(control);
+    control.focus();
+    expect(document.activeElement).toBe(control);
+    expect(useUiStore.getState().activePaneId).toBe(sessionId);
+    await pointer("pointerdown");
+    term.focus(); // The mousedown following pointerdown normally does this.
+    await pointer("pointerup");
+    expect(reports()).toBe("");
+    await click();
+    expect(reports()).toBe(report);
+  });
+
+  it.each([false, true])("cancels a press interrupted by a search field, including focus return: %s", async returnFocus => {
+    const term = await startApp();
+    const search = document.createElement("input");
+    search.type = "search";
+    host.append(search);
+    await pointer("pointerdown");
+    await act(async () => search.focus());
+    expect(document.activeElement).toBe(search);
+    if (returnFocus) await act(async () => term.focus());
+    await pointer("pointerup");
+    expect(reports()).toBe("");
+    if (!returnFocus) await act(async () => term.focus());
+    await click();
+    expect(reports()).toBe(report);
+  });
+
+  it("preserves terminal search opened during a press when the pane receives the release", async () => {
+    vi.useFakeTimers();
+    await startApp(true);
+    await act(async () => vi.advanceTimersByTimeAsync(600));
+    await pointer("pointerdown");
+    await act(async () => window.dispatchEvent(new CustomEvent(TERMINAL_SEARCH_EVENT, { detail: { sessionId } })));
+    const search = host.querySelector<HTMLInputElement>("[data-terminal-search] input")!;
+    expect(search).toBeTruthy();
+    expect(document.activeElement).toBe(search);
+    await pointer("pointerup");
+    await act(async () => vi.advanceTimersByTimeAsync(600));
+    expect(reports()).toBe("");
+    expect(document.activeElement).toBe(search);
+  });
+
+  it("checks the existing composition view even when its start event was missed", async () => {
+    const term = await startApp();
+    const view = term.element!.querySelector(".composition-view")!;
+    view.classList.add("active");
+    await click();
+    view.classList.remove("active");
+    await pointer("pointerdown");
+    view.classList.add("active");
+    await pointer("pointerup");
+    expect(sent()).toBe("");
+    view.classList.remove("active");
+    await click();
+    expect(sent()).toBe(report);
+  });
+
+  it("ignores the grid and textarea behind the composition view, including both IME transitions", async () => {
+    const term = await startApp();
+    const textarea = term.textarea!;
+    const view = term.element!.querySelector(".composition-view")!;
+    expect(view.parentNode).toBe(textarea.parentNode);
+    const compose = (type: "compositionstart" | "compositionend") =>
+      textarea.dispatchEvent(new CompositionEvent(type, { bubbles: true }));
+    compose("compositionstart");
+    expect(view.classList.contains("active")).toBe(true);
+    await click();
+    await pointerAt(textarea, "pointerdown", "pointerup");
+    await pointer("pointerdown");
+    compose("compositionend");
+    await pointer("pointerup");
+    await pointer("pointerdown");
+    compose("compositionstart");
+    compose("compositionend");
+    await pointer("pointerup");
+    expect(reports()).toBe("");
+    await click();
+    expect(reports()).toBe(report);
+  });
+
+  it("rejects a repaint hold both during the click and entirely between down and up", async () => {
+    vi.useFakeTimers();
+    const term = await startApp(false, "codex");
+    const advance = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+    const hold = async () => {
+      window.dispatchEvent(new Event("mycmux:terminal-layout-change"));
+      await advance(25);
+      expect(term.element!.style.opacity).toBe("0");
+    };
+    await advance(400);
+    term.resize(88, 24);
+    await hold();
+    await click();
+    expect(reports()).toBe("");
+    await advance(400);
+    expect(term.element!.style.opacity).not.toBe("0");
+    // Both endpoints see the same 96-column geometry and an exposed screen.
+    term.resize(96, 24);
+    await pointer("pointerdown");
+    await hold();
+    await advance(200);
+    expect(term.element!.style.opacity).not.toBe("0");
+    await pointer("pointerup");
+    expect(reports()).toBe("");
+    await click();
+    expect(reports()).toBe(report);
+  });
+});
+
 
 function captureHtmlPreviews() {
   const previews: string[] = [];

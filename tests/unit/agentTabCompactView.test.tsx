@@ -104,7 +104,7 @@ describe("compact conversation tab boundaries", () => {
     expect(host.querySelector(".cmux-archive-notice")).toBeNull();
   });
 
-  it("A-4 collapses the empty tab note while keeping the dashboard composer unchanged", async () => {
+  it("A-4 collapses the empty tab note and omits the redundant dashboard target", async () => {
     const card = composerCard();
     const inputRef = createRef<HTMLTextAreaElement>();
     await act(async () => root.render(<div className="terminal-transcript-panel--tab"><ReplyComposer card={card} inputRef={inputRef} mentionTargets={[card]} tabSessionId={card.tab.sessionId} showSuggestions={false} /></div>));
@@ -122,7 +122,8 @@ describe("compact conversation tab boundaries", () => {
     }
     await act(async () => root.render(<div className="cmux-dashboard-view"><ReplyComposer card={card} inputRef={inputRef} mentionTargets={[card]} showSuggestions={false} /></div>));
     expect(host.querySelector(".cmux-dashboard-composer-note")).toBeNull();
-    expect(host.querySelector(".cmux-dashboard-composer-target")).not.toBeNull();
+    expect(host.querySelector(".cmux-dashboard-composer-target")).toBeNull();
+    expect(host.querySelector("textarea")?.getAttribute("aria-description")).toBe("送信先：Target");
   });
 
   it("A-5 confines every CSS selector to the tab or its surface/fallback", () => {

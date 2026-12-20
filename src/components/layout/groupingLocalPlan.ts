@@ -2,6 +2,7 @@ import { fallbackAttributeGrouping } from "./attributeGrouping";
 import { paneRegistry } from "../../lib/paneEvidence";
 import { useAiSettingsStore } from "../../stores/aiSettingsStore";
 import { evidenceAnalysis, evidenceRole } from "./evidenceGrouping";
+import { withGroupingParents } from "../../lib/groupingParents";
 import { cachedEvidenceScan } from "../../lib/paneEvidence";
 import { reconcileSplitColumnsForPanes } from "../../lib/layoutColumns";
 import { TAB_SWEEP_IDLE_MS } from "./tabSweep";
@@ -527,5 +528,5 @@ export function buildLocalGroupingAnalysis(
 ): GroupingAnalysisResult | null {
   void attentionByTabId;
   return scan.tabs.length || options.requestedStrategy
-    ? withRequestedGroupingPlan(evidenceAnalysis(cachedEvidenceScan(scan)), options.requestedStrategy) : null;
+    ? withRequestedGroupingPlan(evidenceAnalysis(withGroupingParents(cachedEvidenceScan(scan))), options.requestedStrategy) : null;
 }

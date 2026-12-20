@@ -31,6 +31,7 @@ describe("dashboard minimap width store", () => {
       useDashboardViewStore,
     } = await loadStore();
 
+    useDashboardViewStore.getState().toggleMinimapCollapsed();
     useDashboardViewStore.getState().setMinimapWidth(0);
     expect(useDashboardViewStore.getState().minimapWidth).toBe(DASHBOARD_MINIMAP_MIN_WIDTH);
     useDashboardViewStore.getState().setMinimapWidth(-200);
@@ -72,6 +73,7 @@ describe("dashboard minimap width store", () => {
   it("distinguishes automatic compact sizing from an explicit width after reload", async () => {
     const { dashboardPanelWidths, useDashboardViewStore } = await loadStore();
     const width = 958;
+    useDashboardViewStore.getState().toggleMinimapCollapsed();
     expect(dashboardPanelWidths(width, useDashboardViewStore.getState().minimapWidth).minimapWidth).toBe(208);
     useDashboardViewStore.getState().setMinimapWidth(336, width);
     const restored = await loadStore();
@@ -82,12 +84,25 @@ describe("dashboard minimap width store", () => {
 });
 
 describe("compact minimap collapse preferences and geometry", () => {
+  it("prioritizes the conversation on first open without changing saved preferences", async () => {
+    setViewportWidth(390);
+    const initial = await loadStore();
+    expect(initial.useDashboardViewStore.getState()).toMatchObject({ minimapCollapsed: true, sessionListCollapsed: true });
+    expect(localStorage.getItem(initial.DASHBOARD_MINIMAP_COLLAPSED_STORAGE_KEY)).toBeNull();
+    setViewportWidth(1280);
+    expect((await loadStore()).useDashboardViewStore.getState()).toMatchObject({ minimapCollapsed: true, sessionListCollapsed: false });
+    localStorage.setItem(initial.DASHBOARD_MINIMAP_STORAGE_KEY, "350");
+    expect((await loadStore()).useDashboardViewStore.getState()).toMatchObject({ minimapCollapsed: false, minimapWidth: 350 });
+  });
+
   it("restores the right rail independently of the list and preferred width", async () => {
     const {
       DASHBOARD_MINIMAP_COLLAPSED_STORAGE_KEY, DASHBOARD_MINIMAP_STORAGE_KEY,
       DASHBOARD_SESSION_LIST_COLLAPSED_STORAGE_KEY, useDashboardViewStore,
     } = await loadStore();
     expect(DASHBOARD_MINIMAP_COLLAPSED_STORAGE_KEY).toBe("mycmux:dashboard-minimap-collapsed");
+    expect(useDashboardViewStore.getState().minimapCollapsed).toBe(true);
+    useDashboardViewStore.getState().toggleMinimapCollapsed();
     expect(useDashboardViewStore.getState().minimapCollapsed).toBe(false);
     useDashboardViewStore.getState().setMinimapWidth(400);
     useDashboardViewStore.getState().toggleMinimapCollapsed();

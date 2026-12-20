@@ -85,6 +85,36 @@ async function copySelection(): Promise<void> {
 }
 
 describe("terminal focus restoration after newer non-terminal selection", () => {
+  it.each(["session", "pane"])("keeps a newer search in the same pane during a %s restore", async method => {
+    const input = document.createElement("input");
+    input.type = "search";
+    terminalInput.closest("[data-dnd-pane-id]")!.append(input);
+    if (method === "session") focusController.focusSessionSoon("terminal-session");
+    else focusController.focusPaneSoon("terminal");
+    input.focus();
+    await act(async () => vi.advanceTimersByTimeAsync(600));
+    expect(document.activeElement).toBe(input);
+    expect(useUiStore.getState().activePaneId).toBe("terminal-session");
+    focusController.focusSessionSoon("terminal-session");
+    await act(async () => vi.advanceTimersByTimeAsync(600));
+    expect(document.activeElement).toBe(terminalInput);
+  });
+
+  it("stops an outstanding retry when a rename field takes focus before the second attempt", async () => {
+    const input = document.createElement("input");
+    host.append(input);
+    terminalInput.blur();
+    canFocus = false;
+    focusController.focusSessionSoon("terminal-session");
+    await act(async () => vi.advanceTimersByTimeAsync(0));
+    expect(focus).toHaveBeenCalledOnce();
+    canFocus = true;
+    input.focus();
+    await act(async () => vi.advanceTimersByTimeAsync(600));
+    expect(document.activeElement).toBe(input);
+    expect(focus).toHaveBeenCalledOnce();
+  });
+
   it.each(["absent", "missing-write"])("skips stale DOM clipboard fallback when the API is %s", async kind => {
     Object.defineProperty(navigator, "clipboard", { configurable: true, value: kind === "absent" ? undefined : {} });
     vi.spyOn(document, "hasFocus").mockReturnValue(true);
@@ -108,6 +138,26 @@ describe("terminal focus restoration after newer non-terminal selection", () => 
     await act(async () => { complete(); await vi.advanceTimersByTimeAsync(600); });
     expect(document.activeElement).toBe(search); expect(useUiStore.getState().activePaneId).toBe("online-session");
     expect(execCommand).not.toHaveBeenCalled();
+  });
+
+  it.each(["resolve", "reject"])("keeps same-pane search when a delayed copy finishes: %s", async outcome => {
+    let finish!: () => void;
+    writeText.mockImplementation(() => new Promise<void>((resolve, reject) => {
+      finish = outcome === "resolve" ? resolve : () => reject(new Error("clipboard unavailable"));
+    }));
+    vi.spyOn(document, "hasFocus").mockReturnValue(true);
+    const execCommand = vi.fn(() => true);
+    Object.defineProperty(document, "execCommand", { configurable: true, value: execCommand });
+    const input = document.createElement("input");
+    input.type = "search";
+    terminalInput.closest("[data-dnd-pane-id]")!.append(input);
+    await copySelection();
+    await act(async () => vi.advanceTimersByTimeAsync(50));
+    input.focus();
+    await act(async () => { finish(); await vi.advanceTimersByTimeAsync(600); });
+    expect(execCommand).not.toHaveBeenCalled();
+    expect(document.activeElement).toBe(input);
+    expect(useUiStore.getState().activePaneId).toBe("terminal-session");
   });
 
   it("cancels a genuinely scheduled allowInactive retry after Online selection", async () => {

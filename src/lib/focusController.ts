@@ -1,5 +1,6 @@
 import { useUiStore } from "../stores/uiStore";
 import { useWorkspaceListStore } from "../stores/workspaceListStore";
+import { isNonTerminalEditor } from "./keybindings";
 
 export type FocusSource =
   | "hover"
@@ -158,7 +159,7 @@ export function createFocusControllerCore(options: FocusControllerCoreOptions) {
       }
       if (source === "pointer" && action === "abort") {
         state.pendingPointer = null;
-        options.focusSession?.(options.getActiveSessionId?.() ?? null);
+        if (intent.focus !== false) options.focusSession?.(options.getActiveSessionId?.() ?? null);
         return;
       }
       if (source === "wheel" || action === "observe") {
@@ -498,6 +499,7 @@ function cancelFocusRetries(owner: string): void {
 
 function trackFocusRetry(owner: string, onCancelled?: () => void) {
   const ownerWindow = window;
+  const focusedAtRequest = ownerWindow.document?.activeElement;
   const timers = new Set<number>();
   const frames = new Set<number>();
   let active = true;
@@ -528,6 +530,11 @@ function trackFocusRetry(owner: string, onCancelled?: () => void) {
     if (!isLive()) { cancel(); return; }
     // A callback that throws ends the retry, as it did before cancellation existed.
     const run = (): void => {
+      const focused = ownerWindow.document?.activeElement;
+      if (focused !== focusedAtRequest && isNonTerminalEditor(focused)) {
+        cancel();
+        return;
+      }
       try { callback(); } catch (error) { finish(); throw error; }
     };
     const timer = ownerWindow.setTimeout(() => {

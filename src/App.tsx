@@ -56,6 +56,7 @@ import { connectStallStore } from "./stores/stallStore";
 import { connectDispatchWatchdog } from "./stores/dispatchWatchdogStore";
 import { startAutoPaneNaming, stopAutoPaneNaming } from "./lib/autoPaneNaming";
 import { IS_MAC } from "./lib/keybindings";
+import { routeReplyImageDrop } from "./components/dashboard/replyImages";
 import { handleTerminalPathDrop } from "./components/terminal/terminalPathDrop";
 import { installReloadDraftPersistence } from "./lib/reloadDrafts";
 
@@ -321,6 +322,7 @@ function App() {
 
       // Find the terminal pane under the drop position
       const el = document.elementFromPoint(cssX, cssY);
+      if (routeReplyImageDrop(paths, el)) return;
       await handleTerminalPathDrop(paths, el);
     });
 

@@ -80,6 +80,21 @@ afterEach(async () => {
 });
 
 describe("AttentionCards", () => {
+  it("keeps the empty state for a first read failure with no question", async () => {
+    bridgeMocks.attentionListCards.mockResolvedValue([]);
+    useAskQuestionStore.getState().clearScreen("pty-a", "read_failure");
+    await act(async () => root.render(<AttentionCards {...actionHandlers().actions} />));
+    expect(container.querySelector("[data-ask-question-session]")).toBeNull();
+    expect(container.querySelector("[data-attention-empty]")).not.toBeNull();
+    expect(useAskQuestionStore.getState().bySession["pty-a"].stopReason).toBe("read_failure");
+    await act(async () => {
+      ingestAskQuestionLines("pty-a", askFixtures.single, Date.now() + 1, 1);
+      useAskQuestionStore.getState().clearScreen("pty-a", "read_failure", Date.now() + 2);
+    });
+    expect(container.textContent).toContain(dashboardStrings.askQuestionStopReason("read_failure"));
+    expect(container.querySelector("[data-attention-empty]")).toBeNull();
+  });
+
   it.each(["throw", "reject"])("reports a synchronous or rejected action error (%s) and permits retry", async (failure) => {
     bridgeMocks.attentionListCards.mockResolvedValue([actionCard("retry-error", {
       type: "openSession", session: { type: "pty", pty_session_id: "pty-a" },

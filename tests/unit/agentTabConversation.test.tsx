@@ -104,7 +104,7 @@ beforeEach(() => {
   useLiveBriefStore.getState().reset();
   useLiveBriefStore.setState({ briefsBySession: { [sessionId]: brief() }, eventsBySession: { [sessionId]: events() }, eventsFetchedAtBySession: { [sessionId]: Date.now() } });
   useDashboardViewStore.setState({ open: false, userTurnRequests: {}, userTurnRequestSeq: 0 });
-  useComposerStore.setState({ draftBySession: {}, mentionTokensBySession: {}, commandKindBySession: {}, dashboardOptimisticMessagesBySession: {}, dashboardRetryBySession: {} });
+  useComposerStore.setState({ draftBySession: {}, mentionTokensBySession: {}, commandKindBySession: {}, questionGuardBySession: {}, dashboardOptimisticMessagesBySession: {}, dashboardRetryBySession: {} });
   useAgentTabViewStore.setState({ views: {} });
   useUiStore.setState({ activePaneId: sessionId });
   input = createRef<HTMLTextAreaElement>();
@@ -231,6 +231,131 @@ describe("full-tab conversation", () => {
     const terminal = host.querySelector<HTMLButtonElement>(".agent-tab-terminal-required")!;
     expect(terminal.textContent).toBe(agentTabStrings.terminalRequired);
     await act(async () => terminal.click()); expect(onTerminal).toHaveBeenCalledTimes(1);
+  });
+  it("offers just one terminal action after a passive first read failure with a pending question", async () => {
+    const pending = brief({ operationalState: "needsHuman", pendingPrompt: "Allow operation?", pendingInputKind: "permission", pendingOptions: [{ id: "yes", label: "Allow" }], promptEventId: "question", promptHash: "hash" });
+    useLiveBriefStore.setState({ briefsBySession: { [sessionId]: pending } });
+    useAskQuestionStore.getState().clearScreen(sessionId, "read_failure");
+    await render();
+    const area = host.querySelector(".agent-tab-conversation-question")!;
+    expect(area.textContent).toContain("Allow operation?");
+    expect(area.textContent).not.toContain("端末の準備");
+    expect(area.querySelector(".cmux-dashboard-qcard-result")).toBeNull();
+    expect(area.querySelectorAll("button")).toHaveLength(1);
+    await act(async () => area.querySelector<HTMLButtonElement>(".agent-tab-terminal-required")!.click());
+    expect(onTerminal).toHaveBeenCalledTimes(1);
+    expect(mocks.send).not.toHaveBeenCalled();
+    expect(mocks.invoke).not.toHaveBeenCalledWith("send_intervention", expect.anything());
+  });
+  it("sends once in the tab after selecting an empty answer and switching conversations", async () => {
+    useLiveBriefStore.setState({ briefsBySession: { [sessionId]: brief({ operationalState: "needsHuman",
+      pendingInputKind: "freeText", pendingPrompt: "Which?", promptEventId: "q", promptHash: "hash" }) } });
+    await render();
+    await act(async () => input.current!.click());
+    expect(useComposerStore.getState().commandKindBySession[sessionId]).toBe("answer-forward");
+    await act(async () => useLiveBriefStore.setState({ briefsBySession: { [sessionId]: brief({ agentSessionId: "B" }) } }));
+    expect(host.textContent).not.toContain("会話が替わりました");
+    await act(async () => useComposerStore.getState().setDraft(sessionId, "task B"));
+    await key(input.current!, "Enter");
+    expect(mocks.send).toHaveBeenCalledTimes(1);
+    expect(mocks.send).toHaveBeenCalledWith("pane.send_text", expect.objectContaining({
+      sessionId, text: expect.stringContaining("task B"), enter: true,
+    }));
+    expect(mocks.invoke).not.toHaveBeenCalledWith("send_intervention", expect.anything());
+  });
+  it.each(["choice", "terminal"])("resumes ordinary input once after Other is resolved by %s", async source => {
+    useLiveBriefStore.setState({ briefsBySession: { [sessionId]: brief({ operationalState: "needsHuman",
+      pendingInputKind: "choice", pendingPrompt: "Which?", pendingOptions: [{ id: "a", label: "A" }],
+      promptEventId: "choice", promptHash: "hash" }) } });
+    mocks.invoke.mockResolvedValue({ type: "confirmed" });
+    await render();
+    await act(async () => host.querySelector<HTMLButtonElement>(".cmux-dashboard-qcard-other")!.click());
+    expect(useComposerStore.getState().commandKindBySession[sessionId]).toBe("answer-forward");
+    if (source === "choice") {
+      await act(async () => host.querySelector<HTMLButtonElement>(".cmux-dashboard-qcard-option")!.click());
+      expect(mocks.invoke).toHaveBeenCalledWith("send_intervention", expect.objectContaining({ action: { type: "choose", optionId: "a" } }));
+    } else {
+      await render({ visible: false });
+    }
+    await act(async () => useLiveBriefStore.setState({ briefsBySession: { [sessionId]: brief({
+      operationalState: "ready", ptyInputRevision: 2, briefRevision: 2,
+    }) } }));
+    if (source === "terminal") await render();
+    expect(host.querySelector("[data-dashboard-question]")).toBeNull();
+    await act(async () => useComposerStore.getState().setDraft(sessionId, "next task"));
+    await key(input.current!, "Enter");
+    expect(mocks.send).toHaveBeenCalledTimes(1);
+    expect(mocks.send).toHaveBeenCalledWith("pane.send_text", expect.objectContaining({ sessionId,
+      text: expect.stringContaining("next task"), enter: true }));
+    expect(mocks.invoke.mock.calls.filter(([cmd]) => cmd === "send_intervention")).toHaveLength(source === "choice" ? 1 : 0);
+    expect(useComposerStore.getState().commandKindBySession[sessionId]).toBe("plain");
+    expect(useComposerStore.getState().questionGuardBySession[sessionId]).toBeUndefined();
+  });
+
+  it("keeps a pre-question draft on automatic focus when returning to the tab", async () => {
+    const question = brief({ operationalState: "needsHuman", pendingInputKind: "freeText",
+      pendingPrompt: "Reply here", promptEventId: "arrived", promptHash: "hash" });
+    mocks.invoke.mockResolvedValue({ type: "confirmed" });
+    await render();
+    await act(async () => useComposerStore.getState().setDraft(sessionId, "earlier draft"));
+    await render({ visible: false, active: false });
+    await act(async () => useLiveBriefStore.setState({ briefsBySession: { [sessionId]: question } }));
+    await render();
+    const field = input.current!;
+    expect(document.activeElement).toBe(field);
+    await key(field, "Enter");
+    expect(mocks.invoke).not.toHaveBeenCalledWith("send_intervention", expect.anything());
+    expect(mocks.send).not.toHaveBeenCalled();
+    expect(field.value).toBe("earlier draft");
+    expect(host.querySelector(".cmux-dashboard-composer-note")?.textContent).toContain("入力欄を選び直");
+    // A Tab that already moved to a button does not authorize a later focus request.
+    await act(async () => {
+      field.dispatchEvent(new KeyboardEvent("keydown", { key: "Tab", bubbles: true }));
+      host.querySelector<HTMLButtonElement>(".cmux-dashboard-qcard-other")!.focus();
+      field.focus();
+      field.dispatchEvent(new KeyboardEvent("keyup", { key: "Tab", bubbles: true }));
+    });
+    await key(field, "Enter");
+    expect(mocks.invoke).not.toHaveBeenCalledWith("send_intervention", expect.anything());
+    expect(field.value).toBe("earlier draft");
+    await act(async () => field.click());
+    await key(field, "Enter");
+    expect(mocks.invoke.mock.calls.filter(([cmd]) => cmd === "send_intervention")).toHaveLength(1);
+  });
+
+  it.each(["new answer", "other", "Tab"])("sends the tab answer on Enter after %s", async origin => {
+    const pending = brief({ operationalState: "needsHuman", pendingInputKind: origin === "other" ? "choice" : "freeText",
+      pendingPrompt: "Reply here", promptEventId: "question", promptHash: "hash", pendingOptions: [{ id: "a", label: "A" }] });
+    mocks.invoke.mockResolvedValue({ type: "confirmed" });
+    await render();
+    const field = input.current!;
+    await act(async () => {
+      field.focus();
+      if (origin !== "new answer") useComposerStore.getState().setDraft(sessionId, "draft");
+    });
+    await act(async () => useLiveBriefStore.setState({ briefsBySession: { [sessionId]: pending } }));
+    if (origin === "other") {
+      await act(async () => host.querySelector<HTMLButtonElement>(".cmux-dashboard-qcard-other")!.click());
+      expect(useComposerStore.getState().questionGuardBySession[sessionId]).toEqual({
+        agentKind: pending.agentKind, agentSessionId: pending.agentSessionId, questionId: "question", revision: 1,
+      });
+    }
+    if (origin === "Tab") {
+      const previous = host.querySelector<HTMLButtonElement>(".cmux-dashboard-qcard-other")!;
+      await act(async () => {
+        previous.focus();
+        previous.dispatchEvent(new KeyboardEvent("keydown", { key: "Tab", bubbles: true }));
+        field.focus();
+        field.dispatchEvent(new KeyboardEvent("keyup", { key: "Tab", bubbles: true }));
+      });
+    }
+    await act(async () => useComposerStore.getState().setDraft(sessionId, "my answer"));
+    await key(field, "Enter", { isComposing: true });
+    expect(mocks.invoke).not.toHaveBeenCalledWith("send_intervention", expect.anything());
+    await key(field, "Enter");
+    expect(mocks.invoke).toHaveBeenCalledWith("send_intervention", expect.objectContaining({ action: { type: "replyText", text: "my answer" } }));
+    expect(mocks.send).not.toHaveBeenCalled();
+    expect(field.value).toBe("");
   });
   it("keeps a slash-shaped answer on the existing intervention route", async () => {
     useLiveBriefStore.setState({ briefsBySession: { [sessionId]: brief({
@@ -379,7 +504,10 @@ describe("full-tab conversation", () => {
     expect(mocks.invoke.mock.calls.filter(([command]) => command === "open_transcript_history")).toHaveLength(1);
     expect(host.textContent).toContain("archive response");
   });
-  it("backs off failed reads at 3, 6, 12, 24, 48, 60 and 60 seconds and resets after success", async () => {
+  it.each([
+    ["recordMissing", 3000],
+    ["readError", 5000],
+  ] as const)("backs off %s at 1.5, 3 and then at most %i ms and resets after success", async (error, limit) => {
     vi.useFakeTimers();
     const reader = traceReader();
     setupArchive();
@@ -389,14 +517,14 @@ describe("full-tab conversation", () => {
     mocks.invoke.mockImplementation(async (command, ...args) => {
       if (command === "open_transcript_history") {
         times.push(Date.now());
-        if (failed) throw new Error("recordMissing");
+        if (failed) throw new Error(error);
       }
       return healthy(command, ...args);
     });
     await render({ kind: "claude" });
     await act(async () => vi.advanceTimersByTimeAsync(0));
     expect(times).toHaveLength(1);
-    for (const delay of [3000, 6000, 12000, 24000, 48000, 60000, 60000]) {
+    for (const delay of [1500, 3000, limit, limit, limit, limit, limit]) {
       const before = times.length;
       await act(async () => vi.advanceTimersByTimeAsync(delay - 1));
       expect(times).toHaveLength(before);
@@ -405,14 +533,14 @@ describe("full-tab conversation", () => {
       expect(times.at(-1)! - times.at(-2)!).toBe(delay);
     }
     failed = false;
-    await act(async () => vi.advanceTimersByTimeAsync(60_000));
+    await act(async () => vi.advanceTimersByTimeAsync(limit));
     await act(async () => vi.advanceTimersByTimeAsync(20));
     await render({ kind: "claude" });
     expect(panel()).not.toBeNull();
     failed = true;
     await act(async () => reader().freeze("permissionDenied"));
     const before = times.length;
-    await act(async () => vi.advanceTimersByTimeAsync(2999));
+    await act(async () => vi.advanceTimersByTimeAsync(1499));
     expect(times).toHaveLength(before);
     await act(async () => vi.advanceTimersByTimeAsync(1));
     expect(times).toHaveLength(before + 1);
@@ -424,13 +552,15 @@ describe("full-tab conversation", () => {
     await renderReadableArchive();
     await act(async () => { useComposerStore.getState().setDraft(sessionId, "draft in progress"); input.current!.focus(); });
     const previousPanel = panel(), previousInput = input.current;
+    const previousRows = reader().snapshot.items;
     let complete!: (page: TranscriptPage) => void;
     const healthy = mocks.invoke.getMockImplementation()!;
     mocks.invoke.mockImplementation((command, ...args) => command === "open_transcript_history"
       ? new Promise(resolve => { complete = resolve; }) : healthy(command, ...args));
     await act(async () => reader().reopen());
     expect(reader().snapshot.status).toBe("opening");
-    expect(reader().snapshot.items).toHaveLength(0);
+    expect(previousRows).toHaveLength(1);
+    expect(reader().snapshot.items).toBe(previousRows);
     expect(panel()).toBe(previousPanel);
     expect(host.textContent).toContain("archive response");
     expect(input.current).toBe(previousInput); expect(input.current!.value).toBe("draft in progress");
@@ -442,6 +572,19 @@ describe("full-tab conversation", () => {
     await act(async () => vi.advanceTimersByTimeAsync(20));
     expect(host.textContent).toContain("updated archive response");
     expect(panel()).toBe(previousPanel); expect(document.activeElement).toBe(previousInput);
+  });
+  it("keeps an already readable tab during a temporary loss of brief telemetry", async () => {
+    vi.useFakeTimers();
+    setupArchive();
+    await renderReadableArchive();
+    const previousPanel = panel();
+    const previousInput = input.current;
+    for (const telemetryHealth of ["unavailable", "unlinked", "ended"] as const) {
+      await act(async () => useLiveBriefStore.setState({ briefsBySession: { [sessionId]: brief({ agentKind: "claude", telemetryHealth }) } }));
+      expect(panel()).toBe(previousPanel);
+      expect(input.current).toBe(previousInput);
+      expect(host.textContent).toContain("archive response");
+    }
   });
   it("removes the retained conversation immediately when the descriptor changes", async () => {
     vi.useFakeTimers();
@@ -462,11 +605,12 @@ describe("full-tab conversation", () => {
     await act(async () => vi.advanceTimersByTimeAsync(20));
     expect(host.textContent).toContain("new binding response");
   });
-  it.each(["missing", "unsupported", "unreadable", "empty", "partial"])("clears retained rows after a confirmed %s fallback", async reason => {
+  it.each(["missing", "unsupported", "unreadable", "empty", "partial"])("replaces rows only after a successful read (%s)", async reason => {
     vi.useFakeTimers();
     const reader = traceReader();
     setupArchive();
     await renderReadableArchive();
+    const previous = panel();
     const healthy = mocks.invoke.getMockImplementation()!;
     mocks.invoke.mockImplementation(async (command, ...args) => {
       if (command === "open_transcript_history") {
@@ -479,15 +623,29 @@ describe("full-tab conversation", () => {
     });
     await act(async () => reader().reopen());
     await act(async () => vi.advanceTimersByTimeAsync(20));
-    expect(host.querySelector(`[data-agent-tab-fallback="${reason}"]`)).not.toBeNull();
-    expect(panel()).toBeNull();
+    const readFailed = reason !== "empty" && reason !== "partial";
+    if (readFailed) {
+      expect(reader().snapshot.error).toBe(
+        reason === "missing" ? "recordMissing" : reason === "unsupported" ? "unsupportedAgent" : "permissionDenied",
+      );
+      expect(host.querySelector("[data-agent-tab-fallback]")).toBeNull();
+      expect(panel()).toBe(previous);
+      expect(host.textContent).toContain("archive response");
+    } else {
+      expect(host.querySelector(`[data-agent-tab-fallback="${reason}"]`)).not.toBeNull();
+      expect(panel()).toBeNull();
+      expect(host.textContent).not.toContain("archive response");
+    }
     let complete!: (page: TranscriptPage) => void;
     mocks.invoke.mockImplementation((command, ...args) => command === "open_transcript_history"
       ? new Promise(resolve => { complete = resolve; }) : healthy(command, ...args));
     await act(async () => reader().reopen());
-    expect(reader().snapshot.status).toBe("opening"); expect(panel()).toBeNull();
-    await act(async () => complete(archivePage()));
+    expect(reader().snapshot.status).toBe("opening");
+    expect(panel()).toBe(readFailed ? previous : null);
+    await act(async () => complete(archivePage({ items: [archiveItem("assistant", 0, "recovered conversation")] })));
     await act(async () => vi.advanceTimersByTimeAsync(20));
+    expect(host.textContent).toContain("recovered conversation");
+    expect(host.textContent).not.toContain("archive response");
   });
   it("provides explicit wrapping rules for 181, 360 and 720px without changing overlay mode classes", async () => {
     const css = readFileSync(resolve(import.meta.dirname, "../../src/components/terminal/AgentTabConversation.css"), "utf8");

@@ -569,10 +569,11 @@ export default function WebPaneController() {
           overlay.left < hostBounds.x + hostBounds.width && overlay.right > hostBounds.x
           && overlay.top < hostBounds.y + hostBounds.height && overlay.bottom > hostBounds.y)
           ? null : hostBounds;
-        const key = `${frameKey(bounds)}:${shortcutsSignature}`;
+        const tab = descriptorsRef.current.find((candidate) => candidate.tabId === tabId);
+        const park = bounds === null && (tab?.webBackground === true || readingRef.current.has(tabId));
+        const key = `${park ? "parked" : frameKey(bounds)}:${shortcutsSignature}`;
         frameParts.push(`${tabId}:${key}`);
 
-        const tab = descriptorsRef.current.find((candidate) => candidate.tabId === tabId);
         if ((bounds || tab?.webBackground) && !createdRef.current.has(tabId) && !openingRef.current.has(tabId) && !failedRef.current.has(tabId)) {
           openingRef.current.add(tabId);
           recordPerf("webpane.create.queued", tabId);
@@ -620,7 +621,6 @@ export default function WebPaneController() {
           // A background tab is parked off-screen rather than hidden: a hidden
           // WebView2 pauses requestAnimationFrame and Gemini's streamed answer
           // never reaches the DOM (2026-09-07).
-          const park = bounds === null && (tab?.webBackground === true || readingRef.current.has(tabId));
           enqueue(tabId, () => (park
             ? updateWebPane(tabId, null, false, forwardedShortcuts, { park: true })
             : updateWebPane(tabId, bounds, bounds !== null, forwardedShortcuts)));

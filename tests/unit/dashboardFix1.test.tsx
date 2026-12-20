@@ -43,35 +43,35 @@ function facts(item: DashboardCardModel) {
   return buildAttentionFactCards([{ sessionId: item.tab.sessionId, label: item.label, brief: item.brief, noUpdateMinutes: 45, now: item.now }]);
 }
 describe("FIX-1 dashboard reproductions", () => {
-  it("F4 an omitted background start cannot be proved absent by a visible end_turn", () => {
+  it("F4 an unknown background alone does not override a visible end_turn", () => {
     const item = card({ brief: brief({ autonomy: { ...brief().autonomy!, backgroundState: "unknown" } }) });
-    expect(resolveDisplayState(item)).toBe("running"); expect(facts(item)).toEqual([]);
+    expect(resolveDisplayState(item)).toBe("done"); expect(facts(item)).toEqual([]);
   });
-  it("H2 F4 background uncertainty expires at thirty minutes from the last event, regardless of fresh reads", () => {
+  it("H2 F4 background uncertainty does not delay a known completion", () => {
     const uncertain = brief({ autonomy: { ...brief().autonomy!, backgroundState: "unknown" }, updatedAt: NOW + 24 * 60 * 60_000, lastSuccessfulReadAt: NOW + 24 * 60 * 60_000 });
     const early = card({ brief: uncertain, now: NOW + 29 * 60_000 + 59_000 });
-    expect(resolveDisplayState(early)).toBe("running");
-    expect(groupCardsByAttentionSection([early]).needsReview).toEqual([]);
+    expect(resolveDisplayState(early)).toBe("done");
+    expect(groupCardsByAttentionSection([early]).needsReview).toEqual([early]);
     const ended = card({ brief: uncertain, now: NOW + 30 * 60_000 });
     expect(resolveDisplayState(ended)).toBe("done");
     expect(groupCardsByAttentionSection([ended]).needsReview).toEqual([ended]);
   });
-  it("H2 unknown turns fall back to the original no-boundary rule at thirty minutes", () => {
+  it("H2 an unknown turn does not establish work or an overdue task", () => {
     const uncertain = brief({ autonomy: { ...brief().autonomy!, turnState: "unknown" } });
     const early = card({ brief: uncertain, now: NOW + 29 * 60_000 + 59_000, noUpdateMinutes: 29 });
-    expect(resolveDisplayState(early)).toBe("running");
+    expect(resolveDisplayState(early)).toBe("idle");
     expect(facts(early)).toEqual([]);
     const expired = card({ brief: uncertain, now: NOW + 30 * 60_000, noUpdateMinutes: 30 });
     const baseline = { ...expired, brief: { ...uncertain, autonomy: undefined } };
     expect(resolveDisplayState(expired)).toBe(resolveDisplayState(baseline));
-    expect(resolveDisplayState(expired)).toBe("noUpdate");
+    expect(resolveDisplayState(expired)).toBe("idle");
     expect(facts(expired)).toEqual(facts(baseline));
     expect(facts(expired)[0].kind).toBe("noUpdate");
   });
-  it.each(["openToolCount", "armedBackgroundCount", "pendingNotificationCount"] as const)("H2 does not expire known %s after twenty-four hours", field => {
+  it.each(["openToolCount", "armedBackgroundCount", "pendingNotificationCount"] as const)("H2 distinguishes active work and undelivered %s after twenty-four hours", field => {
     const known = brief({ autonomy: { ...brief().autonomy!, turnState: "unknown", backgroundState: "unknown", [field]: 1 } });
     const item = card({ brief: known, now: NOW + 24 * 60 * 60_000, noUpdateMinutes: 24 * 60 });
-    expect(resolveDisplayState(item)).toBe("running");
+    expect(resolveDisplayState(item)).toBe(field === "pendingNotificationCount" ? "idle" : "running");
     expect(groupCardsByAttentionSection([item]).needsReview).toEqual([]);
     expect(facts(item)).toEqual([]);
   });
@@ -88,7 +88,7 @@ describe("FIX-1 dashboard reproductions", () => {
     // retain their original zero-pending / done expectations.
     const ambiguous = scenario.name === "J3 dequeue A before enqueue B then user A and late-ID remove B";
     expect(final.expected.pendingNotificationCount).toBe(ambiguous ? 1 : 0);
-    expect(final.display).toBe(ambiguous ? "running" : "done");
+    expect(final.display).toBe("done");
   });
   it("F5 manual completion survives late turn_duration and clears only for a new turn", () => {
     const markedAt = NOW + 1000;
@@ -100,10 +100,10 @@ describe("FIX-1 dashboard reproductions", () => {
     const next = brief({ autonomy: { ...brief().autonomy!, turnState: "active", turnStartedAt: NOW + 18_000 }, lastEventAt: NOW + 18_000 });
     expect(resolveDisplayState(buildDashboardCards([workspace()], { ...common, briefsBySession: { s: next } })[0])).toBe("running");
   });
-  it("F6 queued terminal notification stays working through the gap before model delivery", () => {
+  it("F6 queued terminal notification does not reopen a completed turn", () => {
     const item = card({ brief: brief({ autonomy: { ...brief().autonomy!, pendingNotificationCount: 1 } }) });
-    expect(resolveDisplayState(item)).toBe("running");
-    expect(groupCardsByAttentionSection([item]).needsReview).toEqual([]); expect(facts(item)).toEqual([]);
+    expect(resolveDisplayState(item)).toBe("done");
+    expect(groupCardsByAttentionSection([item]).needsReview).toEqual([item]); expect(facts(item)).toEqual([]);
   });
   it.each(["ended", "pty_dead", "ptyAlive"] as const)("F12 a %s child with a live parent and done attention is stopped", cause => {
     const health = cause === "ended" ? "ended" : "unlinked";
@@ -128,14 +128,14 @@ describe("FIX-1 dashboard reproductions", () => {
     expect(applyDashboardFilters(items, { query: "", workspaceId: null, needsHumanOnly: true, agentKind: null }).map(item => item.tab.id)).toEqual(["answer", "error"]);
     expect(groupCardsByAttentionSection(items).needsReview.map(item => item.tab.id)).toEqual(["error", "done", "noUpdate"]);
   });
-  it.each(["grok", "claude", "codex"])("F15 %s without autonomy retains baseline quiet/done behavior", kind => {
+  it.each(["grok", "claude", "codex"])("F15 %s without autonomy uses process evidence only for Grok", kind => {
     const legacy = brief({ agentKind: kind, autonomy: undefined });
-    expect(resolveDisplayState(card({ brief: legacy, noUpdateMinutes: 4 }))).toBe("running");
+    expect(resolveDisplayState(card({ brief: legacy, noUpdateMinutes: 4 }))).toBe(kind === "grok" ? "running" : "idle");
     const quiet = card({ brief: legacy, noUpdateMinutes: 5 });
-    expect(resolveDisplayState(quiet)).toBe("noUpdate"); expect(groupCardsByAttentionSection([quiet]).needsReview).toEqual([quiet]);
+    expect(resolveDisplayState(quiet)).toBe(kind === "grok" ? "noUpdate" : "idle"); expect(groupCardsByAttentionSection([quiet]).needsReview).toEqual(kind === "grok" ? [quiet] : []);
     expect(facts(quiet)).toHaveLength(1);
     expect(resolveDisplayState(card({ brief: legacy, operationalState: "idle", attentionCategory: "done", noUpdateMinutes: 0 }))).toBe("done");
-    expect(resolveDisplayState(card({ brief: legacy, attentionCategory: "done", noUpdateMinutes: 10 }))).toBe("noUpdate");
+    expect(resolveDisplayState(card({ brief: legacy, attentionCategory: "done", noUpdateMinutes: 10 }))).toBe(kind === "grok" ? "noUpdate" : "done");
   });
   it("F15 renders legacy Grok no-output as review while an observed active turn remains working", async () => {
     const container = document.createElement("div"); const root = createRoot(container);

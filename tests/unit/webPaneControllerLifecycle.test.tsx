@@ -461,6 +461,45 @@ describe("WebPaneController lifecycle", () => {
     expect(apiMocks.createWebPane).toHaveBeenCalledTimes(1);
   });
 
+  it.each(["reading", "background"])("reconciles %s changes while the web tab stays covered", async mode => {
+    const frames: FrameRequestCallback[] = [];
+    vi.stubGlobal("requestAnimationFrame", (callback: FrameRequestCallback) => frames.push(callback));
+    const runFrame = async () => {
+      await act(async () => { frames.shift()?.(performance.now()); });
+    };
+    const setMode = async (enabled: boolean) => {
+      await act(async () => {
+        if (mode === "reading") {
+          useWebPaneTranscriptStore.setState({ readingTabIds: enabled ? ["web-tab"] : [] });
+        } else {
+          const workspace = workspaceWithWebTab();
+          workspace.panes[0].tabs[1].webBackground = enabled;
+          useWorkspaceListStore.setState({ workspaces: [workspace] });
+        }
+      });
+      await runFrame();
+    };
+    await act(async () => root.render(<WebPaneController />));
+    const host = document.createElement("div");
+    host.dataset.webPaneHostTabId = "web-tab";
+    host.getBoundingClientRect = () => new DOMRect(10, 10, 800, 600);
+    container.appendChild(host);
+    await runFrame();
+    expect(apiMocks.createWebPane).toHaveBeenCalledTimes(1);
+    host.remove();
+    await runFrame();
+    expect(apiMocks.updateWebPane).toHaveBeenLastCalledWith("web-tab", null, false, expect.any(Array));
+    apiMocks.updateWebPane.mockClear();
+    await setMode(true);
+    await runFrame();
+    expect(apiMocks.updateWebPane).toHaveBeenCalledExactlyOnceWith("web-tab", null, false, expect.any(Array), { park: true });
+    apiMocks.updateWebPane.mockClear();
+    await setMode(false);
+    await runFrame();
+    expect(apiMocks.updateWebPane).toHaveBeenCalledExactlyOnceWith("web-tab", null, false, expect.any(Array));
+    expect(apiMocks.createWebPane).toHaveBeenCalledTimes(1);
+  });
+
   it("parks -- never hides -- a pane the dashboard is reading", async () => {
     // Hiding pauses the page (that is why background tabs are parked), and a
     // paused page stops updating the DOM the dashboard reader walks: the Web

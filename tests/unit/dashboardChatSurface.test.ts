@@ -33,6 +33,25 @@ describe("dashboard chat surface boundary", () => {
     expect(surface).toContain("prefers-reduced-motion: reduce");
   });
 
+  it("uses the UI face for chat, monospace for code, and a static reduced-motion indicator", () => {
+    const rules = new Map<string, string>();
+    postcss.parse(surface).walkRules(rule => {
+      const parent = rule.parent;
+      const reduced = parent?.type === "atrule" && parent.params.includes("prefers-reduced-motion");
+      const key = (reduced ? "reduced " : "") + rule.selector;
+      rules.set(key, (rules.get(key) ?? "") + rule.toString());
+    });
+    const body = rules.get(".cmux-dashboard-view .cmux-dashboard-chat-column-body");
+    expect(body).toContain("--cmux-dash-body-font: var(--cmux-font-ui)");
+    for (const part of ["code", "inline-code"]) {
+      expect(rules.get(".cmux-dashboard-view .cmux-dashboard-markdown-" + part)).toContain("var(--cmux-font-mono)");
+    }
+    const dot = ".cmux-dashboard-view .cmux-dashboard-thinking > span";
+    expect(rules.get(dot)).toContain("animation: cmux-spin");
+    expect(rules.get("reduced " + dot)).toContain("animation: none");
+    expect(rules.get("reduced " + dot)).toContain("background: var(--cmux-accent-text)");
+  });
+
   it("keeps the local typography and geometry tokens free of self references", () => {
     postcss.parse(surface).walkDecls((declaration) => {
       if (!declaration.prop.startsWith("--")) return;

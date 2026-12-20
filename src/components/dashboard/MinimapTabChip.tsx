@@ -68,7 +68,7 @@ export function MinimapTabChip({ chip, workspaceId, paneId, selected, open, colu
 }) {
   const { beginPointerDrag, shouldSuppressClick } = usePaneDragSource();
   const dragItem = usePaneDragStore((state) => state.item);
-  const labels = stateLabels(displayState);
+  const labels = stateLabels(displayState, !!chip.mark);
   const dormantDescription = chip.declared ? undefined : dormantAgentDescription(chip.mark);
   const agentColor = chip.mark?.color.fg;
   const label = chip.label;

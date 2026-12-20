@@ -1,3 +1,4 @@
+import { migrateSurfaceOpacity } from "../lib/theme/readingSurfaces";
 /**
  * The one answer to "is the app compositing as glass right now?".
  *
@@ -17,12 +18,14 @@ import { useLayoutEffect } from "react";
 import { create } from "zustand";
 
 import { resolveEffectiveMediaActive, type WallpaperCache } from "../lib/wallpaperCache";
-import { useThemeStore } from "./themeStore";
+import { displayedBackground, useThemeStore } from "./themeStore";
 import type { ThemeBackgroundSettings } from "../types";
 
 interface CompositionState {
   /** True when chrome and terminals should paint as glass over a wallpaper. */
   mediaActive: boolean;
+  /** RGB of the scene through a low-opacity light terminal. */
+  terminalBackdrop?: string;
 }
 
 /**
@@ -79,27 +82,8 @@ export function getEffectiveMediaActive(): boolean {
   return useCompositionStore.getState().mediaActive;
 }
 
-// Transparent terminal backgrounds retain the theme's RGB channels. xterm
-// ignores alpha when measuring contrast, so its reference is the theme color
-// in both glass and opaque modes; CSS still composites the wallpaper beneath.
-export const TERMINAL_MIN_CONTRAST_DARK = 7;
-export const TERMINAL_MIN_CONTRAST_LIGHT = 4.5;
-// xterm compares against theme RGB, while the real glass backdrop is a wallpaper
-// composite. Leave headroom: Geppaku + Monterey + frosted measured 3.95 -> 5.53.
-export const TERMINAL_MIN_CONTRAST_LIGHT_MEDIA = 5.5;
-
-/**
- * The contrast policy, in one place. Live theme updates, cached reattach and
- * cold init all call this, so a terminal cannot end up on a different rule
- * than its neighbour.
- */
-export function resolveMinimumContrastRatio(input: {
-  mediaActive: boolean;
-  isLight: boolean;
-}): number {
-  if (!input.isLight) return TERMINAL_MIN_CONTRAST_DARK;
-  return input.mediaActive ? TERMINAL_MIN_CONTRAST_LIGHT_MEDIA : TERMINAL_MIN_CONTRAST_LIGHT;
-}
+export * from "../lib/theme/terminalContrast";
+import { resolveMinimumContrastRatio } from "../lib/theme/terminalContrast";
 
 export interface TerminalAppearance {
   mediaActive: boolean;
@@ -113,6 +97,7 @@ export function resolveTerminalAppearance(input: {
   mediaActive: boolean;
   isLight: boolean;
   terminalOpacity: number;
+  backdrop?: string;
 }): TerminalAppearance {
   return {
     mediaActive: input.mediaActive,
@@ -134,7 +119,8 @@ export function readLiveTerminalAppearance(): TerminalAppearance {
   const themeState = useThemeStore.getState();
   return resolveTerminalAppearance({
     mediaActive: getEffectiveMediaActive(),
+    backdrop: useCompositionStore.getState().terminalBackdrop,
     isLight: themeState.theme.colorScheme === "light",
-    terminalOpacity: themeState.themeTweaks.background.terminalOpacity,
+    terminalOpacity: migrateSurfaceOpacity(themeState.theme, displayedBackground(themeState)).terminalOpacity,
   });
 }

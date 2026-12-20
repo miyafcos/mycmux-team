@@ -2,6 +2,12 @@ import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import type { ITheme } from "@xterm/xterm";
 import { describe, expect, it } from "vitest";
+import { THEMES } from "../../src/components/theme/themeDefinitions";
+import { HANABI_SCENES } from "../../src/lib/hanabiScenes";
+import { DEFAULT_THEME_BACKGROUND } from "../../src/lib/themeBackgrounds";
+import { backgroundPixel } from "../../src/lib/theme/surfaceInk";
+import { compositeOver } from "../../src/lib/theme/oklab";
+import { resolveTerminalTheme } from "../../src/components/terminal/terminalOptions";
 import { contrastRatio } from "../../src/components/theme/colorContrast";
 import { ANSI_KEYS, withAnsiContrastFloor } from "../../src/components/terminal/terminalThemeColors";
 import {
@@ -127,4 +133,22 @@ describe("terminal minimum contrast policy", () => {
       minimumContrastRatio: 7,
     });
   });
+});
+
+it("uses the scene composite as xterm's invisible reference for thin light terminals", () => {
+  for (const theme of THEMES.filter(t => t.colorScheme === "light")) {
+    for (const scene of HANABI_SCENES) {
+      const sky = backgroundPixel(theme, { ...DEFAULT_THEME_BACKGROUND, mode: "scene", sceneId: scene.id });
+      for (const opacity of [0, 0.15, 0.25]) {
+        const ref = compositeOver(theme.terminal.background, opacity, sky);
+        const colors = resolveTerminalTheme(theme.terminal, opacity, true, ref);
+        expect(colors.background).toMatch(/, 0\)$/);
+        for (const key of ["foreground", ...ANSI_KEYS] as const) {
+          expect(contrastRatio(colors[key]!, ref), [theme.id, scene.id, opacity, key].join("/"))
+            .toBeGreaterThanOrEqual(CONTRAST_TARGET);
+        }
+        expect(resolveMinimumContrastRatio({ mediaActive: true, isLight: true, backdrop: ref })).toBe(7);
+      }
+    }
+  }
 });

@@ -39,7 +39,8 @@ def test_read_requires_parsing_without_changing_buffer_existence_callers():
     pane = socket.split('async function readPane(', 1)[1].split('export async function readPaneTail', 1)[0]
     assert 'lines: await readPaneTail(sessionId, args?.lines, preferHeadless)' in pane
     snapshot = socket.split('async function readPaneSnapshot(', 1)[1].split('async function waitForTypedTextToSettle', 1)[0]
-    assert 'const read = readPaneTail(sessionId, SEND_CONFIRM_LINES, preferHeadless || !targetMounted);' in snapshot
+    assert 'const lines = imageDeadline === undefined ? SEND_CONFIRM_LINES : IMAGE_PASTE_LINES;' in snapshot
+    assert 'const read = readPaneTail(sessionId, lines, preferHeadless || !targetMounted);' in snapshot
 
 
 def test_readiness_is_tied_to_a_terminal_and_actual_parse_not_the_write_timeout():

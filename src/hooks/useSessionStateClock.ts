@@ -73,3 +73,9 @@ export function useSessionStateClock(enabled = true): number {
   const atTick = useSyncExternalStore(enabled ? subscribe : inactive, snapshot, serverSnapshot);
   return Math.max(atTick, Date.now());
 }
+
+// Shared 15-second signal for lists. Nothing is scheduled per row or tab.
+const listSnapshot = () => Math.floor(now / 15_000);
+export function useSessionStateTick(enabled: boolean): number {
+  return useSyncExternalStore(enabled ? subscribe : inactive, listSnapshot, serverSnapshot);
+}

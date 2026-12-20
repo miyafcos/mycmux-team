@@ -15,6 +15,7 @@ use super::archive_projection::{bounded_value, check_identity, project, turn_key
 use super::adapter::{CodexInjectionProbe, is_injected_user_text};
 use super::archive_scan::{Budget, Direction, Next, Scan, Scanner, Span, BLOCK, STRUCTURED_BYTES, io_error, read_span};
 use super::sha256_hex;
+use super::archive_images::{self, Compact, Picture, MAX_ENCODED, MAX_IMAGE_LINE};
 
 const REPLY_BYTES: usize = 512 * 1024;
 const PREVIEW_BYTES: usize = 8 * 1024;
@@ -45,7 +46,13 @@ pub struct Item {
     pub tool: Option<String>,
     pub target: Option<String>,
     pub aliases: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<ImageItem>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wrapped_paste: Option<bool>,
 }
+#[derive(Clone, Debug, Serialize)]
+pub struct ImageItem { pub id: String, pub mime: String, pub index: usize }
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Diagnostic { pub reason: String, pub source_start: String, pub source_end: String }
@@ -58,6 +65,7 @@ pub struct Page {
     pub items: Vec<Item>,
     pub older_cursor: Option<String>,
     pub newer_cursor: Option<String>,
+    pub start_cursor: Option<String>,
     pub latest_cursor: Option<String>,
     pub scan_continuation: Option<String>,
     pub reached_start: bool,
@@ -89,6 +97,7 @@ enum Token {
     Page { generation: String, fence: u64, anchor: String, direction: Direction, position: Position },
     Continue { job: String },
     VerifyBody { job: String },
+    Image { generation: String, start: u64, end: u64, hash: String, data: (u64, u64), mime: String },
     Body { generation: String, start: u64, end: u64, slot: u32, raw: bool, hash: String, #[serde(default,skip_serializing_if="Option::is_none")] part: Option<(u64,u64)> },
 }
 
@@ -140,13 +149,14 @@ struct Opened {
 }
 struct Candidate { item: Item, digest: Option<String>, suppressed: bool }
 struct ContextJob { search: Scan, reset: Option<u64>, turn: Option<String>, turn_seen: bool, ready: bool, replay: Scan, context: PairContext }
+struct ImageCheck { span: Span, at: u64, hash: Sha256, line: archive_images::Line }
 struct RawCheck { span: Span, at: u64, hash: Sha256, probe: IdentityProbe }
 struct BodyCheck { id: String, reference: String, at: u64, offset: usize, hash: Sha256 }
 struct Job {
     id: String, base: String, direction: Direction, fence: u64, anchor: String,
     start: Position, position: Position, scan: Scan, limit: usize,
     items: Vec<Candidate>, bytes: usize, done: bool,
-    context: Option<ContextJob>, raw: Option<RawCheck>,
+    context: Option<ContextJob>, raw: Option<RawCheck>, image: Option<ImageCheck>,
 }
 struct TailSearch { id: String, base: String, generation: String, fence: u64, anchor: String, position: Position, eof: u64, at: u64 }
 struct Reader {
@@ -193,6 +203,9 @@ pub fn page(owner: &str, request: PageRequest) -> Result<Page, String> { state()
 pub fn refresh(owner: &str, id: &str, after: &str) -> Result<Page, String> { state().refresh(owner, id, after) }
 pub fn close(owner: &str, id: &str) { state().close(owner, id); }
 pub fn close_window(owner: &str) { state().close_window(owner); }
+pub fn image(owner: &str, descriptor: &Descriptor, item_id: &str) -> Result<Vec<u8>, String> {
+    state().image(owner, descriptor, item_id)
+}
 pub fn body(owner: &str, id: &str, body_ref: &str, cursor: Option<&str>) -> Result<BodyPage, String> { state().body(owner, id, body_ref, cursor) }
 
 impl ArchiveState {
@@ -349,7 +362,7 @@ impl Reader {
     }
     fn empty(&self, continuation: Option<String>, reason: &str) -> Page {
         let (generation, fence) = self.opened.as_ref().map(|o| (o.source.generation.clone(), o.fence)).unwrap_or_default();
-        Page { reader_id: self.id.clone(), source_generation: generation, snapshot_end: fence.to_string(), items: Vec::new(), older_cursor: None, newer_cursor: None, latest_cursor: None, scan_continuation: continuation, reached_start: false, reached_fence: false, diagnostics: vec![Diagnostic { reason: reason.into(), source_start: "0".into(), source_end: fence.to_string() }] }
+        Page { reader_id: self.id.clone(), source_generation: generation, snapshot_end: fence.to_string(), items: Vec::new(), older_cursor: None, newer_cursor: None, start_cursor: None, latest_cursor: None, scan_continuation: continuation, reached_start: false, reached_fence: false, diagnostics: vec![Diagnostic { reason: reason.into(), source_start: "0".into(), source_end: fence.to_string() }] }
     }
     fn initial(&mut self, state: &ArchiveState) -> Result<Page, String> {
         let mut budget = Budget::new();
@@ -417,7 +430,7 @@ impl Reader {
     }
     fn start_job(&mut self, base: String, direction: Direction, fence: u64, anchor: String, position: Position, limit: usize) {
         let scan = if direction == Direction::Older { Scan::older(position.boundary) } else { Scan::newer(position.boundary) };
-        self.job = Some(Job { id: Uuid::new_v4().to_string(), base, direction, fence, anchor, start: position.clone(), position, scan, limit, items: Vec::new(), bytes: 0, done: false, context: None, raw: None });
+        self.job = Some(Job { id: Uuid::new_v4().to_string(), base, direction, fence, anchor, start: position.clone(), position, scan, limit, items: Vec::new(), bytes: 0, done: false, context: None, raw: None, image: None });
     }
     fn advance(&mut self) -> Result<Page, String> {
         self.advance_budget(&mut Budget::new())
@@ -440,6 +453,7 @@ impl Reader {
             older_cursor: if ready && !reached_start { Some(cursor(Direction::Older, older_pos)) } else { None },
             // Always retain a forward anchor, including at the current fence.
             newer_cursor: if ready { Some(cursor(Direction::Newer, newer_pos)) } else { None },
+            start_cursor: ready.then(|| cursor(Direction::Newer, Position::at(0))),
             latest_cursor: if ready { Some(cursor(Direction::Older, Position::at(job.fence))) } else { None },
             scan_continuation: if ready { None } else { Some(self.encode(Token::Continue { job: job.id.clone() })) }, reached_start, reached_fence,
             diagnostics: if ready { if self.opened.as_ref().unwrap().incomplete { vec![Diagnostic { reason:"incompleteRecord".into(),source_start:self.opened.as_ref().unwrap().fence.to_string(),source_end:self.opened.as_ref().unwrap().length.to_string() }] }else{Vec::new()} } else { vec![Diagnostic { reason: "contextPending".into(), source_start: job.position.boundary.to_string(), source_end: job.fence.to_string() }] } };
@@ -448,6 +462,27 @@ impl Reader {
     }
     fn collect(&mut self, job: &mut Job, budget: &mut Budget) -> Result<(), String> {
         while !job.done && budget.available() && !self.closed.load(Ordering::SeqCst) {
+            if let Some(image) = &mut job.image {
+                let len = ((image.span.end - image.at) as usize).min(BLOCK).min(budget.remaining);
+                let bytes = read_bytes(&mut self.opened.as_mut().unwrap().file, image.at, len)?;
+                image.at += len as u64;
+                budget.remaining -= len;
+                image.hash.update(&bytes);
+                if image.line.feed(&bytes) {
+                    if image.at < image.span.end { continue; }
+                    let image = job.image.take().unwrap();
+                    if let Some(record) = image.line.finish() {
+                        self.project_record(job, image.span, record, &hex::encode(image.hash.finalize()))?;
+                        continue;
+                    }
+                }
+                // Preserve the original identity/injection probe, including its
+                // independently addressable tool blocks, for exceptional records.
+                job.image = None;
+                let span = Span { start: job.position.boundary, end: job.position.record_end.unwrap() };
+                job.raw = Some(RawCheck { span, at: span.start, hash: Sha256::new(), probe: IdentityProbe::projection(job.direction, job.position.slot) });
+                continue;
+            }
             if let Some(raw) = &mut job.raw {
                 let o = self.opened.as_mut().unwrap();
                 let len = ((raw.span.end - raw.at) as usize).min(BLOCK).min(budget.remaining);
@@ -466,14 +501,14 @@ impl Reader {
                             if job.direction == Direction::Older { parts.reverse(); }
                             for (part, draft) in parts {
                                 let safe_part=Span{start:raw.span.start+part.start,end:raw.span.start+part.end};
-                                if !self.add(job, raw.span, &draft, &hash, part.end-part.start>PREVIEW_BYTES as u64, Some(safe_part))? {job.done=true;return Ok(());}
+                                if !self.add(job, raw.span, &draft, &hash, part.end-part.start>PREVIEW_BYTES as u64, Some(safe_part), &[])? {job.done=true;return Ok(());}
                                 job.position.slot=Some(draft.slot);job.position.raw_part=Some((safe_part.start,safe_part.end));
                                 if job.items.len()>=job.limit {job.done=true;return Ok(());}
                             }
                             if raw.probe.more_parts {job.done=true;return Ok(());}
                         } else {
                             let draft = Draft { slot: 0, kind: "source", text: "大きい記録・読み取れない記録（元の記録を表示）".into(), timestamp: None, call_id: None, tool: None, target: None, aliases: Vec::new(), user_form: None, legacy_index: None };
-                            if !self.add(job, raw.span, &draft, &hash, true, None)? { job.done = true; return Ok(()); }
+                            if !self.add(job, raw.span, &draft, &hash, true, None, &[])? { job.done = true; return Ok(()); }
                         }
                     }
                     self.finish_record(job, raw.span);
@@ -491,29 +526,61 @@ impl Reader {
             let raw = match read_span(&mut o.file, span, budget) { Ok(raw) => raw, Err(e) if e == "slicePending" => return Ok(()), Err(e) => return Err(e) };
             if let Some(raw) = raw {
                 if raw.iter().all(|b| b.is_ascii_whitespace()) { self.finish_record(job, span); continue; }
-                let value = match bounded_value(&raw) { Ok(v) => v, Err(_) => { job.raw = Some(RawCheck { span, at: span.start, hash: Sha256::new(), probe: IdentityProbe::projection(job.direction, job.position.slot) }); continue; } };
-                check_identity(&self.descriptor.expected_agent_kind, &self.descriptor.expected_agent_session_id, &value)?;
-                let hash = sha256_hex(&raw); validate_span(&o.source, span, &hash)?;
-                let mut drafts = project(&self.descriptor.expected_agent_kind, &value);
-                if job.direction == Direction::Older { drafts.reverse(); }
-                for draft in drafts {
-                    if job.position.slot.is_some_and(|slot| if job.direction == Direction::Older { draft.slot >= slot } else { draft.slot <= slot }) { continue; }
-                    let raw_source = draft.kind == "diagnostic";
-                    if !self.add(job, span, &draft, &hash, raw_source, None)? { job.done = true; return Ok(()); }
-                    job.position.slot = Some(draft.slot);job.position.raw_part=None;
-                    if job.items.len() >= job.limit { job.done = true; return Ok(()); }
-                }
-                self.finish_record(job, span);
+                let record = match small_record(&self.descriptor.expected_agent_kind, &raw) {
+                    Some(record) => record,
+                    None => { job.raw = Some(RawCheck { span, at: span.start, hash: Sha256::new(), probe: IdentityProbe::projection(job.direction, job.position.slot) }); continue; }
+                };
+                self.project_record(job, span, record, &sha256_hex(&raw))?;
+            } else if self.descriptor.expected_agent_kind != "codex" && span.end - span.start <= MAX_IMAGE_LINE {
+                job.image = Some(ImageCheck { span, at: span.start, hash: Sha256::new(), line: archive_images::Line::default() });
             } else { job.raw = Some(RawCheck { span, at: span.start, hash: Sha256::new(), probe: IdentityProbe::projection(job.direction, job.position.slot) }); }
         }
         Ok(())
     }
-    fn add(&self, job: &mut Job, span: Span, draft: &Draft, hash: &str, raw: bool, part: Option<Span>) -> Result<bool, String> {
+    fn project_record(&self, job: &mut Job, span: Span, record: Compact, hash: &str) -> Result<(), String> {
+        let Compact { value, pictures } = record;
+        check_identity(&self.descriptor.expected_agent_kind, &self.descriptor.expected_agent_session_id, &value)?;
+        validate_span(&self.opened.as_ref().unwrap().source, span, hash)?;
+        let mut drafts = project(&self.descriptor.expected_agent_kind, &value);
+        if !pictures.is_empty() {
+            // Keep a single user row across page boundaries. Never turn a filtered
+            // prompt into an image-only user message.
+            if !drafts.iter().any(|d| d.kind == "user") && value["message"]["content"].as_array().is_some_and(|blocks|
+                blocks.iter().all(|b| b["type"] != "text" || b["text"].as_str().is_none_or(|t| t.trim().is_empty()))) {
+                let timestamp = value["timestamp"].as_str().and_then(super::adapter::parse_timestamp);
+                drafts.insert(0, Draft { slot: 0, kind: "user", text: String::new(), timestamp, call_id: None,
+                    tool: None, target: None, aliases: Vec::new(), user_form: None, legacy_index: None });
+            }
+            if drafts.iter().any(|d| d.kind == "user") {
+                drafts.retain(|d| d.kind != "attachment" || !pictures.iter().any(|p| p.slot == d.slot));
+            }
+        }
+        if job.direction == Direction::Older { drafts.reverse(); }
+        for draft in drafts {
+            if job.position.slot.is_some_and(|slot| if job.direction == Direction::Older { draft.slot >= slot } else { draft.slot <= slot }) { continue; }
+            let images = if draft.kind == "user" { pictures.as_slice() } else { &[] };
+            if !self.add(job, span, &draft, hash, draft.kind == "diagnostic", None, images)? { job.done = true; return Ok(()); }
+            job.position.slot = Some(draft.slot); job.position.raw_part = None;
+            if job.items.len() >= job.limit { job.done = true; return Ok(()); }
+        }
+        self.finish_record(job, span);
+        Ok(())
+    }
+    fn add(&self, job: &mut Job, span: Span, draft: &Draft, hash: &str, raw: bool, part: Option<Span>, pictures: &[Picture]) -> Result<bool, String> {
         let generation = &self.opened.as_ref().unwrap().source.generation;
         let occurrence_id = format!("{}:{}:{}:{}:{}", self.descriptor.expected_agent_kind, self.descriptor.expected_agent_session_id, generation, span.start, draft.slot);
         let body_ref = (raw || draft.text.len() > PREVIEW_BYTES).then(|| self.encode(Token::Body { generation: generation.clone(), start: span.start, end: span.end, slot: draft.slot, raw, hash: hash.into(), part: part.map(|p|(p.start,p.end)) }));
-        let item = Item { occurrence_id, source_start: span.start.to_string(), source_end: span.end.to_string(), slot: draft.slot, kind: draft.kind.into(), timestamp: draft.timestamp,
-            text: prefix(&draft.text, PREVIEW_BYTES).into(), body_ref, call_id: draft.call_id.as_ref().map(|s| prefix(s,256).into()), tool: draft.tool.as_ref().map(|s| prefix(s,256).into()), target: draft.target.as_ref().map(|s| prefix(s,1024).into()),
+        let images = pictures.iter().map(|picture| {
+            let reference = self.encode(Token::Image {
+                generation: generation.clone(), start: span.start, end: span.end, hash: hash.into(),
+                data: (span.start + picture.data.start, span.start + picture.data.end), mime: picture.mime.clone(),
+            });
+            ImageItem { id: format!("{}:{reference}", self.id), mime: picture.mime.clone(), index: picture.index }
+        }).collect();
+        let wrapped_paste = (draft.kind == "user" && draft.text.len() > PREVIEW_BYTES && wrapped_paste(&draft.text)).then_some(true);
+        let preview = text_page(&draft.text, 0, PREVIEW_BYTES, wrapped_paste.is_some());
+        let item = Item { wrapped_paste, images, occurrence_id, source_start: span.start.to_string(), source_end: span.end.to_string(), slot: draft.slot, kind: draft.kind.into(), timestamp: draft.timestamp,
+            text: preview.into(), body_ref, call_id: draft.call_id.as_ref().map(|s| prefix(s,256).into()), tool: draft.tool.as_ref().map(|s| prefix(s,256).into()), target: draft.target.as_ref().map(|s| prefix(s,1024).into()),
             aliases: draft.aliases.iter().filter(|s| s.len() <= 256).take(4).cloned().chain(draft.legacy_index.map(|n|format!("{}:{}:{n}",span.start,span.end))).collect() };
         let size = serde_json::to_vec(&item).map_err(|_| "sourceChanged".to_string())?.len();
         if job.bytes + size > REPLY_BYTES - 4096 && !job.items.is_empty() { return Ok(false); }
@@ -594,6 +661,51 @@ impl Reader {
 }
 
 impl ArchiveState {
+    fn image(&self, owner: &str, descriptor: &Descriptor, item_id: &str) -> Result<Vec<u8>, String> {
+        let _admission = Admission::enter(&self.jobs)?;
+        if item_id.len() > 4096 { return Err("cursorExpired".into()); }
+        let (reader_id, reference) = item_id.split_once(':').ok_or("cursorExpired")?;
+        let reader = self.lease(owner, reader_id)?;
+        let mut r = reader.try_lock().map_err(|_| "readerBusy".to_string())?;
+        if &r.descriptor != descriptor { return Err("identityMismatch".into()); }
+        let Token::Image { generation, start, end, hash, data: (from, to), mime } = r.decode(reference)? else {
+            return Err("cursorExpired".into());
+        };
+        let (fence, anchor) = r.opened.as_ref().map(|o| (o.fence, o.anchor.clone())).ok_or("cursorExpired")?;
+        r.validate(&generation, fence, &anchor)?;
+        if start >= from || from >= to || to >= end || end > fence || end - start > MAX_IMAGE_LINE
+            || to - from > MAX_ENCODED as u64 { return Err("cursorExpired".into()); }
+        r.used = Instant::now();
+        // Only the validated user-image projection can mint this reference.
+        // Verify the whole original line (including session id and block type)
+        // while retaining just the requested range, from the same read.
+        let mut encoded = Vec::with_capacity((to - from) as usize);
+        let mut digest = Sha256::new();
+        let mut at = start;
+        while at < end {
+            if r.closed.load(Ordering::SeqCst) { return Err("cursorExpired".into()); }
+            let len = ((end - at) as usize).min(BLOCK);
+            let bytes = read_bytes(&mut r.opened.as_mut().unwrap().file, at, len)?;
+            digest.update(&bytes);
+            let next = at + len as u64;
+            if next > from && at < to {
+                encoded.extend_from_slice(&bytes[(from.max(at) - at) as usize..(to.min(next) - at) as usize]);
+            }
+            at = next;
+        }
+        if hex::encode(digest.finalize()) != hash {
+            r.opened.as_ref().unwrap().source.invalid.store(true, Ordering::SeqCst);
+            return Err("sourceChanged".into());
+        }
+        r.validate(&generation, fence, &anchor)?;
+        let data = std::str::from_utf8(&encoded).map_err(|_| "invalidImage")?;
+        let (_, bytes) = crate::commands::dashboard_attachment::decode_image(&mime, data).map_err(|_| "invalidImage")?;
+        // Bound the decoded raster too, independent of compressed byte size.
+        let size = imagesize::blob_size(&bytes).map_err(|_| "invalidImage")?;
+        if size.width.saturating_mul(size.height) > 40_000_000 { return Err("invalidImage".into()); }
+        Ok(bytes)
+    }
+
     fn body(&self, owner: &str, id: &str, body_ref: &str, cursor: Option<&str>) -> Result<BodyPage, String> {
         let _admission = Admission::enter(&self.jobs)?;
         let reader = self.lease(owner, id)?; let mut r = reader.try_lock().map_err(|_| "readerBusy".to_string())?; r.used = Instant::now();
@@ -645,17 +757,75 @@ impl ArchiveState {
             let next = offset+consumed;
             return Ok(BodyPage { text, cursor: (next < length).then(|| next.to_string()), source_text: true, validation_pending: false });
         }
+        let kind = r.descriptor.expected_agent_kind.clone();
         let o = r.opened.as_mut().unwrap();
-        if end-start > STRUCTURED_BYTES as u64 { return Err("cursorExpired".into()); }
-        let bytes = read_bytes(&mut o.file, start, (end-start) as usize)?;
-        if sha256_hex(&bytes) != hash { o.source.invalid.store(true, Ordering::SeqCst); return Err("sourceChanged".into()); }
-        let v = bounded_value(&bytes).map_err(|_| "sourceChanged".to_string())?;
+        let v = if end - start > STRUCTURED_BYTES as u64 {
+            if end - start > MAX_IMAGE_LINE { return Err("cursorExpired".into()); }
+            // A long user text can have both a body cursor and embedded images.
+            let mut line = archive_images::Line::default();
+            let mut digest = Sha256::new();
+            let mut at = start;
+            while at < end {
+                let len = ((end - at) as usize).min(BLOCK);
+                let bytes = read_bytes(&mut o.file, at, len)?;
+                digest.update(&bytes);
+                if !line.feed(&bytes) { return Err("sourceChanged".into()); }
+                at += len as u64;
+            }
+            if hex::encode(digest.finalize()) != hash { o.source.invalid.store(true, Ordering::SeqCst); return Err("sourceChanged".into()); }
+            line.finish().ok_or("sourceChanged")?.value
+        } else {
+            let bytes = read_bytes(&mut o.file, start, (end-start) as usize)?;
+            if sha256_hex(&bytes) != hash { o.source.invalid.store(true, Ordering::SeqCst); return Err("sourceChanged".into()); }
+            small_record(&kind, &bytes).ok_or("sourceChanged")?.value
+        };
         check_identity(&r.descriptor.expected_agent_kind, &r.descriptor.expected_agent_session_id, &v)?;
-        let text = project(&r.descriptor.expected_agent_kind, &v).into_iter().find(|d| d.slot == slot).map(|d| d.text).ok_or("cursorExpired".to_string())?;
+        let draft = project(&r.descriptor.expected_agent_kind, &v).into_iter().find(|d| d.slot == slot).ok_or("cursorExpired".to_string())?;
+        let text = &draft.text;
         if offset > text.len() || !text.is_char_boundary(offset) { return Err("cursorExpired".into()); }
-        let chunk = prefix(&text[offset..], BODY_BYTES); let next = offset+chunk.len();
+        let chunk = text_page(text, offset, BODY_BYTES, draft.kind == "user" && wrapped_paste(text));
+        let next = offset + chunk.len();
         Ok(BodyPage { text: chunk.into(), cursor: (next < text.len()).then(|| next.to_string()), source_text: false, validation_pending: false })
     }
+}
+
+fn small_record(kind: &str, raw: &[u8]) -> Option<Compact> {
+    if kind != "codex" && std::str::from_utf8(raw).is_ok_and(|text| text.contains(r#""data""#) && text.contains(r#""image""#)) {
+        if let Some(record) = archive_images::compact(raw) { return Some(record); }
+    }
+    bounded_value(raw).ok().map(|value| Compact { value, pictures: Vec::new() })
+}
+
+// Do not split a verified closing tag across the preview or two body pages.
+// The raw chunks still concatenate to the exact recorded text.
+fn text_page(text: &str, offset: usize, limit: usize, wrapped: bool) -> &str {
+    let rest = &text[offset..];
+    let page = prefix(rest, limit);
+    if wrapped && rest.len() > limit {
+        if let Some(end) = rest.rfind("\n</pasted_content id=\"") {
+            if end <= page.len() && end > 0 {
+                // Leave some text with the tag so the final page is not blank.
+                return prefix(rest, limit / 2);
+            }
+        }
+    }
+    page
+}
+
+// A truncated opening tag alone is not proof of a Claude paste wrapper.
+// Confirm the matching closing id before the preview loses that evidence.
+fn wrapped_paste(text: &str) -> bool {
+    let mut rest = text;
+    while let Some(marker) = rest.strip_prefix("[Image #") {
+        let Some((number, tail)) = marker.split_once(']') else { return false; };
+        if number.is_empty() || !number.bytes().all(|b| b.is_ascii_digit()) { return false; }
+        if !tail.starts_with([' ', '\n']) { return false; }
+        rest = tail.strip_prefix(' ').unwrap_or(tail);
+    }
+    let Some(open) = rest.strip_prefix("\n\n").unwrap_or(rest).strip_prefix("<pasted_content id=\"") else { return false; };
+    let Some((id, body)) = open.split_once("\">\n") else { return false; };
+    !id.is_empty() && !id.chars().any(|c| c.is_whitespace() || matches!(c, '"' | '<' | '>'))
+        && body.ends_with(&format!("\n</pasted_content id=\"{id}\">"))
 }
 
 fn prefix(text: &str, bytes: usize) -> &str { let mut end = text.len().min(bytes); while !text.is_char_boundary(end) { end -= 1; } &text[..end] }
@@ -701,13 +871,13 @@ impl JsonPrefix {
     fn character(&mut self,c:char){self.injection.push(c);if self.text.is_empty() && c.is_whitespace(){return;}if self.text.len()<256{self.text.push(c);}}
     fn feed(&mut self,b:u8){
         if let Some((mut n,count))=self.unicode.take(){
-            let Some(d)=(b as char).to_digit(16) else {self.character('�');return;};n=n*16+d;
-            if count==3{self.character(char::from_u32(n).unwrap_or('�'));}else{self.unicode=Some((n,count+1));}return;
+            let Some(d)=(b as char).to_digit(16) else {self.character('\u{fffd}');return;};n=n*16+d;
+            if count==3{self.character(char::from_u32(n).unwrap_or('\u{fffd}'));}else{self.unicode=Some((n,count+1));}return;
         }
         if self.escape{self.escape=false;match b{b'u'=>self.unicode=Some((0,0)),b'n'=>self.character('\n'),b'r'=>self.character('\r'),b't'=>self.character('\t'),b'b'=>self.character('\u{8}'),b'f'=>self.character('\u{c}'),_=>self.character(b as char)}return;}
         if b==b'\\'{self.escape=true;return;}
         if b<128 && self.utf8.is_empty(){self.character(b as char);return;}
-        self.utf8.push(b);if let Ok(s)=std::str::from_utf8(&self.utf8){let c=s.chars().next().unwrap();self.utf8.clear();self.character(c);}else if self.utf8.len()>=4{self.utf8.clear();self.character('�');}
+        self.utf8.push(b);if let Ok(s)=std::str::from_utf8(&self.utf8){let c=s.chars().next().unwrap();self.utf8.clear();self.character(c);}else if self.utf8.len()>=4{self.utf8.clear();self.character('\u{fffd}');}
     }
 }
 
@@ -898,6 +1068,7 @@ mod tests {
         let mut seen = HashMap::new();
         for _ in 0..5000 {
             for item in &result.items { seen.insert(item.occurrence_id.clone(), item.clone()); }
+            assert_eq!(result.start_cursor.is_some(), result.scan_continuation.is_none());
             let Some(cursor) = result.scan_continuation.clone() else {
                 result.items = seen.into_values().collect(); result.items.sort_by_key(|i|(i.source_start.parse::<u64>().unwrap(),i.slot)); return result;
             };
@@ -905,6 +1076,126 @@ mod tests {
         }
         panic!("non-monotonic continuation");
     }
+    const PIXEL: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/a9sAAAAASUVORK5CYII=";
+    fn picture(data: &str) -> Value {
+        json!({"type":"image","source":{"type":"base64","media_type":"image/png","data":data}})
+    }
+    fn illustrated(text: &str, images: Vec<Value>) -> Value {
+        let mut content = vec![json!({"type":"text","text":text})];
+        content.extend(images);
+        json!({"type":"user","sessionId":ID,"timestamp":"2026-12-01T00:00:00Z","message":{"content":content}})
+    }
+
+    #[test]
+    fn image_record_over_one_mib_survives_multiple_scan_slices() {
+        let archive = ArchiveState::default();
+        let mut bytes = base64::engine::general_purpose::STANDARD.decode(PIXEL).unwrap();
+        bytes.resize(STRUCTURED_BYTES, 0);
+        let data = base64::engine::general_purpose::STANDARD.encode(&bytes);
+        let text = "[Image #2] [Image #3] sample";
+        let (dir, path) = fixture("claude", &[illustrated(text, vec![picture(&data), picture(&data)])]);
+        assert!(path.metadata().unwrap().len() > super::super::archive_scan::SCAN_BYTES as u64);
+        let first = archive.open("test", descriptor("claude"), dir.path().into()).unwrap();
+        assert!(first.scan_continuation.is_some());
+        let page = drain(&archive, "test", first);
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.items[0].kind, "user");
+        assert_eq!(page.items[0].text, text);
+        assert_eq!(serde_json::to_value(&page.items[0]).unwrap()["images"].as_array().unwrap().len(), 2);
+        assert!(serde_json::to_vec(&page).unwrap().len() < PREVIEW_BYTES);
+        for image in &page.items[0].images {
+            assert!(archive.image("test", &descriptor("claude"), &image.id).unwrap() == bytes);
+        }
+    }
+
+    #[test]
+    fn image_item_id_is_bound_to_its_own_conversation() {
+        let archive = ArchiveState::default();
+        let (dir, _) = fixture("claude", &[illustrated("[Image #1]", vec![picture(PIXEL)])]);
+        let a = drain(&archive,"test",archive.open("test",descriptor("claude"),dir.path().into()).unwrap());
+        let mut other = descriptor("claude");
+        other.expected_agent_session_id = "other-conversation".into();
+        std::fs::write(dir.path().join("other-conversation.jsonl"), b"{\"type\":\"user\",\"message\":{\"content\":\"different\"}}\n").unwrap();
+        let b = drain(&archive,"test",archive.open("test",other,dir.path().into()).unwrap());
+        let item = serde_json::to_value(&a.items[0]).unwrap();
+        let id = item["images"][0]["id"].as_str().expect("the reader must issue an image item id");
+        let (owner, token) = id.split_once(':').unwrap();
+        assert_eq!(owner, a.reader_id);
+        let original = archive.lease("test", &a.reader_id).unwrap();
+        let foreign = archive.lease("test", &b.reader_id).unwrap();
+        assert!(original.lock().unwrap().decode(token).is_ok());
+        assert!(foreign.lock().unwrap().decode(token).is_err());
+    }
+
+    #[test]
+    fn image_wrapped_preview_only_hides_matching_paste_tags() {
+        let text = format!("[Image #10] [Image #11] <pasted_content id=\"abc\">\n{}\n</pasted_content id=\"abc\">", "x".repeat(PREVIEW_BYTES));
+        assert!(wrapped_paste(&text));
+        assert!(!wrapped_paste(&text.replace("</pasted_content id=\"abc", "</pasted_content id=\"xyz")));
+        assert!(!wrapped_paste(&format!("literal {text}")));
+        for limit in [PREVIEW_BYTES, BODY_BYTES] {
+            let full = format!("<pasted_content id=\"a\">\n{}\n</pasted_content id=\"a\">", "x".repeat(limit-32));
+            let first = text_page(&full, 0, limit, wrapped_paste(&full));
+            let last = text_page(&full, first.len(), limit, wrapped_paste(&full));
+            assert!(!first.contains("</pasted"));
+            assert!(last.contains("\n</pasted_content id=\"a\">"));
+            assert_eq!(format!("{first}{last}"), full);
+        }
+    }
+
+    #[test]
+    fn image_read_checks_binding_payload_and_attachment_type() {
+        let archive = ArchiveState::default();
+        let mut svg = picture("PHN2Zy8+");
+        svg["source"]["media_type"] = json!("image/svg+xml");
+        let document = json!({"type":"document","source":{"type":"base64","data":PIXEL}});
+        let records = [
+            illustrated("[Image #1] sample", vec![picture(PIXEL), document, svg]),
+            illustrated("[Image #2]", vec![picture("broken!")]),
+            illustrated("", vec![picture(PIXEL)]),
+            illustrated("[Image #4]", vec![picture("PGh0bWw+")]),
+        ];
+        let (dir, _) = fixture("claude", &records);
+        let page = drain(&archive, "test", archive.open("test", descriptor("claude"), dir.path().into()).unwrap());
+        assert_eq!(page.items.iter().map(|i| i.kind.as_str()).collect::<Vec<_>>(),
+            ["user", "attachment", "attachment", "user", "user", "user"]);
+        assert_eq!(page.items[0].images.len(), 1);
+        let id = &page.items[0].images[0].id;
+        let mut other = descriptor("claude");
+        other.expected_agent_session_id = "other".into();
+        assert_eq!(archive.image("test", &other, id).unwrap_err(), "identityMismatch");
+        assert!(archive.image("another-window", &descriptor("claude"), id).is_err());
+        assert!(archive.image("test", &descriptor("claude"), &format!("{id}0")).is_err());
+        assert!(archive.image("test", &descriptor("claude"), &page.items[1].occurrence_id).is_err());
+        let read = |n: usize| archive.image("test", &descriptor("claude"), &page.items[n].images[0].id);
+        assert_eq!(read(0).unwrap(), base64::engine::general_purpose::STANDARD.decode(PIXEL).unwrap());
+        assert_eq!(read(3).unwrap_err(), "invalidImage");
+        assert_eq!(read(4).unwrap(), read(0).unwrap());
+        assert_eq!(read(5).unwrap_err(), "invalidImage");
+    }
+
+    #[test]
+    fn image_tail_waits_for_lf_and_preserves_old_image_across_append() {
+        let archive = ArchiveState::default();
+        let (dir, path) = fixture("claude", &[illustrated("[Image #1]", vec![picture(PIXEL)])]);
+        let page = drain(&archive, "test", archive.open("test", descriptor("claude"), dir.path().into()).unwrap());
+        let text = format!("[Image #2] [Image #3] {}", "long ".repeat(2000));
+        let second = illustrated(&text, vec![picture(PIXEL), picture(&"A".repeat(STRUCTURED_BYTES + 128))]);
+        let mut file = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+        write!(file, "{second}").unwrap();
+        let after = page.newer_cursor.as_deref().unwrap();
+        let partial = drain(&archive, "test", archive.refresh("test", &page.reader_id, after).unwrap());
+        assert!(partial.items.is_empty());
+        writeln!(file).unwrap();
+        let next = drain(&archive, "test", archive.refresh("test", &page.reader_id, partial.newer_cursor.as_deref().unwrap()).unwrap());
+        assert_eq!(next.items.len(), 1);
+        assert_eq!(next.items[0].images.len(), 2);
+        let body = archive.body("test", &page.reader_id, next.items[0].body_ref.as_deref().unwrap(), None).unwrap();
+        assert_eq!(body.text, text);
+        let read = |item: &Item| archive.image("test", &descriptor("claude"), &item.images[0].id).unwrap();
+        assert_eq!(read(&page.items[0]), read(&next.items[0]));
+    }
+
     fn traverse(archive: &ArchiveState, owner: &str, mut result: Page, limit: usize) -> Vec<Item> {
         let mut all = Vec::new();
         loop {
@@ -930,6 +1221,50 @@ mod tests {
             assert!(all.iter().all(|i|i.occurrence_id.contains(&generation)));
             assert_eq!(std::fs::read(path).unwrap(),before); archive.close(&owner,&reader_id);
         } }
+    }
+    #[test]
+    fn start_cursor_reads_one_forward_page_with_the_original_fence() {
+        for kind in ["claude", "codex"] {
+            let archive = ArchiveState::default();
+            let rows = (0..350).map(|n| {
+                if kind == "codex" {
+                    json!({"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"text":format!("row {n}")}]}})
+                } else {
+                    json!({"type":"assistant","message":{"content":format!("row {n}")}})
+                }
+            }).collect::<Vec<_>>();
+            let (dir, path) = fixture(kind, &rows);
+            let tail = drain(&archive, kind, archive.open(kind, descriptor(kind), dir.path().into()).unwrap());
+            assert!(!tail.reached_start);
+            let mut file = std::fs::OpenOptions::new().append(true).open(path).unwrap();
+            write!(file, "{}", rows[0]).unwrap(); // Appended, still missing the final LF.
+            file.flush().unwrap();
+            let request = |cursor| PageRequest { reader_id: tail.reader_id.clone(), cursor, limit: Some(12) };
+            let first = drain(&archive, kind, archive.page(kind, request(tail.start_cursor.clone().unwrap())).unwrap());
+            assert!(first.reached_start && !first.reached_fence && first.older_cursor.is_none());
+            assert_eq!(first.snapshot_end, tail.snapshot_end);
+            assert_eq!(first.items[0].text, "row 0");
+            assert_eq!(first.items.len(), 12);
+            let next = drain(&archive, kind, archive.page(kind, request(first.newer_cursor.unwrap())).unwrap());
+            assert_eq!(next.items[0].text, "row 12");
+            archive.close(kind, &tail.reader_id);
+        }
+    }
+    #[test]
+    fn start_cursor_is_bound_to_reader_signature_and_file() {
+        let archive = ArchiveState::default();
+        let (dir, path) = fixture("claude", &[json!({"type":"user","message":{"content":"first"}})]);
+        let open = || drain(&archive, "start", archive.open("start", descriptor("claude"), dir.path().into()).unwrap());
+        let a = open();
+        let b = open();
+        let cursor = a.start_cursor.unwrap();
+        let read = |id: &str, token: &str| archive.page("start", PageRequest {
+            reader_id: id.to_owned(), cursor: token.to_owned(), limit: None,
+        }).unwrap_err();
+        assert_eq!(read(&b.reader_id, &cursor), "cursorExpired");
+        assert_eq!(read(&a.reader_id, &format!("{cursor}0")), "cursorExpired");
+        std::fs::write(path, b"{}\n").unwrap();
+        assert_eq!(read(&a.reader_id, &cursor), "sourceChanged");
     }
     #[test]
     fn multi_slot_record_cursor_retries_and_forward_reload_have_no_seam_holes() {

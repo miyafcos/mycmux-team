@@ -175,11 +175,12 @@ pub struct ScrollbackSnapshot {
     pub session_epoch: u64,
     pub size_revision: u64,
     pub is_delta: bool,
+    pub persisted_end: Option<u64>,
 }
 
 fn scrollback_snapshot(
     scrollback: &VecDeque<u8>, end_offset: u64, session_epoch: u64,
-    geometry: &ScrollbackGeometry, since: Option<&ScrollbackCursor>,
+    geometry: &ScrollbackGeometry, since: Option<&ScrollbackCursor>, persisted_end: u64,
 ) -> ScrollbackSnapshot {
     let ring_start = end_offset.saturating_sub(scrollback.len() as u64);
     let valid_cursor = since.filter(|cursor| cursor.session_epoch == session_epoch
@@ -191,6 +192,7 @@ fn scrollback_snapshot(
         data: scrollback.range(skip..).copied().collect(), start_offset, end_offset,
         cols: geometry.cols, rows: geometry.rows, session_epoch,
         size_revision: geometry.revision, is_delta: valid_cursor.is_some(),
+        persisted_end: Some(persisted_end),
     }
 }
 
@@ -215,7 +217,9 @@ impl ScrollbackSnapshot {
         frame.extend_from_slice(&self.size_revision.to_le_bytes());
         frame.extend_from_slice(&self.cols.to_le_bytes());
         frame.extend_from_slice(&self.rows.to_le_bytes());
-        frame.extend_from_slice(&0u32.to_le_bytes());
+        let encoded_end = self.persisted_end.and_then(|end| u32::try_from(end).ok())
+            .and_then(|end| end.checked_add(1)).unwrap_or(0);
+        frame.extend_from_slice(&encoded_end.to_le_bytes());
         frame.extend_from_slice(&self.data);
         frame
     }
@@ -237,8 +241,15 @@ impl ScrollbackSnapshot {
         if end_offset.checked_sub(start_offset) != Some((frame.len() - header) as u64) {
             return Err("Invalid scrollback byte range".into());
         }
+        let persisted_end = if v2 {
+            u32::from_le_bytes(frame[44..48].try_into().unwrap()).checked_sub(1).map(u64::from)
+        } else { None };
+        if persisted_end.is_some_and(|end| end > end_offset) {
+            return Err("Invalid persisted byte range".into());
+        }
         Ok(Self {
             data: frame[header..].to_vec(), start_offset, end_offset,
+            persisted_end,
             cols: if v2 { u16::from_le_bytes(frame[40..42].try_into().unwrap()) } else { 80 },
             rows: if v2 { u16::from_le_bytes(frame[42..44].try_into().unwrap()) } else { 24 },
             session_epoch: if v2 { u64_at(24) } else { 0 },
@@ -661,6 +672,7 @@ pub struct PtySession {
     pub broadcast: broadcast::Sender<OutputChunk>,
     scrollback: Arc<Mutex<VecDeque<u8>>>,
     scrollback_end: Arc<AtomicU64>,
+    persisted_scrollback_end: u64,
     scrollback_dirty: Arc<AtomicBool>,
     scrollback_flush_gate: Mutex<()>,
     /// What the last successful flush put on disk, so a flush that would write
@@ -1247,6 +1259,7 @@ impl PtySession {
             broadcast: broadcast_tx,
             scrollback,
             scrollback_end,
+            persisted_scrollback_end: initial_scrollback_end,
             scrollback_dirty,
             scrollback_flush_gate: Mutex::new(()),
             scrollback_written: Mutex::new(None),
@@ -1468,7 +1481,7 @@ impl PtySession {
         // The reader updates end_offset under the same scrollback lock, so the
         // payload and its absolute byte range always describe one observation.
         Ok(scrollback_snapshot(&scrollback, self.scrollback_end.load(Ordering::Relaxed),
-            self.session_epoch, &geometry, since))
+            self.session_epoch, &geometry, since, self.persisted_scrollback_end))
     }
 
     pub fn flush_scrollback(&self, dir: &Path, force: bool) -> Result<bool, String> {
@@ -2065,6 +2078,7 @@ mod tests {
             start_offset: 40,
             end_offset: 42,
             cols: 120, rows: 40, session_epoch: 17, size_revision: 0, is_delta: false,
+            persisted_end: Some(0),
         }
         .into_wire();
         assert_eq!(&snapshot_frame[..4], b"MCS2");
@@ -2196,14 +2210,15 @@ mod scrollback_live_tail_tests {
     fn snapshot_carries_geometry_epoch_and_slices_only_the_requested_suffix() {
         let ring = VecDeque::from(vec![10, 11, 12, 13, 14]);
         let geometry = ScrollbackGeometry::new(120, 40);
-        let snapshot = scrollback_snapshot(&ring, 105, 17, &geometry, None);
+        let snapshot = scrollback_snapshot(&ring, 105, 17, &geometry, None, 102);
         assert_eq!((snapshot.cols, snapshot.rows, snapshot.session_epoch, snapshot.size_revision), (120, 40, 17, 0));
         assert_eq!((snapshot.start_offset, snapshot.end_offset, snapshot.is_delta), (100, 105, false));
         let cursor = ScrollbackCursor { end_offset: 103, session_epoch: 17, size_revision: 0 };
-        let delta = scrollback_snapshot(&ring, 105, 17, &geometry, Some(&cursor));
+        let delta = scrollback_snapshot(&ring, 105, 17, &geometry, Some(&cursor), 102);
+        assert_eq!(delta.persisted_end, Some(102));
         assert_eq!(delta.data, vec![13, 14]);
         assert_eq!((delta.start_offset, delta.end_offset, delta.is_delta), (103, 105, true));
-        let empty = scrollback_snapshot(&ring, 103, 17, &geometry, Some(&cursor));
+        let empty = scrollback_snapshot(&ring, 103, 17, &geometry, Some(&cursor), 0);
         assert!(empty.data.is_empty());
         assert!(empty.is_delta);
     }
@@ -2218,7 +2233,7 @@ mod scrollback_live_tail_tests {
             ScrollbackCursor { end_offset: 102, session_epoch: 16, size_revision: 0 },
             ScrollbackCursor { end_offset: 102, session_epoch: 17, size_revision: 1 },
         ] {
-            let snapshot = scrollback_snapshot(&ring, 103, 17, &geometry, Some(&cursor));
+            let snapshot = scrollback_snapshot(&ring, 103, 17, &geometry, Some(&cursor), 0);
             assert_eq!(snapshot.data, vec![10, 11, 12]);
             assert!(!snapshot.is_delta);
             assert_eq!(snapshot.start_offset, 100);
@@ -2231,7 +2246,7 @@ mod scrollback_live_tail_tests {
         let mut geometry = ScrollbackGeometry::new(120, 40);
         geometry.resize_with(132, 45, |_, _| Ok(())).unwrap();
         for cursor in [None, Some(ScrollbackCursor { end_offset: 102, session_epoch: 17, size_revision: 1 })] {
-            let snapshot = scrollback_snapshot(&ring, 103, 17, &geometry, cursor.as_ref());
+            let snapshot = scrollback_snapshot(&ring, 103, 17, &geometry, cursor.as_ref(), 101);
             let expected_data = snapshot.data.clone();
             let expected_start = snapshot.start_offset;
             let expected_delta = snapshot.is_delta;
@@ -2240,6 +2255,7 @@ mod scrollback_live_tail_tests {
             assert_eq!(wire.len(), SCROLLBACK_FRAME_HEADER_BYTES + expected_data.len());
             let decoded = ScrollbackSnapshot::from_wire(&wire).unwrap();
             assert_eq!(decoded.data, expected_data);
+            assert_eq!(decoded.persisted_end, Some(101));
             assert_eq!((decoded.start_offset, decoded.end_offset, decoded.is_delta), (expected_start, 103, expected_delta));
             assert_eq!((decoded.cols, decoded.rows, decoded.session_epoch, decoded.size_revision), (132, 45, 17, 1));
         }
@@ -2249,12 +2265,25 @@ mod scrollback_live_tail_tests {
         legacy.extend_from_slice(&42u64.to_le_bytes());
         legacy.extend_from_slice(&[10, 11]);
         let decoded = ScrollbackSnapshot::from_wire(&legacy).unwrap();
+        assert_eq!(decoded.persisted_end, None);
         assert_eq!(decoded.data, vec![10, 11]);
         assert_eq!((decoded.start_offset, decoded.end_offset), (40, 42));
         assert_eq!((decoded.cols, decoded.rows, decoded.session_epoch, decoded.size_revision, decoded.is_delta), (80, 24, 0, 0, false));
         assert!(ScrollbackSnapshot::from_wire(&legacy[..23]).is_err());
         legacy[0] = 0;
         assert!(ScrollbackSnapshot::from_wire(&legacy).is_err());
+    }
+
+    #[test]
+    fn persisted_scrollback_boundary_distinguishes_legacy_zero_and_invalid_offsets() {
+        let ring = VecDeque::from(vec![65, 66]);
+        let geometry = ScrollbackGeometry::new(80, 24);
+        let mut wire = scrollback_snapshot(&ring, 2, 17, &geometry, None, 0).into_wire();
+        assert_eq!(ScrollbackSnapshot::from_wire(&wire).unwrap().persisted_end, Some(0));
+        wire[44..48].copy_from_slice(&0u32.to_le_bytes());
+        assert_eq!(ScrollbackSnapshot::from_wire(&wire).unwrap().persisted_end, None);
+        wire[44..48].copy_from_slice(&4u32.to_le_bytes());
+        assert!(ScrollbackSnapshot::from_wire(&wire).is_err());
     }
 }
 
@@ -2292,6 +2321,7 @@ impl PtySession {
             write_tx, write_pending_bytes: Arc::new(AtomicUsize::new(0)), writer_failed: Arc::new(AtomicBool::new(false)),
             input_gate: Mutex::new(()), input_revision: AtomicU64::new(0), broadcast: broadcast::channel(1).0,
             scrollback: Arc::new(Mutex::new(VecDeque::new())), scrollback_end: Arc::new(AtomicU64::new(0)),
+            persisted_scrollback_end: 0,
             scrollback_dirty: Arc::new(AtomicBool::new(false)), scrollback_flush_gate: Mutex::new(()), scrollback_written: Mutex::new(None),
             last_output_at: Arc::new(AtomicU64::new(0)), session_epoch, observation_owner: super::monitor::ObservationOwner::new(session_epoch, id.into(), store),
             frontend_flow: Arc::new(FrontendFlow::new(Channel::new(|_| Ok(())))), created_at: Instant::now() - age,

@@ -425,7 +425,24 @@ __mycmux_run_claude_cmd() {
     done
     cmdline+="$slashes$slashes\""
   done
-  MYCMUX_CLAUDE_CMDLINE="$cmdline" MSYS2_ARG_CONV_EXCL='*' MSYS2_ENV_CONV_EXCL=MYCMUX_CLAUDE_CMDLINE \
+  # Only cmd.exe needs the MSYS exclusions. Restore the caller's values
+  # before invoking the shim so Git Bash hooks can convert paths again.
+  # Use unquoted SET with escaped metacharacters in the single expansion.
+  local restore="" name value
+  for name in MSYS2_ARG_CONV_EXCL MSYS2_ENV_CONV_EXCL; do
+    value="${!name-}"
+    restore+="set $name="
+    for ((i=0; i<${#value}; i++)); do
+      char="${value:i:1}"
+      case "$char" in
+        "$cr"|"$lf") return 2 ;;
+        '^'|'&'|'|'|'<'|'>'|'('|')'|'"') restore+='^' ;;
+      esac
+      restore+="$char"
+    done
+    restore+='&'
+  done
+  MYCMUX_CLAUDE_CMDLINE="$restore$cmdline" MSYS2_ARG_CONV_EXCL='*' MSYS2_ENV_CONV_EXCL=MYCMUX_CLAUDE_CMDLINE \
     cmd.exe /d /s /v:off /c set 'MYCMUX_CLAUDE_CMDLINE=&%MYCMUX_CLAUDE_CMDLINE%'
 }
 

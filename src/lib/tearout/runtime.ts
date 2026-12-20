@@ -1080,6 +1080,7 @@ export function installTearoutRuntime(value: Adapter): () => void {
   let preference = nativePaneTearoutEnabled(useSettingsStore.getState().nativePaneTearoutEnabled);
   let refillTimer: number | null = null, refillStarted: number | null = null;
   let refillIdleUntil = 0, refillAttempts = 0, refillEpoch = 0, refillPending = false;
+  let composing = false;
   const refillEligible = () => live && hydrated
     && nativePaneTearoutEnabled(useSettingsStore.getState().nativePaneTearoutEnabled);
   const cancelRefill = () => {
@@ -1102,6 +1103,7 @@ export function installTearoutRuntime(value: Adapter): () => void {
     if (Date.now() >= refillStarted + SPARE_REFILL_LIMIT_MS || refillAttempts >= SPARE_REFILL_MAX_ATTEMPTS) {
       giveUpRefill("tearout_warm_deferred: idle deadline or attempt limit"); return;
     }
+    if (composing) { armRefill(SPARE_REFILL_LIMIT_MS); return; }
     if (Date.now() < refillIdleUntil) { armRefill(refillIdleUntil - Date.now()); return; }
     const epoch = refillEpoch;
     refillAttempts++; refillPending = true;
@@ -1131,6 +1133,20 @@ export function installTearoutRuntime(value: Adapter): () => void {
   };
   spareRefill = ownRefill;
   const stopRefillActivity = subscribeTearoutOperationStart(ownRefill.activity);
+  const typing = new AbortController();
+  if (/^Win/i.test(navigator.platform)) {
+    const options = { capture: true, passive: true, signal: typing.signal };
+    const endComposition = () => {
+      if (!composing) return;
+      composing = false;
+      ownRefill.activity();
+    };
+    window.addEventListener("keydown", ownRefill.activity, options);
+    window.addEventListener("beforeinput", ownRefill.activity, options);
+    window.addEventListener("compositionstart", () => { composing = true; }, options);
+    window.addEventListener("compositionend", endComposition, options);
+    window.addEventListener("blur", endComposition, { signal: typing.signal });
+  }
   window.addEventListener("pagehide", cancelRefill);
   window.addEventListener("beforeunload", cancelRefill);
   const warm = () => {
@@ -1163,6 +1179,7 @@ export function installTearoutRuntime(value: Adapter): () => void {
   return () => {
     live = false; configureTearoutInputEvidence(false);
     cancelRefill();
+    typing.abort();
     stopRefillActivity();
     if (spareRefill === ownRefill) spareRefill = null;
     window.removeEventListener("pagehide", cancelRefill);

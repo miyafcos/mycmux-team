@@ -1,5 +1,5 @@
 import { useEffect, useRef } from "react";
-import type { HanabiSceneId } from "../../types/theme";
+import type { HanabiSceneId, ThemeBackgroundSettings } from "../../types/theme";
 import { createHanabiScene } from "../../lib/hanabiScenery";
 import { normalizeHanabiSceneId } from "../../lib/hanabiScenes";
 import { watchArtPalette } from "../../lib/hanabiArtwork";
@@ -15,6 +15,7 @@ export interface NightFrameStats { fps: number; averageMs: number; maxMs: number
 interface WinterNightBackgroundProps {
   fireworksEnabled: boolean;
   sceneId?: HanabiSceneId;
+  surfacePolicy?: ThemeBackgroundSettings["surfacePolicy"];
   terminalColor?: string;
   terminalOpacity?: number;
   sidebarWidth?: number;
@@ -29,7 +30,7 @@ interface WinterNightBackgroundProps {
 
 /** The sole RAF owner, always mounted below the app's existing glass surfaces. */
 export function WinterNightBackground({
-  fireworksEnabled, sceneId = "winter-night", terminalColor, terminalOpacity = 0.25, sidebarWidth = 0, previewMode = false, previewTimeMs, previewFireworks, previewReducedMotion = false, manualCelebration, onStats,
+  fireworksEnabled, sceneId = "winter-night", surfacePolicy, terminalColor, terminalOpacity = 0.25, sidebarWidth = 0, previewMode = false, previewTimeMs, previewFireworks, previewReducedMotion = false, manualCelebration, onStats,
 }: WinterNightBackgroundProps) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const launchRef = useRef<(kind: CelebrationKind) => void>(() => {});
@@ -87,7 +88,8 @@ export function WinterNightBackground({
       return { sidebarWidth, conversationRect, inputRect: input };
     }
     function sceneBackdrop(rects: readonly NightRect[]) {
-      if (scene.layout.lightSky || !rects.length) return still;
+      // Direct opacity tints the surface once. Motion still uses the reading rects.
+      if (surfacePolicy === "direct-v2" || scene.layout.lightSky || !rects.length) return still;
       if (shaded && shadedRects && (shadedRects === rects || (shadedRects.length === rects.length &&
         shadedRects.every((r, i) => r.left === rects[i].left && r.top === rects[i].top &&
           r.right === rects[i].right && r.bottom === rects[i].bottom)))) {
@@ -240,7 +242,7 @@ export function WinterNightBackground({
       window.removeEventListener("focus", onFocus); window.removeEventListener("blur", onFocus);
       document.removeEventListener("visibilitychange", syncActivity); motion.removeEventListener("change", syncActivity);
     };
-  }, [fireworksEnabled, sceneId, terminalColor, terminalOpacity, sidebarWidth, previewMode, previewTimeMs, previewFireworks, previewReducedMotion, onStats]);
+  }, [fireworksEnabled, sceneId, surfacePolicy, terminalColor, terminalOpacity, sidebarWidth, previewMode, previewTimeMs, previewFireworks, previewReducedMotion, onStats]);
   useEffect(() => { if (manualCelebration) launchRef.current(manualCelebration.kind); }, [manualCelebration]);
   return <canvas ref={canvasRef} aria-hidden="true" data-hanabi-scene={normalizeHanabiSceneId(sceneId)}
     style={{ position: "absolute", inset: 0, width: "100%", height: "100%", pointerEvents: "none", imageRendering: "pixelated" }} />;

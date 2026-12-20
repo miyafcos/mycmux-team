@@ -105,6 +105,200 @@ async function flushSendTimers(): Promise<void> {
   }
 }
 
+describe("Claude image paste", () => {
+  const image = "look\nC:\\Album\\photo.png";
+  const paste = (text: string) => `\x1b[200~${text}\x1b[201~`;
+  function target(kind: "claude" | "claude-codex" | "codex" | "grok" | "shell" = "claude") {
+    const ws = workspace();
+    if (kind !== "shell") ws.panes[0].tabs[0].agentKind = kind;
+    useWorkspaceListStore.setState({ workspaces: [ws] });
+  }
+  const writes = () => ipcMocks.writeToSession.mock.calls.map(([, data]) => data);
+  function send(text = paste(image), expiresAt?: number) {
+    return handleSocketCommand("pane.send_text", { sessionId, text, enter: true }, expiresAt === undefined ? undefined : {
+      context: { command: "pane.send_text", receivedAt: Date.now(), deadline: expiresAt }, expiresAt,
+    });
+  }
+  // Finish the initial dynamic imports without advancing the fake clock.
+  async function start() {
+    await vi.dynamicImportSettled();
+    await vi.advanceTimersByTimeAsync(0);
+  }
+  beforeEach(() => {
+    target();
+    terminalBufferMocks.getTerminalBufferLines.mockReset();
+  });
+  afterEach(flushSendTimers);
+
+  it.each(["claude", "claude-codex"] as const)("waits through Pasting and a wrapped marker on %s", async kind => {
+    target(kind);
+    let rows = ["[Image #3]", "prompt"];
+    terminalBufferMocks.getTerminalBufferLines.mockImplementation((_id, count) => rows.slice(-count));
+    messageMocks.verifyPaneMessage.mockResolvedValue({ confirmed: true });
+    const result = send();
+    await start();
+    expect(writes()).toEqual([paste(image)]);
+    rows = ["[Image #3]", "Pasting…"];
+    await vi.advanceTimersByTimeAsync(4300);
+    expect(writes()).toEqual([paste(image)]);
+    rows = ["[Image #3]", "[Ima", "ge  # 4]", ...Array(30).fill("text")];
+    await vi.advanceTimersByTimeAsync(50);
+    expect(writes()).toEqual([paste(image)]);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(writes()).toEqual([paste(image), "\r"]);
+    await expect(result).resolves.toMatchObject({ confirmed: true, attempts: 1 });
+  });
+
+  it("requires two distinct new markers and a stable screen before Enter", async () => {
+    const body = paste(image + "\n\\\\host\\photos\\one.WEBP");
+    let rows = ["[Image #3]"];
+    terminalBufferMocks.getTerminalBufferLines.mockImplementation(() => rows);
+    const result = send(body);
+    await start();
+    rows = ["[Image #3] [Image #4] [Image #4]"];
+    await vi.advanceTimersByTimeAsync(800);
+    expect(writes()).toEqual([body]);
+    rows = ["[Image #4] [Image #5]"];
+    await vi.advanceTimersByTimeAsync(50);
+    rows = ["[Image #4] [Image #5] done"];
+    await vi.advanceTimersByTimeAsync(50);
+    expect(writes()).toEqual([body]);
+    await vi.advanceTimersByTimeAsync(50);
+    expect(writes()).toEqual([body, "\r"]);
+    await flushSendTimers();
+    await expect(result).resolves.toMatchObject({ confirmed: false, reason: "submit_unconfirmed" });
+  });
+
+  it("stops waiting for a still screen once the images are in", async () => {
+    let frame = 0, pasted = false;
+    terminalBufferMocks.getTerminalBufferLines.mockImplementation(() => [`output ${frame++}`, pasted ? "[Image #4]" : "Pasting…"]);
+    const result = send();
+    await start();
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(writes()).toEqual([paste(image)]);
+    pasted = true;
+    await vi.advanceTimersByTimeAsync(2100);
+    expect(writes()).toEqual([paste(image), "\r"]);
+    await flushSendTimers();
+    await expect(result).resolves.toMatchObject({ confirmed: false, reason: "submit_unconfirmed" });
+  });
+
+  it("does not wait for a number when the path comes back as text", async () => {
+    let rows = ["prompt"];
+    terminalBufferMocks.getTerminalBufferLines.mockImplementation(() => rows);
+    const result = send(paste("save it here\nC:\\Album\\new photo.png"));
+    await start();
+    rows = ["Pasting…"];
+    await vi.advanceTimersByTimeAsync(400);
+    expect(writes()).toHaveLength(1);
+    rows = ["save it here", "C:\\Album\\new", "photo.png"];
+    await vi.advanceTimersByTimeAsync(150);
+    expect(writes()).toHaveLength(2);
+    expect(writes()[1]).toBe("\r");
+    await flushSendTimers();
+    await expect(result).resolves.toMatchObject({ reason: "submit_unconfirmed" });
+  });
+
+  it("retries an unreadable baseline before typing and excludes earlier markers", async () => {
+    let rows = ["[Image #3]"];
+    terminalBufferMocks.getTerminalBufferLines.mockImplementationOnce(() => { throw new Error("busy"); })
+      .mockImplementation(() => rows);
+    const result = send();
+    await start();
+    await vi.advanceTimersByTimeAsync(500);
+    const reads = terminalBufferMocks.getTerminalBufferLines.mock.invocationCallOrder;
+    expect(reads.length).toBeGreaterThanOrEqual(2);
+    expect(reads[1]).toBeLessThan(ipcMocks.writeToSession.mock.invocationCallOrder[0]);
+    rows = ["[Image #3]", "Pasting…"];
+    await vi.advanceTimersByTimeAsync(400);
+    expect(writes()).toEqual([paste(image)]);
+    rows = ["[Image #3] [Image #4]"];
+    await vi.advanceTimersByTimeAsync(150);
+    expect(writes()).toEqual([paste(image), "\r"]);
+    await flushSendTimers();
+    await result;
+  });
+
+  it.each([false, true])("times out once with no new image, peer = %s", async peer => {
+    const limit = peer ? 2400 : 15000;
+    let submitted = 0;
+    ipcMocks.writeToSession.mockImplementation(async (_id, text) => { if (text === "\r") submitted = Date.now(); });
+    terminalBufferMocks.getTerminalBufferLines.mockReturnValueOnce(["[Image #3]"]).mockReturnValue(["Pasting…", "[Image #3]"]);
+    const now = Date.now();
+    const result = send(paste(image), peer ? now + limit + 4000 : undefined);
+    await start();
+    await vi.advanceTimersByTimeAsync(limit - 1);
+    expect(writes()).toEqual([paste(image)]);
+    await vi.advanceTimersByTimeAsync(1600);
+    expect(submitted - now).toBe(limit);
+    expect(writes()).toEqual([paste(image), "\r"]);
+    await expect(result).resolves.toMatchObject({ confirmed: false, enterWritten: true, attempts: 1,
+      reason: "image_load_unconfirmed", message: "画像の読み込みを確認できないまま Enter を送りました。端末の入力欄に文が残っていないか確認してください。自動では再送しません" });
+  });
+
+  it("drops the timeout notice when the record confirms the message", async () => {
+    terminalBufferMocks.getTerminalBufferLines.mockReturnValue(["Pasting…"]);
+    messageMocks.verifyPaneMessage.mockResolvedValue({ confirmed: true });
+    const result = send();
+    await start();
+    await vi.advanceTimersByTimeAsync(15_100);
+    expect(writes()).toEqual([paste(image), "\r"]);
+    const outcome = await result;
+    expect(outcome).toMatchObject({ confirmed: true, attempts: 1 });
+    expect(outcome).not.toHaveProperty("reason");
+    expect(outcome).not.toHaveProperty("message");
+  });
+
+  it("does not trust an old marker when every baseline read fails", async () => {
+    terminalBufferMocks.getTerminalBufferLines.mockImplementation(() => {
+      if (!writes().length) throw new Error("busy");
+      return ["[Image #3]"];
+    });
+    const result = send();
+    await start();
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(writes()).toEqual([paste(image)]);
+    await flushSendTimers();
+    await expect(result).resolves.toMatchObject({ confirmed: false, attempts: 1 });
+    expect(writes()).toEqual([paste(image), "\r"]);
+  });
+
+  it.each(["codex", "grok", "shell", "no image", "no paste", "relative path"] as const)(
+    "keeps the ordinary two-sample delay for %s", async kind => {
+      target(kind === "no image" || kind === "no paste" || kind === "relative path" ? "claude" : kind);
+      const body = kind === "no image" ? paste("one\ntwo") : kind === "no paste" ? image
+        : kind === "relative path" ? paste("one\nphoto.jpg") : paste(image);
+      terminalBufferMocks.getTerminalBufferLines.mockReturnValueOnce(["prompt"]).mockReturnValue(["echo"]);
+      const result = send(body);
+      await start();
+      await vi.advanceTimersByTimeAsync(99);
+      expect(writes()).toEqual([body]);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(writes()).toEqual([body, "\r"]);
+      expect(terminalBufferMocks.getTerminalBufferLines.mock.calls.every(([, count]) => count === 24)).toBe(true);
+      await flushSendTimers();
+      await result;
+    });
+
+  it.each(["closed", "target_changed", "input_revision"])("retains the submit guard during loading: %s", async reason => {
+    let rows = ["prompt"];
+    terminalBufferMocks.getTerminalBufferLines.mockImplementation(() => rows);
+    const result = send();
+    await start();
+    rows = ["Pasting…"];
+    await vi.advanceTimersByTimeAsync(1000);
+    if (reason === "closed") useWorkspaceListStore.setState({ workspaces: [] });
+    else messageMocks.writePaneMessage.mockResolvedValue({ sent: false, reason });
+    rows = ["[Image #1]"];
+    await flushSendTimers();
+    await expect(result).resolves.toMatchObject({ sent: false, textWritten: true, enterWritten: false,
+      reason: reason === "closed" ? "target_changed" : reason });
+    expect(writes()).toEqual([paste(image)]);
+    if (reason !== "closed") expect(messageMocks.writePaneMessage).toHaveBeenLastCalledWith(
+      messageMocks.writePaneMessage.mock.calls[0][0], "\r", true);
+  });
+});
+
 describe("pane.send_text confirmed enter", () => {
   it("keeps the composer's erase-only adoption on the raw editing path", async () => {
     await expect(handleSocketCommand("pane.send_text", { sessionId, text: "\u007f\u007f" })).resolves.toMatchObject({ unverified: true });

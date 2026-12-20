@@ -84,6 +84,8 @@ export type HanabiSceneId = "winter-night" | "summer-seaside" | "sakura-night" |
 
 export interface ThemeBackgroundSettings {
   mode: ThemeBackgroundMode;
+  /** Omitted for existing profiles and whenever the dashboard is opaque. */
+  showOnDashboard?: boolean;
   /** Unknown scene modes fall back to solid in older clients. */
   sceneId?: HanabiSceneId;
   /** Missing on older settings; enabled by default during normalization. */
@@ -91,7 +93,10 @@ export interface ThemeBackgroundSettings {
   /** Set only by a user background/surface edit; prevents theme recommendations overwriting it. */
   backgroundCustomized?: boolean;
   /** Missing in older profiles. Only a fresh background or explicit adoption opts in. */
-  surfacePolicy?: "readable-v1";
+  surfacePolicy?: "readable-v1" | "direct-v2";
+  /** Scene controls are independent of stored photo adjustments. */
+  sceneOpacity?: number;
+  sceneTone?: number;
   presetId: string;
   imagePath: string;
   imageOpacity: number;

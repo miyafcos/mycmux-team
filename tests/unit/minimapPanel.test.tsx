@@ -114,6 +114,24 @@ function expectMinimapSourceAfterDrop(sourceKeepsTab: boolean): void {
 }
 
 describe("minimapMapHeightPx", () => {
+  it("omits the visible map heading while keeping its count and named collapse action", async () => {
+    const toggle = vi.fn();
+    await act(async () => root.render(<LayoutMinimapPanel workspaces={dndWorkspaces()} displayStateByTabId={new Map()}
+      selectedTabId={null} activePaneSessionId={null} onSelect={vi.fn()} collapsed={false} onToggleCollapsed={toggle} />));
+    const heading = container.querySelector(".cmux-dashboard-layout-heading")!;
+    expect(heading.querySelector("strong")).toBeNull();
+    expect(heading.textContent).toBe("2");
+    expect(heading.querySelector(".cmux-minimap-tab-count")?.getAttribute("aria-label")).toBe("タブ数");
+    const button = heading.querySelector<HTMLButtonElement>("[data-minimap-toggle]")!;
+    expect(button.getAttribute("aria-label")).toBe("配置図を閉じる");
+    await act(async () => button.click());
+    expect(toggle).toHaveBeenCalledTimes(1);
+    await act(async () => root.render(<LayoutMinimapPanel workspaces={dndWorkspaces()} displayStateByTabId={new Map()}
+      selectedTabId={null} activePaneSessionId={null} onSelect={vi.fn()} collapsed onToggleCollapsed={toggle} />));
+    expect(container.querySelector(".cmux-minimap-tab-count")).toBeNull();
+    expect(container.querySelector("[data-minimap-toggle]")?.getAttribute("aria-label")).toBe("配置図を開く");
+  });
+
   it("uses chip counts per cell and does not clamp", () => {
     // expanded: pad 10*2 + border 2 + grip 7 + gap 5 + chips * 84 + (chips-1)*5
     expect(minimapCellHeightPx(1, true)).toBe(118);
@@ -132,6 +150,56 @@ describe("minimapMapHeightPx", () => {
 });
 
 describe("LayoutMinimapPanel", () => {
+  it("adds a launcher to the remembered pane in a collapsed background workspace without moving terminal focus", async () => {
+    const workspaces = dndWorkspaces();
+    workspaces[1].panes.push(pane("c", [tab("c")]));
+    workspaces[1].splitColumns = [["b"], ["c"]];
+    useWorkspaceListStore.setState({ lastActivePaneByWorkspace: { "ws-b": "session-c" } });
+    useUiStore.setState({ activePaneId: "session-a", lastActivePaneId: "session-a" });
+    window.localStorage.setItem(MINIMAP_COLLAPSED_WORKSPACE_IDS_STORAGE_KEY, JSON.stringify(["ws-b"]));
+    const selected = vi.fn();
+    await renderDndPanel(workspaces, selected);
+    const focus = vi.spyOn(focusController, "focusPaneSoon");
+    const button = container.querySelector<HTMLButtonElement>('[data-minimap-add-tab="ws-b"]')!;
+    expect(button.title).toBe("＋タブ");
+    await act(async () => button.click());
+    const state = useWorkspaceListStore.getState();
+    const updated = state.getWorkspace("ws-b")!;
+    expect(updated.panes[0].tabs).toHaveLength(1);
+    expect(updated.panes[1].tabs).toHaveLength(2);
+    const created = updated.panes[1].tabs[1];
+    expect(created.type).toBe("launcher");
+    expect(created.commandArgv).toBeUndefined();
+    expect(updated.panes[1].activeTabId).toBe(created.id);
+    expect(selected).toHaveBeenCalledWith(created.id);
+    expect(state.activeWorkspaceId).toBe("ws-a");
+    expect(useUiStore.getState().activePaneId).toBe("session-a");
+    expect(focus).not.toHaveBeenCalled();
+    expect(document.activeElement?.getAttribute("data-minimap-tab")).toBe(created.id);
+    expect(document.activeElement?.getAttribute("aria-pressed")).toBe("true");
+    expect(document.activeElement?.classList.contains("is-expanded")).toBe(true);
+  });
+
+  it("creates and selects a named workspace in the active folder after the dashboard takes focus", async () => {
+    const workspaces = dndWorkspaces();
+    const source = workspaces[0];
+    source.name = "サンプル企画";
+    source.panes[0].cwd = "D:/other";
+    source.panes.push({ ...pane("c", [tab("c")]), cwd: "D:/work/サンプル企画" });
+    source.splitColumns = [["a"], ["c"]];
+    useUiStore.setState({ activePaneId: null, lastActivePaneId: "session-c" });
+    const selected = vi.fn();
+    await renderDndPanel(workspaces, selected);
+    await act(async () => container.querySelector<HTMLButtonElement>("[data-minimap-create-workspace]")!.click());
+    const state = useWorkspaceListStore.getState();
+    expect(state.workspaces).toHaveLength(3);
+    const created = state.getWorkspace(state.activeWorkspaceId!)!;
+    expect(created.name).toBe("サンプル企画 2");
+    expect(created.panes[0].tabs[0].cwd).toBe("D:/work/サンプル企画");
+    expect(selected).toHaveBeenCalledWith(created.panes[0].activeTabId);
+    expect(document.activeElement?.getAttribute("data-minimap-tab")).toBe(created.panes[0].activeTabId);
+  });
+
   it.each([
     [0, undefined],
     [1, "このタブを移動"],
@@ -497,33 +565,38 @@ describe("LayoutMinimapPanel", () => {
     await act(async () => window.dispatchEvent(pointer("pointercancel", 56, 30)));
   });
 
-  it("keeps the new-workspace button disabled without a selected tab and uses the passive action when selected", async () => {
+  it("offers creation without a selection and never moves the selected tab on click", async () => {
     const workspaces = newWorkspaceDndWorkspaces();
     useWorkspaceListStore.setState({ workspaces, activeWorkspaceId: "ws-a" });
-    const states = new Map<string, DashboardDisplayState>([["a", "running"], ["b", "running"]]);
-    await act(async () => root.render(<LayoutMinimapPanel workspaces={workspaces} displayStateByTabId={states} selectedTabId={null} activePaneSessionId={null} onSelect={vi.fn()} />));
-    const button = container.querySelector<HTMLButtonElement>("[data-minimap-new-workspace-button='true']")!;
-    expect(button.disabled).toBe(true);
-    const moveSpy = vi.spyOn(useWorkspaceLayoutStore.getState(), "moveTabToNewWorkspace");
-    await act(async () => root.render(<LayoutMinimapPanel workspaces={workspaces} displayStateByTabId={states} selectedTabId="a" activePaneSessionId={null} onSelect={vi.fn()} />));
-
-    expect(button.disabled).toBe(false);
-    await act(async () => button.click());
-    expect(moveSpy).toHaveBeenCalledTimes(1);
-    expect(moveSpy).toHaveBeenLastCalledWith("ws-a", "a", "a", expect.any(String), "Workspace 3", { activate: false, nameSource: "auto" });
-    expect(useWorkspaceListStore.getState().activeWorkspaceId).toBe("ws-a");
-    expect(useUiStore.getState().focusRevision).toBe(0);
+    const move = vi.spyOn(useWorkspaceLayoutStore.getState(), "moveTabToNewWorkspace");
+    for (const selected of [null, "a"]) {
+      await act(async () => root.render(<LayoutMinimapPanel workspaces={workspaces} displayStateByTabId={new Map()}
+        selectedTabId={selected} activePaneSessionId={null} onSelect={vi.fn()} />));
+      const create = container.querySelector<HTMLButtonElement>("[data-minimap-create-workspace]")!;
+      expect(create.disabled).toBe(false);
+      expect(container.querySelector("[data-minimap-new-workspace-button]")).toBeNull();
+    }
+    await act(async () => container.querySelector<HTMLButtonElement>("[data-minimap-create-workspace]")!.click());
+    expect(move).not.toHaveBeenCalled();
+    expect(useWorkspaceListStore.getState().getWorkspace("ws-a")?.panes[0].tabs.some(t => t.id === "a")).toBe(true);
   });
 
-  it("F10: names the move operation and keeps the shared footer readable at narrow widths", async () => {
+  it("keeps named icon actions in one row even in a narrow minimap", async () => {
     await renderDndPanel(dndWorkspaces());
-    const button = container.querySelector<HTMLButtonElement>("[data-minimap-new-workspace-button='true']")!;
-    expect(button.getAttribute("aria-label")).toBe("選んだタブを新しいワークスペースへ移す");
+    const button = container.querySelector<HTMLButtonElement>("[data-minimap-create-workspace]")!;
+    expect(button.getAttribute("aria-label")).toBe("新しいワークスペース");
     expect(button.textContent).toBe(button.getAttribute("aria-label"));
+    expect(button.title).toContain("ドラッグ");
     expect(button.closest(".cmux-minimap-new-workspace-zone")?.parentElement?.className).toBe("cmux-minimap-footer");
+    const actions = container.querySelectorAll<HTMLButtonElement>(".cmux-minimap-footer button");
+    for (const action of actions) {
+      expect(action.getAttribute("aria-label")).toBeTruthy();
+      expect(action.title).toBeTruthy();
+      expect(action.querySelector("svg")).not.toBeNull();
+    }
     const css = readFileSync("src/components/dashboard/DashboardA.css", "utf8");
-    expect(css).toContain("flex-direction: column; flex-wrap: nowrap;");
-    expect(css).toContain("white-space: normal; font-size: var(--cmux-font-size-sm);");
+    expect(css).toMatch(/\.cmux-minimap-footer\s*\{[^}]*flex-flow: row nowrap;/);
+    expect(css).not.toMatch(/\.cmux-minimap-footer [^{]*\.cmux-dashboard-action-name\s*\{[^}]*position: static/);
     expect(css).toContain(".cmux-minimap-new-workspace-zone { min-width: 0; border: 0;");
   });
 
@@ -1012,9 +1085,9 @@ describe("LayoutMinimapPanel", () => {
       expect(selected()).toEqual(["b", "c"]);
     });
 
-    it("moves the same selection from the new-workspace button", async () => {
+    it("moves a selection dropped on the creation button in the workspace drop zone", async () => {
       await arrange();
-      await act(async () => container.querySelector<HTMLButtonElement>("[data-minimap-new-workspace-button]")!.click());
+      await drop("c", "[data-minimap-create-workspace]");
       expect(visualTabIds(useWorkspaceListStore.getState().workspaces.at(-1)!)).toEqual([[["a"]], [["c"]], [["b"]]]);
       expect(selected()).toEqual(["a", "b", "c"]);
     });

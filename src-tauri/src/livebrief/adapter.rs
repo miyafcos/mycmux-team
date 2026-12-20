@@ -1266,6 +1266,9 @@ const INJECTED_USER_PREFIXES: [&str; 4] = [
 /// Model inputs differ from local CLI display records. Explicit notification,
 /// peer and continuation-hook inputs may be meta records but do start a turn.
 pub(super) fn claude_user_starts_turn(record: &Value, text: &str) -> bool {
+    if record.get("isCompactSummary").and_then(Value::as_bool) == Some(true) {
+        return false;
+    }
     let text = text.trim_start();
     if text.is_empty() || ["<command-name>", "<command-message>", "<local-command-stdout>"]
         .iter().any(|prefix| text.starts_with(prefix)) {

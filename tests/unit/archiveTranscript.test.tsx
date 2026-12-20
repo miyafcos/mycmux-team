@@ -1,3 +1,4 @@
+import { ChatTranscript } from "../../src/components/dashboard/ChatTranscript";
 import { dashboardName } from "../helpers/dashboardA11y";
 import { dashboardText } from "../helpers/dashboardA11y";
 // @vitest-environment jsdom
@@ -17,6 +18,26 @@ beforeEach(()=>{vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT",true);host=document.cre
 afterEach(async()=>{await act(async()=>root.unmount());reader?.dispose();reader=null;host.remove();vi.unstubAllGlobals();});
 async function render(){await act(async()=>{root.render(<ArchiveTranscript descriptor={descriptor}/>);await new Promise(r=>setTimeout(r,10));});}
 describe("shared read-only archive view",()=>{
+  it("extends only a dashboard history on an upward gesture, once per pending page", async () => {
+    let finish!: (page: TranscriptPage) => void;
+    const pending = new Promise<TranscriptPage>(resolve => { finish = resolve; });
+    mocks.invoke.mockImplementation(async (command: string) => command === "open_transcript_history"
+      ? { ...page(8,16), reachedStart: false, olderCursor: "previous" }
+      : command === "read_transcript_history_page" ? pending : null);
+    await act(async () => root.render(<ArchiveTranscript compact descriptor={descriptor} />));
+    const log = host.querySelector<HTMLElement>("[role=log]")!;
+    const reads = () => mocks.invoke.mock.calls.filter(([command]) => command === "read_transcript_history_page");
+    const wheel = (deltaY: number, ctrlKey = false) => log.dispatchEvent(new WheelEvent("wheel", { deltaY, ctrlKey, bubbles: true }));
+    await act(async () => { wheel(10); wheel(-10, true); });
+    expect(reads()).toHaveLength(0);
+    await act(async () => { wheel(-10); wheel(-10); });
+    expect(reads()).toHaveLength(1);
+    await act(async () => finish({ ...page(0,8), reachedFence: false }));
+    await act(async () => { wheel(-10); });
+    expect(reads()).toHaveLength(1);
+    expect(host.querySelector("[data-following=false]")).not.toBeNull();
+  });
+
   it("F-6 keeps the content anchor stable inside a padded archive log",async()=>{
     mocks.invoke.mockImplementation(async(c:string)=>c==="open_transcript_history"?page(0,20):null);
     await render();
@@ -148,7 +169,9 @@ describe("shared read-only archive view",()=>{
     expect(host.textContent).not.toMatch(/エージェント|会話の最初|読み込み済み|Shift\+ホイール/);
     expect(host.querySelector('[role="group"][aria-label="私"]')?.textContent).toBe("確認をお願いします");
     expect(host.querySelector('[role="group"][aria-label="エージェント"]')?.textContent).toContain("内容を確認しました");
-    for(const label of ["最初へ","最新へ","前の指示へ","次の指示へ"]){
+    expect(host.querySelector('button[aria-label="最新へ"]')).toBeNull();
+    expect(host.querySelector(".cmux-dashboard-chat-latest")).not.toBeNull();
+    for(const label of ["最初へ","前の指示へ","次の指示へ"]){
       const button=host.querySelector<HTMLButtonElement>(`button[aria-label="${label}"]`);
       expect(button?.textContent).toBe("");expect(button?.title).toBe(label);
     }
@@ -182,6 +205,29 @@ describe("shared read-only archive view",()=>{
     const source=[...host.querySelectorAll<HTMLButtonElement>("button")].find(button=>dashboardName(button)==="元の記録を表示")!;
     await act(async()=>{source.click();await Promise.resolve();});
     expect(host.querySelector(".cmux-archive-body")?.textContent).toContain("original record");
+  });
+  it("shows chat and a single activity indicator without tools in the dashboard archive", async () => {
+    const p = page(0, 4);
+    p.items[0] = { ...p.items[0], kind: "toolCall", target: "private target", text: "private input" };
+    p.items[1] = { ...p.items[1], kind: "user", text: "質問" };
+    p.items[2] = { ...p.items[2], kind: "toolResult", text: "private output" };
+    p.items[3] = { ...p.items[3], kind: "assistant", text: "**回答**" };
+    mocks.invoke.mockImplementation(async command => command === "open_transcript_history" ? p : null);
+    await act(async () => root.render(<ChatTranscript compact archiveDescriptor={descriptor} events={[]} displayState="running" />));
+    expect(host.querySelectorAll("[data-archive-row]")).toHaveLength(2);
+    expect(host.querySelector(".is-user")?.textContent).toBe("質問");
+    expect(host.querySelector(".is-agent strong")?.textContent).toBe("回答");
+    expect(host.textContent).not.toContain("private");
+    expect(host.querySelectorAll(".cmux-dashboard-thinking")).toHaveLength(1);
+  });
+  it("omits record details and the prompt to open them on the dashboard", async () => {
+    const p = page(0, 1);
+    p.items[0] = { ...p.items[0], kind: "diagnostic", text: "raw diagnostic" };
+    mocks.invoke.mockImplementation(async command => command === "open_transcript_history" ? p : null);
+    await act(async () => root.render(<ArchiveTranscript compact descriptor={descriptor} />));
+    expect(dashboardText(host)).toContain("この範囲には表示できる会話本文がありません");
+    expect(dashboardText(host)).not.toContain("記録の詳細");
+    expect(host.querySelectorAll(".cmux-dashboard-chat-navigation button")).toHaveLength(3);
   });
   it("does not pretend a diagnostic-only page is an empty conversation",async()=>{
     const p=page(0,1);p.items[0]={...p.items[0],kind:"diagnostic",text:"未対応の記録（元の記録を表示できます）",bodyRef:"raw-body"};
@@ -291,6 +337,142 @@ describe("shared read-only archive view",()=>{
   it("R11 preserves the empty-state marker for a successfully read empty archive",async()=>{
     mocks.invoke.mockImplementation(async(c:string)=>c==="open_transcript_history"?page(0,0):null);
     await render();expect(host.querySelector<HTMLElement>("[data-dashboard-chat-empty]")?.dataset.dashboardChatEmpty).toBe("empty");
+  });
+
+  it("shows one preparation status while a dashboard mapping is not ready, with a deadline", async () => {
+    vi.useFakeTimers();
+    try {
+      await act(async () => root.render(<ArchiveTranscript descriptor={null} compact preparationDeadline={Date.now() + 30_000} />));
+      const empty = host.querySelector<HTMLElement>("[data-dashboard-chat-empty]")!;
+      expect(empty.dataset.dashboardChatEmpty).toBe("loading");
+      expect(empty.textContent).toBe("会話を準備しています…");
+      expect(host.querySelectorAll("[role=status]")).toHaveLength(1);
+      expect(host.textContent).not.toContain("読み込めていません");
+      await act(async () => vi.advanceTimersByTimeAsync(30_000));
+      expect(host.querySelector<HTMLElement>("[data-dashboard-chat-empty]")?.dataset.dashboardChatEmpty).toBe("unavailable");
+      expect(mocks.invoke).not.toHaveBeenCalled();
+    } finally { vi.useRealTimers(); }
+  });
+
+  it("retries an unwritten conversation without flashing errors and displays the first answer", async () => {
+    vi.useFakeTimers();
+    let attempts = 0;
+    mocks.invoke.mockImplementation(async (command: string) => {
+      if (command === "open_transcript_history") {
+        if (++attempts === 1) throw "recordMissing";
+        return page(2, 3);
+      }
+      return null;
+    });
+    try {
+      await act(async () => root.render(<ArchiveTranscript descriptor={descriptor} compact preparationDeadline={Date.now() + 30_000} />));
+      expect(host.textContent).toContain("会話を準備しています…");
+      expect(host.querySelector(".cmux-archive-notice")).toBeNull();
+      expect([...host.querySelectorAll("button")].some(button => button.getAttribute("aria-label") === "もう一度開く")).toBe(false);
+      await act(async () => vi.advanceTimersByTimeAsync(1500));
+      expect(attempts).toBe(2);
+      expect(host.textContent).toContain("paragraph 2");
+      expect(host.querySelector("[data-dashboard-chat-empty=loading]")).toBeNull();
+    } finally { vi.useRealTimers(); }
+  });
+
+  it("moves from mapping preparation to the actual transcript without leaving startup messages", async () => {
+    const deadline = Date.now() + 30_000;
+    await act(async () => root.render(<ArchiveTranscript descriptor={null} compact preparationDeadline={deadline} />));
+    expect(host.querySelector("[data-dashboard-chat-empty=loading]")).not.toBeNull();
+    await act(async () => {
+      root.render(<ArchiveTranscript descriptor={descriptor} compact preparationDeadline={deadline} />);
+      await new Promise(resolve => setTimeout(resolve, 10));
+    });
+    expect(host.textContent).toContain("paragraph 499");
+    expect(host.querySelector("[data-dashboard-chat-empty]")).toBeNull();
+    expect(host.textContent).not.toContain("会話を準備しています");
+  });
+
+  it("keeps the same grace deadline across loading retries in a dashboard", async () => {
+    vi.useFakeTimers();
+    mocks.invoke.mockImplementation(async (command: string) => { if (command === "open_transcript_history") throw "recordMissing"; return null; });
+    try {
+      await act(async () => root.render(<ArchiveTranscript descriptor={descriptor} compact preparationDeadline={Date.now() + 30_000} />));
+      for (let attempt = 0; attempt < 4; attempt++) await act(async () => vi.advanceTimersByTimeAsync(1500));
+      expect(mocks.invoke.mock.calls.filter(([command]) => command === "open_transcript_history")).toHaveLength(3);
+      await act(async () => vi.advanceTimersByTimeAsync(24_000));
+      expect(host.querySelector<HTMLElement>("[data-dashboard-chat-empty]")?.dataset.dashboardChatEmpty).toBe("unavailable");
+    } finally { vi.useRealTimers(); }
+  });
+
+  it("ends the preparation label at the original deadline and continues bounded retries", async () => {
+    vi.useFakeTimers();
+    mocks.invoke.mockImplementation(async (command: string) => { if (command === "open_transcript_history") throw "recordMissing"; return null; });
+    try {
+      await act(async () => root.render(<ArchiveTranscript descriptor={descriptor} compact preparationDeadline={Date.now() + 30_000} />));
+      await act(async () => vi.advanceTimersByTimeAsync(30_000));
+      expect(host.querySelector<HTMLElement>("[data-dashboard-chat-empty]")?.dataset.dashboardChatEmpty).toBe("unavailable");
+      expect(host.textContent).not.toContain("会話を準備しています");
+      const attempts = mocks.invoke.mock.calls.filter(([command]) => command === "open_transcript_history").length;
+      // Attempts start at 0, 1.5, 4.5, ... seconds. The 30s label deadline must not reset that clock.
+      expect(attempts).toBe(11);
+      for (const n of [1, 2]) {
+        await act(async () => vi.advanceTimersByTimeAsync(n === 1 ? 1499 : 2999));
+        expect(mocks.invoke.mock.calls.filter(([command]) => command === "open_transcript_history")).toHaveLength(attempts + n - 1);
+        await act(async () => vi.advanceTimersByTimeAsync(1));
+        expect(mocks.invoke.mock.calls.filter(([command]) => command === "open_transcript_history")).toHaveLength(attempts + n);
+      }
+      expect(host.querySelectorAll("[role=status]")).toHaveLength(1);
+      expect([...host.querySelectorAll("button")].some(button => button.getAttribute("aria-label") === "もう一度開く")).toBe(true);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it.each(["permissionDenied", "identityMismatch", "ambiguousSource"])("shows a real dashboard read failure immediately: %s", async reason => {
+    mocks.invoke.mockImplementation(async (command: string) => { if (command === "open_transcript_history") throw reason; return null; });
+    await act(async () => { root.render(<ArchiveTranscript descriptor={descriptor} compact preparationDeadline={Date.now() + 30_000} />); await new Promise(resolve => setTimeout(resolve, 10)); });
+    expect(host.querySelector<HTMLElement>("[data-dashboard-chat-empty]")?.dataset.dashboardChatEmpty).toBe("unavailable");
+    expect(host.textContent).not.toContain("会話を準備しています");
+    expect(host.querySelectorAll("[role=status]")).toHaveLength(1);
+  });
+
+  it("does not extend the startup deadline when mapping arrives late or the view remounts", async () => {
+    vi.useFakeTimers();
+    const deadline = Date.now() + 30_000;
+    mocks.invoke.mockImplementation(async (command: string) => { if (command === "open_transcript_history") throw "recordMissing"; return null; });
+    try {
+      await act(async () => root.render(<ArchiveTranscript descriptor={null} compact preparationDeadline={deadline} />));
+      await act(async () => vi.advanceTimersByTimeAsync(28_000));
+      await act(async () => root.render(<ArchiveTranscript descriptor={descriptor} compact preparationDeadline={deadline} />));
+      expect(host.querySelector("[data-dashboard-chat-empty=loading]")).not.toBeNull();
+      await act(async () => vi.advanceTimersByTimeAsync(2000));
+      expect(host.querySelector("[data-dashboard-chat-empty=unavailable]")).not.toBeNull();
+      await act(async () => root.render(null));
+      await act(async () => root.render(<ArchiveTranscript descriptor={descriptor} compact preparationDeadline={deadline} />));
+      expect(host.querySelector("[data-dashboard-chat-empty=unavailable]")).not.toBeNull();
+    } finally { vi.useRealTimers(); }
+  });
+
+  it("keeps an incomplete initial record in one loading state even with a source generation", async () => {
+    vi.useFakeTimers();
+    const incomplete = { ...page(0, 0), scanContinuation: "initial-pending", newerCursor: null, latestCursor: null, reachedStart: false, reachedFence: false,
+      diagnostics: [{ reason: "incompleteRecord", sourceStart: "0", sourceEnd: "0" }] };
+    mocks.invoke.mockImplementation(async (command: string) => command === "open_transcript_history" ? incomplete
+      : command === "read_transcript_history_page" ? page(2, 3)
+      : command === "heartbeat_transcript_history" ? { hasNewBytes: false }
+      : command === "refresh_transcript_history_tail" ? page(0, 0) : null);
+    try {
+      await act(async () => root.render(<ArchiveTranscript descriptor={descriptor} compact preparationDeadline={Date.now() + 30_000} />));
+      expect(host.querySelector("[data-dashboard-chat-empty=loading]")).not.toBeNull();
+      expect(host.textContent).not.toContain("メッセージを送ると");
+      expect(host.querySelectorAll("[role=status]")).toHaveLength(1);
+      expect(host.querySelector(".cmux-archive-pending")).toBeNull();
+      await act(async () => vi.advanceTimersByTimeAsync(1500));
+      expect(host.textContent).toContain("paragraph 2");
+      expect(host.querySelector("[data-dashboard-chat-empty]")).toBeNull();
+    } finally { vi.useRealTimers(); }
+  });
+
+  it("does not call an old missing conversation a fresh startup", async () => {
+    mocks.invoke.mockImplementation(async (command: string) => { if (command === "open_transcript_history") throw "recordMissing"; return null; });
+    await act(async () => { root.render(<ArchiveTranscript descriptor={descriptor} compact preparationDeadline={Date.now() - 1} />); await new Promise(resolve => setTimeout(resolve, 10)); });
+    expect(host.querySelector("[data-dashboard-chat-empty=unavailable]")).not.toBeNull();
+    expect(host.textContent).not.toContain("会話を準備しています");
   });
 
 });
