@@ -39,7 +39,7 @@ jobs:
           $ErrorActionPreference = 'Stop'
           if ($env:SOURCE_COMMIT -notmatch '^[0-9a-f]{40}$') { throw 'Invalid source commit' }
           if ($env:SOURCE_TREE -notmatch '^[0-9a-f]{40}$') { throw 'Invalid source tree' }
-          if ($env:RELEASE_VERSION -ne '0.91.3') { throw 'Unexpected version' }
+          if ($env:RELEASE_VERSION -ne '0.91.4') { throw 'Unexpected version' }
           git config --global core.autocrlf false
           if ($LASTEXITCODE) { throw 'Cannot configure checkout line endings' }
       - uses: actions/checkout@v4
@@ -85,6 +85,13 @@ jobs:
           $ErrorActionPreference = 'Stop'
           & cargo check --manifest-path src-tauri/Cargo.toml --features e2e --tests --examples --locked 2>&1 | Tee-Object -FilePath cloud-output/rust-e2e-check.log
           if ($LASTEXITCODE -ne 0) { throw 'E2e compile check failed' }
+      - name: Fetch Pocket server and Python for Windows
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & python -X utf8 scripts/fetch_pocket_bundle.py --target windows-x64
+          if ($LASTEXITCODE -ne 0) { throw 'Pocket bundle fetch failed' }
+          if (-not (Test-Path -LiteralPath 'src-tauri/resources/pocket/BUNDLE.json' -PathType Leaf)) { throw 'Missing Pocket bundle manifest' }
       - name: Build Windows bundles without updater private keys
         id: bundle
         continue-on-error: true
