@@ -53,7 +53,13 @@ function inlineSingleHtml(): Plugin {
             continue;
           }
           if (fileName.endsWith(".css")) {
-            const css = String(output.source).replaceAll("</style", "<\\/style");
+            // Keep attribution links in bundled license comments. Leave actual
+            // stylesheet URLs intact for the external-reference check below.
+            const css = String(output.source)
+              .replaceAll("</style", "<\\/style")
+              .replace(/\/\*[\s\S]*?\*\//g, comment => comment.includes("@license")
+                ? comment.replace(/(https?):\/\//gi, "$1:\\/\\/")
+                : comment);
             styles.push(`<style>${css}</style>`);
             delete context.bundle[fileName];
             continue;

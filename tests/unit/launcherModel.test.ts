@@ -114,8 +114,15 @@ describe("launcher spec keyboard navigation", () => {
     expect(getLaunchEfforts(codex)).not.toContain("persistent");
   });
 
-  it("offers all five agy effort steps", () => {
-    expect(getLaunchEfforts(getCatalogEntry("agy"), "gemini-4-neon-high")).toEqual(["low", "medium", "high", "xhigh", "max"]);
+  it("offers all five agy effort steps unless the model id names one", () => {
+    const agy = getCatalogEntry("agy");
+    const steps = ["low", "medium", "high", "xhigh", "max"];
+    expect(getLaunchEfforts(agy, "gemini-pro-orchestrator")).toEqual(steps);
+    expect(getLaunchEfforts(agy)).toEqual(steps);
+    expect(getLaunchEfforts(agy, "gemini-4-neon-high")).toEqual([]);
+    expect(getLaunchEfforts(agy, "gemini-neon-next-xhigh", [{ value: "gemini-neon-next-xhigh", label: "Next" }])).toEqual([]);
+    // A typed id the list does not know keeps the choice.
+    expect(getLaunchEfforts(agy, "gemini-neon-next-xhigh")).toEqual(steps);
   });
 
   it("omits effort only when no efforts exist", () => {

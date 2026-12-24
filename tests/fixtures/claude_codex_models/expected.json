@@ -12,5 +12,7 @@
   { "value": "fugu-ultra-20260615", "label": "fugu-ultra-20260615" },
   { "value": "anthropic/gateway/fcc/open_router/deepseek/deepseek-v4-flash", "label": "DeepSeek V4 Flash" },
   { "value": "anthropic/gateway/fcc/open_router/x-ai/grok-4.3", "label": "Grok 4.3" },
-  { "value": "anthropic/gateway/fcc/open_router/x-ai/grok-4.20", "label": "grok-4.20" }
+  { "value": "anthropic/gateway/fcc/open_router/x-ai/grok-4.20", "label": "grok-4.20" },
+  { "value": "anthropic/gateway/opencode-go/glm-5.3", "label": "glm-5.3" },
+  { "value": "anthropic/gateway/opencode-go/qwen3.8-max", "label": "Qwen 3.8 Max" }
 ]

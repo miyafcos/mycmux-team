@@ -1365,7 +1365,7 @@ pub(crate) fn start(app: AppHandle) {
 }
 
 #[cfg(windows)]
-fn free_ram_mib() -> Option<u64> {
+pub(crate) fn free_ram_mib() -> Option<u64> {
     // The existing windows feature set does not include SystemInformation.
     // This stable kernel32 ABI avoids adding a dependency or feature.
     #[repr(C)]

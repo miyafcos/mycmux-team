@@ -106,6 +106,7 @@ fn identity_matches_metadata(identity: &TrustedAgentIdentity, metadata: &super::
 
 struct RequestedConversation {
     kind: String, id: String, created_at: Instant, agent_seen: bool,
+    left: bool,
 }
 
 fn requested_launch_is_pending(agent_seen: bool, elapsed: std::time::Duration) -> bool {
@@ -272,7 +273,20 @@ impl SessionManager {
 
     pub(crate) fn remember_requested_conversation(&self, pty: &str, kind: &str, id: &str) {
         let agent_seen = self.trusted_agent_identities.get(pty).is_some_and(|saved| saved.identity.is_some());
-        self.requested_conversations.entry(pty.to_string()).or_insert_with(|| RequestedConversation { kind: kind.to_string(), id: id.to_string(), created_at: Instant::now(), agent_seen });
+        self.requested_conversations.entry(pty.to_string()).or_insert_with(|| RequestedConversation { kind: kind.to_string(), id: id.to_string(), created_at: Instant::now(), agent_seen, left: false });
+    }
+
+    /// The monitor saw this pane move on from `id` (/clear, /new, /resume).
+    pub(crate) fn leave_requested_conversation(&self, pty: &str, id: &str) {
+        if let Some(mut value) = self.requested_conversations.get_mut(pty) { value.left |= value.id == id; }
+    }
+
+    /// The launch conversation, unless the pane has since moved on from it. For
+    /// resume targets and histories; `requested_conversation` still tells how
+    /// the pane was launched.
+    pub(crate) fn current_requested_conversation(&self, pty: &str) -> Option<(String, String)> {
+        if self.requested_conversations.get(pty).is_some_and(|value| value.left) { return None; }
+        self.requested_conversation(pty)
     }
 
     pub(crate) fn requested_conversation(&self, pty: &str) -> Option<(String, String)> {
@@ -281,6 +295,14 @@ impl SessionManager {
 
     pub(crate) fn pending_requested_conversation(&self, pty: &str) -> Option<(String, String)> {
         self.requested_conversations.get(pty).filter(|value| requested_launch_is_pending(value.agent_seen, value.created_at.elapsed()))
+            .map(|value| (value.kind.clone(), value.id.clone()))
+    }
+
+    /// The launch request of a live PTY whose agent has never been seen, however
+    /// long ago it started. A save keeps it; ownership uses the timed one above.
+    pub(crate) fn unseen_requested_conversation(&self, pty: &str) -> Option<(String, String)> {
+        if !self.sessions.contains_key(pty) { return None; }
+        self.requested_conversations.get(pty).filter(|value| !value.agent_seen && !value.left)
             .map(|value| (value.kind.clone(), value.id.clone()))
     }
 
@@ -819,5 +841,9 @@ mod tests {
 impl SessionManager {
     pub(crate) fn install_fixture_owner(&self, id: &str, pid: u32, age: std::time::Duration, store: MetadataStore) {
         self.sessions.insert(id.into(), PtySession::fixture_owner(id, pid, age, store));
+    }
+    pub(crate) fn age_fixture_request(&self, id: &str, age: std::time::Duration) {
+        let mut value = self.requested_conversations.get_mut(id).expect("launch request");
+        value.created_at = value.created_at.checked_sub(age).expect("clock older than the age");
     }
 }

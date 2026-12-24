@@ -53,6 +53,10 @@ export class TerminalBatchQueue<T extends ByteSizedFrontendBatch> {
     return item;
   }
 
+  snapshot(): readonly T[] {
+    return this.items.slice(this.head) as T[];
+  }
+
   drain(): T[] {
     const items = (this.head ? this.items.slice(this.head) : this.items) as T[];
     this.items = [];

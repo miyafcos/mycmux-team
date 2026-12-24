@@ -16,7 +16,7 @@ import {
   type CliSwitchResult,
 } from "../lib/ipc";
 import { cliAccountMessage } from "../lib/cliAccounts";
-import { TRIAL_ACCOUNT_DRAFTS_UNCONFIRMED, TRIAL_STOP_UNCONFIRMED } from "../lib/agentWireLifecycle";
+import { TRIAL_SWITCH_HOLDS } from "../lib/agentWireLifecycle";
 import {
   SWITCH_REVERT_CHECK_MS,
   switchRevertMessage,
@@ -33,7 +33,7 @@ export type SwitchExecution =
   | { kind: "cancelled" };
 
 const API_REJECTIONS = new Set([
-  TRIAL_STOP_UNCONFIRMED, TRIAL_ACCOUNT_DRAFTS_UNCONFIRMED,
+  ...TRIAL_SWITCH_HOLDS,
   "cli_account.error.profile_not_found", "cli_account.error.needs_relogin",
   "cli_account.error.switch_busy", "cli_account.error.switch_expired",
 ]);
@@ -53,7 +53,10 @@ export interface CliAccountStoreState {
   noteAdded(profile: CliAccountProfile): void;
   fetch(): Promise<void>;
   capture(provider: SwitchableCliProvider, label?: string): Promise<CliAccountProfile | null>;
-  switchTo(provider: SwitchableCliProvider, profileId: string, shouldSwitch?: () => boolean): Promise<CliSwitchResult | null>;
+  /** `onHold` is told the code when the conversation view held the switch: the sign-in did not change (review F-12). */
+  switchTo(
+    provider: SwitchableCliProvider, profileId: string, shouldSwitch?: () => boolean, onHold?: (code: string) => void,
+  ): Promise<CliSwitchResult | null>;
   switchToForApi(provider: SwitchableCliProvider, profileId: string, deadline: number): Promise<SwitchExecution>;
   remove(provider: SwitchableCliProvider, profileId: string): Promise<boolean>;
   rename(provider: SwitchableCliProvider, profileId: string, label: string): Promise<boolean>;
@@ -123,7 +126,7 @@ export const useCliAccountStore = create<CliAccountStoreState>((set, get) => {
 
   const executeSwitch = async (
     provider: SwitchableCliProvider, profileId: string,
-    options: { apiRequest?: boolean; deadline?: number; shouldSwitch?: () => boolean },
+    options: { apiRequest?: boolean; deadline?: number; shouldSwitch?: () => boolean; onHold?: (code: string) => void },
   ): Promise<SwitchExecution> => {
     if (get().busyByProvider[provider] !== null) {
       return { kind: "rejected", error: "cli_account.error.switch_busy" };
@@ -169,6 +172,7 @@ export const useCliAccountStore = create<CliAccountStoreState>((set, get) => {
       }
       const failure = fromCore ? code : error;
       set({ operationError: cliAccountMessage(failure) });
+      if (!options.apiRequest && typeof code === "string" && TRIAL_SWITCH_HOLDS.has(code)) options.onHold?.(code);
       await get().fetch();
       return { kind: "failed", error: failure };
     } finally {
@@ -234,8 +238,8 @@ export const useCliAccountStore = create<CliAccountStoreState>((set, get) => {
       }
     },
 
-    switchTo: async (provider, profileId, shouldSwitch) => {
-      const execution = await executeSwitch(provider, profileId, { shouldSwitch });
+    switchTo: async (provider, profileId, shouldSwitch, onHold) => {
+      const execution = await executeSwitch(provider, profileId, { shouldSwitch, onHold });
       return execution.kind === "switched" ? execution.result : null;
     },
 

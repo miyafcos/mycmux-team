@@ -62,7 +62,6 @@ export function AttentionCards({ sessions = NO_SESSIONS, ...actions }: Attention
   const factCards = useMemo(() => buildAttentionFactCards(sessions).filter((card) => (
     card.kind !== "pendingQuestion" || !askSessionIds.has(card.sessionId)
   )), [askSessionIds, sessions]);
-  const empty = factCards.length === 0 && cards.length === 0 && askSessions.length === 0;
   return <section aria-label={dashboardStrings.attentionTitle} className="cmux-attention-section" data-attention-section="true">
     {factCards.map((card) => <AttentionFactCardItem key={card.id} card={card} openSession={actions.openSession} />)}
     {askSessions.map(([sessionId]) => {
@@ -81,7 +80,6 @@ export function AttentionCards({ sessions = NO_SESSIONS, ...actions }: Attention
       />;
     })}
     {cards.map((card) => <AttentionCardItem key={card.id} card={card} actions={actions} onResolve={resolveCard} />)}
-    {empty ? <p className="cmux-attention-empty" data-attention-empty="true">{dashboardStrings.attentionEmpty}</p> : null}
   </section>;
 }
 

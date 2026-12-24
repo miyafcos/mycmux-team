@@ -25,6 +25,7 @@ import {
   shouldCloseTabOnAuxClick,
   shouldMarkAttentionSeen,
   shouldShowDeferredRestoreBadge,
+  canDuplicateSession,
   shouldShowPublishButton,
 } from "../../src/components/workspace/PaneTabBar";
 import type { SessionAttention } from "../../src/stores/sessionAttentionStore";
@@ -87,6 +88,19 @@ describe("shouldShowPublishButton", () => {
     // tool command; the button must not blink out during that window.
     expect(shouldShowPublishButton(tab(), { agentKind: "claude" })).toBe(true);
     expect(shouldShowPublishButton(tab({ claudeSessionId: "session-id" }), {})).toBe(true);
+  });
+
+  it("does not offer to save a Grok conversation, which publishing cannot read", () => {
+    expect(shouldShowPublishButton(tab(), { agentKind: "grok", agentSessionId: "grok-session" })).toBe(false);
+    expect(shouldShowPublishButton(tab({ agentKind: "grok", agentSessionId: "grok-session" }), undefined)).toBe(false);
+  });
+
+  it("offers duplication once the conversation id is known", () => {
+    for (const agentKind of ["claude", "codex", "claude-codex", "grok"] as const) {
+      expect(canDuplicateSession({ agentKind, agentSessionId: "id" })).toBe(true);
+    }
+    expect(canDuplicateSession({ agentKind: "claude" })).toBe(false);
+    expect(canDuplicateSession(undefined)).toBe(false);
   });
 
   it("does not use the launch-time claude-code agentId as a gate", () => {

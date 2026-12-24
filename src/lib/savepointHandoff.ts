@@ -1,6 +1,7 @@
 import type { AgentSessionKind, PaneTab } from "../types";
 import { liveHandoffLaunchSpecEnv } from "./handoffLaunchSpec";
 import { claudeLaunchProfileEnv, type ClaudeLaunchProfile } from "./claudeLaunchProfile";
+import { AGENT_DISPLAY_NAMES } from "./agentDisplayKind";
 
 export type SavepointSpawnDirection = "left" | "right";
 
@@ -23,12 +24,8 @@ interface SavepointDropRect {
   height: number;
 }
 
-const TARGET_LABELS: Record<AgentSessionKind, string> = {
-  claude: "Claude Code",
-  codex: "Codex",
-  "claude-codex": "Claude + Codex",
-  grok: "Grok Build",
-};
+/** agy leaves no session record, so it can receive a handoff but never be a saved kind. */
+export type SavepointTargetKind = AgentSessionKind | "antigravity";
 
 function normalizeTargetKind(value: string | undefined): AgentSessionKind | null {
   if (value === "claude" || value === "codex" || value === "claude-codex" || value === "grok") return value;
@@ -40,6 +37,8 @@ export function resolveLiveSavepointTargetKind(
   liveKind?: string,
 ): AgentSessionKind | null {
   if (!tab || (tab.type !== undefined && tab.type !== "terminal")) return null;
+  // A running agy is not a target: its approval prompts are not recognized, and a
+  // digit in the pasted text could answer one. A new tab still takes a handoff.
   return normalizeTargetKind(liveKind);
 }
 
@@ -87,8 +86,8 @@ export async function prepareSavepointDropOpen<TFull, TSummary>(
   }
 }
 
-export function savepointTargetLabel(kind: AgentSessionKind): string {
-  return TARGET_LABELS[kind];
+export function savepointTargetLabel(kind: SavepointTargetKind): string {
+  return AGENT_DISPLAY_NAMES[kind];
 }
 
 export function sanitizeSavepointHandoffDraft(text: string): string {
@@ -101,12 +100,23 @@ export function savepointClaudeEnv(profile?: ClaudeLaunchProfile) {
 }
 
 export function buildSavepointHandoffLaunchEnv(
-  targetKind: AgentSessionKind,
+  targetKind: SavepointTargetKind,
   sourceSessionId: string,
   handoffPath: string,
   sourceKind: AgentSessionKind = "claude",
   launchProfile?: ClaudeLaunchProfile,
 ): Record<string, string> {
+  if (targetKind === "antigravity") {
+    // Both launchers name agy by its launch target; there is no agent kind to record.
+    return {
+      MYCMUX_LAUNCH_TARGET: "agy",
+      MYCMUX_HANDOFF: "agy",
+      MYCMUX_HANDOFF_FROM: sourceKind,
+      MYCMUX_HANDOFF_PROMPT_FILE: handoffPath,
+      MYCMUX_HANDOFF_FROM_SESSION: sourceSessionId,
+      MYCMUX_HANDOFF_LAUNCH_KIND: "handoff",
+    };
+  }
   return {
     MYCMUX_AGENT_KIND: targetKind,
     MYCMUX_HANDOFF: targetKind,

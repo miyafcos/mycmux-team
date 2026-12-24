@@ -1,4 +1,10 @@
-//! Standalone Codex wire core. The application registers the entry points separately.
+//! Standalone wire core. The application registers the entry points separately.
+#[path = "acp_port.rs"]
+mod acp_port;
+#[path = "codex_port.rs"]
+mod codex_port;
+#[path = "port.rs"]
+mod port;
 #[path = "codex_schema.rs"]
 pub(crate) mod codex_schema;
 #[path = "journal.rs"]

@@ -2,6 +2,7 @@ import { create } from "zustand";
 import {
   listGeminiAccounts,
   removeGeminiAccount,
+  renameGeminiAccount,
   switchGeminiAccount,
   type GeminiProfile,
   type GeminiLive,
@@ -19,6 +20,7 @@ interface GeminiAccountState {
   fetch: () => Promise<boolean>;
   switchTo: (profileId: string) => Promise<boolean>;
   remove: (profileId: string) => Promise<boolean>;
+  rename: (profileId: string, label: string) => Promise<boolean>;
   dismissError: () => void;
 }
 
@@ -66,6 +68,20 @@ export const useGeminiAccountStore = create<GeminiAccountState>((set, get) => ({
     set({ busy: profileId, error: null });
     try {
       await removeGeminiAccount(profileId);
+      return true;
+    } catch (error) {
+      set({ error });
+      return false;
+    } finally {
+      set({ busy: null });
+      await freshList(get);
+    }
+  },
+  rename: async (profileId, label) => {
+    if (get().busy) return false;
+    set({ busy: profileId, error: null });
+    try {
+      await renameGeminiAccount(profileId, label);
       return true;
     } catch (error) {
       set({ error });

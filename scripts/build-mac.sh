@@ -68,6 +68,35 @@ fi
 TARGET="${MYCMUX_TARGET:-universal-apple-darwin}"
 echo "Target: $TARGET"
 
+# Bundle the phone server and its private Python (see
+# scripts/fetch_pocket_bundle.py). The Python for macOS is a .tar.gz per CPU
+# (python-build-standalone, 3.14.11); its URL and SHA-256 are pinned in that
+# script, so nothing needs to be set. A copy that is already on disk can be named
+# instead of the download (it must match the pinned SHA-256):
+#   MYCMUX_POCKET_PYTHON_FILE_ARM64 / MYCMUX_POCKET_PYTHON_FILE_X64
+# An Apple-silicon-only build (MYCMUX_TARGET=aarch64-apple-darwin) fetches only
+# the ARM64 one; the default universal build carries both, and the app uses the
+# one that matches the CPU it runs on. MYCMUX_POCKET_SKIP=1 builds without the
+# phone server (the settings tab then says it is not part of this build) and
+# removes what an earlier run placed so it is not bundled by accident.
+# The script needs Python 3.12 or newer (safe tar extraction); it says so when not.
+python3 scripts/fetch_pocket_bundle.py --clean
+if [[ "${MYCMUX_POCKET_SKIP:-}" != "1" ]]; then
+  case "$TARGET" in
+    aarch64-apple-darwin) POCKET_TARGETS=(macos-arm64) ;;
+    x86_64-apple-darwin) POCKET_TARGETS=(macos-x64) ;;
+    *) POCKET_TARGETS=(macos-arm64 macos-x64) ;;
+  esac
+  for POCKET_TARGET in "${POCKET_TARGETS[@]}"; do
+    case "$POCKET_TARGET" in
+      macos-arm64) POCKET_FILE="${MYCMUX_POCKET_PYTHON_FILE_ARM64:-}" ;;
+      *)           POCKET_FILE="${MYCMUX_POCKET_PYTHON_FILE_X64:-}" ;;
+    esac
+    python3 scripts/fetch_pocket_bundle.py --target "$POCKET_TARGET" \
+      ${POCKET_FILE:+--python-file "$POCKET_FILE"}
+  done
+fi
+
 npm run tauri -- build \
   --target "$TARGET" \
   --bundles app \

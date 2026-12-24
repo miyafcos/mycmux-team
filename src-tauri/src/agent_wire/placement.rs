@@ -116,7 +116,27 @@ impl Layout {
         }
         Some(Self { panes, recovery })
     }
+
+    /// Whether both put the same tabs, running the same agent sessions, in the same places. A revision stands for
+    /// that much: a tab that was only renamed, or whose folder changed, does not make another layout. Tabs name
+    /// themselves all day, and each new revision ends the starts and the subscriptions that hold the one before.
+    fn same_places(&self, other: &Self) -> bool {
+        const LOOKS: [&str; 4] = ["cwd", "label", "label_source", "display_name"];
+        let row = |row: &RecoveryTab| {
+            let mut tab = row.tab.clone();
+            if let Some(fields) = tab.as_object_mut() {
+                fields.retain(|key, _| !LOOKS.contains(&key.as_str()));
+            }
+            (row.place.clone(), row.pane_index, row.tab_index, tab)
+        };
+        self.panes.len() == other.panes.len() && self.recovery.len() == other.recovery.len()
+            && self.panes.iter().zip(&other.panes).all(|(a, b)| a.0 == b.0 && a.1.tabs == b.1.tabs)
+            && self.recovery.iter().zip(&other.recovery).all(|(a, b)| a.0 == b.0 && row(a.1) == row(b.1))
+    }
 }
+
+/// How many earlier revisions of one document a start may still come from.
+const EARLIER_REVISIONS: usize = 256;
 
 fn id<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
     value[key].as_str().filter(|id| !id.is_empty() && id.len() <= 256 && !id.contains('\0'))
@@ -127,6 +147,9 @@ struct Publisher {
     document: u64,
     revision: Uuid,
     layout: Option<Layout>,
+    /// The revisions this one took the place of, newest last, with no gap: a reload, a move or an opening
+    /// window starts the list again.
+    earlier: Vec<Uuid>,
 }
 
 struct Moving {
@@ -225,14 +248,28 @@ impl Placements {
             document,
             revision: Uuid::new_v4(),
             layout: None,
+            earlier: Vec::new(),
         });
-        if publisher.instance != instance || publisher.document != document || publisher.layout != layout {
-            *publisher = Publisher {
-                instance: instance.into(),
-                document,
-                revision: Uuid::new_v4(),
-                layout,
-            };
+        let same_document = publisher.instance == instance && publisher.document == document;
+        match (&mut publisher.layout, layout) {
+            (Some(held), Some(layout)) if same_document => {
+                if !held.same_places(&layout) {
+                    publisher.earlier.push(std::mem::replace(&mut publisher.revision, Uuid::new_v4()));
+                    let extra = publisher.earlier.len().saturating_sub(EARLIER_REVISIONS);
+                    publisher.earlier.drain(..extra);
+                }
+                *held = layout;
+            }
+            (None, None) if same_document => {}
+            (_, layout) => {
+                *publisher = Publisher {
+                    instance: instance.into(),
+                    document,
+                    revision: Uuid::new_v4(),
+                    layout,
+                    earlier: Vec::new(),
+                };
+            }
         }
         // Every displaced owner loses its old proof before callers can see
         // the destination's accepted revision.
@@ -299,6 +336,16 @@ impl Placements {
         }
         let publisher = self.publishers.get(label).filter(|record| record.revision == reference.revision)?;
         publisher.layout.as_ref()?.panes.get(place)
+    }
+
+    /// The layout that `reference` names now, when `place` is still in it: `reference` itself, or the revision that
+    /// followed it in the same document. A start takes seconds, and the window's other tabs change meanwhile.
+    pub(super) fn follow(&self, label: &str, reference: PlacementRef, place: &Place) -> Option<PlacementRef> {
+        if self.moving_window(label) { return None; }
+        let publisher = self.publishers.get(label)?;
+        if publisher.revision != reference.revision && !publisher.earlier.contains(&reference.revision) { return None; }
+        let now = PlacementRef { generation: reference.generation, revision: publisher.revision };
+        self.pane(label, now, place).map(|_| now)
     }
 
     pub(super) fn stop_window_revisions(&self) -> Option<BTreeMap<String, Uuid>> {
@@ -371,5 +418,53 @@ mod tests {
         layouts.accept(&fragment(window), "successor", 1);
         assert!(!layouts.current(window, reloaded));
         assert!(layouts.reference(window, instance, 2, generation).is_none());
+    }
+
+    fn named(name: &str, folder: &str, session: &str, extra: Option<&str>) -> WindowFragment {
+        let mut row = fragment("main");
+        let mut tabs = vec![json!({"tab_id":"tab","session_id":"pty-legacy-tab","type":"terminal","cwd":folder,
+            "display_name":name,"label":name,"label_source":"auto","agent_kind":"claude","agent_session_id":session})];
+        tabs.extend(extra.map(|id| json!({"tab_id":id,"session_id":format!("pty-{id}"),"type":"terminal"})));
+        row.workspaces[0]["panes"][0]["tabs"] = json!(tabs);
+        row
+    }
+
+    #[test]
+    fn a_new_name_or_folder_keeps_the_revision_and_is_still_read() {
+        let mut layouts = Placements::default();
+        layouts.accept(&named("before", "/a", "one", None), "", 1);
+        let start = layouts.reference("main", "", 1, Uuid::new_v4()).unwrap();
+        layouts.accept(&named("after", "/b", "one", None), "", 1);
+        assert!(layouts.current("main", start));
+        let tab = layouts.tabs("main", start).unwrap().remove(0);
+        let row = layouts.recovery("main", start, &tab).unwrap();
+        assert_eq!((&row.tab["display_name"], &row.tab["cwd"]), (&json!("after"), &json!("/b")));
+        // Another agent session in the tab is another layout: a close or an account switch must look again.
+        layouts.accept(&named("after", "/b", "two", None), "", 1);
+        assert!(!layouts.current("main", start));
+    }
+
+    #[test]
+    fn a_start_follows_its_window_only_while_the_document_and_the_place_last() {
+        let place = Place { workspace_id: "workspace".into(), pane_id: "pane".into() };
+        let mut layouts = Placements::default();
+        layouts.accept(&named("a", "/a", "one", None), "", 1);
+        let start = layouts.reference("main", "", 1, Uuid::new_v4()).unwrap();
+        assert_eq!(layouts.follow("main", start, &place), Some(start));
+        layouts.accept(&named("a", "/a", "two", Some("other")), "", 1);
+        layouts.accept(&named("a", "/a", "three", Some("other")), "", 1);
+        let now = layouts.reference("main", "", 1, start.generation).unwrap();
+        assert!(!layouts.current("main", start));
+        assert_eq!(layouts.follow("main", start, &place), Some(now));
+        assert_eq!(layouts.follow("main", start, &Place { workspace_id: "workspace".into(), pane_id: "gone".into() }), None);
+        assert_eq!(layouts.follow("mycmux-w1", start, &place), None);
+        // A reload is another document: what the old page asked for is not carried into it.
+        layouts.accept(&named("a", "/a", "three", None), "", 2);
+        assert_eq!(layouts.follow("main", start, &place), None);
+        // Neither is a window that a workspace is moving out of, nor what is left after the move.
+        let start = layouts.reference("main", "", 2, start.generation).unwrap();
+        layouts.transfer("main", "mycmux-w1", &["workspace".into()]);
+        layouts.accept(&named("a", "/a", "three", None), "", 2);
+        assert_eq!(layouts.follow("main", start, &place), None);
     }
 }

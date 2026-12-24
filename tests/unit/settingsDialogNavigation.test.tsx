@@ -205,6 +205,28 @@ async function clickNav(label: string) {
 }
 
 describe("SPEC-S1 / S1F: 設定ダイアログのナビゲーション・フォーカス・接続試験・外観リセット・辞書接続", () => {
+  it("lists the dialog's sections and tabs in the README", () => {
+    const readme = readFileSync("README.md", "utf8");
+    const tabs = SETTINGS_SECTIONS.flatMap((section) =>
+      section.tabs.map((tab) => [section.label, tab.label]));
+    const cells = (from: string, to: string) =>
+      readme.slice(readme.indexOf(from), readme.indexOf(to))
+        .split(/\r?\n/)
+        .filter((line) => line.startsWith("| "))
+        .slice(2)
+        .map((line) => line.split("|").slice(1, -1).map((cell) => cell.trim()));
+    const overview = cells("## 14. 見た目と設定", "### 目に合う配色にしたい");
+    const appendix = cells("## 付録 E 設定タブと項目", "## 付録 F");
+
+    expect(overview.map((row) => row.slice(0, 2))).toEqual(tabs);
+    expect([...new Set(appendix.map((row) => row[0].replace(/ \(.*\)$/, "")))])
+      .toEqual(tabs.map(([, tab]) => tab));
+    const count = `${SETTINGS_SECTIONS.length} セクション`;
+    expect(readme).toContain(`設定 (⚙) は ${count}・${tabs.length} タブ`);
+    expect(readme).toContain(`${count} / ${tabs.length} タブ`);
+    expect(readme).not.toContain("通知・配置・入力");
+  });
+
   it("S1R-008・014・015: 正本の4分類・13画面が aria-current 付きで切り替わり、本文領域内に画面固有の要素が出る", async () => {
     expect(
       SETTINGS_SECTIONS.map((section) => ({

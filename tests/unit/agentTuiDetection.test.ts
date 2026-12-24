@@ -48,7 +48,7 @@ describe("startsAsAgentTui", () => {
 
   it("covers every catalog agent row, agy included, and no web row", () => {
     expect([...AGENT_TUI_LAUNCH_TARGETS].sort()).toEqual(
-      LAUNCHABLE_AGENTS.map((entry) => entry.target).sort(),
+      [...LAUNCHABLE_AGENTS.map((entry) => entry.target), "agy-resume"].sort(),
     );
     expect(AGENT_TUI_LAUNCH_TARGETS.has("agy")).toBe(true);
     expect(AGENT_TUI_LAUNCH_TARGETS.has("web-gemini")).toBe(false);

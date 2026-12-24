@@ -24,6 +24,19 @@ pub(super) struct SessionRecord {
     recent_evidence: VecDeque<Evidence>,
     quiet_deadline: Option<QuietDeadline>,
     deadline_generation: u64,
+    codex_request: Option<CodexRequest>,
+    /// The id of a hook's permission request about to be ingested.
+    permission_request: Option<String>,
+    /// A hook's permission request that replaced the prompt the screen saw.
+    /// Only for it may the screen also report the prompt as answered.
+    screen_request: Option<String>,
+}
+
+/// A Codex approval request and the one turn abort that may end it.
+#[derive(Debug, Clone)]
+struct CodexRequest {
+    attention_id: String,
+    abort_id: String,
 }
 
 impl SessionRecord {
@@ -34,7 +47,63 @@ impl SessionRecord {
             recent_evidence: VecDeque::with_capacity(LEDGER_CAPACITY),
             quiet_deadline: None,
             deadline_generation: 0,
+            codex_request: None,
+            permission_request: None,
+            screen_request: None,
         }
+    }
+
+    /// True when this hook request is the prompt the screen already shows: it
+    /// is a permission request taking over that prompt, or a reminder of one.
+    fn takes_over_screen_prompt(&self, request_id: &str) -> bool {
+        let current = &self.view.attention;
+        self.permission_request.as_deref() == Some(request_id)
+            && ((current.kind == super::AttentionKind::Approval
+                && current.sources.contains(&super::EvidenceSource::ScreenScan))
+                || self.has_screen_request())
+    }
+
+    fn has_screen_request(&self) -> bool {
+        let current = &self.view.attention;
+        current.kind == super::AttentionKind::Input
+            && self.screen_request.is_some()
+            && current.attention_id == self.screen_request
+    }
+
+    /// True for a newer, complete screen scan that no longer shows the prompt.
+    fn screen_request_is_answered_by(&self, evidence: &Evidence) -> bool {
+        self.has_screen_request()
+            && evidence.observed_at > self.view.attention.observed_at
+            && matches!(
+                &evidence.signal,
+                super::EvidenceSignal::ScreenScan {
+                    attention: super::AttentionKind::None,
+                    complete: true,
+                    resync: false,
+                    ..
+                }
+            )
+    }
+
+    /// True only for a newer abort of the very turn whose request is on screen.
+    /// Any doubt keeps the request: hiding a question is worse than a stale one.
+    fn request_is_aborted_by(&self, evidence: &Evidence) -> bool {
+        let Some(request) = &self.codex_request else {
+            return false;
+        };
+        let current = &self.view.attention;
+        evidence.source == super::EvidenceSource::CodexRollout
+            && matches!(
+                &evidence.signal,
+                super::EvidenceSignal::Hook {
+                    attention: super::AttentionKind::None,
+                    attention_id: Some(id),
+                    ..
+                } if *id == request.abort_id
+            )
+            && current.kind == super::AttentionKind::Input
+            && current.attention_id.as_ref() == Some(&request.attention_id)
+            && evidence.observed_at > current.observed_at
     }
 
     fn projected(&self) -> ProjectedSession {
@@ -230,6 +299,36 @@ impl SessionStateStore {
         view
     }
 
+    /// Call before ingesting a hook request. `abort_id` names the turn abort
+    /// that may end it; with `None` only a later hook can.
+    pub(crate) fn expect_codex_abort(
+        &self,
+        session_id: &str,
+        attention_id: &str,
+        abort_id: Option<String>,
+    ) {
+        let _operation_guard = self.operation_guard();
+        let mut record = self
+            .inner
+            .sessions
+            .entry(session_id.to_string())
+            .or_insert_with(|| SessionRecord::new(session_id.to_string()));
+        record.codex_request = abort_id.map(|abort_id| CodexRequest {
+            attention_id: attention_id.to_string(),
+            abort_id,
+        });
+    }
+
+    /// Call before ingesting a hook request; `None` unless it asks permission.
+    pub(crate) fn expect_permission(&self, session_id: &str, attention_id: Option<&str>) {
+        let _operation_guard = self.operation_guard();
+        self.inner
+            .sessions
+            .entry(session_id.to_string())
+            .or_insert_with(|| SessionRecord::new(session_id.to_string()))
+            .permission_request = attention_id.map(str::to_string);
+    }
+
     pub(crate) fn clear_hook_turn(&self, id: &str, epoch: Option<u64>) {
         let _operation_guard = self.operation_guard();
         let Some(mut record) = self.inner.sessions.get_mut(id) else {
@@ -255,7 +354,7 @@ impl SessionStateStore {
     fn ingest_locked(
         &self,
         session_id: String,
-        evidence: Evidence,
+        mut evidence: Evidence,
         observation: Option<(u64, Option<u64>)>,
         now: u64,
         turn_active: Option<bool>,
@@ -265,6 +364,23 @@ impl SessionStateStore {
             .sessions
             .entry(session_id.clone())
             .or_insert_with(|| SessionRecord::new(session_id));
+        // Codex runs no hook for a declined request, and no agent runs one when
+        // a permission prompt is answered. The abort, or the screen that saw
+        // the prompt, stands in for the hook that alone can clear the request.
+        if record.request_is_aborted_by(&evidence) || record.screen_request_is_answered_by(&evidence) {
+            evidence.source = super::EvidenceSource::Hook;
+        }
+        let request_id = match &evidence.signal {
+            super::EvidenceSignal::Hook {
+                attention: super::AttentionKind::Input,
+                attention_id,
+                ..
+            } if evidence.source == super::EvidenceSource::Hook => attention_id.clone(),
+            _ => None,
+        };
+        let takes_over = request_id
+            .as_deref()
+            .is_some_and(|id| record.takes_over_screen_prompt(id));
         let epoch = evidence.session_epoch;
         let at = evidence.observed_at;
         let shell = matches!(
@@ -274,6 +390,11 @@ impl SessionStateStore {
             }
         );
         let mut changed = record.ingest(evidence, observation, now);
+        if request_id.is_some() {
+            record.screen_request = request_id.filter(|_| takes_over);
+        } else if !record.has_screen_request() {
+            record.screen_request = None;
+        }
         let view = &mut record.view;
         let proof = if view.lifecycle == super::Lifecycle::Exited
             || (shell

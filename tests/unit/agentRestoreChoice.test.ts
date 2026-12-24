@@ -26,11 +26,11 @@ describe("SI saved conversation choices", () => {
   it("fresh starts with a new id rather than continuing the same tab's old conversation", () => {
     const result = buildAgentRecoveryLaunch({ command: "claude", args: ["--session-id", a], launchEnv: { MYCMUX_RESUME: "claude", MYCMUX_SESSION_ID: a } }, "claude", b, true);
     expect(result.args).toEqual(["--session-id", b]);
-    expect(result.launchEnv).toMatchObject({ MYCMUX_SESSION_ID: b, MYCMUX_RESUME: "claude" });
+    expect(result.launchEnv).toEqual({});
   });
   it("launches shell wrappers through the existing launcher", () => {
     const result = buildAgentRecoveryLaunch({ command: "powershell.exe", args: ["-NoProfile", "-File", "launcher.ps1"] }, "claude-codex", b, true);
     expect(result.args).toEqual(["-NoProfile", "-File", "launcher.ps1"]);
-    expect(result.launchEnv).toMatchObject({ MYCMUX_LAUNCH_TARGET: "claude-codex", MYCMUX_SESSION_ID: b, MYCMUX_RESUME: "claude-codex" });
+    expect(result.launchEnv).toEqual({ MYCMUX_LAUNCH_TARGET: "claude-codex" });
   });
 });

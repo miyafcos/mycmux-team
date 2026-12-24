@@ -745,6 +745,32 @@ def _agent_kind(value: Any) -> str | None:
     return None
 
 
+# Words a row may use to name the child's CLI. Role words in `kind` (bokan) and
+# shells that launch something else are not evidence.
+_CHILD_KINDS = {
+    "claude": "claude", "claude-codex": "claude-codex", "claude-codex-native": "claude-codex",
+    "codex": "codex", "grok": "grok", "agy": "agy", "antigravity": "agy", "gemini": "agy",
+    "hermes": "hermes", "omp": "omp", "cursor": "cursor", "cursor-agent": "cursor",
+}
+#: Children whose conversation log is a Claude Code transcript.
+CLAUDE_CHILD_KINDS = ("claude", "claude-codex")
+
+
+def child_kind(dispatch: Dispatch) -> str | None:
+    """The child's CLI as the row names it, or None when it does not (old rows)."""
+    launch = dispatch.get("launch_spec")
+    if isinstance(launch, dict):
+        launch = normalize_record(launch)
+        launch_kinds = (launch.get("kind"), launch.get("agent_kind"), launch.get("target"))
+    else:
+        launch_kinds = (launch,)
+    for value in (dispatch.get("kind"), *launch_kinds, dispatch.get("target")):
+        words = value.split(maxsplit=1) if isinstance(value, str) else []
+        if words and (kind := _CHILD_KINDS.get(words[0].lower())):
+            return kind
+    return None
+
+
 def _dispatch_agent_kind(dispatch: Dispatch, pane_kinds: dict[str, set[str]]) -> str | None:
     kinds = pane_kinds.get(dispatch.tab_session_id or "")
     if kinds:
@@ -868,6 +894,8 @@ def _claude_project_folders(root: Path, cwd: str) -> list[Path]:
 def _codex_metadata(head: dict[str, Any], cwd: str) -> tuple[str | None, float | None]:
     payload = head.get("payload")
     if head.get("type") != "session_meta" or not isinstance(payload, dict):
+        return None, None
+    if payload.get("originator") == "mycmux":
         return None, None
     if payload.get("source") != "cli" or not _same_cwd(payload.get("cwd"), cwd):
         return None, None
@@ -1018,8 +1046,14 @@ def _transcript_session_ids(dispatch: Dispatch, kind: str) -> tuple[set[str], se
     return found, unverified_claude, locations, oversized_lines
 
 
-def _conversation_ids(dispatch: Dispatch, *, include_resumes: bool = True) -> set[str]:
+def _conversation_ids(
+    dispatch: Dispatch, *, include_resumes: bool = True, own: bool = False,
+) -> set[str]:
     fields = _CONVERSATION_ID_FIELDS + _RESUME_ID_FIELDS if include_resumes else _CONVERSATION_ID_FIELDS
+    # An older status run could pin a sibling's Claude log to a non-Claude row:
+    # that is not this row's own conversation.
+    if own and child_kind(dispatch) not in (None, *CLAUDE_CHILD_KINDS):
+        fields = tuple(key for key in fields if key != "claude_session_id")
     return {sid for key in fields
             if (sid := _session_uuid(dispatch.get(key))) is not None}
 
@@ -1027,7 +1061,7 @@ def _conversation_ids(dispatch: Dispatch, *, include_resumes: bool = True) -> se
 def _recorded_session_id(dispatch: Dispatch) -> str | None:
     if sid := _session_uuid(dispatch.get("agent_session_id")):
         return sid
-    ids = _conversation_ids(dispatch)
+    ids = _conversation_ids(dispatch, own=True)
     return next(iter(ids)) if len(ids) == 1 else None
 
 
@@ -1152,9 +1186,12 @@ def _choose_session(
                         claimed.add(tab_id)
 
                 other_kind = _dispatch_agent_kind(other, search.pane_kinds)
+                # A non-Claude row's claude_session_id settles it only when it names one of
+                # the logs searched here, not a Claude log an older status run pinned to it.
+                settled = (_conversation_ids(other, include_resumes=False, own=True)
+                           or _conversation_ids(other, include_resumes=False) & found)
                 if (overlap is not None or cwd is None or other_kind not in (None, search.kind)
-                        or not _same_cwd(other.get("cwd"), cwd)
-                        or _conversation_ids(other, include_resumes=False)):
+                        or not _same_cwd(other.get("cwd"), cwd) or settled):
                     continue
                 other_window = _session_window(other.spawn_ts, other_kind or search.kind)
                 if other_window is not None and max(window[0], other_window[0]) <= min(window[1], other_window[1]):
@@ -1391,7 +1428,7 @@ def _run_bind(ledger: Path, args: argparse.Namespace) -> int:
                          bound_by=original.get("bound_by"))
             if args.replace:
                 raise ValueError("--replace requires an explicit --agent-session-id")
-            if recorded is None and not _conversation_ids(original):
+            if recorded is None and not _conversation_ids(original, own=True):
                 try:
                     search = _search_session(original)
                 except _InferenceTooEarly:
@@ -1423,7 +1460,7 @@ def _run_bind(ledger: Path, args: argparse.Namespace) -> int:
                     raise ValueError("dispatch identity changed during session lookup")
                 if recorded is not None:
                     discovery_error = None
-                elif _conversation_ids(target):
+                elif _conversation_ids(target, own=True):
                     discovery_error = "recorded conversation ID fields disagree"
                 elif search is not None:
                     try:

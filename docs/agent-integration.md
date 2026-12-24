@@ -227,24 +227,28 @@ Enter の結果不明や受付未確認は再送の根拠にせず、人へ Ente
 ### Antigravity (agy) の可視 spawn (2026-07-16 追加)
 
 Gemini CLI は 2026-06-18 に個人アカウント向け終了 (実測: `IneligibleTierError`)。後継は
-`agy` (Antigravity CLI)。`spawn --target agy` は新規起動に使えます。初期プロンプトを位置引数で渡す場合は、
-**spawn-tab の任意コマンド argv 経路**で可視タブを立てる:
+`agy` (Antigravity CLI)。`spawn --target agy` は新規起動に使えます。初期プロンプトは他の CLI と同じ
+`--prompt-file` / `--prompt` で渡し、ランチャーが `agy -i` で起動します:
 
 ```
-python scripts/mycmux_agent_cli.py spawn-tab --label agy -- env NO_COLOR=1 agy -i "C:/path/spec.md を読んで実行して"
+python scripts/mycmux_agent_cli.py spawn --target agy --prompt-file <spec.md>
 ```
+
+Claude Code・Codex・claude-codex の会話は `--handoff-from-session` で agy へ引き継げます。agy は会話の
+記録を追わないので、`--resume-session` と agy からの引き継ぎは未対応です。
 
 - `-i` = 初期プロンプトつき対話モード (委譲の既定)。`-p` はヘッドレス単発 (許可場面は上記3つと同じ)
 - 長い spec は argv に直接埋めず、spec ファイルを書いて「読んで実行」と渡す (quoting 事故防止)
-- launcher メニューにも「Antigravity (agy)」あり (手動起動用・v0.150 系以降のビルドに同梱)
+- launcher メニューにも「agy」あり (手動起動用・v0.150 系以降のビルドに同梱)
+- agy の会話は mycmux の再起動後に自動では再開しません。agy を使っていたタブは印が残り、起動するたびに、ワークスペース名とタブ名を添えた知らせが一度出ます (まだ表示していないタブには薄いアイコンも付きます)。
+  続けるには、そのタブで `agy --continue` (直近の会話) か `agy --conversation <ID>` を実行します。印は、そのタブでほかの CLI を動かすか、agy を動かして終了すると消えます
 - **`NO_COLOR=1` を必ず付ける** (2026-08-09 追加)。agy は Google のライト配色をハードコードしていて、
   本文が `rgb(32,33,36)` (ほぼ黒)、インラインコードが 256色 index 254 (明るいグレー) の背景ベタ塗りになる。
   端末の背景色を一度も問い合わせない (ConPTY キャプチャで OSC 11 の送出ゼロ) ため mycmux 側から
   「暗いテーマだ」と伝える経路が無く、テーマ切替の env も持たない (`AGY_CLI_*` は 9 個あるが色関連はゼロ)。
   色を落とすのが唯一の対処 (agy 1.1.11 で `--theme`/`--no-color` 等の代替フラグが無いことも確認済み)。
-  **launcher メニュー側は 2026-08-11 に PowerShell 側だけ実装された** (2026-08-15 実測: `launcher.ps1`
-  に `NO_COLOR` 7件 / **`launcher.sh` は 0件で未実装のまま**。Windows 運用では launcher.ps1 しか
-  使わないため実害は出ていない)。実装は `eval`/`& $exe` 直前の1点で、対象コマンドのときだけ**その1回の
+  **ランチャーは `launcher.ps1` と `launcher.sh` の両方で付ける** (Windows は Git Bash があると
+  `launcher.sh`、無いと `launcher.ps1` を使う)。実装は `eval`/`& $exe` 直前の1点で、対象コマンドのときだけ**その1回の
   呼び出しにだけスコープして** `NO_COLOR=1` を前置する — `launcher.sh` は `.bashrc` から source され
   末尾で `exec bash -i` により同一プロセスへ戻るため `export` すると agy 終了後も `ls`/`git diff` 等の
   色が消えたまま残るリークになる。`launcher.ps1` は `-NoExit` の同一プロセスがそのまま生き続けるため
@@ -292,7 +296,7 @@ python scripts/mycmux_agent_cli.py spawn --target grok --prompt-file <spec.md>
   spawn 時に確実に投入される
 - `--session-id <UUID>` を受けるので、launcher が起動前に採番して pane マッピングを直接書く
   (codex のようなログ推測は行わない)。resume は `--resume <id>` / `--continue` / `--fork-session`
-- ランチャーの手動起動項目は「Grok Build」と「Grok Build (resume)」の2つ。
+- ランチャーの手動起動項目は「Grok」と「Grok (resume)」の2つ。
   `MYCMUX_LAUNCH_TARGET` は `grok` / `grok-resume`
 - **(dangerous) 系のメニュー項目は 2026-08-15 に全廃**した (claude / codex / claude-codex / grok とも。
   実運用で使われていなかったうえ、メニューが 20 項目まで伸びて番号が押しづらくなっていた)。
@@ -309,7 +313,7 @@ python scripts/mycmux_agent_cli.py spawn --target grok --prompt-file <spec.md>
 
 ### DeepSeek Harness (dsh) の ACP 接続試験 (v0.88.0 候補・既定 OFF)
 
-設定 → AI の「DeepSeek Harness の接続試験を使う」で有効にする、設定画面だけの試験です。
+設定 → 連携とシステム → アプリ情報の「開発・接続試験」を開き、「DeepSeek Harness の接続試験を使う」で有効にする、設定画面だけの試験です。
 `dshAcpExperimentEnabled=false` が既定で、OFF の間は切替以外の試験面を出さず、状態の polling も起動もしません。
 保存した ON を読み戻しても自動で起動せず、「新しい会話に接続」か「保存した会話を再開」を押して接続します。
 通常のタブ種類、ランチャー、`pane.spawn` / `pane.send_text`、復元とダッシュボードには dsh を登録しません。
@@ -363,6 +367,18 @@ fork・steer・履歴取得・native の一般質問は unsupported、使用量�
 会話 ID/cwd の保存参照と dsh 本人の会話・認証ファイルは保持します。通常の Claude/Codex/Grok の経路は従来どおりです。
 設計の下書きは [ADR 0016](adr/0016-dsh-acp-experiment.md)。
 
+### 会話の表示の申告 (試用・既定 OFF)
+
+設定の「会話の表示を試す」を ON にして起動し直した起動でだけ、`agent.capabilities` に会話の表示の口が加わります。
+OFF の起動では何も加えません。台帳を開けずに OFF として動いた起動も同じです。
+今の口は、Codex の `appServer`、Gemini と Grok の `acp`、Claude の `streamJson` です。
+Gemini と Grok は ON の起動なら必ず載り、`enabled` はその起動でのそのエージェントのスイッチの値です。Claude は、Claude のスイッチも ON にして起動したときだけ載ります。
+8 操作のうち unsupported は、Codex が fork、Gemini と Grok が steer・usage・fork、Claude が usage・fork です。ほかは enforced で、Codex と Gemini・Grok は Rust の偽の子、Claude は合成の子と loopback の API につないだ隔離の CLI で確かめた範囲です。
+`testedExecutableVersion` は口ごとに確かめた CLI の版で、`requiredExecutableVersion` は置きません (別の版でも動きます)。
+会話の表示の子は通常のタブとして登録しません。子を起こすのは `src-tauri/src/agent_wire/child_command.rs` の 1 か所で、
+資格情報やアカウントを選ぶ名前の環境変数を除き、口が足せる名前は口ごとの一覧に限ります。
+設計は [ADR 0020](adr/0020-codex-conversation-trial.md) と [ADR 0021](adr/0021-conversation-view-ports-and-accounts.md)。
+
 ### 新エージェントを登録するときのチェックリスト
 
 `grok` 追加 (2026-08-15) で踏んだ全経路。エージェント種別は文字列リテラルで各層に散っているので、
@@ -372,7 +388,7 @@ fork・steer・履歴取得・native の一般質問は unsupported、使用量�
 2. **委譲の関門**: `src/components/layout/socketCommands.ts` の `isAgentKind()` —
    ここを通さないと `pane.spawn` が `unsupported pane.spawn target` で弾かれる
 3. **CLI**: `scripts/mycmux_agent_cli.py` の `AGENT_TARGETS` / `AGENT_KINDS`、および
-   `declare-tab --target` (**別ハードコードなので忘れやすい**)。宣言タブの起動対象は `launchDeclaredTab` が対応する種類だけにする
+   `declare-tab --target` (**別ハードコードなので忘れやすい**)。宣言タブの起動対象は `src/lib/tabLifecycle.ts` の `DECLARABLE_TARGETS` だけにする
 4. **ランチャー**: `src-tauri/src/launcher.ps1` (Windows 本命) と `launcher.sh`。
    メニュー項目・`$LaunchTargets` / `MYCMUX_LAUNCH_TARGET` の case・handoff 分岐・resume 分岐・
    セッションID注入。**両ファイルともインデックス直書きがあるので既存項目の番号を全部振り直す**
@@ -433,9 +449,9 @@ spawn した子 (と手動の agent タブ) が「起動ダイアログ・入力
 
 ## 配布物: Claude Code スキルパック
 
-mycmux の「設定 → AI → Claude Code スキル → 導入」からも、3 スキルと agent CLI を導入できます (git・ZIP 不要)。パックはアプリに同梱され、アプリ更新後はカードから更新できます。コマンド導入と同じ manifest・導入マーカーで改変を保護し、置き換えるときは旧フォルダを退避します。
+mycmux の「設定 → 連携とシステム → エージェント連携とスキル → Claude Code スキル → 導入」からも、4 スキルと agent CLI を導入できます (git・ZIP 不要)。パックはアプリに同梱され、アプリ更新後はカードから更新できます。コマンド導入と同じ manifest・導入マーカーで改変を保護し、置き換えるときは旧フォルダを退避します。
 
-[skills/claude/README.md](../skills/claude/README.md) に 3 スキルの用途・前提・導入手順をまとめています。
+[skills/claude/README.md](../skills/claude/README.md) に 4 スキル (session-dispatch、mycmux-bridge、oracmux、mycmux-collab) の用途・前提・導入手順をまとめています。
 旧 `examples/claude-skills/session-dispatch/` はパックへ移動しました。
 
 ```text
@@ -443,7 +459,7 @@ python scripts/install_claude_skills.py install
 python scripts/install_claude_skills.py check
 ```
 
-3 スキルは `~/.claude/skills/`、CLI は `~/.mycmux/bin/mycmux_agent_cli.py` に入ります。
+4 スキルは `~/.claude/skills/`、CLI は `~/.mycmux/bin/mycmux_agent_cli.py` に入ります。
 更新も install です。導入後の改変がある場合は停止し、確認後の `--force` で旧フォルダを退避して置き換えます。
 CLI は `MYCMUX_AGENT_CLI` → ホームの導入先 → スクリプトがあるリポジトリの順で解決し、欠落時は導入手順を表示して exit 7 です。
 
@@ -464,7 +480,7 @@ CLI は `MYCMUX_AGENT_CLI` → ホームの導入先 → スクリプトがあ�
 ## 新しい環境に展開するときのチェックリスト
 
 1. Python 3.10 以上と Claude Code を用意し、リポジトリのルートで `python scripts/install_claude_skills.py install` を実行する
-2. `python scripts/install_claude_skills.py check` が 3 スキルと CLI を最新と表示し、exit 0 になること
+2. `python scripts/install_claude_skills.py check` が 4 スキルと CLI を最新と表示し、exit 0 になること
 3. mycmux 内で Claude Code を起動し、スキルの一覧・状態取得を確認する。Web タブは各自でログインする
 4. oracmux の送信禁止フォルダが必要なら guard.example.json を基に設定する
 5. 個人用の委譲ルールは任意で整備する。既存の rules や Codex の AGENTS.md は installer の変更対象にしない

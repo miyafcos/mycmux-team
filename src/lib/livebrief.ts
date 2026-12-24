@@ -84,7 +84,7 @@ export interface AgentTelemetryContext {
 
 export interface AgentTelemetryCost {
   usd: number;
-  source: "computed";
+  source: "computed" | "reported";
   partial?: boolean;
 }
 
@@ -124,6 +124,8 @@ export interface LiveSessionBrief extends LiveBinding {
   /** Transcript turn boundaries and work that can resume without human input. */
   autonomy?: { turnState: "unknown" | "idle" | "active" | "complete" | "error"; openToolCount: number; armedBackgroundCount: number;
     backgroundState?: "known" | "unknown"; pendingNotificationCount?: number; turnStartedAt?: number | null;
+    runningBackground?: { command: number; agent: number; monitor: number; partial?: boolean };
+    notificationTurnStartedAt?: number | null;
     latestWorkStartedAt?: number | null } | null;
   telemetryHealth: string;
   telemetryDetail?: string | null;
@@ -176,6 +178,8 @@ export interface SemanticEventEnvelope {
   sourceByteStart: number;
   sourceByteEnd: number;
   kind: SemanticEvent;
+  /** Set on a first row that has older records before it. */
+  olderOmitted?: boolean;
 }
 
 export interface LiveSessionEvents {
@@ -184,6 +188,7 @@ export interface LiveSessionEvents {
   briefRevision: number;
   telemetryHealth: string;
   events: SemanticEventEnvelope[];
+  olderOmitted?: boolean;
   presendReplySource?: {
     ptyGeneration: number;
     agentKind: string;
@@ -244,10 +249,17 @@ export const LIVE_EVENT_LIST_LIMIT = 12;
 /** 詳細ペイン ([経緯] タブ) が出す行数。1 セッションぶんだけ深く取る。 */
 export const LIVE_EVENT_DETAIL_LIMIT = 200;
 
+/** The conversation view receives only the rows: carry the gap on the first one. */
+function markOlderOmitted(entry: LiveSessionEvents): LiveSessionEvents {
+  if (!entry.olderOmitted || !entry.events.length) return entry;
+  const [first, ...rest] = entry.events;
+  return { ...entry, events: [{ ...first, olderOmitted: true }, ...rest] };
+}
+
 export function getLiveEvents(ptySessionIds: string[], limit: number = LIVE_EVENT_LIMIT, includePresendSource = false): Promise<LiveSessionEvents[]> {
   return invoke<LiveSessionEvents[]>("get_live_events", {
     ptySessionIds, limit, ...(includePresendSource ? { includePresendSource } : {}),
-  });
+  }).then((entries) => entries.map(markOlderOmitted));
 }
 
 /** One prompt the operator typed, straight out of the transcript. */
@@ -289,6 +301,7 @@ export interface MessageSendGuard {
   agentStartedAt: number | null;
   agentMessage: boolean;
   source: unknown | null;
+  firstRecordAfter?: number | null;
 }
 
 export const preparePaneMessage = (sessionId: string, agentMessage: boolean, strictRevision = false): Promise<{ guard: MessageSendGuard | null; reason: string | null }> =>
@@ -297,7 +310,7 @@ export const writePaneMessage = (guard: MessageSendGuard, data: string, submit: 
   markSessionFrontendActivity(guard.sessionId);
   return invoke("write_pane_message", { guard, data, submit });
 };
-export const verifyPaneMessage = (guard: MessageSendGuard, text: string): Promise<{ confirmed: boolean; matchedEventId: string | null }> =>
+export const verifyPaneMessage = (guard: MessageSendGuard, text: string): Promise<{ confirmed: boolean; matchedEventId: string | null; queued?: boolean }> =>
   invoke("verify_pane_message", { guard, text });
 
 export async function onLiveBriefUpdate(handler: (brief: LiveSessionBrief) => void): Promise<UnlistenFn> {

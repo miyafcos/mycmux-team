@@ -6,6 +6,9 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
+#[path = "codex_schema/approval.rs"]
+mod approval;
+
 pub(crate) fn initialize_params() -> Value {
     json!({
         "clientInfo": {"name": "mycmux", "title": "mycmux", "version": env!("CARGO_PKG_VERSION")},
@@ -62,6 +65,7 @@ pub(crate) struct Item {
     tool: Option<String>,
     server: Option<String>,
     command: Option<String>,
+    command_actions: Option<Value>,
     cwd: Option<String>,
     aggregated_output: Option<String>,
     exit_code: Option<i64>,
@@ -75,6 +79,12 @@ pub(crate) struct Item {
 impl Item {
     pub(crate) fn is_file_change(&self) -> bool {
         self.kind == "fileChange"
+    }
+
+    fn command_label(&self) -> Option<String> {
+        if self.kind != "commandExecution" { return None; }
+        let [action] = self.command_actions.as_ref()?.as_array()?.as_slice() else { return None; };
+        action.get("command")?.as_str().filter(|command| !command.trim().is_empty()).map(str::to_owned)
     }
 
     fn text_parts(&self) -> Vec<String> {
@@ -98,14 +108,17 @@ impl Item {
                     Role::User
                 };
                 if completed {
-                    let text = self
-                        .text
-                        .clone()
-                        .unwrap_or_else(|| self.text_parts().join("\n"));
+                    // `text` or its parts are the full text, even when empty; with neither, the completion
+                    // carries no text and what was shown stays (F1A-03).
+                    let parts = self.text_parts();
+                    let carries_text = self.text.is_some() || !parts.is_empty();
+                    let text = self.text.clone().unwrap_or_else(|| parts.join("\n"));
+                    let cleared = carries_text && text.is_empty();
                     Notice::MessageCompleted {
                         item_id,
                         role,
                         text,
+                        cleared,
                     }
                 } else {
                     Notice::MessageStarted { item_id, role }
@@ -132,6 +145,7 @@ impl Item {
             "contextCompaction" => Notice::ContextCompaction {
                 item_id: Some(item_id),
                 completed,
+                summary: None,
             },
             "collabAgentToolCall" | "subAgentActivity" => Notice::Subagent {
                 item_id,
@@ -155,6 +169,7 @@ impl Item {
                     name,
                     status: self.status.clone(),
                     command: self.command.clone(),
+                    command_label: self.command_label(),
                     cwd: self.cwd.clone(),
                     output: self.aggregated_output.clone(),
                     exit_code: self.exit_code,
@@ -203,53 +218,26 @@ pub(crate) fn text_input(text: &str) -> Value {
 pub(crate) fn prompt(method: &str, params: &Value, edits: Vec<FileEdit>) -> Option<Prompt> {
     Some(match method {
         "item/commandExecution/requestApproval" => {
-            let command = string(params, "command");
-            let network_context = params
-                .get("networkApprovalContext")
-                .filter(|value| value.is_object())
-                .cloned();
-            let additional_permissions = params
-                .get("additionalPermissions")
-                .filter(|value| value.is_object())
-                .cloned();
-            let allowed_kind = params["kind"].is_null() || params["kind"] == "command";
-            let valid_command = command.as_ref().is_some_and(|command| !command.trim().is_empty());
-            let valid_network = network_context.as_ref().and_then(Value::as_object).is_some_and(|context| {
-                context.len() == 2
-                    && context.get("host").and_then(Value::as_str).is_some_and(|host| !host.trim().is_empty())
-                    && matches!(context.get("protocol").and_then(Value::as_str), Some("http" | "https" | "socks5Tcp" | "socks5Udp"))
-            });
-            let decisions = &params["availableDecisions"];
-            let allows_once = decisions.is_null() || decisions.as_array().is_some_and(|choices| {
-                choices.iter().all(|choice| matches!(choice.as_str(),
-                    Some("accept" | "acceptForSession" | "decline" | "cancel")))
-                    && choices.iter().any(|choice| choice == "accept")
-            });
-            let permissions = &params["additionalPermissions"];
-            let can_accept = allowed_kind && allows_once
-                && (valid_command || valid_network)
-                && (params["command"].is_null() || valid_command)
-                && (params["networkApprovalContext"].is_null() || valid_network)
-                && (permissions.is_null() || permissions.as_object().is_some_and(|scope| scope.is_empty()))
-                && ["cwd", "reason"].into_iter().all(|field| params[field].is_null() || params[field].is_string());
+            let (can_accept, approval_details) = approval::command(params);
             Prompt::CommandApproval {
-                command,
+                command: string(params, "command"),
                 cwd: string(params, "cwd"),
                 reason: string(params, "reason"),
-                network_context,
-                additional_permissions,
+                network_context: params.get("networkApprovalContext").filter(|value| value.is_object()).cloned(),
+                additional_permissions: params.get("additionalPermissions").filter(|value| value.is_object()).cloned(),
+                approval_details,
                 can_accept,
             }
         }
         "item/fileChange/requestApproval" => {
-            if !["grantRoot", "reason"].into_iter().all(|field| params[field].is_null() || params[field].is_string()) {
-                return None;
-            }
+            let request_valid = approval::file_request(params);
             Prompt::FileApproval {
-                can_accept: displayable_edits(&edits),
+                request_valid,
+                can_accept: request_valid && displayable_edits(&edits),
                 changes: edits,
                 reason: string(params, "reason"),
                 grant_root: string(params, "grantRoot"),
+                patch_emitted_at_ms: None,
             }
         }
         "item/tool/requestUserInput" => {
@@ -303,15 +291,9 @@ pub(crate) fn answer(prompt: &Prompt, answer: Answer) -> Result<Value, String> {
                 .collect();
             Ok(json!({"answers": answers}))
         }
-        (
-            Prompt::CommandApproval {
-                can_accept: true, ..
-            }
-            | Prompt::FileApproval {
-                can_accept: true, ..
-            },
-            Answer::Accept,
-        ) => Ok(json!({"decision": "accept"})),
+        (Prompt::CommandApproval { can_accept: true, .. }, Answer::Accept) => Ok(json!({"decision": "accept"})),
+        (Prompt::FileApproval { can_accept: true, request_valid: true, changes, .. }, Answer::Accept)
+            if displayable_edits(changes) => Ok(json!({"decision": "accept"})),
         (Prompt::CommandApproval { .. } | Prompt::FileApproval { .. }, Answer::Decline) => {
             Ok(json!({"decision": "decline"}))
         }
@@ -319,6 +301,55 @@ pub(crate) fn answer(prompt: &Prompt, answer: Answer) -> Result<Value, String> {
     }
 }
 
+
+/// Codex 0.171.0's `account/rateLimits/updated` payload. `rate_limits` converts it to the neutral
+/// `RateLimits` (DESIGN-C3 §3.3, C3D-020).
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CodexRateLimits {
+    limit_id: Option<String>,
+    limit_name: Option<String>,
+    primary: Option<CodexRateLimitWindow>,
+    secondary: Option<CodexRateLimitWindow>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CodexRateLimitWindow {
+    used_percent: f64,
+    window_duration_mins: Option<u64>,
+    resets_at: Option<i64>,
+}
+
+/// The limit's name (its id when it has no name), then the primary and secondary windows present.
+fn rate_limits(value: &Value) -> Option<RateLimits> {
+    let codex: CodexRateLimits = serde_json::from_value(value.clone()).ok()?;
+    let windows = [("primary", codex.primary), ("secondary", codex.secondary)].into_iter()
+        .filter_map(|(name, window)| window.map(|window| RateLimitWindow {
+            name: Some(name.to_owned()),
+            used_percent: Some(window.used_percent),
+            window_minutes: window.window_duration_mins,
+            resets_at: window.resets_at,
+        }))
+        .collect();
+    Some(RateLimits { name: codex.limit_name.or(codex.limit_id), windows })
+}
+
+/// The work log can show a known path even when a future field invalidates approval.
+/// Never reconstruct approval content from the permissive display parser.
+pub(crate) fn file_start(params: &Value, known_envelope: bool) -> (Notice, Vec<FileEdit>) {
+    let checked = if known_envelope { approval::started_edits(params).unwrap_or_default() } else { Vec::new() };
+    let item = &params["item"];
+    let notice = serde_json::from_value::<Item>(item.clone()).ok()
+        .and_then(|parsed| parsed.notice(false)).unwrap_or_else(|| Notice::ToolStarted {
+            item_id: string(item, "id").filter(|id| id.len() <= 128).unwrap_or_default(),
+            tool: Tool {
+                name: "fileChange".into(), status: string(item, "status"), changes: vec![],
+                command: None, command_label: None, cwd: None, output: None, exit_code: None,
+            },
+        });
+    (notice, checked)
+}
 
 pub(crate) fn stream_notice(method: &str, params: &Value) -> Option<Notice> {
     let item_id = || string(params, "itemId").filter(|id| !id.is_empty() && id.len() <= 128);
@@ -333,8 +364,10 @@ pub(crate) fn stream_notice(method: &str, params: &Value) -> Option<Notice> {
         "item/fileChange/outputDelta" => Notice::FileOutputDelta { item_id: item_id()?, text: delta()? },
         "item/plan/delta" => Notice::PlanDelta { item_id: item_id()?, text: delta()? },
         "item/mcpToolCall/progress" => Notice::ToolProgress { item_id: item_id()?, message: string(params, "message")? },
+        // An empty delta is nothing; the start of the item is `item/started`, which `Item::notice` makes
+        // (F1A-06).
         "item/reasoning/summaryTextDelta" | "item/reasoning/textDelta" => Notice::Reasoning {
-            item_id: item_id()?, text: delta()?, summary: method == "item/reasoning/summaryTextDelta",
+            item_id: item_id()?, text: delta().filter(|text| !text.is_empty())?, summary: method == "item/reasoning/summaryTextDelta",
             completed: false,
         },
         "turn/plan/updated" => Notice::Plan {
@@ -343,22 +376,127 @@ pub(crate) fn stream_notice(method: &str, params: &Value) -> Option<Notice> {
         },
         "item/fileChange/patchUpdated" => {
             let item_id = item_id();
-            let mut changes: Vec<FileEdit> = serde_json::from_value(params["changes"].clone()).unwrap_or_default();
-            if item_id.is_none() || !displayable_edits(&changes) {
-                changes.clear();
-            }
-            Notice::FileChange { item_id, changes, output: None }
+            let changes = item_id.as_ref().and_then(|_| approval::patch(params)).unwrap_or_default();
+            Notice::FileChange { item_id, changes, output: None, emitted_at_ms: None }
         }
         "turn/diff/updated" => Notice::FileChange {
-            item_id: None, changes: vec![], output: Some(string(params, "diff")?),
+            item_id: None, changes: vec![], output: Some(string(params, "diff")?), emitted_at_ms: None,
         },
-        "thread/compacted" => Notice::ContextCompaction { item_id: None, completed: true },
+        "thread/compacted" => Notice::ContextCompaction { item_id: None, completed: true, summary: None },
         "thread/tokenUsage/updated" => Notice::TokenUsage {
             usage: serde_json::from_value(params["tokenUsage"].clone()).ok()?,
         },
         "account/rateLimits/updated" => Notice::RateLimit {
-            limits: serde_json::from_value(params["rateLimits"].clone()).ok()?,
+            limits: rate_limits(&params["rateLimits"])?,
         },
         _ => return None,
     })
+}
+
+#[cfg(test)]
+#[path = "codex_schema/approval_tests.rs"]
+mod approval_tests;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_command_action_labels_work_without_changing_the_command_or_approval() {
+        let outer = r#""C:\fixture\pwsh.exe" -Command "Get-Location""#;
+        let mut item = json!({"type":"commandExecution","id":"c1","command":outer,
+            "commandActions":[{"type":"unknown","command":"Get-Location"}]});
+        for completed in [false, true] {
+            let notice = serde_json::from_value::<Item>(item.clone()).unwrap().notice(completed).unwrap();
+            assert_eq!(json!(notice)["tool"]["command"], outer);
+            assert_eq!(json!(notice)["tool"]["commandLabel"], "Get-Location");
+        }
+        let approval = prompt("item/commandExecution/requestApproval", &json!({
+            "threadId":"thread", "turnId":"turn", "itemId":"c1", "command":outer,
+            "commandActions":item["commandActions"],
+        }), vec![]).unwrap();
+        let Prompt::CommandApproval { command, .. } = approval else { panic!("a command approval") };
+        assert_eq!(command.as_deref(), Some(outer));
+        for actions in [Value::Null, json!([]), json!([{}]), json!([{"command":"  "}]),
+            json!([{"command":7}]), json!([{"command":"one"},{"command":"two"}]), json!("other")] {
+            item["commandActions"] = actions;
+            let notice = serde_json::from_value::<Item>(item.clone()).unwrap().notice(true).unwrap();
+            assert_eq!(json!(notice)["tool"]["command"], outer);
+            assert!(json!(notice)["tool"].get("commandLabel").is_none());
+        }
+    }
+
+    #[test]
+    fn c3g_codex_s_rate_limits_become_the_neutral_windows() {
+        let notice = stream_notice("account/rateLimits/updated", &json!({"rateLimits":{
+            "limitId":"codex", "limitName":null,
+            "primary":{"usedPercent":21.5, "windowDurationMins":300, "resetsAt":1_764_900_000},
+            "secondary":{"usedPercent":64.0, "windowDurationMins":10080, "resetsAt":null}}})).unwrap();
+        assert_eq!(serde_json::to_value(notice).unwrap(), json!({"kind":"rateLimit","limits":{"name":"codex","windows":[
+            {"name":"primary","usedPercent":21.5,"windowMinutes":"300","resetsAt":"1764900000"},
+            {"name":"secondary","usedPercent":64.0,"windowMinutes":"10080","resetsAt":null}]}}));
+        // A name wins over the id, and a window that is not there is left out.
+        let named = stream_notice("account/rateLimits/updated", &json!({"rateLimits":{
+            "limitId":"fixture-id", "limitName":"表示名", "secondary":{"usedPercent":1.0}}})).unwrap();
+        let Notice::RateLimit { limits } = named else { panic!("not a rate limit") };
+        assert_eq!(limits.name.as_deref(), Some("表示名"));
+        assert_eq!(limits.windows.iter().map(|window| window.name.as_deref()).collect::<Vec<_>>(), [Some("secondary")]);
+        // A window without its share is refused, as before.
+        assert!(stream_notice("account/rateLimits/updated", &json!({"rateLimits":{"primary":{}}})).is_none());
+    }
+
+    #[test]
+    fn c3g_codex_s_token_usage_keeps_its_breakdown_and_a_bare_total_is_accepted() {
+        let full = stream_notice("thread/tokenUsage/updated", &json!({"tokenUsage":{
+            "total":{"totalTokens":120,"inputTokens":100,"cachedInputTokens":40,"outputTokens":20,"reasoningOutputTokens":5},
+            "last":{"totalTokens":12,"inputTokens":10,"cachedInputTokens":4,"outputTokens":2,"reasoningOutputTokens":0},
+            "modelContextWindow":272_000}})).unwrap();
+        assert_eq!(serde_json::to_value(full).unwrap()["usage"], json!({
+            "total":{"totalTokens":"120","inputTokens":"100","cachedInputTokens":"40","outputTokens":"20","reasoningOutputTokens":"5"},
+            "last":{"totalTokens":"12","inputTokens":"10","cachedInputTokens":"4","outputTokens":"2","reasoningOutputTokens":"0"},
+            "modelContextWindow":"272000"}));
+        let bare = stream_notice("thread/tokenUsage/updated", &json!({"tokenUsage":{"total":{"totalTokens":7}}})).unwrap();
+        assert_eq!(serde_json::to_value(bare).unwrap()["usage"], json!({
+            "total":{"totalTokens":"7","inputTokens":null,"cachedInputTokens":null,"outputTokens":null,"reasoningOutputTokens":null},
+            "last":null, "modelContextWindow":null}));
+    }
+
+    #[test]
+    fn c3g_codex_s_compaction_carries_no_summary() {
+        assert_eq!(serde_json::to_value(stream_notice("thread/compacted", &json!({"threadId":"fixture-thread"})).unwrap()).unwrap(),
+            json!({"kind":"contextCompaction","itemId":null,"completed":true,"summary":null}));
+    }
+
+    #[test]
+    fn c3f1_r1_06_an_empty_reasoning_start_is_a_start_and_an_empty_reasoning_delta_is_nothing() {
+        // F1A-06: both used to become the same empty `Reasoning`, and the shaper dropped it.
+        let started: Item = serde_json::from_value(json!({"type": "reasoning", "id": "r1"})).unwrap();
+        assert!(matches!(started.notice(false), Some(Notice::Reasoning { text, completed: false, .. }) if text.is_empty()),
+            "the start of a reasoning item is a notice");
+        for method in ["item/reasoning/textDelta", "item/reasoning/summaryTextDelta"] {
+            assert!(stream_notice(method, &json!({"itemId": "r1", "delta": ""})).is_none(), "{method}: an empty delta is nothing");
+            assert!(matches!(stream_notice(method, &json!({"itemId": "r1", "delta": "考え"})),
+                Some(Notice::Reasoning { completed: false, .. })), "{method}");
+        }
+    }
+
+    #[test]
+    fn c3f1_r1_03_a_finished_message_says_whether_its_full_text_came() {
+        // F1A-03: `text` or its parts are the full text, even when empty (then it is "cleared"); neither is
+        // "no full text".
+        let notice = |item: Value| serde_json::from_value::<Item>(item).unwrap().notice(true).unwrap();
+        let shown = |item: Value| serde_json::to_value(notice(item)).unwrap();
+        let left_out = shown(json!({"type": "agentMessage", "id": "a"}));
+        assert_eq!((left_out["text"].as_str(), left_out.get("cleared")), (Some(""), None));
+        let no_parts = shown(json!({"type": "agentMessage", "id": "a", "content": []}));
+        assert_eq!((no_parts["text"].as_str(), no_parts.get("cleared")), (Some(""), None));
+        let empty = shown(json!({"type": "agentMessage", "id": "a", "text": ""}));
+        assert_eq!((empty["text"].as_str(), empty["cleared"].as_bool()), (Some(""), Some(true)));
+        let blank_part = shown(json!({"type": "agentMessage", "id": "a", "content": [{"type": "text", "text": ""}]}));
+        assert_eq!(blank_part["cleared"].as_bool(), Some(true));
+        let full = shown(json!({"type": "agentMessage", "id": "a", "text": "全文"}));
+        assert_eq!((full["text"].as_str(), full.get("cleared")), (Some("全文"), None));
+        let parts = shown(json!({"type": "userMessage", "id": "u", "content": [{"type": "text", "text": "一"}, {"type": "text", "text": "二"}]}));
+        assert_eq!((parts["text"].as_str(), parts.get("cleared")), (Some("一\n二"), None));
+    }
 }

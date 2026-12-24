@@ -9,6 +9,13 @@ use uuid::Uuid;
 
 use super::protocol::decimal;
 
+mod older;
+mod search;
+pub(crate) use search::{find_for_resume, find_rollout};
+#[cfg(test)]
+mod search_tests;
+pub(crate) use older::OlderPage;
+
 const MAX_STEP: usize = 256;
 const MAX_DEPTH: usize = 32;
 const MAX_HEADER_BYTES: usize = 64 * 1024;
@@ -27,20 +34,32 @@ pub(crate) enum Evidence {
 
 pub(crate) struct Discovery {
     thread: Uuid,
+    suffix: String,
+    compressed_suffix: String,
+    require_complete: bool,
     root: PathBuf,
     pending: Vec<ReadDir>,
     rollout: Option<(PathBuf, Arc<Mutex<File>>)>,
+    compressed: bool,
     result: Evidence,
 }
 
 impl Discovery {
-    pub(crate) fn rollouts(root: &Path, thread: Uuid) -> io::Result<Self> {
-        if thread.is_nil() || !super::store::directory(root).is_ok() {
-            return Err(invalid("invalid evidence root"));
+    fn empty(root: PathBuf, thread: Uuid) -> Self {
+        Self {
+            thread, root, pending: Vec::new(), rollout: None, compressed: false, result: Evidence::Pending,
+            suffix: format!("-{thread}.jsonl"), compressed_suffix: format!("{thread}.jsonl.zst"), require_complete: false,
         }
-        let root = root.canonicalize()?;
-        let pending = vec![fs::read_dir(&root)?];
-        Ok(Self { thread, root, pending, rollout: None, result: Evidence::Pending })
+    }
+
+    pub(crate) fn rollouts(root: &Path, thread: Uuid) -> io::Result<Self> {
+        if thread.is_nil() { return Err(invalid("invalid evidence root")); }
+        super::store::directory(root)?;
+        let mut scan = Self::empty(root.canonicalize()?, thread);
+        #[cfg(test)]
+        search_tests::count_directory();
+        scan.pending.push(fs::read_dir(&scan.root)?);
+        Ok(scan)
     }
 
     pub(crate) fn step(&mut self, work: usize) -> Evidence {
@@ -79,26 +98,41 @@ impl Discovery {
         let name = entry.file_name();
         let thread = self.thread;
         let kind = entry.file_type().map_err(|_| Evidence::Unavailable)?;
+        if self.require_complete {
+            // An opaque directory might hide a matching file. A compressed or
+            // nonstandard match can be handled by Codex, never by a fresh start.
+            if kind.is_symlink() { return Err(Evidence::Unavailable); }
+            let name = name.to_str().ok_or(Evidence::Unavailable)?;
+            let matches = |suffix: &str| name.get(name.len().saturating_sub(suffix.len())..)
+                .is_some_and(|tail| tail.eq_ignore_ascii_case(suffix));
+            if matches(&self.compressed_suffix) || (matches(self.suffix.trim_start_matches('-'))
+                && (!kind.is_file() || !name.starts_with("rollout-") || !name.ends_with(self.suffix.as_str())))
+            {
+                return Err(Evidence::Unavailable);
+            }
+        }
         if kind.is_dir() {
             if self.pending.len() >= MAX_DEPTH {
                 return Err(Evidence::Unavailable);
             }
+            let meta = fs::symlink_metadata(entry.path()).map_err(|_| Evidence::Unavailable)?;
+            if self.require_complete && super::trial::is_link(&meta) { return Err(Evidence::Unavailable); }
             let path = entry.path().canonicalize().map_err(|_| Evidence::Unavailable)?;
-            if !path.starts_with(&self.root) || kind != fs::symlink_metadata(entry.path())
-                .map_err(|_| Evidence::Unavailable)?.file_type()
-            {
+            if !path.starts_with(&self.root) || kind != meta.file_type() {
                 return Err(Evidence::Unavailable);
             }
+            #[cfg(test)]
+            search_tests::count_directory();
             self.pending.push(fs::read_dir(path).map_err(|_| Evidence::Unavailable)?);
-        } else if name.to_str().is_some_and(|name| {
-            name.starts_with("rollout-") && name.ends_with(&format!("-{thread}.jsonl"))
-        }) {
-            let (path, file) = open_entry(&self.root, &entry)?;
-            check_header(&file, thread)?;
-            if self.rollout.is_some() {
-                return Err(Evidence::Conflict);
+        } else if let Some(name) = name.to_str().filter(|name| name.starts_with("rollout-")) {
+            let base = name.strip_suffix(".zst").unwrap_or(name);
+            if base.ends_with(self.suffix.as_str()) {
+                match open_rollout(&self.root, &entry, thread, name != base)? {
+                    None => self.compressed = true,
+                    Some(_) if self.rollout.is_some() => return Err(Evidence::Conflict),
+                    Some((path, file)) => self.rollout = Some((path, Arc::new(Mutex::new(file)))),
+                }
             }
-            self.rollout = Some((path, Arc::new(Mutex::new(file))));
         }
         Ok(())
     }
@@ -113,6 +147,17 @@ impl Discovery {
             .ok_or_else(|| invalid("rollout identity not confirmed"))?;
         History::from_file(file.clone(), subscription, live_after)
     }
+}
+
+// Only decoded bytes can be given to the fixed-end reader. A compressed
+// candidate is never interpreted as JSONL or used to compute an offset.
+fn open_rollout(
+    root: &Path, entry: &DirEntry, thread: Uuid, compressed: bool,
+) -> Result<Option<(PathBuf, File)>, Evidence> {
+    let (path, file) = open_entry(root, entry)?;
+    if compressed { return Ok(None); }
+    check_header(&file, thread)?;
+    Ok(Some((path, file)))
 }
 
 fn open_entry(root: &Path, entry: &DirEntry) -> Result<(PathBuf, File), Evidence> {
@@ -201,7 +246,10 @@ impl History {
             let mut shared = file.lock().map_err(|_| invalid("rollout reader unavailable"))?;
             let modified = shared.metadata()?.modified()?;
             let fixed_end = complete_end(&mut shared)?;
-            let mut anchor = vec![0; fixed_end.min(64) as usize];
+            // Long rollouts use the bytes just before the fixed end on this same
+            // open file. A short suffix can recur across many similar JSON lines.
+            let anchor_size = if fixed_end > MAX_VERIFIED_PREFIX { 4096 } else { fixed_end.min(64) as usize };
+            let mut anchor = vec![0; anchor_size];
             read_at(&mut shared, fixed_end - anchor.len() as u64, &mut anchor)?;
             let fingerprint = if fixed_end <= MAX_VERIFIED_PREFIX {
                 prefix_sha256(&mut shared, fixed_end)?
@@ -211,14 +259,11 @@ impl History {
                 Sha256::digest(Uuid::new_v4().as_bytes()).into()
             };
             pause("boundary");
-            // Codex appends to a running conversation. An append leaves the
-            // verified prefix as it was, so only a shorter file (or, past the
-            // verified size, any change) refuses the boundary.
-            let after = shared.metadata()?;
-            if after.len() < fixed_end
-                || fixed_end > MAX_VERIFIED_PREFIX && after.modified()? != modified
-            {
+            if shared.metadata()?.len() < fixed_end {
                 return Err(invalid("rollout changed while taking its boundary"));
+            }
+            if fixed_end > MAX_VERIFIED_PREFIX {
+                check_anchor(&mut shared, fixed_end, &anchor)?;
             }
             (fixed_end, anchor, fingerprint, modified)
         };
@@ -228,29 +273,39 @@ impl History {
     pub(crate) fn match_live_messages(
         &mut self, start: u64, messages: &[super::protocol::SnapshotText],
     ) -> io::Result<()> {
+        use crate::livebrief::archive_scan::{Budget, Next, Scan, Scanner};
+        use super::protocol::Role;
         let end = self.boundary.fixed_end;
-        if end > MAX_VERIFIED_PREFIX || start >= end || messages.is_empty() {
-            return Ok(());
-        }
+        if start >= end || messages.is_empty() { return Ok(()); }
         let mut file = self.file.lock().map_err(|_| invalid("rollout reader unavailable"))?;
-        file.seek(SeekFrom::Start(start))?;
-        let mut reader = BufReader::new((&mut *file).take(end - start));
-        let mut at = start;
-        let mut row = Vec::new();
+        let mut source = file.try_clone()?;
+        let mut budget = Budget::new();
+        let mut scan = Scan::newer(start);
+        let mut scanner = Scanner::new(&mut source, end);
         let mut live = messages.iter();
         let mut matches = Vec::new();
+        // The floor was measured before resuming. On a large rollout never reuse
+        // another lease's pages, and compare only the new, bounded row stream.
+        let large = end > MAX_VERIFIED_PREFIX;
+        if large {
+            self.check_boundary(&mut file)?;
+            if start > 0 {
+                let mut lf = [0];
+                read_at(&mut file, start - 1, &mut lf)?;
+                if lf[0] != b'\n' { return Ok(()); }
+            }
+        }
         loop {
-            row.clear();
-            let length = reader.read_until(b'\n', &mut row)?;
-            if length == 0 { break; }
-            let offset = at;
-            at += length as u64;
-            let Ok(record) = serde_json::from_slice::<serde_json::Value>(&row) else { return Ok(()); };
+            let span = match scanner.next(&mut scan, &mut budget).map_err(|_| invalid("rollout scan failed"))? {
+                Next::End => break,
+                Next::Pending => { budget = Budget::new(); continue; }
+                Next::Record(span) => span,
+            };
+            let Ok(record) = older::read_row(&mut file, span, &mut budget) else { return Ok(()); };
             let payload = &record["payload"];
             if record["type"] != "response_item" || payload["type"] != "message" {
                 continue;
             }
-            use super::protocol::Role;
             let role = match payload["role"].as_str() {
                 Some("assistant") => Role::Assistant,
                 Some("user") => Role::User,
@@ -269,27 +324,61 @@ impl History {
                 return Ok(());
             }
             if native_id.is_none() {
-                matches.push(ArchiveMatch { start: offset, end: at, sequence: message.sequence });
+                matches.push(ArchiveMatch { start: span.start, end: span.end, sequence: message.sequence });
             }
         }
-        drop(reader);
         pause("match");
-        if at != end || !self.prefix_unchanged(&mut file)? {
+        if scan.boundary != end || !large && !self.prefix_unchanged(&mut file)? {
             return Err(invalid("rollout changed while matching its messages"));
         }
+        if large { self.check_boundary(&mut file)?; }
         self.boundary.archive_matches = matches;
         Ok(())
     }
 
     pub(crate) fn fixed_end(&self) -> u64 { self.boundary.fixed_end }
 
-    /// The same version: at least as long as the fixed end, with the same
-    /// bytes up to it. Appends pass; a rewrite or a truncation does not.
-    /// Past the verified size the fingerprint is random, so any change fails.
+    /// Only a full prefix hash can verify the bytes outside the anchor.
+    /// Larger rollouts use a lease-specific fingerprint, never a prefix hash.
     fn prefix_unchanged(&self, file: &mut File) -> io::Result<bool> {
         let fixed_end = self.boundary.fixed_end;
         Ok(fixed_end <= MAX_VERIFIED_PREFIX && file.metadata()?.len() >= fixed_end
             && prefix_sha256(file, fixed_end)? == self.boundary.anchor_sha256)
+    }
+
+    fn check_boundary(&self, file: &mut File) -> io::Result<std::time::SystemTime> {
+        let fixed_end = self.boundary.fixed_end;
+        let metadata = file.metadata()?;
+        if metadata.len() < fixed_end {
+            return Err(invalid("rollout was truncated"));
+        }
+        let modified = metadata.modified()?;
+        if fixed_end <= MAX_VERIFIED_PREFIX && modified != self.modified && !self.prefix_unchanged(file)? {
+            return Err(invalid("rollout boundary changed"));
+        }
+        check_anchor(file, fixed_end, &self.anchor)?;
+        Ok(modified)
+    }
+
+    fn read_page<T>(&mut self, read: impl FnOnce(&mut File) -> io::Result<T>) -> io::Result<T> {
+        let mut file = self.file.lock().map_err(|_| invalid("rollout reader unavailable"))?;
+        let modified = self.check_boundary(&mut file)?;
+        let result = read(&mut file)?;
+        pause("page");
+        if self.boundary.fixed_end > MAX_VERIFIED_PREFIX {
+            // A concurrent append changes the timestamp but not the original end.
+            // Verify even when the filesystem did not advance the timestamp.
+            self.check_boundary(&mut file)?;
+            return Ok(result);
+        }
+        let after = file.metadata()?;
+        if after.len() < self.boundary.fixed_end
+            || after.modified()? != modified && !self.prefix_unchanged(&mut file)?
+        {
+            return Err(invalid("rollout changed while reading a page"));
+        }
+        self.modified = after.modified()?;
+        Ok(result)
     }
 
     pub(crate) fn page(&mut self, position: u64, limit: usize) -> io::Result<Page> {
@@ -297,31 +386,12 @@ impl History {
         if position > fixed_end || limit < 4 {
             return Err(invalid("invalid history position or page size"));
         }
-        let mut file = self.file.lock().map_err(|_| invalid("rollout reader unavailable"))?;
-        let metadata = file.metadata()?;
-        if metadata.len() < fixed_end {
-            return Err(invalid("rollout was truncated"));
-        }
-        let modified = metadata.modified()?;
-        if modified != self.modified && !self.prefix_unchanged(&mut file)? {
-            return Err(invalid("rollout boundary changed"));
-        }
-        let mut anchor = vec![0; self.anchor.len()];
-        read_at(&mut file, fixed_end - anchor.len() as u64, &mut anchor)?;
-        if anchor != self.anchor {
-            return Err(invalid("rollout boundary changed"));
-        }
         let size = (fixed_end - position).min(limit.min(MAX_PAGE_BYTES) as u64) as usize;
-        let mut bytes = vec![0; size];
-        read_at(&mut file, position, &mut bytes)?;
-        pause("page");
-        let after = file.metadata()?;
-        if after.len() < fixed_end
-            || after.modified()? != modified && !self.prefix_unchanged(&mut file)?
-        {
-            return Err(invalid("rollout changed while reading a page"));
-        }
-        self.modified = after.modified()?;
+        let bytes = self.read_page(|file| {
+            let mut bytes = vec![0; size];
+            read_at(file, position, &mut bytes)?;
+            Ok(bytes)
+        })?;
         let text = match String::from_utf8(bytes) {
             Ok(text) => text,
             Err(error) if error.utf8_error().error_len().is_none()
@@ -364,6 +434,13 @@ fn complete_end(file: &mut File) -> io::Result<u64> {
         return Err(invalid("incomplete rollout row exceeds the scan limit"));
     }
     Ok(0)
+}
+
+fn check_anchor(file: &mut File, end: u64, expected: &[u8]) -> io::Result<()> {
+    let mut actual = vec![0; expected.len()];
+    read_at(file, end - expected.len() as u64, &mut actual)?;
+    if actual != expected { return Err(invalid("rollout boundary changed")); }
+    Ok(())
 }
 
 fn prefix_sha256(file: &mut File, end: u64) -> io::Result<[u8; 32]> {
@@ -413,8 +490,8 @@ mod tests {
         content.extend(new);
         fs::write(&path, &content).unwrap();
         let sample = SnapshotText {
-            item_id: "example-message".into(), turn_id: "example-turn".into(), position: 1, sequence: 2,
-            role: Role::Assistant, text: "same-event".into(), completed: true, truncated: false,
+            item_id: "example-message".into(), turn_id: Some("example-turn".into()), position: 1, sequence: 2,
+            role: Role::Assistant, text: "same-event".into(), completed: true, truncated: false, cancelled: false,
         };
         let mut history = History::open(&path, Uuid::new_v4(), 2).unwrap();
         history.match_live_messages(earlier.len() as u64, &[sample]).unwrap();
@@ -465,8 +542,8 @@ mod tests {
         let path = root.path().join("fixture.jsonl");
         fs::write(&path, [ROW, ROW].concat()).unwrap();
         let sample = SnapshotText {
-            item_id: "example-message".into(), turn_id: "example-turn".into(), position: 1, sequence: 2,
-            role: Role::Assistant, text: "same-event".into(), completed: true, truncated: false,
+            item_id: "example-message".into(), turn_id: Some("example-turn".into()), position: 1, sequence: 2,
+            role: Role::Assistant, text: "same-event".into(), completed: true, truncated: false, cancelled: false,
         };
         let mut history = History::open(&path, Uuid::new_v4(), 2).unwrap();
         appending_at("match", path.clone());
@@ -524,5 +601,148 @@ mod tests {
         let page = history.page(ROW.len() as u64, 64 * 1024);
         clear_pause();
         assert!(page.is_err());
+    }
+
+    const LARGE_END: u64 = 17 * 1024 * 1024;
+
+    fn padded_history(path: &Path, size: u64) {
+        use std::io::Write;
+        // A single ignored row and enough complete messages for two reverse pages.
+        let mut file = File::create(path).unwrap();
+        let head = b"{\"type\":\"padding\",\"content\":\"";
+        let tail = b"\"}\n";
+        let padding = size - (head.len() + tail.len() + 64 * ROW.len()) as u64;
+        file.write_all(head).unwrap();
+        io::copy(&mut io::repeat(b'x').take(padding), &mut file).unwrap();
+        file.write_all(tail).unwrap();
+        file.write_all(&ROW.repeat(64)).unwrap();
+        assert_eq!(file.metadata().unwrap().len(), size);
+    }
+
+    fn match_last(history: &mut History) -> io::Result<()> {
+        use super::super::protocol::{Role, SnapshotText};
+        let sample = SnapshotText {
+            item_id: "last".into(), turn_id: Some("turn".into()), position: 1, sequence: 2,
+            role: Role::Assistant, text: "same-event".into(), completed: true, truncated: false, cancelled: false,
+        };
+        history.match_live_messages(LARGE_END - ROW.len() as u64, &[sample])
+    }
+
+    #[test]
+    fn large_history_append_between_pages_keeps_the_previous_thirty_messages() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("sample.jsonl");
+        padded_history(&path, LARGE_END);
+        let mut history = History::open(&path, Uuid::new_v4(), 2).unwrap();
+        let latest = history.older(None).unwrap();
+        assert_eq!((latest.next, latest.records.len()), (LARGE_END, 30));
+        append_row(&path, 10);
+        let older = history.older(Some(latest.start)).expect("read earlier messages after an append");
+        assert_eq!(older.boundary, latest.boundary);
+        assert_eq!((older.next, older.records.len()), (latest.start, 30));
+        assert_eq!(older.start, LARGE_END - 60 * ROW.len() as u64);
+    }
+
+    #[test]
+    fn large_history_append_while_opening_stops_at_the_original_end() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("sample.jsonl");
+        padded_history(&path, LARGE_END);
+        appending_at("boundary", path.clone());
+        let opened = History::open(&path, Uuid::new_v4(), 2);
+        clear_pause();
+        let mut history = opened.expect("an append during open must preserve the original end");
+        assert_eq!(fs::metadata(path).unwrap().len(), LARGE_END + ROW.len() as u64);
+        assert_eq!(history.fixed_end(), LARGE_END);
+        assert_eq!(history.older(None).unwrap().records.last().unwrap().end, LARGE_END);
+    }
+
+    #[test]
+    fn large_history_append_during_matching_keeps_the_exact_live_match() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("sample.jsonl");
+        padded_history(&path, LARGE_END);
+        let mut history = History::open(&path, Uuid::new_v4(), 2).unwrap();
+        appending_at("match", path.clone());
+        let matched = match_last(&mut history);
+        clear_pause();
+        matched.expect("an append during matching must keep the match");
+        assert_eq!(fs::metadata(path).unwrap().len(), LARGE_END + ROW.len() as u64);
+        let page = history.older(None).unwrap();
+        assert_eq!(page.boundary.archive_matches, vec![ArchiveMatch {
+            start: LARGE_END - ROW.len() as u64, end: LARGE_END, sequence: 2,
+        }]);
+    }
+
+    #[test]
+    fn large_history_append_during_a_page_read_keeps_the_original_end() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("sample.jsonl");
+        padded_history(&path, LARGE_END);
+        let mut history = History::open(&path, Uuid::new_v4(), 2).unwrap();
+        appending_at("page", path.clone());
+        let page = history.older(None);
+        clear_pause();
+        let page = page.expect("an append during a page read is safe");
+        assert_eq!(fs::metadata(path).unwrap().len(), LARGE_END + ROW.len() as u64);
+        assert_eq!(page.next, LARGE_END);
+        assert_eq!(page.boundary.fixed_end, LARGE_END);
+    }
+
+    // Keep both the last 64 bytes and the original modification time intact.
+    // A timestamp check alone must not hide a change inside the larger anchor.
+    fn damage_during_read(point: &'static str, truncate: bool) {
+        use std::io::Write;
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("sample.jsonl");
+        padded_history(&path, LARGE_END);
+        let target = path.clone();
+        PAUSE.with(|hook| *hook.borrow_mut() = Some(Box::new(move |at| {
+            if at != point { return; }
+            let mut file = fs::OpenOptions::new().read(true).write(true).open(&target).unwrap();
+            let modified = file.metadata().unwrap().modified().unwrap();
+            if truncate {
+                file.set_len(LARGE_END - 1).unwrap();
+            } else {
+                let mut byte = [0];
+                read_at(&mut file, LARGE_END - 4096, &mut byte).unwrap();
+                file.seek(SeekFrom::Current(-1)).unwrap();
+                file.write_all(&[byte[0] ^ 1]).unwrap();
+            }
+            file.set_modified(modified).unwrap();
+        })));
+        let result = History::open(&path, Uuid::new_v4(), 2).and_then(|mut history| match point {
+            "match" => match_last(&mut history),
+            "page" => history.older(None).map(|_| ()),
+            "boundary" => Ok(()),
+            _ => unreachable!(),
+        });
+        clear_pause();
+        assert!(result.is_err(), "{point} accepted a changed record");
+    }
+
+    #[test]
+    fn large_history_refuses_truncation_during_each_read_step() {
+        for point in ["boundary", "page", "match"] { damage_during_read(point, true); }
+    }
+
+    #[test]
+    fn large_history_checks_the_entire_four_kibibytes_even_with_the_same_timestamp() {
+        for point in ["boundary", "page", "match"] { damage_during_read(point, false); }
+    }
+
+    #[test]
+    fn exactly_sixteen_mib_still_checks_the_whole_prefix_after_a_write() {
+        use std::io::Write;
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("sample.jsonl");
+        padded_history(&path, 16 * 1024 * 1024);
+        let mut history = History::open(&path, Uuid::new_v4(), 2).unwrap();
+        let mut file = fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.seek(SeekFrom::Start(64)).unwrap();
+        file.write_all(b"y").unwrap();
+        file.set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(10)).unwrap();
+        drop(file);
+        assert!(history.older(None).is_err());
     }
 }

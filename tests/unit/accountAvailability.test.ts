@@ -47,6 +47,21 @@ describe("account availability groups", () => {
     expect(accountLimitLabel(partial)).toBe("一部モデル制限");
   });
 
+  it("keeps Gemini's signed-in row in use and names each of its limits", () => {
+    const gemini = (...pcts: number[]) => row({ provider: "gemini", five_hour: null, seven_day: null,
+      model_windows: ["Gemini 7d", "Gemini 5h", "Claude 7d", "Claude 5h"]
+        .map((key, index) => ({ key, window: { pct: pcts[index], resets_at: "" } })) });
+    expect(accountPanelGroup(gemini(10, 20, 30, 40))).toBe("active");
+    expect(accountPanelGroup(gemini(100, 20, 30, 100))).toBe("active");
+    expect(accountPanelGroup({ ...gemini(), model_windows: [], state: "cooldown" })).toBe("unverified");
+    expect(accountPanelGroup({ ...gemini(10, 20, 30, 40), state: "error" })).toBe("unverified");
+    expect(accountLimitLabel(gemini(10, 20, 30, 40))).toBeNull();
+    expect(accountLimitLabel(gemini(10, 96, 30, 40))).toBe("Gemini 5h 残量わずか");
+    expect(accountLimitLabel(gemini(10, 20, 95, 40))).toBe("Claude 週間 残量わずか");
+    expect(accountLimitLabel(gemini(10, 100, 30, 40))).toBe("Gemini 5h制限");
+    expect(accountLimitLabel(gemini(100, 20, 30, 100))).toBe("Gemini 週間制限・Claude 5h制限");
+  });
+
   it("keeps missing, invalid, failed, and relogin data out of verified candidates", () => {
     for (const overrides of [
       { five_hour: null, seven_day: null },

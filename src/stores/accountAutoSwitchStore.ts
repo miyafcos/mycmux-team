@@ -7,8 +7,19 @@ import { SWITCHABLE_PROVIDERS, PROVIDER_TITLE } from "../lib/cliAccounts";
 import { useCliAccountStore } from "./cliAccountStore";
 import { useUsageStore } from "./usageStore";
 import { useToastStore } from "./toastStore";
+import { TRIAL_LASTING_HOLDS, trialHoldReason } from "../lib/agentWireLifecycle";
 
 type Attempt = { source: string; target: string; at: number };
+
+/**
+ * What asked for an evaluation (review SA2-17). "accounts" is the CLI account store, which the evaluation's
+ * own refresh and switch update too, so it does not end the wait after a hold; new usage, a change of the
+ * settings and the timer do. Callers that name nothing count as "retry".
+ */
+export type AutoSwitchCause = "accounts" | "usage" | "setting" | "retry";
+
+/** After the conversation view held a switch with a hold that ends by itself, it is tried again this much later. */
+export const AUTO_SWITCH_HOLD_RETRY_MS = 30_000;
 interface AutoSwitchState {
   enabled: Record<SwitchableCliProvider, boolean>;
   /**
@@ -21,13 +32,29 @@ interface AutoSwitchState {
   status: Partial<Record<SwitchableCliProvider, string>>;
   setEnabled(provider: SwitchableCliProvider, enabled: boolean): void;
   setTargetIncluded(provider: SwitchableCliProvider, profileId: string, included: boolean): void;
-  evaluate(): Promise<void>;
+  evaluate(cause?: AutoSwitchCause): Promise<void>;
 }
 const running = new Set<SwitchableCliProvider>();
 // Evaluations asked for while the provider's own one was still running, e.g.
 // a candidate unticked while its switch waited in the queue. Replayed when the
-// run ends; otherwise the next candidate would wait for the next poll.
-const rerun = new Set<SwitchableCliProvider>();
+// run ends, with what asked for it; otherwise the next candidate would wait for the next poll.
+const rerun = new Map<SwitchableCliProvider, AutoSwitchCause>();
+// A provider whose switch the conversation view held until a turn or an answer ends: until when its own
+// store updates do not ask again, and the timer that tries again (review SA2-17).
+const heldUntil = new Map<SwitchableCliProvider, number>();
+const holdTimers = new Map<SwitchableCliProvider, ReturnType<typeof setTimeout>>();
+
+/** The cause that asks for more: anything but the account store's own update. */
+function strongerCause(a: AutoSwitchCause | undefined, b: AutoSwitchCause): AutoSwitchCause {
+  return a === undefined || a === "accounts" ? b : a;
+}
+
+function releaseHold(provider: SwitchableCliProvider): void {
+  heldUntil.delete(provider);
+  const timer = holdTimers.get(provider);
+  if (timer !== undefined) clearTimeout(timer);
+  holdTimers.delete(provider);
+}
 
 /** Tolerates a state saved before the field existed, or edited by hand. */
 export function excludedTargetsFor(state: Pick<AutoSwitchState, "excludedTargets">, provider: SwitchableCliProvider): string[] {
@@ -51,13 +78,16 @@ export const useAccountAutoSwitchStore = create<AutoSwitchState>()(syncedPersist
       : current.includes(profileId) ? current : [...current, profileId];
     return { excludedTargets: { ...state.excludedTargets, [provider]: next } };
   }),
-  evaluate: async () => {
+  evaluate: async (cause = "retry") => {
     for (const provider of SWITCHABLE_PROVIDERS) {
       if (get().enabled[provider] !== true) continue;
       if (running.has(provider)) {
-        rerun.add(provider);
+        rerun.set(provider, strongerCause(rerun.get(provider), cause));
         continue;
       }
+      const until = heldUntil.get(provider);
+      if (until !== undefined && cause === "accounts" && Date.now() < until) continue;
+      if (until !== undefined) releaseHold(provider);
       const decision = () => {
         const cli = useCliAccountStore.getState();
         const usage = useUsageStore.getState();
@@ -93,6 +123,7 @@ export const useAccountAutoSwitchStore = create<AutoSwitchState>()(syncedPersist
         if (!current?.target || current.source.profile_id !== planned.source.profile_id) continue;
         const target = current.target;
         let started = false;
+        const hold: { code?: string } = {};
         const result = await useCliAccountStore.getState().switchTo(provider, target.id, () => {
           // This guard runs inside the existing mutation queue, immediately before IPC.
           const cli = useCliAccountStore.getState();
@@ -109,8 +140,34 @@ export const useAccountAutoSwitchStore = create<AutoSwitchState>()(syncedPersist
           } } }));
           started = true;
           return true;
-        });
+        }, (code) => { hold.code = code; });
         if (!get().enabled[provider]) continue;
+        if (!result && hold.code !== undefined) {
+          // The conversation view held it before the switch began (review F-12): nothing changed and
+          // nothing failed. The attempt is taken back, so neither the cooldown nor the "still at the
+          // limit after switching" check counts it. A hold that waiting does not end turns the
+          // automatic switch off and says why (review SA-06); the next evaluation tries the others again.
+          const lasting = TRIAL_LASTING_HOLDS.has(hold.code);
+          applyAutomaticStoreUpdate(api, (state) => {
+            const attempts = { ...state.attempts };
+            if (previous) attempts[provider] = previous;
+            else delete attempts[provider];
+            return lasting ? { attempts, enabled: { ...state.enabled, [provider]: false } } : { attempts };
+          });
+          if (lasting) {
+            report(`${trialHoldReason(hold.code)}、アカウントの自動切り替えをオフにしました。mycmux を起動し直してから、設定でオンに戻してください。`, true);
+          } else {
+            // Its own refresh and the queue's release do not ask again; the timer does (review SA2-17).
+            releaseHold(provider);
+            heldUntil.set(provider, Date.now() + AUTO_SWITCH_HOLD_RETRY_MS);
+            holdTimers.set(provider, setTimeout(() => {
+              holdTimers.delete(provider);
+              void get().evaluate("retry");
+            }, AUTO_SWITCH_HOLD_RETRY_MS));
+            report("会話の表示の処理が終わるまで、切り替えを待っています。");
+          }
+          continue;
+        }
         if (!result) {
           // Cancelled in the queue before it started: nothing failed.
           if (!started) continue;
@@ -129,7 +186,9 @@ export const useAccountAutoSwitchStore = create<AutoSwitchState>()(syncedPersist
         }
       } finally {
         running.delete(provider);
-        if (rerun.delete(provider)) queueMicrotask(() => void get().evaluate());
+        const replay = rerun.get(provider);
+        rerun.delete(provider);
+        if (replay !== undefined) queueMicrotask(() => void get().evaluate(replay));
       }
     }
   },

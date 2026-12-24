@@ -185,7 +185,7 @@ def pending_asks():
 def transcript_path(dispatch, tab=None):
     if dispatch is None:
         return None
-    kind = (tab or {}).get("agent_kind", "claude")
+    kind = dispatch_status.effective_kind(dispatch, (tab or {}).get("agent_kind")) or "claude"
     if kind == "codex":
         # Exact provider UUID and cwd from the first metadata row, never newest-file substitution.
         sid = dispatch.get("codex_session_id") or (tab or {}).get("agent_session_id")
@@ -201,8 +201,10 @@ def transcript_path(dispatch, tab=None):
             except (OSError, ValueError):
                 continue
         return None
-    directory = dispatch_status.project_dir(str(dispatch.get("cwd") or ""))
-    sid, _ = dispatch_status.resolve_child_session_id(dispatch, pin=False)
+    if kind not in ledger.CLAUDE_CHILD_KINDS:
+        return None
+    directory = dispatch_status.project_dir(str(dispatch.get("cwd") or ""), kind)
+    sid, _ = dispatch_status.resolve_child_session_id(dispatch, pin=False, kind=kind)
     return directory / (sid + ".jsonl") if directory and sid else None
 
 def transcript_observation(path):
@@ -337,7 +339,9 @@ class Guard:
                     idle_since = now
                 obs.pending_send = pending.get(sid)
                 if child:
-                    activity = dispatch_status.dispatch_activity(child, pin=False, ledger=self.ledger_path)
+                    activity = dispatch_status.dispatch_activity(
+                        child, pin=False, ledger=self.ledger_path,
+                        kind=dispatch_status.effective_kind(child, tab.get("agent_kind")))
                     if activity.age_min >= 0:
                         obs.transcript_age_s = activity.age_min * 60
                     path = transcript_path(child, tab)

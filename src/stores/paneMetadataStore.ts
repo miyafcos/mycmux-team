@@ -36,6 +36,8 @@ export type PaneVolatileMetadata = Pick<
   "processTitle" | "backendLastOutputAt" | "outputActive" | "workingPatternVisible"
 > & {
   liveAgentKind?: string | null;
+  /** This PTY has shown a CLI, so a null liveAgentKind means it has exited. */
+  liveAgentSeen?: boolean;
   ptyAlive?: boolean;
   liveAgentObservationKnown?: boolean;
   liveAgentObservedAt?: number;
@@ -87,6 +89,21 @@ function dropUndefined<T extends object>(data: T): Partial<T> {
 function effectiveAgentStatus(metadata?: PaneMetadata): AgentStatus {
   if (metadata?.agentStatus) return metadata.agentStatus;
   return metadata?.processIsShell === false ? "working" : "idle";
+}
+
+// The PTY generation that last showed a CLI, and whether that CLI has left it. A
+// row cannot hold this: adoption rebuilds it, and another window can restart the
+// PTY while the row still describes the previous one.
+const cliSightings = new Map<string, { generation: number | null | undefined; exited: boolean }>();
+
+function currentCliSighting(sessionId: string): { exited: boolean } | undefined {
+  const sighting = cliSightings.get(sessionId);
+  return sighting && sighting.generation === codexRestoreNoticeEpoch(sessionId) ? sighting : undefined;
+}
+
+/** True when the current PTY showed a CLI that has since exited. */
+export function cliHasExited(sessionId: string): boolean {
+  return currentCliSighting(sessionId)?.exited === true;
 }
 
 export const usePaneMetadataStore = create<PaneMetadataState>((set) => ({
@@ -209,11 +226,13 @@ export const usePaneMetadataStore = create<PaneMetadataState>((set) => ({
     const previous = state.volatileMetadata[sessionId];
     const changed = (Object.keys(filtered) as (keyof PaneVolatileMetadata)[])
       .some((key) => previous?.[key] !== filtered[key]);
-    if (!changed) return state;
+    // A restarted PTY's first reading may name no identity to replace the old mark.
+    const stale = previous?.liveAgentSeen === true && !currentCliSighting(sessionId);
+    if (!changed && !stale) return state;
     return {
       volatileMetadata: {
         ...state.volatileMetadata,
-        [sessionId]: { ...previous, ...filtered },
+        [sessionId]: { ...previous, ...filtered, ...(stale ? { liveAgentSeen: undefined } : undefined) },
       },
     };
   }),
@@ -226,7 +245,14 @@ export const usePaneMetadataStore = create<PaneMetadataState>((set) => ({
     const at = evidence?.observedAt ?? now;
     const rolledBack = observationClockRolledBack(previous?.liveAgentObservedAt, now);
     if (!rolledBack && previous?.liveAgentObservedAt !== undefined && previous.liveAgentObservedAt > at) return state;
-    rememberPresendShell(sessionId, codexRestoreNoticeEpoch(sessionId), liveAgentKind === null);
+    const generation = codexRestoreNoticeEpoch(sessionId);
+    rememberPresendShell(sessionId, generation, liveAgentKind === null);
+    // A terminal being handed over has no generation for a moment; its mark stays for the generation it comes back with.
+    if (!ptyAlive) { if (generation !== null) cliSightings.delete(sessionId); }
+    else if (liveAgentKind) cliSightings.set(sessionId, { generation, exited: false });
+    const sighting = currentCliSighting(sessionId);
+    if (sighting && !liveAgentKind) sighting.exited = true;
+    const liveAgentSeen = sighting ? true : undefined;
     const agentSessionId = liveAgentKind ? evidence?.agentSessionId : undefined;
     const startedAt = liveAgentKind ? evidence?.startedAt : undefined;
     const processChanged = rolledBack || previous?.liveAgentKind !== liveAgentKind
@@ -234,13 +260,14 @@ export const usePaneMetadataStore = create<PaneMetadataState>((set) => ({
       || (startedAt !== undefined && previous?.liveAgentStartedAt !== undefined && startedAt !== previous.liveAgentStartedAt);
     const unchanged = !rolledBack && previous?.liveAgentKind === liveAgentKind && previous?.ptyAlive === ptyAlive
       && previous?.liveAgentObservationKnown === true && previous.liveAgentSessionId === agentSessionId
-      && previous.liveAgentStartedAt === startedAt;
+      && previous.liveAgentStartedAt === startedAt && previous.liveAgentSeen === liveAgentSeen;
     // Keep fresh delegation evidence without publishing every monitor tick to
     // terminal rows. Identity, exit and rollback changes still publish at once.
     if (unchanged && previous.liveAgentObservedAt !== undefined && at - previous.liveAgentObservedAt < 30_000) return state;
     return { volatileMetadata: {
       ...state.volatileMetadata,
       [sessionId]: { ...previous, liveAgentKind, ptyAlive, liveAgentObservationKnown: true, liveAgentObservedAt: at,
+        liveAgentSeen,
         liveAgentChangedAt: unchanged ? previous?.liveAgentChangedAt : at,
         liveAgentSessionId: agentSessionId, liveAgentStartedAt: startedAt,
         liveAgentIdentityUnknownSince: !liveAgentKind || agentSessionId !== undefined ? undefined
@@ -382,7 +409,10 @@ export const usePaneMetadataStore = create<PaneMetadataState>((set) => ({
 
   removeMetadata: (sessionId, disposition) => {
     if (disposition === "moved") clearPresendAttempts(sessionId);
-    else forgetPresendTab(sessionId);
+    else {
+      forgetPresendTab(sessionId);
+      cliSightings.delete(sessionId);
+    }
     set((state) => {
       const { [sessionId]: _, ...rest } = state.metadata;
       const { [sessionId]: _volatile, ...volatileRest } = state.volatileMetadata;

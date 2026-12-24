@@ -48,6 +48,10 @@ def test_savepoint_details_and_large_actions_are_disclosed_one_card_at_a_time():
     assert "trashed ? (" in expanded_section
     assert 'handoffSummary(entry, "claude")' in expanded_section
     assert 'handoffSummary(entry, "codex")' in expanded_section
+    # The other CLIs follow their visibility switch, like the launcher rows.
+    for service, target in (("claude-codex", "claude-codex"), ("grok", "grok"), ("agy", "antigravity")):
+        gate = expanded_section.index(f'serviceVisible("{service}") && (')
+        assert 0 < expanded_section.index(f'handoffSummary(entry, "{target}")') - gate < 400
     assert "shareTransfer(entry)" in expanded_section
     assert "restoreEntry(entry)" in expanded_section
     assert "purgeEntry(entry)" in expanded_section

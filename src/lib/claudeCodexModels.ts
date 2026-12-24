@@ -5,6 +5,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { useEffect, useMemo, useState } from "react";
 import type { AgentCatalogEntry, ModelChoice } from "./agentCatalog";
+import { cachedAgyModels, refreshAgyModels } from "./agyModels";
 
 type ModelChoicesCommand = "claude_codex_model_choices" | "codex_model_choices";
 
@@ -59,7 +60,15 @@ export function useLaunchModelCatalog(entry: AgentCatalogEntry | undefined, open
     };
   }, [request]);
 
+  // Read once per opening, so a list arriving later never reshuffles an open picker.
+  const agy = entry?.cli === "agy";
+  const agyModels = useMemo(() => (agy ? cachedAgyModels() : NO_MODELS), [agy, opening]);
+  useEffect(() => {
+    if (agy) void refreshAgyModels();
+  }, [agy, opening]);
+
   if (!entry) return { choices: NO_MODELS, pending: false };
+  if (agyModels.length) return { choices: agyModels, pending: false };
   const result = command ? installed[command] : undefined;
   // claude-codex keeps its previous list for the same target during a re-read.
   if (result?.choices.length && (command === "claude_codex_model_choices"

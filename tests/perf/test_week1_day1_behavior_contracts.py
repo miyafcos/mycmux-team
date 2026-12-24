@@ -14,9 +14,9 @@ EXPECTED_LAUNCHER_OPTIONS = [
     "Claude Code",
     "Codex",
     "claude-codex",
-    "Grok Build",
+    "Grok",
     "claude-codex (Open Models)",
-    "Antigravity (agy)",
+    "agy",
     "Hermes",
     "Oh My Pi",
     "ChatGPT (Web)",
@@ -28,7 +28,7 @@ EXPECTED_LAUNCHER_OPTIONS = [
     "Claude Code (resume)",
     "Codex (resume)",
     "claude-codex (resume)",
-    "Grok Build (resume)",
+    "Grok (resume)",
     "Custom...",
     "Change directory (開発)...",
     "Change directory (案件)...",
@@ -36,6 +36,7 @@ EXPECTED_LAUNCHER_OPTIONS = [
     "ChatGPT dots (Web)",
     "Grok Bot (アプリ)",
     "Cursor",
+    "agy (resume)",
 ]
 
 EXPECTED_LAUNCHER_COMMANDS = [
@@ -64,6 +65,7 @@ EXPECTED_LAUNCHER_COMMANDS = [
     "__web_dots__",
     "__app_grokbot__",
     "cursor-agent",
+    "agy --continue",
 ]
 
 

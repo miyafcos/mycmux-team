@@ -61,4 +61,28 @@ default_reasoning_effort = "high"
   statusMessage = "mycmux lifecycle observation"
   mycmux_managed = true
 
+[[hooks.PostToolUse]]
+  [[hooks.PostToolUse.hooks]]
+  type = "command"
+  command = 'python "C:/Users/example/.mycmux/hooks/v1/mycmux_hook.py" --provider grok --event-kind post_tool_use'
+  timeout = 1
+  statusMessage = "mycmux lifecycle observation"
+  mycmux_managed = true
+
+[[hooks.PostToolUseFailure]]
+  [[hooks.PostToolUseFailure.hooks]]
+  type = "command"
+  command = 'python "C:/Users/example/.mycmux/hooks/v1/mycmux_hook.py" --provider grok --event-kind post_tool_use'
+  timeout = 1
+  statusMessage = "mycmux lifecycle observation"
+  mycmux_managed = true
+
+[[hooks.StopCancelled]]
+  [[hooks.StopCancelled.hooks]]
+  type = "command"
+  command = 'python "C:/Users/example/.mycmux/hooks/v1/mycmux_hook.py" --provider grok --event-kind cancelled'
+  timeout = 1
+  statusMessage = "mycmux lifecycle observation"
+  mycmux_managed = true
+
 # mycmux-managed-hooks:end

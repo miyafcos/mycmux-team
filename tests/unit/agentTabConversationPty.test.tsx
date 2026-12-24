@@ -5,7 +5,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({
   invoke: vi.fn(), nextContext: 0, nextChannel: 0,
-  terminalInstances: [] as Array<{ dispose: ReturnType<typeof vi.fn>; buffer: { active: { type: string } } }>,
+  terminalInstances: [] as Array<{
+    dispose: ReturnType<typeof vi.fn>; buffer: { active: { type: string } };
+    invalidate: () => void; paint: () => void;
+  }>,
   observers: [] as Array<{ disconnect: ReturnType<typeof vi.fn>; target?: Element }>,
 }));
 
@@ -54,6 +57,16 @@ vi.mock("allotment", async () => {
 
 vi.mock("@xterm/xterm", () => {
   const disposable = () => ({ dispose: vi.fn() });
+  function rowEvent() {
+    const listeners = new Set<(range: { start: number; end: number }) => void>();
+    return {
+      on(callback: (range: { start: number; end: number }) => void) {
+        listeners.add(callback);
+        return { dispose: () => listeners.delete(callback) };
+      },
+      fire(rows: number) { listeners.forEach(listener => listener({ start: 0, end: rows - 1 })); },
+    };
+  }
   class FakeTerminal {
     cols = 80;
     rows = 24;
@@ -65,6 +78,7 @@ vi.mock("@xterm/xterm", () => {
     parser = {
       registerOscHandler: vi.fn(() => disposable()),
       registerCsiHandler: vi.fn(() => disposable()),
+      registerDcsHandler: vi.fn(() => disposable()),
       registerEscHandler: vi.fn(() => disposable()),
     };
     buffer = {
@@ -109,7 +123,12 @@ vi.mock("@xterm/xterm", () => {
     hasSelection(): boolean { return false; }
     onBinary(): { dispose: () => void } { return disposable(); }
     onData(callback: (data: string) => void): { dispose: () => void } { this.onDataCallback = callback; return disposable(); }
-    onRender(): { dispose: () => void } { return disposable(); }
+    private refreshRows = rowEvent();
+    private rendered = rowEvent();
+    _core = { _inputHandler: { onRequestRefreshRows: this.refreshRows.on } };
+    onRender = this.rendered.on;
+    invalidate(): void { this.refreshRows.fire(this.rows); }
+    paint(): void { this.rendered.fire(this.rows); }
     onScroll(): { dispose: () => void } { return disposable(); }
     onSelectionChange(): { dispose: () => void } { return disposable(); }
     onTitleChange(): { dispose: () => void } { return disposable(); }
@@ -152,6 +171,7 @@ import { handleSocketCommand } from "../../src/components/layout/socketCommands"
 import { usePaneMetadataStore } from "../../src/stores/paneMetadataStore";
 import { useLiveBriefStore } from "../../src/stores/liveBriefStore";
 import { useDashboardViewStore } from "../../src/stores/dashboardViewStore";
+import { useSessionAttentionStore } from "../../src/stores/sessionAttentionStore";
 import { useUiStore } from "../../src/stores/uiStore";
 import { focusController } from "../../src/lib/focusController";
 import { agentTabStrings } from "../../src/components/terminal/agentTabStrings";
@@ -194,6 +214,7 @@ beforeEach(() => {
   useAgentTabViewStore.setState({ views: {} });
   usePaneMetadataStore.setState({ metadata: {}, volatileMetadata: {}, lastLog: {}, lastLogAt: {} });
   useDashboardViewStore.setState({ open: false }); useLiveBriefStore.getState().reset();
+  useSessionAttentionStore.setState({ attentionBySession: {}, statusSignalsBySession: {} });
   useUiStore.setState({ activePaneId: sessionId, focusRevision: 0 });
   useWorkspaceListStore.setState({ activeWorkspaceId: "w", workspaces: [{ id: "w", name: "Fixture", gridTemplateId: "1x1", status: "running", createdAt: 1,
     panes: [{ id: "p", sessionId, agentId: "shell-starter", activeTabId: tabId, tabs: [{ id: tabId, sessionId, agentId: "shell-starter", type: "terminal", agentKind: "grok" }] }] }] });
@@ -272,6 +293,7 @@ describe("conversation overlay keeps the running terminal", () => {
     await vi.waitFor(() => expect(isTerminalParsingCurrentOutput(sessionId)).toBe(true), { timeout: 5000 });
     const screen = host.querySelector<HTMLElement>(".xterm-screen")!;
     mocks.terminalInstances[0].buffer.active.type = "alternate";
+    mocks.terminalInstances[0].paint();
     const point = { bubbles: true, clientX: 94, clientY: 150 };
     const click = () => {
       const init = { ...point, pointerType: "mouse", isPrimary: true, button: 0 };
@@ -292,6 +314,11 @@ describe("conversation overlay keeps the running terminal", () => {
     stripTerminalMouseModeControlSequencesForSession(sessionId, "\x1b[?1000;1006h");
     const defer = vi.spyOn(focusController, "deferHoverFocusReport").mockReturnValueOnce(true);
     const accept = vi.spyOn(focusController, "shouldAcceptTerminalInput").mockReturnValueOnce(false);
+    mocks.terminalInstances[0].invalidate();
+    click();
+    expect(defer).not.toHaveBeenCalled();
+    expect(writes()).toEqual([]);
+    mocks.terminalInstances[0].paint();
     click();
     expect(defer).toHaveBeenCalledWith(sessionId, data, expect.any(Function));
     expect(accept).not.toHaveBeenCalled();
@@ -306,8 +333,19 @@ describe("conversation overlay keeps the running terminal", () => {
     click();
     expect(writes()).toHaveLength(1);
   });
-  it("writes a real ESC byte through the terminal queue, blocks hidden-terminal data, and never sends Ctrl+C", async () => {
-    publishConversation(); useSettingsStore.setState({ agentTabContent: "conversation" });
+  const writes = () => mocks.invoke.mock.calls.filter(([command]) => command === "write_to_session");
+  const escape = async (panel: HTMLElement) => {
+    await act(async () => { panel.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true })); });
+  };
+  const turnStart = Date.now();
+  const attend = (uiState: string, kind = "none", health = "fresh", turn: number | null = uiState === "working" ? turnStart : null) => useSessionAttentionStore.setState({
+    attentionBySession: { [sessionId]: { sessionId, sessionEpoch: 1, attentionId: null, kind, detail: null,
+      sessionRevision: 1, uiState, stateSince: Date.now(), occurrenceOrder: 1 } as never },
+    statusSignalsBySession: { [sessionId]: { activity: "running_silent", health, lastOutputAt: Date.now(),
+      lastMonitorAt: Date.now(), lastEvidenceAt: Date.now(), processStartedAt: null, hookTurnActiveAt: turn } as never },
+  });
+  it("blocks hidden-terminal data and cancels a running grok turn with one Ctrl+C", async () => {
+    publishConversation(); attend("working"); useSettingsStore.setState({ agentTabContent: "conversation" });
     await render();
     await vi.waitFor(() => expect(mocks.invoke.mock.calls.some(([command]) => command === "create_session")).toBe(true), { timeout: 5000 });
     const panel = host.querySelector<HTMLElement>(".terminal-transcript-panel--tab")!;
@@ -316,9 +354,54 @@ describe("conversation overlay keeps the running terminal", () => {
       (mocks.terminalInstances[0] as unknown as { onDataCallback: (data: string) => void }).onDataCallback("accidental input");
       panel.dispatchEvent(new KeyboardEvent("keydown", { key: "c", ctrlKey: true, bubbles: true, cancelable: true }));
     });
-    expect(mocks.invoke.mock.calls.filter(([command]) => command === "write_to_session")).toHaveLength(0);
-    await act(async () => { panel.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true })); });
-    expect(mocks.invoke.mock.calls.filter(([command]) => command === "write_to_session")).toEqual([["write_to_session", { sessionId, data: "\x1b" }]]);
+    expect(writes()).toHaveLength(0);
+    await escape(panel);
+    await escape(panel);
+    expect(writes()).toEqual([["write_to_session", { sessionId, data: "\x03" }]]);
+    // The turn that was stopped may still read as working: no time makes a second Ctrl+C right for it.
+    const now = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 3_000);
+    await act(async () => attend("working"));
+    await escape(panel);
+    expect(writes()).toHaveLength(1);
+    await act(async () => attend("working", "none", "fresh", turnStart + 3_000));
+    await escape(panel);
+    expect(writes()).toHaveLength(2);
+    now.mockRestore();
+  });
+  // The brief keeps operationalState "running" in every case, as Rust does after a finished turn.
+  it.each([
+    ["the turn ended", () => attend("done", "done")],
+    ["the turn ended and the signals are stale", () => attend("done", "done", "stale")],
+    ["there is no attention", () => {}],
+    ["it only printed something, and no turn was reported", () => attend("working", "none", "fresh", null)],
+    ["the record was last read over 30 seconds ago", () => {
+      attend("working");
+      useLiveBriefStore.setState({ observationsBySession: { [sessionId]: { serviceEpoch: "epoch", ptySessionId: sessionId,
+        agentKind: "grok", agentSessionId: "agent", ptyGeneration: 1, ptyInstanceId: "instance",
+        lastSuccessfulReadAt: Date.now() - 31_000 } as never } });
+    }],
+    ["the brief is of another conversation", () => {
+      attend("working");
+      usePaneMetadataStore.setState({ metadata: { [sessionId]: { agentKind: "grok", agentSessionId: "other" } } });
+    }],
+    ["grok is asking a question", () => attend("waiting", "approval")],
+  ])("sends grok nothing when %s", async (_case, arrange) => {
+    publishConversation(); arrange(); useSettingsStore.setState({ agentTabContent: "conversation" });
+    await render();
+    await vi.waitFor(() => expect(mocks.invoke.mock.calls.some(([command]) => command === "create_session")).toBe(true), { timeout: 5000 });
+    const panel = host.querySelector<HTMLElement>(".terminal-transcript-panel--tab")!;
+    await escape(panel);
+    await escape(panel);
+    expect(writes()).toHaveLength(0);
+  });
+  it.each(["claude", "claude-codex", "codex"])("keeps ESC for %s, running or not", async (kind) => {
+    publishConversation(); useSettingsStore.setState({ agentTabContent: "conversation" });
+    usePaneMetadataStore.setState({ volatileMetadata: { [sessionId]: { ptyAlive: true, liveAgentKind: kind } } });
+    await render();
+    await vi.waitFor(() => expect(mocks.invoke.mock.calls.some(([command]) => command === "create_session")).toBe(true), { timeout: 5000 });
+    const panel = host.querySelector<HTMLElement>(".terminal-transcript-panel--tab")!;
+    await escape(panel);
+    expect(writes()).toEqual([["write_to_session", { sessionId, data: "\x1b" }]]);
   });
   it("detects an agent started inside a shell and releases the full view when the shell returns", async () => {
     useSettingsStore.setState({ agentTabContent: "conversation" });

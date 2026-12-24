@@ -199,6 +199,33 @@ describe("resolveSpawnPlan", () => {
       .toThrow("pane.spawn resume requires a target mycmux tracks sessions for");
   });
 
+  it("starts agy with a first prompt without a tracked session", () => {
+    const plan = resolveSpawnPlan({ target: "agy", promptFile: "C:/prompts/task.md", model: "gemini-4-carbon-high" });
+    expect(plan.mode).toBe("prompt");
+    expect(plan.launchEnv).toEqual({
+      MYCMUX_LAUNCH_TARGET: "agy", MYCMUX_HANDOFF: "agy",
+      MYCMUX_HANDOFF_PROMPT_FILE: "C:/prompts/task.md", MYCMUX_HANDOFF_LAUNCH_KIND: "new",
+      MYCMUX_HANDOFF_FROM_SESSION: "external",
+      MYCMUX_LAUNCH_MODEL: "gemini-4-carbon-high",
+    });
+    expect(plan.paneOptions).toEqual({ agentId: "shell-starter", launchEnv: plan.launchEnv });
+  });
+
+  it("hands a conversation to agy without giving it a session identity", () => {
+    const plan = resolveSpawnPlan(
+      { target: "agy", handoffFromSessionId: "old", handoffFromKind: "claude" },
+      "handoff.md",
+    );
+    expect(plan.launchEnv).toEqual({
+      MYCMUX_LAUNCH_TARGET: "agy", MYCMUX_HANDOFF: "agy",
+      MYCMUX_HANDOFF_PROMPT_FILE: "handoff.md", MYCMUX_HANDOFF_FROM: "claude",
+      MYCMUX_HANDOFF_FROM_SESSION: "old", MYCMUX_HANDOFF_LAUNCH_KIND: "handoff",
+    });
+    expect(plan.paneOptions.agentKind).toBeUndefined();
+    expect(() => resolveSpawnPlan({ target: "omp", handoffFromSessionId: "old" }, "handoff.md"))
+      .toThrow("pane.spawn handoff requires a target mycmux tracks sessions for");
+  });
+
   it("rejects a target the catalog does not offer", () => {
     expect(() => resolveSpawnPlan({ target: "web-chatgpt" }))
       .toThrow("unsupported pane.spawn target: web-chatgpt");
@@ -602,7 +629,57 @@ describe("pane socket responses", () => {
     expect(launched.agentSessionId).toBeUndefined();
     expect(launched.suppressedAgentSessions).toBeUndefined();
     expect(launched.terminalSnapshot).toBeUndefined();
-    expect(launched.launchEnv).toBeUndefined();
+    // Empty rather than absent, so the tab never falls back to the pane's env.
+    expect(launched.launchEnv).toEqual({});
+  });
+
+  function launchDeclaredInSeat(declaredTarget: string, declaredPrompt?: string) {
+    const declared: PaneTab = {
+      id: "declared-seat", sessionId: "declared-seat-session", agentId: "claude-code", type: "terminal",
+      lifecycle: "declared", declaredTarget, declaredPrompt,
+    };
+    const workspace = socketWorkspace("workspace-seat", "Seat", "pane-seat", [declared]);
+    workspace.panes[0].launchEnv = {
+      MYCMUX_LAUNCH_TARGET: "claude", MYCMUX_HANDOFF: "claude", MYCMUX_HANDOFF_PROMPT_FILE: "parent.md",
+      MYCMUX_HANDOFF_FROM_SESSION: "parent", KEEP_SETTING: "kept",
+    };
+    useWorkspaceListStore.setState({ workspaces: [workspace], activeWorkspaceId: workspace.id });
+    return useWorkspaceLayoutStore.getState().launchDeclaredTab(workspace.id, "pane-seat", declared.id);
+  }
+
+  it.each(["claude", "codex"])("launches a declared %s tab without the pane's launch env", (target) => {
+    const launched = launchDeclaredInSeat(target, "inspect")!;
+    expect(launched).toMatchObject({ agentKind: target, initialPrompt: "inspect" });
+    expect(launched.launchEnv).toEqual({ KEEP_SETTING: "kept" });
+  });
+
+  it.each([
+    ["grok", { MYCMUX_AGENT_KIND: "grok" }, "grok"],
+    ["claude-codex", { MYCMUX_AGENT_KIND: "claude-codex" }, "claude-codex"],
+    ["agy", {}, undefined],
+  ])("starts a declared %s tab through the launcher with its prompt", (target, identity, agentKind) => {
+    const launched = launchDeclaredInSeat(target, "inspect")!;
+    expect(launched.agentId).toBe("shell-starter");
+    expect(launched.agentKind).toBe(agentKind);
+    expect(launched.initialPrompt).toBeUndefined();
+    expect(launched.launchEnv).toEqual({
+      KEEP_SETTING: "kept", ...identity,
+      MYCMUX_LAUNCH_TARGET: target, MYCMUX_HANDOFF: target, MYCMUX_HANDOFF_PROMPT_TEXT: "inspect",
+      MYCMUX_HANDOFF_FROM_SESSION: "external", MYCMUX_HANDOFF_LAUNCH_KIND: "new",
+    });
+  });
+
+  it("starts a declared tab without a prompt as a plain launch", () => {
+    expect(launchDeclaredInSeat("agy")!.launchEnv).toEqual({ KEEP_SETTING: "kept", MYCMUX_LAUNCH_TARGET: "agy" });
+  });
+
+  it("never opens the pane's own CLI for a target it cannot launch", async () => {
+    useSettingsStore.setState({ declaredLaunchEnabled: true });
+    expect(launchDeclaredInSeat("omp", "inspect")).toBeNull();
+    await expect(handleSocketCommand("pane.launch_declared", { tabId: "declared-seat", requestId: "omp" }))
+      .resolves.toEqual({ ok: false, reason: "unsupported-target" });
+    await expect(handleSocketCommand("pane.declare_tab", { paneId: "pane-seat", label: "Later", declaredTarget: "omp" }))
+      .rejects.toThrow("unsupported pane.declare_tab target: omp");
   });
 
   it("serializes declared lifecycle and target over the socket", () => {

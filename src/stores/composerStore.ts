@@ -57,6 +57,12 @@ function updatePaneSends(
   return next;
 }
 
+/** Frozen before the first write. Never retarget a receipt on a later failure. */
+export interface ComposerRetryTarget {
+  binding: string;
+  guard: { expectedAgentKind: string | null; expectedAgentSessionId: string | null };
+}
+
 /**
  * A dashboard-only visual receipt. It intentionally lives next to the shared
  * draft rather than the transcript: the transcript is still the source of
@@ -64,6 +70,8 @@ function updatePaneSends(
  */
 export interface DashboardOptimisticMessage {
   id: string;
+  retryTarget?: ComposerRetryTarget;
+  failureReason?: string;
   images?: readonly File[];
   releasedImageCount?: number;
   text: string;
@@ -128,6 +136,8 @@ export const DASHBOARD_IMAGE_DRAFT_WARNING = "ダッシュボードの列に未�
  * another window or tab are not stored.
  */
 interface ComposerState {
+  /** All editors for a PTY share the interval from final approval to actual close completion. */
+  closingSessions: ReadonlySet<string>;
   draftBySession: Record<string, string>;
   /** Memory only. Never serialize clipboard images into shared text drafts. */
   dashboardImagesBySession: Record<string, readonly File[]>;
@@ -154,6 +164,8 @@ interface ComposerState {
   setPendingSend: (id: string, owner: symbol, mode: boolean | "drafting") => boolean;
   dashboardSentAtBySession: Record<string, number>;
   dashboardEchoesBySession: Record<string, readonly string[]>;
+  /** Sent files of record rows that carry no image, keyed `sessionId:eventId`. */
+  dashboardEchoImages: Record<string, readonly File[]>;
   dashboardOptimisticMessagesBySession: Record<string, DashboardOptimisticMessage[]>;
   dashboardRetryBySession: Record<string, DashboardRetryRequest | undefined>;
   restoredMessageBySession: Record<string, string | undefined>;
@@ -165,9 +177,9 @@ interface ComposerState {
   setCommandKind: (sessionId: string, kind: ComposerCommandKind) => void;
   beginAnswer: (sessionId: string, brief: LiveSessionBrief | undefined) => void;
   setQuestionGuard: (sessionId: string, guard: ComposerQuestionGuard | null) => void;
-  addDashboardOptimisticMessage: (sessionId: string, text: string, images?: readonly File[]) => string;
-  setDashboardOptimisticMessageState: (sessionId: string, messageId: string, state: DashboardOptimisticMessageState, error?: string | null) => void;
-  collapseDashboardOptimisticMessages: (sessionId: string, transcriptMessages: readonly { text: string; occurredAt: number; occurrenceId?: string; images?: readonly ArchiveImage[] }[]) => void;
+  addDashboardOptimisticMessage: (sessionId: string, text: string, images?: readonly File[], retryTarget?: ComposerRetryTarget) => string;
+  setDashboardOptimisticMessageState: (sessionId: string, messageId: string, state: DashboardOptimisticMessageState, error?: string | null, failureReason?: string) => void;
+  collapseDashboardOptimisticMessages: (sessionId: string, transcriptMessages: readonly { text: string; occurredAt: number; occurrenceId?: string; images?: readonly ArchiveImage[]; keepImages?: boolean }[]) => void;
   requestDashboardOptimisticRetry: (sessionId: string, messageId: string) => void;
   consumeDashboardOptimisticRetry: (sessionId: string, requestId: number) => void;
 }
@@ -191,13 +203,31 @@ function withoutAnswer(state: ComposerState, sessionId: string) {
   };
 }
 
+// Without an image in the record, the sent files are all there is to show while
+// the app runs. Keep the newest 8, as for receipts still on screen.
+function keepEchoImages(kept: Record<string, readonly File[]>, key: string, files: readonly File[]) {
+  const next = { ...kept, [key]: files };
+  let total = Object.values(next).reduce((sum, images) => sum + images.length, 0);
+  for (const old of Object.keys(next)) {
+    if (total <= 8) break;
+    total -= next[old].length;
+    delete next[old];
+  }
+  return next;
+}
+
 const outgoingBySession = new Map<string, Set<symbol>>();
 
+export function canRetryDashboardMessage(message: DashboardOptimisticMessage): boolean {
+  return message.state === "failed" && message.failureReason !== "target_changed";
+}
+
 export function dashboardRetryBusy(state: ComposerState, sessionId: string): boolean {
-  return !!state.pendingBySession[sessionId] || !!state.dashboardRetryBySession[sessionId];
+  return state.closingSessions.has(sessionId) || !!state.pendingBySession[sessionId] || !!state.dashboardRetryBySession[sessionId];
 }
 
 export const useComposerStore = create<ComposerState>((set, get) => ({
+  closingSessions: new Set(),
   draftBySession: {},
   dashboardImagesBySession: {},
   setDashboardImages: (sessionId, files) => set(state => {
@@ -334,7 +364,7 @@ export const useComposerStore = create<ComposerState>((set, get) => ({
   draftRevisionBySession: {},
   setPendingSend: (id, owner, mode) => {
     const current = get().pendingBySession[id];
-    if (mode ? !!current : current?.owner !== owner) return false;
+    if (mode ? !!current || get().closingSessions.has(id) : current?.owner !== owner) return false;
     set(state => {
       const pendingBySession = { ...state.pendingBySession };
       if (mode) pendingBySession[id] = { owner, mode, draftRevision: state.draftRevisionBySession[id] };
@@ -345,6 +375,7 @@ export const useComposerStore = create<ComposerState>((set, get) => ({
   },
   dashboardSentAtBySession: {},
   dashboardEchoesBySession: {},
+  dashboardEchoImages: {},
   dashboardRetryBySession: {},
   restoredMessageBySession: {},
   setDraft: (sessionId, text, restoredMessageId) => set((state) => ({
@@ -400,11 +431,12 @@ export const useComposerStore = create<ComposerState>((set, get) => ({
     else delete questionGuardBySession[sessionId];
     return { questionGuardBySession };
   }),
-  addDashboardOptimisticMessage: (sessionId, text, images) => {
+  addDashboardOptimisticMessage: (sessionId, text, images, retryTarget) => {
     const id = `dashboard-optimistic-${Date.now()}-${nextDashboardOptimisticMessageId++}`;
     const message: DashboardOptimisticMessage = {
       id,
       text,
+      retryTarget,
       ...(images?.length ? { images } : {}),
       createdAt: Date.now(),
       state: "sending",
@@ -416,13 +448,13 @@ export const useComposerStore = create<ComposerState>((set, get) => ({
     }));
     return id;
   },
-  setDashboardOptimisticMessageState: (sessionId, messageId, nextState, error = null) => set((state) => {
+  setDashboardOptimisticMessageState: (sessionId, messageId, nextState, error = null, failureReason) => set((state) => {
     const current = state.dashboardOptimisticMessagesBySession[sessionId] ?? [];
     const index = current.findIndex((message) => message.id === messageId);
     if (index < 0) return state;
     const dashboardOptimisticMessagesBySession = { ...state.dashboardOptimisticMessagesBySession };
     dashboardOptimisticMessagesBySession[sessionId] = current.map((message) => (
-      message.id === messageId ? { ...message, state: nextState, error } : message
+      message.id === messageId ? { ...message, state: nextState, error, failureReason } : message
     ));
     if (nextState === "failed" && state.dashboardSentAtBySession[sessionId] === current[index].createdAt) {
       const dashboardSentAtBySession = { ...state.dashboardSentAtBySession };
@@ -438,6 +470,7 @@ export const useComposerStore = create<ComposerState>((set, get) => ({
     // must not acknowledge a second send or remove its retry button.
     const used = new Set(state.dashboardEchoesBySession[sessionId]);
     const remaining = [...current];
+    let dashboardEchoImages = state.dashboardEchoImages;
     for (const [index, transcript] of transcriptMessages.entries()) {
       const key = transcript.occurrenceId ?? JSON.stringify([transcript.occurredAt, index, transcript.text]);
       if (used.has(key)) continue;
@@ -453,6 +486,7 @@ export const useComposerStore = create<ComposerState>((set, get) => ({
       used.add(key);
       const files = remaining[match].images;
       if (files?.length && transcript.images?.length) handoffImagePreviews(transcript.images, files);
+      else if (files?.length && transcript.keepImages) dashboardEchoImages = keepEchoImages(dashboardEchoImages, `${sessionId}:${key}`, files);
       remaining.splice(match, 1);
     }
     if (remaining.length === current.length) return state;
@@ -461,17 +495,17 @@ export const useComposerStore = create<ComposerState>((set, get) => ({
     if (remaining.length) dashboardOptimisticMessagesBySession[sessionId] = remaining;
     else delete dashboardOptimisticMessagesBySession[sessionId];
     dashboardEchoesBySession[sessionId] = [...used].slice(-512);
-    return { dashboardOptimisticMessagesBySession, dashboardEchoesBySession };
+    return { dashboardOptimisticMessagesBySession, dashboardEchoesBySession, dashboardEchoImages };
   }),
   requestDashboardOptimisticRetry: (sessionId, messageId) => set((state) => {
     if (dashboardRetryBusy(state, sessionId)) return state;
     const current = state.dashboardOptimisticMessagesBySession[sessionId] ?? [];
     const message = current.find((item) => item.id === messageId);
-    if (!message || message.state !== "failed") return state;
+    if (!message || !canRetryDashboardMessage(message)) return state;
     const createdAt = Date.now();
     const dashboardOptimisticMessagesBySession = {
       ...state.dashboardOptimisticMessagesBySession,
-      [sessionId]: current.map((item) => item.id === messageId ? { ...item, createdAt, state: "sending" as const, error: null } : item),
+      [sessionId]: current.map((item) => item.id === messageId ? { ...item, createdAt, state: "sending" as const, error: null, failureReason: undefined } : item),
     };
     return {
       dashboardOptimisticMessagesBySession,

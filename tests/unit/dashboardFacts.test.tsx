@@ -211,7 +211,7 @@ describe("気づき欄の事実カード", () => {
     await renderAttention([source({ noUpdateMinutes: 5 })]);
 
     expect(container.querySelector("[data-attention-fact-card]")).toBeNull();
-    expect(container.querySelector("[data-attention-empty]")?.textContent).toBe(dashboardStrings.attentionEmpty);
+    expect(container.querySelector("[data-attention-section]")?.textContent).toBe("");
   });
 
   it("45 分 出力のない席は、経過と直前の一行を出す", async () => {
@@ -235,7 +235,7 @@ describe("気づき欄の事実カード", () => {
 
     const card = container.querySelector<HTMLElement>("[data-attention-fact-card]");
     expect(card).toBeNull();
-    expect(container.querySelector("[data-attention-empty]")?.textContent).toBe(dashboardStrings.attentionEmpty);
+    expect(container.querySelector("[data-attention-section]")?.textContent).toBe("");
   });
 });
 
@@ -262,10 +262,10 @@ describe("セッション一覧のナビ", () => {
   it("keeps list and attention navigation as named icons without visible headings", async () => {
     const openAttention = vi.fn();
     await act(async () => root.render(<DashboardSessionList
-      needsHuman={[]} all={[]} deferred={[]} hideWorkspaceBadge={false} selectedTabId={null} now={now}
+      attentionCount={0} sections={[]} mode="project" onModeChange={vi.fn()} hideWorkspaceBadge={false} selectedTabId={null} now={now}
       onSelect={vi.fn()} onJump={vi.fn()} onHoverChange={vi.fn()}
       query="" searchInputRef={createRef<HTMLInputElement>()} onQueryChange={vi.fn()}
-      onSearchFocusChange={vi.fn()} onClose={vi.fn()} clearDoneCount={0}
+      onListFocusChange={vi.fn()} onClose={vi.fn()} clearDoneCount={0}
       onClearDone={vi.fn()} filteredSummary={null} attentionOpen={false}
       onOpenAttention={openAttention} collapsed={false} onToggleCollapsed={vi.fn()}
     />));
@@ -285,10 +285,10 @@ describe("セッション一覧のナビ", () => {
 
   it("keeps the filtered count and total in visible text independently of accessible words", async () => {
     await act(async () => root.render(<DashboardSessionList
-      needsHuman={[]} all={[]} deferred={[]} hideWorkspaceBadge={false} selectedTabId={null} now={now}
+      attentionCount={0} sections={[]} mode="project" onModeChange={vi.fn()} hideWorkspaceBadge={false} selectedTabId={null} now={now}
       onSelect={() => undefined} onJump={() => undefined} onHoverChange={() => undefined}
       query="target" searchInputRef={createRef<HTMLInputElement>()} onQueryChange={() => undefined}
-      onSearchFocusChange={() => undefined} onClose={() => undefined} clearDoneCount={0}
+      onListFocusChange={() => undefined} onClose={() => undefined} clearDoneCount={0}
       onClearDone={() => undefined} filteredSummary={dashboardStrings.filteredSummary(2, 7)}
       attentionOpen={false} onOpenAttention={() => undefined} collapsed={false} onToggleCollapsed={() => undefined}
     />));
@@ -305,9 +305,10 @@ describe("セッション一覧のナビ", () => {
   it("報告インボックスのナビを出さない", async () => {
     await act(async () => {
       root.render(<DashboardSessionList
-        needsHuman={[]}
-        all={[]}
-        deferred={[]}
+        attentionCount={0}
+        sections={[]}
+        mode="project"
+        onModeChange={vi.fn()}
         hideWorkspaceBadge={false}
         selectedTabId={null}
         now={now}
@@ -317,7 +318,7 @@ describe("セッション一覧のナビ", () => {
         query=""
         searchInputRef={createRef<HTMLInputElement>()}
         onQueryChange={() => undefined}
-        onSearchFocusChange={() => undefined}
+        onListFocusChange={() => undefined}
         onClose={() => undefined}
         clearDoneCount={0}
         onClearDone={() => undefined}

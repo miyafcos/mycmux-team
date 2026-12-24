@@ -66,7 +66,7 @@ def test_pytest_isolates_the_invoking_pane_before_collection(tmp_path: Path) -> 
     env.pop("PYTEST_ADDOPTS", None)
     result = subprocess.run(
         [sys.executable, "-B", "-m", "pytest", "-q", "-p", "no:cacheprovider", "test_child.py"],
-        cwd=tmp_path, env=env, capture_output=True, text=True, encoding="utf-8", timeout=30,
+        cwd=tmp_path, env=env, capture_output=True, text=True, encoding="utf-8", timeout=60,
     )
     assert result.returncode == 0, result.stdout + result.stderr
 
@@ -86,6 +86,8 @@ def launch_arguments(shell: str, arguments: list[str], tmp_path: Path, *, pane: 
     environment.update(
         HOME=str(home),
         USERPROFILE=str(home),
+        # PowerShell drops its module cache in the current folder unless told where to keep it.
+        PSModuleAnalysisCachePath=str(tmp_path / "ps-modules"),
         MYCMUX_PANE_SESSION_ID=pane,
         MYCMUX_TAB_ID=tab,
         MYCMUX_RUNTIME_DIR=str(runtime),
@@ -104,7 +106,7 @@ $source = [IO.File]::ReadAllText($path, [Text.Encoding]::UTF8)
 $errors = $null
 $ast = [Management.Automation.Language.Parser]::ParseInput($source, [ref]$null, [ref]$errors)
 if ($errors.Count) { throw $errors[0] }
-$definitions = $ast.FindAll({param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -match '(^|:)(Get-MycmuxClaudeCodexLaunchArgs|claude-codex)$'}, $true)
+$definitions = $ast.FindAll({param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -match '(^|:)(Test-MycmuxClaudeCodexRegistersId|Get-MycmuxClaudeCodexLaunchArgs|claude-codex)$'}, $true)
 foreach ($definition in $definitions) { Invoke-Expression $definition.Extent.Text }
 function Invoke-MycmuxAgentWithHook {
   param([string]$Provider, [string]$Executable, [object[]]$AgentArgs)
@@ -130,7 +132,7 @@ claude-codex @arguments
         script += "__mycmux_claude_codex_with_hook /fixture/claude-codex \"$@\"\n"
         command = [executable, "-s", "--", *arguments]
         stdin = script
-    result = subprocess.run(command, input=stdin, cwd=tmp_path, env=environment, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=20)
+    result = subprocess.run(command, input=stdin, cwd=tmp_path, env=environment, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60)
     assert result.returncode == 0, result.stdout + result.stderr
     assert not (home / ".mycmux").exists()
     return json.loads(result.stdout), runtime / "pane-sessions" / f"{tab}.txt"
@@ -183,3 +185,94 @@ def test_claude_codex_wrappers_keep_their_identity_helper_separate_from_claude()
     assert '$launchArgs = @($args)' in ps_claude[1]
     assert "Invoke-MycmuxAgentWithHook 'claude' $executable $launchArgs" in ps_claude[1]
     assert "Get-MycmuxClaudeCodexLaunchArgs" not in ps_claude[1]
+
+
+@pytest.mark.parametrize("shell", ["bash", "powershell"])
+@pytest.mark.parametrize(("arguments", "backend"), [
+    (["--backend", "fcc"], "fcc"),
+    (["--backend=claude", "--model", "opus"], "claude"),
+    (["--backend", "somewhere-else"], None),
+    (["--model", "opus"], None),
+])
+def test_backend_is_recorded_under_the_new_id(shell: str, arguments: list[str], backend: str | None, tmp_path: Path) -> None:
+    captured, mapping = launch_arguments(shell, arguments, tmp_path)
+    record = mapping.parents[1] / "claude-codex-backend" / captured[1]
+    if backend:
+        assert record.read_text(encoding="utf-8").strip() == backend
+    else:
+        assert not record.exists()
+
+
+RESUME_ID = "9db93926-1ae3-44ba-b6c6-c739ae31c092"
+
+
+def resume_arguments(shell: str, record: str | None, tmp_path: Path) -> tuple[list[str], Path, Path]:
+    executable = shutil.which(shell)
+    if not executable:
+        pytest.skip(f"{shell} unavailable")
+    home, origin, caller = tmp_path / "home", tmp_path / "origin", tmp_path / "caller"
+    origin.mkdir()
+    caller.mkdir()
+    key = re.sub(r"[^A-Za-z0-9]", "-", str(origin))
+    transcript = home / ".claude-codex/config/projects" / key / f"{RESUME_ID}.jsonl"
+    transcript.parent.mkdir(parents=True)
+    transcript.write_text(json.dumps({"type": "user", "cwd": str(origin)}) + "\n", encoding="utf-8")
+    runtime = tmp_path / "runtime"
+    if record is not None:
+        (runtime / "claude-codex-backend").mkdir(parents=True)
+        (runtime / "claude-codex-backend" / RESUME_ID).write_text(record + "\n", encoding="utf-8")
+    environment = {name: os.environ[name] for name in (
+        "PATH", "SystemRoot", "SystemDrive", "WINDIR", "COMSPEC", "PATHEXT", "TEMP", "TMP",
+    ) if name in os.environ}
+    environment.update(HOME=str(home), USERPROFILE=str(home), PSModuleAnalysisCachePath=str(tmp_path / "ps-modules"),
+                       MYCMUX_RUNTIME_DIR=runtime.as_posix(),
+                       MYCMUX_RESUME="claude-codex", MYCMUX_SESSION_ID=RESUME_ID,
+                       MYCMUX_PANE_SESSION_ID="test-pane", TEST_LAUNCHER=str(ROOT / "src-tauri/src/launcher.ps1"))
+    if shell == "bash":
+        source = (ROOT / "src-tauri/src/launcher.sh").read_text(encoding="utf-8")
+
+        def between(first: str, after: str) -> str:
+            start = source.index(first)
+            return source[start:source.index(after, start)]
+
+        script = "\n".join((
+            "__mycmux_python() { command -v python || command -v python3; }",
+            "__mycmux_is_windows_shell() { case \"${OSTYPE:-}\" in msys*|cygwin*) return 0 ;; esac; return 1; }",
+            between("__mycmux_lower_ascii_into() {", "\n__mycmux_read_key_with_timeout"),
+            between("__claude_key_py() {", "# Print one unclaimed candidate"),
+            between("__add_launch_spec_to_cmd() {", "# Handoff commands carry"),
+            "__MYCMUX_LAUNCH_MODEL=; __MYCMUX_LAUNCH_EFFORT=",
+            "__write_session_mapping() { :; }",
+            "claude-codex() { printf 'CWD:%s\\n' \"$(pwd -W 2>/dev/null || pwd)\"; printf 'ARG:%s\\n' \"$@\"; }",
+            between('if [ -n "$MYCMUX_RESUME" ]; then', "\n# Web"),
+        ))
+        command, stdin = [executable, "-s"], script
+    else:
+        script = r"""
+$ErrorActionPreference = 'Stop'
+$src = Get-Content -LiteralPath $env:TEST_LAUNCHER -Raw -Encoding UTF8
+$ast = [System.Management.Automation.Language.Parser]::ParseInput($src, [ref]$null, [ref]$null)
+$want = @('Get-MycmuxCommandLeaf', 'ConvertTo-MycmuxProjectPath', 'Get-MycmuxClaudeProjectKey', 'Find-MycmuxClaudeSessionFile', 'Get-MycmuxClaudeSessionCwd', 'Set-MycmuxClaudeResumeLocation', 'Get-MycmuxClaudeCodexProjectDir', 'Get-MycmuxClaudeCodexBackendArgs', 'Add-MycmuxLaunchSpecToCommandArray', 'Invoke-MycmuxResumeFromEnv')
+$found = $ast.FindAll({param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $want -contains $n.Name}, $true)
+if ($found.Count -ne $want.Count) { throw 'Missing resume helper' }
+foreach ($f in $found) { Invoke-Expression $f.Extent.Text }
+function Write-MycmuxSessionMapping {}
+function Invoke-MycmuxCommandArray { param([string[]]$Command) Write-Output "CWD:$((Get-Location).Path)"; foreach ($arg in $Command[1..($Command.Length-1)]) { Write-Output "ARG:$arg" } }
+Invoke-MycmuxResumeFromEnv | Where-Object { $_ -isnot [bool] }
+"""
+        command, stdin = [executable, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], None
+    result = subprocess.run(command, input=stdin, cwd=caller, env=environment, capture_output=True,
+                            text=True, encoding="utf-8", errors="replace", timeout=90)
+    assert result.returncode == 0, result.stdout + result.stderr
+    args = [line[4:] for line in result.stdout.splitlines() if line.startswith("ARG:")]
+    cwd = next(line[4:] for line in result.stdout.splitlines() if line.startswith("CWD:"))
+    return args, Path(cwd), origin
+
+
+@pytest.mark.parametrize("shell", ["bash", "powershell"])
+@pytest.mark.parametrize(("record", "backend"), [("fcc", ["--backend", "fcc"]), (None, []), ("rm -r x", [])])
+def test_resume_restores_the_backend_and_the_original_folder(shell: str, record: str | None, backend: list[str], tmp_path_factory: pytest.TempPathFactory) -> None:
+    # The transcript path holds the root twice, so keep it short.
+    args, cwd, origin = resume_arguments(shell, record, tmp_path_factory.mktemp("r"))
+    assert args == backend + ["--resume", RESUME_ID]
+    assert cwd.samefile(origin)

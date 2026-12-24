@@ -329,6 +329,44 @@ fn account_homes_settings_are_rebuilt_and_only_private_project_trust_survives() 
 }
 
 #[test]
+fn account_homes_hook_approvals_given_in_the_home_survive_the_next_launch() {
+    let f = Fixture::new(CliProvider::Codex);
+    let source_key = format!("{}:stop:0:0", f.source.path().join("hooks.json").display());
+    let source = format!("model = 'source'\n[hooks.state.'{source_key}']\ntrusted_hash = \"sha256:source\"\n");
+    fs::write(f.source.path().join("config.toml"), &source).unwrap();
+    fs::write(f.source.path().join("hooks.json"), "{}").unwrap();
+    f.ready();
+    let home_key = format!("{}:stop:0:0", f.home().join("hooks.json").display());
+    // Before the user answers, the source approval is not re-keyed to the home.
+    let text = fs::read_to_string(f.home().join("config.toml")).unwrap();
+    assert!(!text.contains(&f.home().join("hooks.json").display().to_string()));
+    // The CLI records the answer in the home's own config.
+    let answered = format!("[hooks.state.'{home_key}']\ntrusted_hash = \"sha256:approved\"\nenabled = false\n[hooks.state.'{source_key}']\ntrusted_hash = \"sha256:stale\"\n");
+    fs::write(f.home().join("config.toml"), answered).unwrap();
+    fs::write(f.source.path().join("hooks.json"), "{\"changed\":true}").unwrap();
+    f.launch("next", |_| false).unwrap();
+    let first = fs::read_to_string(f.home().join("config.toml")).unwrap();
+    let doc = toml_edit::Document::parse(first.as_str()).unwrap();
+    // The hash is kept as approved, so Codex asks again for a changed hook.
+    assert_eq!(doc["hooks"]["state"][home_key.as_str()]["trusted_hash"].as_str(), Some("sha256:approved"));
+    assert_eq!(doc["hooks"]["state"][home_key.as_str()]["enabled"].as_bool(), Some(false));
+    assert_eq!(doc["hooks"]["state"][source_key.as_str()]["trusted_hash"].as_str(), Some("sha256:source"));
+    f.launch("again", |_| false).unwrap();
+    assert_eq!(fs::read_to_string(f.home().join("config.toml")).unwrap(), first);
+}
+
+#[test]
+fn account_homes_inline_source_hooks_do_not_block_the_launch() {
+    let local = "[hooks.state.'/home/hooks.json:stop:0:0']\ntrusted_hash = \"sha256:approved\"\n";
+    for source in ["hooks = { state = {} }\n", "[hooks]\nstate = {}\n"] {
+        assert!(config_text(CliProvider::Codex, source, local).is_ok(), "{source}");
+    }
+    let text = config_text(CliProvider::Codex, "[[hooks.Stop]]\nmatcher = 'x'\n", local).unwrap();
+    let doc = toml_edit::Document::parse(text).unwrap();
+    assert_eq!(doc["hooks"]["state"]["/home/hooks.json:stop:0:0"]["trusted_hash"].as_str(), Some("sha256:approved"));
+}
+
+#[test]
 fn account_homes_settings_splicing_handles_comments_multiline_values_and_quoted_keys() {
     let source = "# fixture\n'cli_auth_credentials_store' = 'auto' # remove\nsqlite_home = \"\"\"\n/elsewhere\n\"\"\"\nlog_dir = '/elsewhere'\n[unrelated]\nvalue = ['keep', 'all']\n";
     let text = config_text(CliProvider::Codex, source, "").unwrap();

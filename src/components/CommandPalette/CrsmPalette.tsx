@@ -1,5 +1,6 @@
 import { ClaudeLaunchBadge } from "../layout/ClaudeLaunchBadge";
 import { useAgentServiceVisibility } from "../../hooks/useAgentServiceVisibility";
+import { warnIfCodexOwnerUnknown } from "../../lib/codexHookNotice";
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { CSSProperties, KeyboardEvent as ReactKeyboardEvent, ReactNode } from "react";
 import Fuse from "fuse.js";
@@ -7,6 +8,7 @@ import { homeDir } from "@tauri-apps/api/path";
 import {
   crsmCreateHandoff,
   crsmListSessions,
+  type CrsmHandoffTarget,
   type CrsmSessionEntry,
   type CrsmSessionList,
   type CrsmCacheMetadata,
@@ -20,6 +22,7 @@ import { paneContainsSession, useWorkspaceListStore } from "../../stores/workspa
 import { createWorkspaceAtCwd } from "../../lib/workspaceBootstrap";
 import { beginLayoutOperation, isPreparingLayoutQuit } from "../../lib/layoutQuit";
 import { useSettingsStore } from "../../stores/settingsStore";
+import { useCliAccountStore } from "../../stores/cliAccountStore";
 import { OVERLAY_EXIT_MS, useDeferredUnmount } from "../../hooks/useDeferredUnmount";
 import { KIND_COLORS } from "../../lib/agentKindColors";
 import { DocumentIcon, PencilIcon, TaskIcon } from "../icons/ChromeIcons";
@@ -27,7 +30,9 @@ import { openTabSweepInDashboard } from "../layout/tabSweep";
 import { formatShortcutLabel } from "../../lib/keybindings";
 import { useKeybindingStore } from "../../stores/keybindingStore";
 import { resumeStrings } from "../workspace/terminalPaneStrings";
+import { launcherStrings } from "../workspace/launcherStrings";
 import { liveHandoffLaunchSpecEnv } from "../../lib/handoffLaunchSpec";
+import { AGENT_DISPLAY_NAMES } from "../../lib/agentDisplayKind";
 import "./CrsmPalette.css";
 
 interface CrsmPaletteProps {
@@ -49,10 +54,12 @@ function moveKindRadio(event: ReactKeyboardEvent<HTMLDivElement>): void {
 
 // Grok has no CRSM transcript support yet and is deliberately excluded here.
 type TargetKind = Exclude<CrsmSessionEntry["kind"], "grok">;
-type OpenTargetKind = TargetKind;
+// Grok and agy cannot be a source, but they can be handed a conversation.
+type OpenTargetKind = CrsmHandoffTarget;
 type SessionFilterKind = "all" | TargetKind;
 
-const OPEN_TARGETS: OpenTargetKind[] = ["claude", "codex", "claude-codex"];
+const OPEN_TARGETS: TargetKind[] = ["claude", "codex", "claude-codex"];
+const HANDOFF_ONLY_TARGETS: OpenTargetKind[] = ["grok", "agy"];
 
 function isTargetKind(kind: CrsmSessionEntry["kind"]): kind is TargetKind {
   return OPEN_TARGETS.includes(kind as TargetKind);
@@ -174,9 +181,9 @@ const SESSION_VALIDATE_LIMIT = 50;
 const SESSION_VALIDATE_TIMEOUT_MS = 6000;
 const SESSION_FILTER_LABELS: Record<SessionFilterKind, string> = {
   "all": "すべて",
-  "claude": "Claude Code",
-  "codex": "Codex",
-  "claude-codex": "claude-codex",
+  "claude": AGENT_DISPLAY_NAMES.claude,
+  "codex": AGENT_DISPLAY_NAMES.codex,
+  "claude-codex": AGENT_DISPLAY_NAMES["claude-codex"],
 };
 
 function defaultTargetFor(kind: TargetKind | undefined): OpenTargetKind {
@@ -184,15 +191,11 @@ function defaultTargetFor(kind: TargetKind | undefined): OpenTargetKind {
 }
 
 function agentTitle(kind: OpenTargetKind): string {
-  if (kind === "claude") return "Claude Code";
-  if (kind === "codex") return "Codex";
-  return "claude-codex";
+  return kind === "agy" ? AGENT_DISPLAY_NAMES.antigravity : AGENT_DISPLAY_NAMES[kind];
 }
 
-function agentBadge(kind: TargetKind): string {
-  if (kind === "claude") return "Claude";
-  if (kind === "codex") return "Codex";
-  return "claude-codex";
+function agentBadge(kind: OpenTargetKind): string {
+  return agentTitle(kind);
 }
 
 function agentSubtitle(session: (CrsmSessionEntry & { kind: TargetKind }) | undefined, target: OpenTargetKind): string {
@@ -428,17 +431,18 @@ function isSummaryOnlyClaudeSession(session: CrsmSessionEntry): boolean {
  */
 export function buildCrsmHandoffLaunchEnv(
   session: Pick<CrsmSessionEntry, "kind" | "id">,
-  targetKind: CrsmSessionEntry["kind"],
+  targetKind: CrsmHandoffTarget,
   handoffPromptFile: string,
 ): Record<string, string> {
   return {
-    MYCMUX_AGENT_KIND: targetKind,
+    // agy keeps no session identity, so it is named as a launch target instead.
+    ...(targetKind === "agy" ? { MYCMUX_LAUNCH_TARGET: targetKind } : { MYCMUX_AGENT_KIND: targetKind }),
     MYCMUX_HANDOFF: targetKind,
     MYCMUX_HANDOFF_FROM: session.kind,
     MYCMUX_HANDOFF_PROMPT_FILE: handoffPromptFile,
     MYCMUX_HANDOFF_FROM_SESSION: session.id,
     MYCMUX_HANDOFF_LAUNCH_KIND: "handoff",
-    ...liveHandoffLaunchSpecEnv(session.kind, targetKind, session.id),
+    ...(targetKind === "agy" ? {} : liveHandoffLaunchSpecEnv(session.kind, targetKind, session.id)),
   };
 }
 
@@ -583,6 +587,8 @@ export default function CrsmPalette({ open, onClose }: CrsmPaletteProps) {
   // list and the filter chips.
   const showClaude = useSettingsStore((s) => s.crsmShowClaude);
   const showCodex = useSettingsStore((s) => s.crsmShowCodex);
+  const resumeRowsHidden = useSettingsStore((s) => s.launcherHiddenIds.includes("resume"));
+  const hasCodexAccount = useCliAccountStore((s) => s.profiles.some((profile) => profile.provider === "codex"));
   const showClaudeCodex = useSettingsStore((s) => s.crsmShowClaudeCodex);
   const hideSessionsWithoutUserMessages = useSettingsStore(
     (s) => s.hideSessionsWithoutUserMessages,
@@ -607,7 +613,10 @@ export default function CrsmPalette({ open, onClose }: CrsmPaletteProps) {
   // Settings toggles too — kinds the user disabled there should not be
   // an option to hand off into.
   const enabledTargets = useMemo<OpenTargetKind[]>(
-    () => OPEN_TARGETS.filter((kind) => enabledKinds.has(kind) && serviceVisible(kind)),
+    () => [
+      ...OPEN_TARGETS.filter((kind) => enabledKinds.has(kind) && serviceVisible(kind)),
+      ...HANDOFF_ONLY_TARGETS.filter((kind) => serviceVisible(kind)),
+    ],
     [enabledKinds, serviceVisible],
   );
 
@@ -861,7 +870,7 @@ export default function CrsmPalette({ open, onClose }: CrsmPaletteProps) {
   useEffect(() => {
     if (!open) return;
     const onKeyDown = (event: KeyboardEvent) => {
-      if (closing || event.isComposing) return;
+      if (closing || event.isComposing || document.querySelector("[data-cmux-app-confirmation]")) return;
       if (event.key === "Escape") {
         event.preventDefault();
         if (resolveCrsmEscapeAction(query) === "clear-query") {
@@ -954,7 +963,7 @@ export default function CrsmPalette({ open, onClose }: CrsmPaletteProps) {
     setError(null);
 
     try {
-      const launchEnv: Record<string, string> = {
+      const launchEnv: Record<string, string> = targetKind === "agy" ? {} : {
         MYCMUX_AGENT_KIND: targetKind,
       };
       let agentSessionId: string | undefined = sessionToOpen.id;
@@ -1001,6 +1010,7 @@ export default function CrsmPalette({ open, onClose }: CrsmPaletteProps) {
         agentSessionId = undefined;
       }
 
+      if (launchEnv.MYCMUX_RESUME === "codex") void warnIfCodexOwnerUnknown();
       addPaneToWorkspaceWithOptions(workspace.id, anchorPane.id, "right", {
         agentId: "shell-starter",
         label: launchSession.label,
@@ -1018,6 +1028,17 @@ export default function CrsmPalette({ open, onClose }: CrsmPaletteProps) {
   }
 
   if (!mounted) return null;
+
+  // The list has no records for these, so say so instead of letting an absent
+  // conversation read as a lost one.
+  const unlisted = (["grok", "agy"] as const).filter((service) => serviceVisible(service));
+  // Hiding 「続きから」 removes the rows the longer line points at.
+  const describeUnlisted = resumeRowsHidden
+    ? launcherStrings.listScopeNotListed : launcherStrings.listScopeContinueElsewhere;
+  const listScopeLines = [
+    unlisted.length > 0 ? describeUnlisted(unlisted) : null,
+    hasCodexAccount && showCodex && serviceVisible("codex") ? launcherStrings.listScopeCodexAccount : null,
+  ].filter((line): line is string => line !== null);
 
   return (
     <div
@@ -1089,6 +1110,9 @@ export default function CrsmPalette({ open, onClose }: CrsmPaletteProps) {
             </button>
           ))}
         </div>
+        {listScopeLines.length > 0 ? (
+          <div style={styles.scopeNote}>{listScopeLines.map((line) => <span key={line} style={{ display: "block" }}>{line}</span>)}</div>
+        ) : null}
         {cwdCountsForDisplay.length > 0 ? (
           <div style={styles.cwdRow}>
             <span style={styles.cwdLabel}>CWD</span>
@@ -1416,6 +1440,7 @@ const styles: Record<string, CSSProperties> = {
   },
   targetRow: {
     display: "flex",
+    flexWrap: "wrap",
     gap: 8,
     alignItems: "center",
     padding: "10px 12px",
@@ -1446,6 +1471,13 @@ const styles: Record<string, CSSProperties> = {
     gap: 6,
     alignItems: "center",
     padding: "8px 12px",
+    borderBottom: "1px solid var(--cmux-border-hairline)",
+  },
+  scopeNote: {
+    padding: "4px 12px",
+    flexShrink: 0,
+    fontSize: "var(--cmux-font-size-xs)",
+    color: "var(--cmux-text-tertiary)",
     borderBottom: "1px solid var(--cmux-border-hairline)",
   },
   mainArea: {

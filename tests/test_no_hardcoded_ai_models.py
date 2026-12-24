@@ -39,6 +39,10 @@ def test_ai_models_are_centralized() -> None:
     assert set(re.findall(r'\{ id: "([^"]+)", note:', catalog)) == set(MODEL_IDS)
     for path in RUST_ROOT.rglob("*.rs"):
         source = path.read_text(encoding="utf-8")
+        if path.relative_to(RUST_ROOT).as_posix() == "livebrief/telemetry.rs":
+            # Its tests name real models to check the context limits; the code before them may not.
+            source, tests = source.split("#[cfg(test)]\nmod tests {", 1)
+            assert tests
         for model in MODEL_IDS:
             if model in source:
                 assert allowed_model_path(path), f"{path}: hardcoded model {model}"
@@ -61,13 +65,17 @@ def test_ai_command_building_is_centralized() -> None:
             # This parser does not construct an AI command or select a model. Limit
             # this exception to this file and this single option token.
             is_codex_restore_argv_parse = relative == "commands/terminal/codex_restore.rs" and token == '"--model"'
+            # The conversation view starts the user's own Claude Code with the model
+            # the user picked for that conversation; the rest are its tests.
+            is_conversation_view = relative in {"agent_wire/claude_child.rs", "agent_wire/claude_loopback.rs",
+                                                "agent_wire/claude_tests.rs"} and token == '"--model"'
             # Account registration runs `claude setup-token` in a background PTY. It
             # reuses the shared Windows executable resolver and passes no model, so it
             # is not an internal AI call. Limit this exception to this file and this token.
             is_setup_token_launch = relative == "cli_accounts/setup_token.rs" and token == 'prepare_spawn_command("claude"'
             if is_setup_token_launch:
                 assert source.count(token) <= 1, f"{path}: multiple setup-token command entry points"
-            assert token not in source or is_ai_module or is_saved_pty_model or is_provider_argv_parse or is_codex_restore_argv_parse or is_setup_token_launch, f"{path}: centralized AI command token {token}"
+            assert token not in source or is_ai_module or is_saved_pty_model or is_provider_argv_parse or is_codex_restore_argv_parse or is_conversation_view or is_setup_token_launch, f"{path}: centralized AI command token {token}"
 
 
 def sql_model_literals(source: str) -> list[str]:

@@ -28,13 +28,13 @@ afterEach(() => { act(() => root.unmount()); host.remove(); });
 describe("AI-log presentation without record filtering (T10)", () => {
   it("builds empty copy from visible historical names, including the all-hidden fallback", async () => {
     await act(async () => root.render(<EmptyState kind="not-indexed" />));
-    expect(host.textContent).toContain(T.ailogEmptyBody(["Claude", "Codex", "Grok"]));
+    expect(host.textContent).toContain(T.ailogEmptyBody(["Claude Code", "claude-codex", "Codex", "Grok"]));
     await act(async () => useSettingsStore.getState().setAgentServiceVisible("codex", false));
-    expect(host.textContent).toContain(T.ailogEmptyBody(["Claude", "Grok"]));
+    expect(host.textContent).toContain(T.ailogEmptyBody(["Claude Code", "claude-codex", "Grok"]));
     expect(host.textContent).not.toContain("Codex");
-    await act(async () => { useSettingsStore.getState().setAgentServiceVisible("claude", false); useSettingsStore.getState().setAgentServiceVisible("grok", false); });
+    await act(async () => { useSettingsStore.getState().setAgentServiceVisible("claude", false); useSettingsStore.getState().setAgentServiceVisible("grok", false); useSettingsStore.getState().setAgentServiceVisible("claude-codex", false); });
     expect(host.textContent).toContain(T.ailogEmptyBody([]));
-    expect(ailogServiceNames(target => target === "claude-codex")).toEqual([]);
+    expect(ailogServiceNames(target => target === "claude-codex")).toEqual(["claude-codex"]);
   });
   it("updates the actual CLI tooltip while passing every count and session through unchanged", async () => {
     const range = { from: 100, to: 200, label: "sample" };
@@ -52,14 +52,14 @@ describe("AI-log presentation without record filtering (T10)", () => {
       onPivotRowBy: fn, onPivotColBy: fn, onRetryPivot: fn, onSessionSort: fn, onSessionPage: fn, onSessionQuery: fn, onRetrySessions: fn, onOpenDetail: fn,
     };
     await act(async () => root.render(<UsageView {...props} />));
-    expect(host.querySelectorAll('button[title="Claude Code / Codex / Grok"]')).toHaveLength(1);
+    expect(host.querySelectorAll('button[title="Claude Code / claude-codex / Codex / Grok"]')).toHaveLength(1);
     const records = host.querySelector("[data-test-models]")!.textContent;
     await act(async () => useAilogStore.getState().setActiveSection("sessions"));
     const sessionIds = host.querySelector("[data-test-sessions]")!.textContent;
     await act(async () => useAilogStore.getState().setActiveSection("breakdown"));
     await act(async () => useSettingsStore.getState().setAgentServiceVisible("codex", false));
-    expect(host.querySelectorAll('button[title="Claude Code / Grok"]')).toHaveLength(1);
-    expect(host.querySelectorAll('button[title="Claude Code / Codex / Grok"]')).toHaveLength(0);
+    expect(host.querySelectorAll('button[title="Claude Code / claude-codex / Grok"]')).toHaveLength(1);
+    expect(host.querySelectorAll('button[title="Claude Code / claude-codex / Codex / Grok"]')).toHaveLength(0);
     expect(host.querySelector("[data-test-total]")!.textContent).toBe("9");
     expect(host.querySelector("[data-test-models]")!.textContent).toBe(records);
     await act(async () => useAilogStore.getState().setActiveSection("sessions"));

@@ -320,6 +320,26 @@ describe("SocketListener production autosave subscriptions", () => {
       workspace.panes[0].tabs.length)).toEqual([10, 9, 9, 9, 1]);
   });
 
+  it("forwards the socket send deadline without marking a leader as the peer owner", async () => {
+    const commands = await import("../../src/components/layout/socketCommands");
+    const dispatch = vi.spyOn(commands, "handleSocketCommand").mockResolvedValueOnce({ confirmed: true });
+    try {
+      await mountWithBackground({});
+      const [, receive] = vi.mocked(listen).mock.calls.find(([event]) => event === "socket-request")!;
+      const args = { sessionId: "other-window", text: "hello", enter: true };
+      const before = Date.now();
+      await act(async () => {
+        await receive({ event: "socket-request", id: 0, payload: { id: "send", cmd: "pane.send_text", args } });
+      });
+      expect(dispatch).toHaveBeenCalledWith("pane.send_text", args, undefined, expect.any(Number));
+      expect(dispatch.mock.calls[0][3]).toBeGreaterThanOrEqual(before + 25_000);
+      expect(dispatch.mock.calls[0][3]).toBeLessThan(Date.now() + 30_000);
+      expect(productionRaceMocks.sendSocketResponse).toHaveBeenCalledWith("send", { confirmed: true }, null);
+    } finally {
+      dispatch.mockRestore();
+    }
+  });
+
   it("L3 93 keeps the newly created workspace and its tab after the restored list", async () => {
     const { restoreWorkspaceConfigs: restore } =
       await vi.importActual<typeof import("../../src/lib/workspaceRestore")>("../../src/lib/workspaceRestore");
@@ -596,6 +616,28 @@ describe("SocketListener production autosave subscriptions", () => {
     } finally {
       await send(2, "cancel");
       discardArtifactDraft(key);
+    }
+  });
+
+  it("tells the quit question how many tabs are running and whether a draft would go", async () => {
+    const { useComposerStore } = await import("../../src/stores/composerStore");
+    const workspace = quitWorkspace("busy");
+    workspace.panes[0].tabs[0]!.agentKind = "codex";
+    await mountQuitWindow("main", workspace);
+    const send = (attempt: number, phase: string) =>
+      act(async () => { dispatchQuitTestEvent(QUIT_PREPARE_EVENT, { attempt, phase }); });
+    try {
+      useComposerStore.setState({ draftBySession: { "busy-closing-session": "half written" } });
+      await send(1, "prepare");
+      expect(productionRaceMocks.quitPrepared).toHaveBeenCalledExactlyOnceWith(
+        1, true, false, false, false, { runningTabs: 1, unsentDrafts: true });
+      await send(1, "cancel");
+      // The update's draft check is not a quit, so it names nothing.
+      productionRaceMocks.quitPrepared.mockClear();
+      await send(2, "check-update");
+      expect(productionRaceMocks.quitPrepared).toHaveBeenCalledExactlyOnceWith(2, false, false, false, false);
+    } finally {
+      useComposerStore.setState({ draftBySession: {} });
     }
   });
 

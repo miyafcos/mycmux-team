@@ -11,8 +11,13 @@ vi.mock("@tauri-apps/plugin-shell", () => ({ open: vi.fn(async () => {}) }));
 vi.mock("@tauri-apps/api/path", () => ({ homeDir: vi.fn(async () => "C:\\Users\\test") }));
 vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn(async () => () => {}), emit: vi.fn() }));
 vi.mock("@tauri-apps/api/core", () => ({
-  invoke: vi.fn(async (command: string, args?: { profileId?: string }) => {
+  invoke: vi.fn(async (command: string, args?: { profileId?: string; label?: string }) => {
     if (command === "list_gemini_accounts") return structuredClone(ipc.gemini);
+    if (command === "rename_gemini_account") {
+      const profile = (ipc.gemini as { profiles: { id: string; label: string }[] }).profiles.find(found => found.id === args?.profileId)!;
+      profile.label = args!.label!;
+      return profile;
+    }
     if (command === "switch_gemini_account") {
       if (ipc.switchFails) throw "cli_account.error.gemini_identity_invalid";
       const accounts = ipc.gemini as { profiles: { id: string }[]; live: { matched_profile_id: string | null } };
@@ -31,6 +36,7 @@ import { confirm } from "../../src/lib/appConfirmation";
 import { SWITCHABLE_PROVIDERS } from "../../src/lib/cliAccounts";
 import { countAgyTabs, geminiSwitchWarningText } from "../../src/lib/geminiAccounts";
 import { __resetGeminiAccountStoreForTests } from "../../src/stores/geminiAccountStore";
+import { usePaneMetadataStore } from "../../src/stores/paneMetadataStore";
 import { __resetUsageStoreForTests } from "../../src/stores/usageStore";
 import { useWorkspaceListStore } from "../../src/stores/workspaceListStore";
 
@@ -140,6 +146,40 @@ describe("Gemini accounts in settings", () => {
     expect(gemini().textContent).not.toContain("1 つのアカウントだけ");
   });
 
+  it("renames a saved account", async () => {
+    await render();
+    const row = () => gemini().querySelector('[data-gemini-profile="gemini-b"]')!;
+    await act(async () => button(row(), "名前")!.click());
+    const input = row().querySelector("input")!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, "仕事用");
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await act(async () => button(row(), "保存")!.click());
+    expect(vi.mocked(invoke)).toHaveBeenCalledWith("rename_gemini_account", { profileId: "gemini-b", label: "仕事用" });
+    expect(row().textContent).toContain("仕事用 (user-b@example.test)");
+    expect(row().querySelector("input")).toBeNull();
+  });
+
+  it("brings the Gemini section into focus when settings are opened for it", async () => {
+    host = document.createElement("div");
+    document.body.appendChild(host);
+    root = createRoot(host);
+    await act(async () => root.render(<UsageTab accountSection={{ provider: "gemini" }} />));
+    expect(document.activeElement).toBe(gemini());
+  });
+
+  it("says why the accounts are not listed where switching is unsupported", async () => {
+    await render();
+    expect(gemini().textContent).not.toContain("Windows だけで使えます");
+    await act(async () => root.unmount());
+    host.remove();
+    __resetGeminiAccountStoreForTests();
+    ipc.gemini = { ...accounts(), profiles: [], supported: false };
+    await render();
+    expect(gemini().textContent).toContain("Windows だけで使えます");
+  });
+
   it("hides the account list where switching is unsupported", async () => {
     ipc.gemini = { ...accounts(), profiles: [], supported: false };
     await render();
@@ -148,14 +188,41 @@ describe("Gemini accounts in settings", () => {
   });
 });
 
+describe("agy tabs named before a switch", () => {
+  const tab = (sessionId: string, target?: string) => ({ sessionId, launchEnv: target ? { MYCMUX_LAUNCH_TARGET: target } : undefined });
+  const seen = (liveAgentKind: string | null) => ({ liveAgentKind, liveAgentObservationKnown: true });
+  const workspaces = (...tabs: ReturnType<typeof tab>[]) => [{ panes: [{ tabs }] }];
+
+  it("counts an agy typed into a shell tab", () => {
+    expect(countAgyTabs(workspaces(tab("shell")), { shell: seen("antigravity") })).toBe(1);
+  });
+
+  it("does not count a tab whose agy has ended, and keeps the launch target while unknown", () => {
+    expect(countAgyTabs(workspaces(tab("ended", "agy")), { ended: seen(null) })).toBe(0);
+    expect(countAgyTabs(workspaces(tab("pending", "agy")),
+      { pending: { liveAgentKind: null, liveAgentObservationKnown: false } })).toBe(1);
+  });
+
+  it("passes what is running to the warning shown before a switch", async () => {
+    useWorkspaceListStore.setState({ workspaces: workspaces(tab("shell"), tab("other"), tab("ended", "agy")) as never });
+    usePaneMetadataStore.setState({ volatileMetadata: { shell: seen("antigravity"), other: seen("antigravity"), ended: seen(null) } });
+    vi.mocked(confirm).mockResolvedValueOnce(false);
+    await render();
+    await act(async () => button(gemini(), "切り替え")!.click());
+    expect(vi.mocked(confirm).mock.calls[0][0]).toContain("Gemini (agy) のタブが 2 件開いています");
+    usePaneMetadataStore.setState({ volatileMetadata: {} });
+  });
+});
+
 describe("Gemini switching rules", () => {
   it("never joins automatic switching or per-tab accounts", () => {
     expect(SWITCHABLE_PROVIDERS).not.toContain("gemini");
   });
 
-  it("counts the agy tabs mycmux opened and names them in the warning", () => {
-    const tab = (target?: string) => ({ launchEnv: target ? { MYCMUX_LAUNCH_TARGET: target } : undefined });
-    expect(countAgyTabs([{ panes: [{ tabs: [tab("agy"), tab("claude"), tab()] }, { tabs: [tab("agy")] }] }])).toBe(2);
+  it("counts unobserved agy tabs by launch target and names them in the warning", () => {
+    const tab = (target?: string) => ({ sessionId: "unobserved", launchEnv: target ? { MYCMUX_LAUNCH_TARGET: target } : undefined });
+    expect(countAgyTabs([{ panes: [{ tabs: [tab("agy"), tab("claude"), tab()] }, { tabs: [tab("agy")] }] }], {})).toBe(2);
+    expect(countAgyTabs([{ panes: [{ tabs: [tab("agy-resume"), tab("grok-resume")] }] }], {})).toBe(1);
     expect(geminiSwitchWarningText(2, "北斗学院")).toContain("Gemini (agy) のタブが 2 件開いています");
     expect(geminiSwitchWarningText(0, "北斗学院")).toContain("「北斗学院」へ切り替えます");
   });

@@ -11,10 +11,10 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
-use super::archive_projection::{bounded_value, check_identity, project, turn_key, Draft, PairContext};
-use super::adapter::{CodexInjectionProbe, is_injected_user_text};
+use super::archive_projection::{bounded_value, check_identity, project, turn_key, Draft, PairContext, COMPACTED, RECORDED_IMAGE};
+use super::adapter::{CodexInjectionProbe, is_injected_user_text, is_machine_user_text};
 use super::archive_scan::{Budget, Direction, Next, Scan, Scanner, Span, BLOCK, STRUCTURED_BYTES, io_error, read_span};
-use super::sha256_hex;
+use super::{sha256_hex, world_state};
 use super::archive_images::{self, Compact, Picture, MAX_ENCODED, MAX_IMAGE_LINE};
 
 const REPLY_BYTES: usize = 512 * 1024;
@@ -150,13 +150,83 @@ struct Opened {
 struct Candidate { item: Item, digest: Option<String>, suppressed: bool }
 struct ContextJob { search: Scan, reset: Option<u64>, turn: Option<String>, turn_seen: bool, ready: bool, replay: Scan, context: PairContext }
 struct ImageCheck { span: Span, at: u64, hash: Sha256, line: archive_images::Line }
-struct RawCheck { span: Span, at: u64, hash: Sha256, probe: IdentityProbe }
+struct RawCheck {
+    span: Span, at: u64, hash: Sha256, probe: IdentityProbe,
+    world: Option<world_state::Probe>,
+}
+impl RawCheck {
+    fn new(span: Span, probe: IdentityProbe, codex: bool) -> Self {
+        let oversized = span.end - span.start > STRUCTURED_BYTES as u64;
+        Self { span, at: span.start, hash: Sha256::new(), probe, world: (codex && oversized).then(world_state::Probe::default) }
+    }
+    fn read_block(&mut self, file: &mut TranscriptFile, budget: &mut Budget) -> Result<bool, String> {
+        let header = self.world.is_some() && self.at == self.span.start;
+        let len = if header { world_state::HEADER_BYTES }
+            else { ((self.span.end - self.at) as usize).min(BLOCK).min(budget.remaining) };
+        if len == 0 || len > budget.remaining { return Ok(false); }
+        let bytes = read_bytes(file, self.at, len)?;
+        if header && !world_state::is_world_state_header(&bytes) {
+            self.world = None;
+        }
+        if let Some(world) = &mut self.world { world.feed(&bytes); }
+        self.hash.update(&bytes);
+        self.probe.feed(&bytes);
+        self.at += len as u64;
+        budget.remaining -= len;
+        Ok(true)
+    }
+    fn known_world(&self) -> bool {
+        self.probe.outer.as_deref() == Some("world_state") && self.world.as_ref().is_some_and(|w| w.is_known())
+    }
+}
+
+// Codex records a single prompt in two forms. A genuine state snapshot between
+// them must not break their pairing, even when it precedes the current page.
+#[derive(Default)]
+struct WorldStates { known: VecDeque<Span>, pending: Option<Box<RawCheck>> }
+enum ContextRow { Record(Span, Option<serde_json::Value>), Pending, End }
+impl WorldStates {
+    fn remember(&mut self, span: Span) {
+        // Job-local offsets only. Usually one or two states occur near the start.
+        if self.known.len() == 8 { self.known.pop_front(); }
+        self.known.push_back(span);
+    }
+    fn next_context(&mut self, o: &mut Opened, scan: &mut Scan, fence: u64, budget: &mut Budget) -> Result<ContextRow, String> {
+        while budget.available() {
+            if let Some(check) = &mut self.pending {
+                if !check.read_block(&mut o.file, budget)? { break; }
+                if check.world.is_some() && check.at < check.span.end { continue; }
+                let mut check = self.pending.take().unwrap();
+                check.probe.finish();
+                if !check.known_world() { return Ok(ContextRow::Record(check.span, None)); }
+                validate_span(&o.source, check.span, &hex::encode(check.hash.finalize()))?;
+                self.remember(check.span);
+                continue;
+            }
+            let prior = scan.clone();
+            let span = match Scanner::new(&mut o.file, fence).next(scan, budget)? {
+                Next::Pending => break, Next::End => return Ok(ContextRow::End), Next::Record(span) => span,
+            };
+            if span.end - span.start > STRUCTURED_BYTES as u64 {
+                if !self.known.contains(&span) {
+                    self.pending = Some(Box::new(RawCheck::new(span, IdentityProbe::default(), true)));
+                }
+                continue;
+            }
+            let raw = match read_span(&mut o.file, span, budget) {
+                Ok(v) => v, Err(e) if e == "slicePending" => { *scan = prior; break; }, Err(e) => return Err(e),
+            };
+            return Ok(ContextRow::Record(span, raw.and_then(|r| bounded_value(&r).ok())));
+        }
+        Ok(ContextRow::Pending)
+    }
+}
 struct BodyCheck { id: String, reference: String, at: u64, offset: usize, hash: Sha256 }
 struct Job {
     id: String, base: String, direction: Direction, fence: u64, anchor: String,
     start: Position, position: Position, scan: Scan, limit: usize,
     items: Vec<Candidate>, bytes: usize, done: bool,
-    context: Option<ContextJob>, raw: Option<RawCheck>, image: Option<ImageCheck>,
+    context: Option<ContextJob>, raw: Option<RawCheck>, image: Option<ImageCheck>, states: WorldStates,
 }
 struct TailSearch { id: String, base: String, generation: String, fence: u64, anchor: String, position: Position, eof: u64, at: u64 }
 struct Reader {
@@ -430,7 +500,7 @@ impl Reader {
     }
     fn start_job(&mut self, base: String, direction: Direction, fence: u64, anchor: String, position: Position, limit: usize) {
         let scan = if direction == Direction::Older { Scan::older(position.boundary) } else { Scan::newer(position.boundary) };
-        self.job = Some(Job { id: Uuid::new_v4().to_string(), base, direction, fence, anchor, start: position.clone(), position, scan, limit, items: Vec::new(), bytes: 0, done: false, context: None, raw: None, image: None });
+        self.job = Some(Job { id: Uuid::new_v4().to_string(), base, direction, fence, anchor, start: position.clone(), position, scan, limit, items: Vec::new(), bytes: 0, done: false, context: None, raw: None, image: None, states: WorldStates::default() });
     }
     fn advance(&mut self) -> Result<Page, String> {
         self.advance_budget(&mut Budget::new())
@@ -480,22 +550,24 @@ impl Reader {
                 // independently addressable tool blocks, for exceptional records.
                 job.image = None;
                 let span = Span { start: job.position.boundary, end: job.position.record_end.unwrap() };
-                job.raw = Some(RawCheck { span, at: span.start, hash: Sha256::new(), probe: IdentityProbe::projection(job.direction, job.position.slot) });
+                job.raw = Some(RawCheck::new(span, IdentityProbe::projection(job.direction, job.position.slot), self.descriptor.expected_agent_kind == "codex"));
                 continue;
             }
             if let Some(raw) = &mut job.raw {
                 let o = self.opened.as_mut().unwrap();
-                let len = ((raw.span.end - raw.at) as usize).min(BLOCK).min(budget.remaining);
-                if len == 0 { return Ok(()); }
-                let bytes = read_bytes(&mut o.file, raw.at, len)?; raw.hash.update(&bytes); raw.probe.feed(&bytes); raw.at += len as u64; budget.remaining -= len;
+                if !raw.read_block(&mut o.file, budget)? { return Ok(()); }
                 if raw.at == raw.span.end {
                     raw.probe.finish(); raw.probe.check(&self.descriptor)?;
+                    let known = raw.known_world();
                     let raw = job.raw.take().unwrap(); let hash = hex::encode(raw.hash.finalize());
                     validate_span(&self.opened.as_ref().unwrap().source, raw.span, &hash)?;
-                    if !raw.probe.sidechain {
+                    if known {
+                        job.states.remember(raw.span);
+                    } else if !raw.probe.sidechain {
                         let excluded = if self.descriptor.expected_agent_kind == "codex" { raw.probe.codex_injected() }
                             else { raw.probe.outer.as_deref() == Some("user")
-                                && (raw.probe.meta || is_injected_user_text(&raw.probe.user_prefix.text)) };
+                                && (raw.probe.meta || is_injected_user_text(&raw.probe.user_prefix.text)
+                                    || is_machine_user_text(&raw.probe.user_prefix.text)) };
                         if excluded {
                             let mut parts = raw.probe.parts;
                             if job.direction == Direction::Older { parts.reverse(); }
@@ -507,7 +579,16 @@ impl Reader {
                             }
                             if raw.probe.more_parts {job.done=true;return Ok(());}
                         } else {
-                            let draft = Draft { slot: 0, kind: "source", text: "大きい記録・読み取れない記録（元の記録を表示）".into(), timestamp: None, call_id: None, tool: None, target: None, aliases: Vec::new(), user_form: None, legacy_index: None };
+                            // A compaction keeps the replaced history and a picture is base64:
+                            // both are often past the structured limit.
+                            let probe = &raw.probe;
+                            let codex = self.descriptor.expected_agent_kind == "codex";
+                            let item = probe.codex_type.as_deref().filter(|_| codex && probe.outer.as_deref() == Some("response_item"));
+                            let (kind, text, tool) = if codex && probe.outer.as_deref() == Some("compacted") { ("boundary", COMPACTED, None) }
+                                else if item == Some("message") && probe.codex_role.as_deref() == Some("user") && probe.codex_image { ("attachment", RECORDED_IMAGE, None) }
+                                else if item == Some("image_generation_call") { ("toolCall", "大きいツール呼び出し（元の記録を表示）", Some("image_generation".into())) }
+                                else { ("source", "大きい記録・読み取れない記録（元の記録を表示）", None) };
+                            let draft = Draft { slot: 0, kind, text: text.into(), timestamp: None, call_id: None, tool, target: None, aliases: Vec::new(), user_form: None, legacy_index: None };
                             if !self.add(job, raw.span, &draft, &hash, true, None, &[])? { job.done = true; return Ok(()); }
                         }
                     }
@@ -528,12 +609,12 @@ impl Reader {
                 if raw.iter().all(|b| b.is_ascii_whitespace()) { self.finish_record(job, span); continue; }
                 let record = match small_record(&self.descriptor.expected_agent_kind, &raw) {
                     Some(record) => record,
-                    None => { job.raw = Some(RawCheck { span, at: span.start, hash: Sha256::new(), probe: IdentityProbe::projection(job.direction, job.position.slot) }); continue; }
+                    None => { job.raw = Some(RawCheck::new(span, IdentityProbe::projection(job.direction, job.position.slot), self.descriptor.expected_agent_kind == "codex")); continue; }
                 };
                 self.project_record(job, span, record, &sha256_hex(&raw))?;
             } else if self.descriptor.expected_agent_kind != "codex" && span.end - span.start <= MAX_IMAGE_LINE {
                 job.image = Some(ImageCheck { span, at: span.start, hash: Sha256::new(), line: archive_images::Line::default() });
-            } else { job.raw = Some(RawCheck { span, at: span.start, hash: Sha256::new(), probe: IdentityProbe::projection(job.direction, job.position.slot) }); }
+            } else { job.raw = Some(RawCheck::new(span, IdentityProbe::projection(job.direction, job.position.slot), self.descriptor.expected_agent_kind == "codex")); }
         }
         Ok(())
     }
@@ -605,7 +686,7 @@ impl Reader {
         // Locate a pair reset and the active turn separately: assistant work
         // clears pairs, but does NOT clear the current turn.
         while !c.ready && c.search.boundary != u64::MAX && budget.available() {
-            if let Some(reset) = c.reset.filter(|_| !c.turn_seen) {
+            if let Some(reset) = c.reset.filter(|_| !c.turn_seen && job.states.pending.is_none()) {
                 let turn = o.source.turns.lock().unwrap_or_else(|p| p.into_inner()).iter()
                     .find(|h| c.search.boundary >= h.start && c.search.boundary <= h.end)
                     .map(|h| (h.start, h.turn.clone()));
@@ -614,15 +695,14 @@ impl Reader {
                     c.context.turn = turn; c.replay = Scan::newer(reset); c.search.boundary = u64::MAX; break;
                 }
             }
-            let prior = c.search.clone();
-            let span = match Scanner::new(&mut o.file, job.fence).next(&mut c.search, budget)? { Next::Record(s) => s, Next::Pending => return Ok(()), Next::End => {
+            let (span, value) = match job.states.next_context(o, &mut c.search, job.fence, budget)? {
+                ContextRow::Record(span, value) => (span, value), ContextRow::Pending => return Ok(()), ContextRow::End => {
                 // Byte zero does not prove an absent turn: replay may meet a
                 // turn that preceded all pairs but no assistant reset.
 
                 c.replay = Scan::newer(c.reset.unwrap_or(0)); c.context.turn = if c.reset.is_some() { c.turn.clone() } else { None }; c.search.boundary = u64::MAX; break;
             } };
-            let raw = match read_span(&mut o.file, span, budget) { Ok(v) => v, Err(e) if e == "slicePending" => { c.search = prior; return Ok(()); }, Err(e) => return Err(e) };
-            let Some(v) = raw.and_then(|r| bounded_value(&r).ok()) else {
+            let Some(v) = value else {
                 // Unknown bounded context cannot prove a turn/pair across it.
                 // Keep both user occurrences visible rather than invent a pair.
                 c.replay = Scan::newer(c.reset.unwrap_or(span.end)); c.context.turn = None; c.search.boundary = u64::MAX; break;
@@ -646,10 +726,11 @@ impl Reader {
         }
         let end = job.items.iter().filter(|i| i.digest.is_some()).map(|i| i.item.source_end.parse::<u64>().unwrap()).max().unwrap();
         while !c.ready && c.search.boundary == u64::MAX && budget.available() {
-            let prior = c.replay.clone();
-            let span = match Scanner::new(&mut o.file, end).next(&mut c.replay, budget)? { Next::Record(s) => s, Next::Pending => return Ok(()), Next::End => { c.ready = true; break; } };
-            let raw = match read_span(&mut o.file, span, budget) { Ok(v) => v, Err(e) if e == "slicePending" => { c.replay = prior; return Ok(()); }, Err(e) => return Err(e) };
-            if let Some(v) = raw.and_then(|r| bounded_value(&r).ok()) {
+            let (span, value) = match job.states.next_context(o, &mut c.replay, end, budget)? {
+                ContextRow::Record(span, value) => (span, value), ContextRow::Pending => return Ok(()),
+                ContextRow::End => { c.ready = true; break; }
+            };
+            if let Some(v) = value {
                 check_identity("codex", &self.descriptor.expected_agent_session_id, &v)?;
                 let paired = c.context.apply(&v, &project("codex", &v));
                 for selected in &mut job.items { if selected.digest.is_some() && selected.item.source_start == span.start.to_string() { selected.suppressed = paired; } }
@@ -819,13 +900,29 @@ fn wrapped_paste(text: &str) -> bool {
     while let Some(marker) = rest.strip_prefix("[Image #") {
         let Some((number, tail)) = marker.split_once(']') else { return false; };
         if number.is_empty() || !number.bytes().all(|b| b.is_ascii_digit()) { return false; }
-        if !tail.starts_with([' ', '\n']) { return false; }
+        if !tail.starts_with([' ', '\n']) && !tail.starts_with("\r\n") { return false; }
         rest = tail.strip_prefix(' ').unwrap_or(tail);
     }
-    let Some(open) = rest.strip_prefix("\n\n").unwrap_or(rest).strip_prefix("<pasted_content id=\"") else { return false; };
-    let Some((id, body)) = open.split_once("\">\n") else { return false; };
-    !id.is_empty() && !id.chars().any(|c| c.is_whitespace() || matches!(c, '"' | '<' | '>'))
-        && body.ends_with(&format!("\n</pasted_content id=\"{id}\">"))
+    pasted_body(rest).is_some()
+}
+
+// Recognize one complete Claude paste. Keep the record and the inner text
+// byte-for-byte intact, including spaces and empty lines in the body.
+pub(super) fn pasted_body(text: &str) -> Option<&str> {
+    fn after_newline(s: &str) -> Option<&str> {
+        s.strip_prefix("\r\n").or_else(|| s.strip_prefix('\n'))
+    }
+    let text = after_newline(text).and_then(after_newline).unwrap_or(text);
+    let open = text.strip_prefix("<pasted_content id=\"")?;
+    let (id, rest) = open.split_once("\">")?;
+    if id.is_empty() || id.chars().any(|c| c.is_whitespace() || matches!(c, '"' | '<' | '>')) {
+        return None;
+    }
+    let body = after_newline(rest)?;
+    let body = body.strip_suffix("\r\n").or_else(|| body.strip_suffix('\n')).unwrap_or(body);
+    let (body, closing) = body.rsplit_once("\n</pasted_content id=\"")?;
+    if closing.strip_suffix("\">")? != id { return None; }
+    Some(body.strip_suffix('\r').unwrap_or(body))
 }
 
 fn prefix(text: &str, bytes: usize) -> &str { let mut end = text.len().min(bytes); while !text.is_char_boundary(end) { end -= 1; } &text[..end] }
@@ -892,6 +989,7 @@ struct IdentityProbe {
     direction: Option<Direction>, after_slot: Option<u32>,
     session: Option<String>, codex_id: Option<String>, outer: Option<String>, sidechain: bool, invalid_identity: bool,
     codex_type: Option<String>, codex_role: Option<String>, codex_text_seen: bool, codex_operator_text: bool,
+    codex_image: bool,
 }
 impl IdentityProbe {
     fn projection(direction: Direction, after_slot: Option<u32>) -> Self { Self { direction:Some(direction), after_slot, ..Self::default() } }
@@ -934,6 +1032,7 @@ impl IdentityProbe {
                     let key = serde_json::from_slice::<String>(&token).unwrap_or_default();
                     if self.depth==2 && self.keys.first().is_some_and(|k| k=="payload") && matches!(key.as_str(),"content"|"message") {
                         self.codex_text_seen=false; self.codex_operator_text=false;
+                        if key=="content" {self.codex_image=false;}
                     }
                     if self.depth==1 && key=="message" || key=="content" && (
                         self.depth==1 && !self.message_seen || self.depth==2 && self.keys.first().is_some_and(|k|k=="message")) {
@@ -974,12 +1073,16 @@ impl IdentityProbe {
                 "sessionId" | "session_id" => { if text.is_none() { self.invalid_identity = true; } if self.session.is_some() && self.session != text { self.invalid_identity = true; } self.session = text.clone(); }
                 "type" => self.outer = text.clone(),
                 "isSidechain" => self.sidechain = raw == b"true",
-                "isMeta" => self.meta = raw == b"true",
+                "isMeta" | "isCompactSummary" => self.meta |= raw == b"true",
                 _ => {}
             }
         } else if self.depth == 2 && self.keys.first().is_some_and(|k| k == "payload") {
             match key { "id" => self.codex_id=text.clone(), "type" => self.codex_type=text.clone(),
                 "role" => self.codex_role=text.clone(), _ => {} }
+        }
+        if self.depth==4 && key=="type" && text.as_deref()==Some("input_image")
+            && self.keys.first().is_some_and(|k| k=="payload") && self.keys.get(1).is_some_and(|k| k=="content") {
+            self.codex_image = true;
         }
         let codex_text = self.keys.first().is_some_and(|k| k=="payload")
             && (self.depth==2 && matches!(key,"message"|"content")
@@ -1125,6 +1228,22 @@ mod tests {
         let foreign = archive.lease("test", &b.reader_id).unwrap();
         assert!(original.lock().unwrap().decode(token).is_ok());
         assert!(foreign.lock().unwrap().decode(token).is_err());
+    }
+
+    #[test]
+    fn long_paste_with_outer_newlines_keeps_its_closing_tag_on_the_last_page() {
+        for newline in ["\n", "\r\n"] {
+            for limit in [PREVIEW_BYTES, BODY_BYTES] {
+                let text = format!("[Image #1]\n\n<pasted_content id=\"a\">\n{}\n</pasted_content id=\"a\">\n",
+                    "x".repeat(limit - 48)).replace('\n', newline);
+                assert!(wrapped_paste(&text));
+                assert!(!wrapped_paste(&format!("{text}suffix")));
+                let first = text_page(&text, 0, limit, true);
+                let last = text_page(&text, first.len(), limit, true);
+                assert!(last.contains(&format!("{newline}</pasted_content id=\"a\">{newline}")));
+                assert_eq!(format!("{first}{last}"), text);
+            }
+        }
     }
 
     #[test]
@@ -1330,6 +1449,58 @@ mod tests {
         assert_eq!(archive.open("foreign",descriptor("claude"),dir.path().into()).unwrap_err(),"identityMismatch");
     }
     #[test]
+    fn fix5_archive_world_state_skips_only_known_codex_metadata_in_both_directions() {
+        let (dir, path) = fixture("codex", &[]);
+        let mut file = std::fs::OpenOptions::new().append(true).open(path).unwrap();
+        let message = |text: &str| json!({"type":"event_msg","payload":{"type":"user_message","message":text}});
+        writeln!(file, "{}", json!({"type":"turn_context","payload":{"turn_id":"t"}})).unwrap();
+        writeln!(file, "{}", message("before")).unwrap();
+        // Preserve the wire order. Serializing a Value could put the large payload first.
+        let padding = "z".repeat(1_300_000);
+        writeln!(file, r#"{{"timestamp":"2026-12-22T05:34:04Z","type":"world_state","payload":{{"data":"{padding}"}}}}"#).unwrap();
+        writeln!(file, "{}", json!({"type":"response_item","payload":{"type":"message","role":"user","content":[{"text":"before"}]}})).unwrap();
+        writeln!(file, "{}", json!({"type":"world_state","payload":{"data":"small"}})).unwrap();
+        writeln!(file, "{}", message("after")).unwrap();
+        drop(file);
+
+        let archive = ArchiveState::default();
+        let tail = drain(&archive, "test", archive.open("test", descriptor("codex"), dir.path().into()).unwrap());
+        let first = drain(&archive, "test", archive.page("test", PageRequest {
+            reader_id: tail.reader_id.clone(), cursor: tail.start_cursor.clone().unwrap(), limit: None,
+        }).unwrap());
+        for page in [&tail, &first] {
+            assert_eq!(page.items.iter().map(|i| i.text.as_str()).collect::<Vec<_>>(), ["before", "after"]);
+            assert!(page.diagnostics.is_empty());
+        }
+        // Both the first form and the large state lie before this page.
+        let last_two = drain(&archive, "test", archive.page("test", PageRequest {
+            reader_id: tail.reader_id.clone(), cursor: tail.latest_cursor.clone().unwrap(), limit: Some(2),
+        }).unwrap());
+        assert_eq!(last_two.items.iter().map(|i| i.text.as_str()).collect::<Vec<_>>(), ["after"]);
+    }
+
+    #[test]
+    fn fix5_archive_world_state_lookalikes_keep_raw_body_links() {
+        let padding = "z".repeat(1_300_000);
+        for (kind, line) in [
+            ("codex", format!(r#"{{"type":"event_msg","payload":{{"type":"world_state","data":"{padding}"}}}}"#)),
+            ("codex", format!(r#"{{"payload":{{"type":"world_state","data":"{padding}"}}}}"#)),
+            ("codex", format!(r#"{{"type":"event_msg","payload":{{"type":"user_message","message":"{padding}"}}}}"#)),
+            ("codex", format!(r#"broken {{"type":"world_state","payload":"{padding}"}}"#)),
+            ("codex", format!(r#"{{"type":"world_state","payload":{{"data":"{padding}"}} BROKEN}}"#)),
+            ("claude", format!(r#"{{"type":"world_state","payload":{{"data":"{padding}"}}}}"#)),
+        ] {
+            let (dir, path) = fixture(kind, &[]);
+            writeln!(std::fs::OpenOptions::new().append(true).open(path).unwrap(), "{line}").unwrap();
+            let archive = ArchiveState::default();
+            let page = drain(&archive, "test", archive.open("test", descriptor(kind), dir.path().into()).unwrap());
+            assert_eq!(page.items.len(), 1, "{}", &line[..48]);
+            assert_eq!(page.items[0].kind, "source");
+            assert!(page.items[0].body_ref.is_some());
+        }
+    }
+
+    #[test]
     fn fix1_b03_pathless_agents_header_is_filtered_from_oversized_raw_records() {
         let text = format!("# AGENTS.md instructions\n\n<INSTRUCTIONS>\n{}\n</INSTRUCTIONS>",
             "x".repeat(STRUCTURED_BYTES + 64));
@@ -1399,6 +1570,27 @@ mod tests {
             assert_eq!(page.items.len(), 1);
             assert_eq!(page.items[0].kind, "source");
             assert!(page.items[0].body_ref.is_some());
+        }
+    }
+
+    #[test]
+    fn oversized_codex_pictures_stay_readable_rows() {
+        let data = format!("data:image/png;base64,{}", "A".repeat(STRUCTURED_BYTES + 64));
+        let message = |role: &str| json!({"type":"response_item","payload":{"type":"message","role":role,"content":[
+            {"type":"input_text","text":"look"},{"type":"input_image","image_url":data}]}});
+        let generated = json!({"type":"response_item","payload":{"type":"image_generation_call","result":data}});
+        for (value, kind, text, tool) in [
+            (message("user"), "attachment", RECORDED_IMAGE, None),
+            (generated, "toolCall", "大きいツール呼び出し（元の記録を表示）", Some("image_generation")),
+            (message("assistant"), "source", "大きい記録・読み取れない記録（元の記録を表示）", None),
+        ] {
+            let (dir, _) = fixture("codex", &[value]);
+            let archive = ArchiveState::default();
+            let page = drain(&archive, "synthetic", archive.open("synthetic", descriptor("codex"), dir.path().into()).unwrap());
+            assert_eq!(page.items.len(), 1, "{kind}");
+            let item = &page.items[0];
+            assert_eq!((item.kind.as_str(), item.text.as_str(), item.tool.as_deref()), (kind, text, tool));
+            assert!(item.body_ref.is_some());
         }
     }
 
@@ -1713,6 +1905,30 @@ mod tests {
         }
         assert_eq!(forward,expected);assert_eq!(std::fs::read(path).unwrap(),before);
     }
+    #[test]
+    fn oversized_notices_and_summaries_are_not_shown_as_the_operator() {
+        for big in [false, true] {
+            let filler = "x".repeat(if big { STRUCTURED_BYTES + 1024 } else { 16 });
+            for record in [
+                json!({"type":"user","message":{"content":format!("<task-notification>{filler}</task-notification>")}}),
+                json!({"type":"user","isCompactSummary":true,"message":{"content":format!("summary {filler}")}}),
+            ] {
+                let archive = ArchiveState::default();
+                let (dir, _) = fixture("claude", &[record]);
+                let page = drain(&archive, "notice", archive.open("notice", descriptor("claude"), dir.path().into()).unwrap());
+                assert!(page.items.is_empty(), "big={big}: {:?}", page.items.iter().map(|i| i.kind.clone()).collect::<Vec<_>>());
+            }
+        }
+    }
+
+    #[test]
+    fn oversized_codex_compaction_is_a_boundary() {
+        let archive = ArchiveState::default();
+        let (dir, _) = fixture("codex", &[json!({"type":"compacted","payload":{"message":"x".repeat(STRUCTURED_BYTES + 1024)}})]);
+        let page = drain(&archive, "compacted", archive.open("compacted", descriptor("codex"), dir.path().into()).unwrap());
+        assert_eq!(page.items.iter().map(|i| (i.kind.as_str(), i.text.as_str())).collect::<Vec<_>>(), vec![("boundary", COMPACTED)]);
+    }
+
     fn check_injected_text_shape(shape: &str) {
         for big in [false,true] {
             let text=" \n<system-reminder>EXCLUDED SECRET ".to_string()+&"x".repeat(if big{STRUCTURED_BYTES+1024}else{1024});

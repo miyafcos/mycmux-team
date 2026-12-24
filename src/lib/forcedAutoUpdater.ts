@@ -5,7 +5,7 @@ import { updateStrings } from "../components/layout/updateStrings";
 import { useUpdateAvailabilityStore } from "../stores/updateAvailabilityStore";
 import { confirm } from "./appConfirmation";
 import { hasWindowRole } from "./windowContext";
-import { TRIAL_STOP_UNCONFIRMED, trialStopUnconfirmedMessage } from "./agentWireLifecycle";
+import { trialHoldMessage, trialHoldReason } from "./agentWireLifecycle";
 import { agentWireTrialBoot, trialUpdateFixture } from "./agentWireProduct";
 
 export type UpdatePhase = "idle" | "checking" | "latest" | "available" | "downloading" | "ready" | "error" | "skipped";
@@ -266,8 +266,13 @@ export async function installAvailableUpdate(): Promise<UpdateCheckResult> {
         const notice = reason === "update_drafts_changed"
           ? updateStrings.draftsChanged(updateInstalled) : updateStrings.draftsUnconfirmed;
         message = updateInstalled ? `v${version} の更新は完了しました。${notice}` : notice;
-      } else if (reason === TRIAL_STOP_UNCONFIRMED) {
-        message = updateInstalled ? `v${version} の更新は完了しました。${trialStopUnconfirmedMessage}` : trialStopUnconfirmedMessage;
+      } else {
+        const held = trialHoldMessage(reason);
+        if (held) {
+          message = updateInstalled
+            ? `v${version} を入れました。${trialHoldReason(String(reason))}、まだ起動し直していません。mycmux を終了して開き直すと、新しい版になります。`
+            : held;
+        }
       }
       useUpdateAvailabilityStore.setState({ state: "error", message });
       setStatus({ phase: "error", source: "manual", version, message, error });

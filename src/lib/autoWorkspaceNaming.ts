@@ -25,7 +25,8 @@ function matchesOwner(tab: PaneTab, meaning?: AutoNameMeaning, includeUnknown = 
 }
 /** Every tab votes; a related worker shares a vote only for the same concrete job. */
 export function aggregateWorkspaceName(workspace: Workspace, meanings: ReadonlyMap<string, AutoNameMeaning>,
-  bindingFor: (tab: PaneTab, pane: Pane) => string = namingBinding): WorkspaceNameSummary {
+  bindingFor: (tab: PaneTab, pane: Pane) => string = namingBinding,
+  unreadable: (tab: PaneTab) => boolean = () => false): WorkspaceNameSummary {
   const members = workspace.panes.flatMap(pane => pane.tabs.filter(tab => tab.type !== "launcher" && tab.lifecycle !== "declared" && !tab.ephemeral)
     .map(tab => ({ tab, pane })));
   const byId = new Map(members.map(({ tab }) => [tab.id, tab]));
@@ -82,6 +83,8 @@ export function aggregateWorkspaceName(workspace: Workspace, meanings: ReadonlyM
   // is unchanged. No visible saved name is decoded into evidence here.
   let name: string | null = UNKNOWN_AUTO_NAME;
   const onlyHeld = jobs.size > 0 && [...jobs.values()].every(job => job.weight < 1);
+  // Nothing can ever be learned about these tabs, so the current name stays.
+  if (!jobs.size && members.length && members.every(({ tab }) => unreadable(tab))) name = null;
   if (ranked.length) {
     const selected = dominant ? ranked.slice(0, 1) : ranked.slice(0, 2);
     const remainder = ranked.length - selected.length + unknown;

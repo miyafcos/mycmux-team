@@ -85,7 +85,7 @@ describe("AttentionCards", () => {
     useAskQuestionStore.getState().clearScreen("pty-a", "read_failure");
     await act(async () => root.render(<AttentionCards {...actionHandlers().actions} />));
     expect(container.querySelector("[data-ask-question-session]")).toBeNull();
-    expect(container.querySelector("[data-attention-empty]")).not.toBeNull();
+    expect(container.querySelector("[data-attention-section]")?.textContent).toBe("");
     expect(useAskQuestionStore.getState().bySession["pty-a"].stopReason).toBe("read_failure");
     await act(async () => {
       ingestAskQuestionLines("pty-a", askFixtures.single, Date.now() + 1, 1);
@@ -214,11 +214,11 @@ describe("AttentionCards", () => {
       await Promise.resolve();
     });
 
-    // 欄そのものは残る (空のときは空だと書く) が、中身のないカードは作らない。
+    // 欄だけを残し、空の案内や中身のないカードは出さない。
     expect(container.querySelector("[data-attention-card]")).toBeNull();
     expect(container.querySelector("[data-attention-fact-card]")).toBeNull();
     expect(container.querySelector("[data-ask-question-session]")).toBeNull();
-    expect(container.querySelector("[data-attention-empty]")?.textContent).toBe(dashboardStrings.attentionEmpty);
+    expect(container.querySelector("[data-attention-section]")?.textContent).toBe("");
   });
 });
 

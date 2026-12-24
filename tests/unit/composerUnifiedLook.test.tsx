@@ -165,13 +165,14 @@ describe("unified composer look", () => {
   }, TIMEOUT);
 
   it.each([
-    { name: "Claude", command: "claude", agentId: "claude", agentKind: "claude" },
+    { name: "Claude Code", command: "claude", agentId: "claude", agentKind: "claude" },
     { name: "Codex", command: "codex", agentId: "codex", agentKind: "codex" },
     { name: "シェル", command: "bash", agentId: undefined, agentKind: undefined },
     { name: "Grok", command: "bash", agentId: undefined, agentKind: "grok" },
     { name: "claude-codex", command: "bash", agentId: undefined, agentKind: "claude-codex" },
     { name: "Oh My Pi", command: "bash", agentId: undefined, agentKind: "omp" },
     { name: "Cursor", command: "bash", agentId: undefined, agentKind: "cursor" },
+    { name: "agy", command: "agy", agentId: undefined, agentKind: undefined },
   ])("U-4 matches the pane badge for $name", async ({ name, command, agentId, agentKind }) => {
     const card = composerCard();
     card.tab = { ...card.tab, commandArgv: [command], agentId, agentKind };
@@ -184,7 +185,7 @@ describe("unified composer look", () => {
 
   it.each([
     { agentId: undefined, override: "grok", expected: "Grok" },
-    { agentId: undefined, override: "claude", expected: "Claude" },
+    { agentId: undefined, override: "claude", expected: "Claude Code" },
     { agentId: "codex", override: "claude", expected: "Codex" },
   ])("U-4 uses tabAgentKind=$override while preserving resolver precedence ($expected)", async ({ agentId, override, expected }) => {
     const card = composerCard();

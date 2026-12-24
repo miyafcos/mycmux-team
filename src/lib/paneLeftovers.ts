@@ -12,6 +12,8 @@ export interface PaneLeftoverProcess {
   command: string;
   paneSessionId: string;
   paneRunning: boolean;
+  /** Other tabs connect to it, or to a program in its tree. */
+  shared?: boolean;
 }
 
 export function listPaneLeftoverProcesses(): Promise<PaneLeftoverProcess[]> {
@@ -42,6 +44,11 @@ export interface PaneLeftoverTree {
   root: PaneLeftoverProcess;
   descendants: PaneLeftoverProcess[];
   memoryBytes: number;
+}
+
+/** A tree stops as one, so one shared process keeps the whole of it. */
+export function isSharedTree(tree: PaneLeftoverTree): boolean {
+  return [tree.root, ...tree.descendants].some((process) => process.shared);
 }
 
 /** Group only within the originating pane; each listed process is counted once. */

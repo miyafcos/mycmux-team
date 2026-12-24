@@ -21,6 +21,29 @@ use super::autonomy::TurnState;
 use super::*;
 
 #[test]
+fn grok_turn_completed_ends_the_reply_until_the_next_one_starts() {
+    let mut adapter = AgentAdapter::new("grok").unwrap();
+    let at = 1_800_000_000_000_i64;
+    let mut seq = 0_u64;
+    let mut send = |update: Value| {
+        seq += 1;
+        let recorded = at + seq as i64;
+        let line = json!({"method":"session/update","params":{"sessionId":"grok-session","update":update,
+            "_meta":{"eventId":format!("event-{seq}"),"agentTimestampMs":recorded}}}).to_string();
+        adapter.decode_record(&line, ByteRange {start: seq * 1000, end: seq * 1000 + 999}, seq).unwrap();
+        adapter.autonomy_at(recorded, None).turn_state
+    };
+    let user = json!({"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"Check the report"}});
+    let reply = json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Done"}});
+    assert_eq!(send(user.clone()), TurnState::Idle);
+    assert_eq!(send(json!({"sessionUpdate":"turn_completed","prompt_id":"prompt-a","stop_reason":"end_turn"})), TurnState::Complete);
+    assert_eq!(send(user), TurnState::Idle);
+    assert_eq!(send(json!({"sessionUpdate":"turn_completed","prompt_id":"task-completed-7"})), TurnState::Idle);
+    assert_eq!(send(json!({"sessionUpdate":"turn_completed","promptId":"prompt-b"})), TurnState::Complete);
+    assert_eq!(send(reply), TurnState::Idle);
+}
+
+#[test]
 fn integ4_process_boundary_eviction_matches_ordinary_naming_plan() {
     let mut snapshot = unavailable_snapshot(binding(), "live", "integ4");
     snapshot.adapter = AgentAdapter::new("claude").unwrap();
@@ -33,7 +56,7 @@ fn integ4_process_boundary_eviction_matches_ordinary_naming_plan() {
         "message":{"content":[{"type":"tool_use","id":"old","name":"Bash","input":{}}]}}).to_string();
     apply_decoded_records(&mut snapshot.adapter, &mut snapshot.reducer, &mut snapshot.events,
         &mut Vec::new(), vec![(&user, ByteRange {start: 0, end: 99}),
-            (&tool, ByteRange {start: 100, end: 199})], 0).unwrap();
+            (&tool, ByteRange {start: 100, end: 199})], 0, None).unwrap();
     // One retained instruction, followed by non-naming events: unlike 200 user
     // messages, this detects a ring loss that the naming cap has not already seen.
     while snapshot.events.len() < RING_CAPACITY {
@@ -50,7 +73,7 @@ fn integ4_process_boundary_eviction_matches_ordinary_naming_plan() {
     let result = json!({"type":"user","uuid":"ordinary-result","message":{"content":[
         {"type":"tool_result","tool_use_id":"old","content":"ok"}]}}).to_string();
     apply_decoded_records(&mut ordinary.adapter, &mut ordinary.reducer, &mut ordinary.events,
-        &mut Vec::new(), vec![(&result, ByteRange {start: 0, end: 0})], 1).unwrap();
+        &mut Vec::new(), vec![(&result, ByteRange {start: 0, end: 0})], 1, None).unwrap();
     assert_eq!(ordinary.events.len(), RING_CAPACITY);
     let replaced = refresh_autonomy(None, Some(&snapshot), now + 10_000, Some(now + 2000)).unwrap();
     assert_eq!(replaced.events.len(), RING_CAPACITY);
@@ -1354,4 +1377,325 @@ fn truncated_history_is_unknown_until_a_proven_boundary_and_old_briefs_deseriali
         .unwrap()
         .autonomy
         .is_none());
+}
+
+// The display contract is deliberately independent of armedBackgroundCount.
+fn visible_work(d: &Driver) -> Value {
+    serde_json::to_value(d.autonomy(0)).unwrap()["runningBackground"].clone()
+}
+
+#[test]
+fn badge_counts_distinct_jobs_not_wakeups_or_queued_completions() {
+    let mut d = Driver::new("claude");
+    let none = json!({"command":0, "agent":0, "monitor":0,"partial":false});
+    assert_eq!(visible_work(&d), none);
+    d.user("work");
+    d.tool("wake", "ScheduleWakeup", json!({}));
+    d.result("wake", json!({"scheduledFor":"2099-12-21T01:00:00Z"}));
+    assert_eq!(d.autonomy(0).armed_background_count, 1);
+    assert_eq!(visible_work(&d), none);
+    for id in ["first", "repeat"] {
+        d.tool(id, "Bash", json!({"command":"private text"}));
+        d.result(id, json!({"backgroundTaskId":"cmd"}));
+        assert_eq!(
+            visible_work(&d),
+            json!({"command":1,"agent":0,"monitor":0,"partial":false})
+        );
+    }
+    d.tool("call", "Agent", json!({}));
+    d.result("call", json!({"agentId":"child","isAsync":true}));
+    d.tool("watch", "Monitor", json!({}));
+    d.result(
+        "watch",
+        json!({"taskId":"watcher","persistent":false,"timeoutMs":60000}),
+    );
+    d.complete();
+    let three = json!({"command":1,"agent":1,"monitor":1,"partial":false});
+    assert_eq!(visible_work(&d), three);
+    assert_eq!(d.autonomy(0).armed_background_count, 4);
+    for id in ["other", "cmd", "cmd", "child"] {
+        d.add(json!({"type":"queue-operation","operation":"enqueue","content":format!(
+            "<task-notification><task-id>{id}</task-id><status>completed</status></task-notification>"
+        )}));
+        if id == "other" {
+            assert_eq!(visible_work(&d), three);
+        }
+    }
+    assert_eq!(
+        visible_work(&d),
+        json!({"command":0,"agent":0,"monitor":1,"partial":false})
+    );
+    assert_eq!(d.autonomy(0).turn_state, TurnState::Complete);
+    assert_eq!(
+        serde_json::to_value(d.autonomy(121_000)).unwrap()["runningBackground"],
+        none
+    );
+    assert_eq!(d.autonomy(121_000).armed_background_count, 1);
+    assert_eq!(
+        serde_json::to_value(d.brief(0, Some(d.at))).unwrap()["autonomy"]["runningBackground"],
+        none
+    );
+}
+
+#[test]
+fn badge_keeps_only_proven_kinds_when_the_head_is_missing() {
+    let mut d = Driver::new("claude-codex");
+    d.adapter.mark_truncated_history();
+    d.result(
+        "failed",
+        json!({"backgroundTaskId":"failed","success":false}),
+    );
+    d.result("sync", json!({"agentId":"sync","isAsync":false}));
+    d.result("child", json!({"agentId":"one","isAsync":true}));
+    let state = serde_json::to_value(d.autonomy(0)).unwrap();
+    assert_eq!(state["backgroundState"], "unknown");
+    assert_eq!(
+        state["runningBackground"],
+        json!({"command":0,"agent":1,"monitor":0,"partial":true})
+    );
+    d.tool("stop", "TaskStop", json!({"task_id":"one"}));
+    d.result("stop", json!({"task_id":"other","success":true}));
+    assert_eq!(visible_work(&d)["agent"], 1);
+    d.tool("stop-again", "TaskStop", json!({"task_id":"one"}));
+    d.result("stop-again", json!({"task_id":"one","stopped":true}));
+    assert_eq!(visible_work(&d)["agent"], 0);
+}
+
+#[test]
+fn badge_codex_child_lifetime_does_not_change_the_parent_or_its_activity_clock() {
+    let mut d = Driver::new("codex");
+    d.add(json!({"type":"event_msg","payload":{"type":"task_complete"}}));
+    let parent = d.adapter.autonomy_last_event_at();
+    let item = |kind: &str, id: &str| {
+        json!({"type":"event_msg","payload":{
+        "type":"item_completed","thread_id":"parent","item":{"type":"SubAgentActivity","kind":kind,"agent_thread_id":id}}})
+    };
+    d.add(item("interacted", "never-started"));
+    d.add(item("started", "parent"));
+    d.raw(&item("started", "undated").to_string());
+    assert_eq!(visible_work(&d)["agent"], 0);
+    d.add(item("started", "a"));
+    d.add(item("started", "a"));
+    d.add(item("started", "b"));
+    d.add(item("completed", "b"));
+    assert_eq!(
+        visible_work(&d),
+        json!({"command":0,"agent":1,"monitor":0,"partial":true})
+    );
+    let state = d.autonomy(0);
+    assert_eq!(state.turn_state, TurnState::Complete);
+    assert_eq!(state.armed_background_count, 0);
+    assert_eq!(state.latest_work_started_at, None);
+    assert_eq!(d.adapter.autonomy_last_event_at(), parent);
+    assert_eq!(
+        serde_json::to_value(d.adapter.autonomy_at(d.at, Some(d.at))).unwrap()["runningBackground"]
+            ["agent"],
+        0
+    );
+    d.add(item("completed", "a"));
+    assert_eq!(visible_work(&d)["agent"], 0);
+    d.add(item("started", "c"));
+    d.adapter.mark_truncated_history();
+    assert_eq!(visible_work(&d)["agent"], 0);
+}
+
+#[test]
+fn badge_does_not_import_another_conversations_jobs() {
+    let source = Driver::monitor();
+    let mut target = Driver::new("claude");
+    target.at = source.at;
+    target.adapter.inherit_before_replay(&source.adapter, false);
+    assert_eq!(target.autonomy(0).armed_background_count, 1);
+    assert_eq!(visible_work(&target)["monitor"], 0);
+    target.result("new", json!({"backgroundTaskId":"local"}));
+    assert_eq!(
+        visible_work(&target),
+        json!({"command":1,"agent":0,"monitor":0,"partial":true})
+    );
+}
+
+const FINISHED_MONITOR: &str =
+    "<task-notification><task-id>id-00592</task-id><status>completed</status></task-notification>";
+
+fn notification_turn(d: &Driver) -> Option<i64> {
+    serde_json::to_value(d.autonomy(0)).unwrap()["notificationTurnStartedAt"].as_i64()
+}
+
+#[test]
+fn f07_delivery_starts_a_new_parent_turn_before_any_tool() {
+    for route in ["direct", "queued", "absorbed"] {
+        let mut d = Driver::monitor();
+        assert_eq!(d.autonomy(0).turn_state, TurnState::Complete);
+        if route != "direct" {
+            d.add(
+                json!({"type":"queue-operation","operation":"enqueue","content":FINISHED_MONITOR}),
+            );
+            d.add(json!({"type":"queue-operation","operation":"dequeue"}));
+            assert_eq!(d.autonomy(0).turn_state, TurnState::Complete);
+            assert_eq!(notification_turn(&d), None);
+        }
+        if route == "absorbed" {
+            d.add(json!({"type":"queue-operation","operation":"remove",
+                "reason":"absorbed_mid_turn","content":FINISHED_MONITOR}));
+        } else {
+            d.user(FINISHED_MONITOR);
+        }
+        let resumed = d.at;
+        let turn = d.autonomy(0);
+        assert_eq!(turn.turn_state, TurnState::Active);
+        assert_eq!(turn.turn_started_at, Some(resumed));
+        assert_eq!(turn.latest_work_started_at, None);
+        assert_eq!(notification_turn(&d), Some(resumed), "{route}");
+        // The source was in an earlier process if the process started only now.
+        let new_process = d.adapter.autonomy_at(d.at, Some(resumed));
+        assert!(serde_json::to_value(new_process).unwrap()["notificationTurnStartedAt"].is_null());
+        if route == "absorbed" {
+            d.user(FINISHED_MONITOR);
+            assert_eq!(d.autonomy(0).turn_started_at, Some(resumed));
+        }
+        d.add(json!({"type":"assistant","message":{"content":[{"type":"thinking"}]}}));
+        assert_eq!(notification_turn(&d), Some(resumed));
+        d.complete();
+        assert_eq!(notification_turn(&d), None);
+        d.user(FINISHED_MONITOR);
+        assert_eq!(notification_turn(&d), None, "duplicate receipt");
+    }
+}
+
+#[test]
+fn f07_parent_proof_is_bound_to_one_turn_and_one_conversation() {
+    let mut d = Driver::monitor();
+    d.add(json!({"type":"queue-operation","operation":"enqueue","content":FINISHED_MONITOR}));
+    let mut other = Driver::new("claude");
+    other.at = d.at;
+    other.adapter.inherit_before_replay(&d.adapter, false);
+    other.complete();
+    other.user(FINISHED_MONITOR);
+    assert_eq!(notification_turn(&other), None);
+    d.add(
+        json!({"type":"user","origin":{"kind":"task-notification"},"message":{"content":[
+            {"type":"text","text":FINISHED_MONITOR}, {"type":"text","text":"More details"}
+        ]}}),
+    );
+    assert_eq!(notification_turn(&d), Some(d.at));
+    d.user("a different request");
+    assert_eq!(notification_turn(&d), None);
+}
+
+#[test]
+fn f07_ignores_activity_without_a_new_dated_parent_receipt() {
+    for content in [
+        "continue".to_owned(),
+        FINISHED_MONITOR.replace("id-00592", "unrelated"),
+        FINISHED_MONITOR.replace("completed", "running"),
+        format!("Example: {FINISHED_MONITOR}"),
+    ] {
+        let mut d = Driver::monitor();
+        d.user(&content);
+        assert_eq!(notification_turn(&d), None);
+    }
+    for flag in [
+        json!({"isSidechain":true}),
+        json!({"origin":{"kind":"human"}}),
+    ] {
+        let mut d = Driver::monitor();
+        let mut record = flag;
+        record["type"] = json!("user");
+        record["message"] = json!({"content": FINISHED_MONITOR});
+        d.add(record);
+        assert_eq!(notification_turn(&d), None);
+    }
+    let mut d = Driver::monitor();
+    d.raw(&json!({"type":"user","message":{"content":FINISHED_MONITOR}}).to_string());
+    assert_eq!(notification_turn(&d), None);
+    let mut d = Driver::monitor();
+    d.at -= 5_000;
+    d.user(FINISHED_MONITOR);
+    assert_eq!(
+        notification_turn(&d),
+        None,
+        "delivery older than the parent completion"
+    );
+    let mut d = Driver::monitor();
+    d.add(
+        json!({"type":"queue-operation","operation":"remove","reason":"absorbed_mid_turn",
+        "content":format!("Example: {FINISHED_MONITOR}")}),
+    );
+    assert_eq!(notification_turn(&d), None);
+    let mut d = Driver::monitor();
+    d.user("already working");
+    d.add(json!({"type":"queue-operation","operation":"remove",
+        "reason":"absorbed_mid_turn","content":FINISHED_MONITOR}));
+    assert_eq!(notification_turn(&d), None);
+}
+
+#[test]
+fn f07_stop_sequence_finishes_a_resumed_parent_without_tools() {
+    assert_resumed_stop("stop_sequence");
+}
+
+#[test]
+fn f07_max_tokens_finishes_a_resumed_parent_without_tools() {
+    assert_resumed_stop("max_tokens");
+}
+
+fn assert_resumed_stop(reason: &str) {
+    let mut d = Driver::monitor();
+    d.user(FINISHED_MONITOR);
+    assert_eq!(notification_turn(&d), Some(d.at));
+    d.add(json!({"type":"assistant","message":{"content":[{"type":"text","text":"finished"}],
+        "stop_reason":reason}}));
+    assert_eq!(d.autonomy(0).turn_state, TurnState::Complete);
+    assert_eq!(notification_turn(&d), None);
+    let finished = d.adapter.autonomy_last_event_at();
+    d.add(json!({"type":"system","subtype":"turn_duration","durationMs":1000}));
+    assert_eq!(d.adapter.autonomy_last_event_at(), finished);
+}
+
+#[test]
+fn f07_recognizes_a_delivery_after_a_reminder_part() {
+    let mut d = Driver::monitor();
+    d.add(json!({"type":"queue-operation","operation":"enqueue","content":FINISHED_MONITOR}));
+    d.add(json!({"type":"user","origin":{"kind":"task-notification"},"message":{"content":[
+        {"type":"text","text":"<system-reminder>context</system-reminder>"},
+        {"type":"text","text":FINISHED_MONITOR}
+    ]}}));
+    assert_eq!(d.autonomy(0).pending_notification_count, 0);
+    assert_eq!(notification_turn(&d), Some(d.at));
+}
+
+#[test]
+fn f07_recognizes_a_tagged_delivery_after_an_inline_reminder() {
+    let mut d = Driver::monitor();
+    let text = format!("<system-reminder>context</system-reminder>\n{FINISHED_MONITOR}");
+    d.add(json!({"type":"user","turnOrigin":"task_notification","message":{"content":text}}));
+    assert_eq!(notification_turn(&d), Some(d.at));
+    let mut other = Driver::monitor();
+    other.add(json!({"type":"user","origin":{"kind":"human"},"message":{"content":text}}));
+    assert_eq!(notification_turn(&other), None);
+}
+
+#[test]
+fn f07_only_a_distinct_delivery_advances_a_resumed_turn() {
+    let mut d = Driver::new("claude");
+    d.user("work");
+    d.result("first", json!({"backgroundTaskId":"a"}));
+    d.result("second", json!({"backgroundTaskId":"b"}));
+    d.complete();
+    let a = FINISHED_MONITOR.replace("id-00592", "a");
+    let b = FINISHED_MONITOR.replace("id-00592", "b");
+    d.user(&a);
+    let resumed = d.at;
+    assert_eq!(notification_turn(&d), Some(resumed));
+    d.user(&a);
+    assert_eq!(notification_turn(&d), Some(resumed));
+    // The monitor may already have seen a second Done while the transcript
+    // still lacks the end record. Only a new task receipt can advance it.
+    d.user(&b);
+    let next = d.at;
+    assert_eq!(notification_turn(&d), Some(next));
+    assert_eq!(d.autonomy(0).turn_started_at, Some(next));
+    d.add(json!({"type":"queue-operation","operation":"remove",
+        "reason":"absorbed_mid_turn","content":b}));
+    assert_eq!(notification_turn(&d), Some(next));
 }

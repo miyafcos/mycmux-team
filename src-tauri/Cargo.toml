@@ -1,6 +1,6 @@
 [package]
 name = "mycmux"
-version = "0.91.3"
+version = "0.91.4"
 description = "mycmux - AI agent terminal workspace"
 authors = ["miyafcos"]
 edition = "2021"
@@ -104,3 +104,5 @@ windows-webview2 = { package = "windows", version = "0.61", default-features = f
 
 [patch.crates-io]
 portable-pty = { path = "vendor/portable-pty-0.8.1" }
+# Windows input deadlock and user-event stall fixes; see docs/tao-maintenance.md.
+tao = { path = "vendor/tao-0.35.3" }

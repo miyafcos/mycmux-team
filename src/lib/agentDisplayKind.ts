@@ -1,4 +1,24 @@
+import type { PaneVolatileMetadata } from "../stores/paneMetadataStore";
+
 export type DisplayAgentKind = "claude" | "codex" | "claude-codex" | "grok" | "antigravity" | "hermes" | "omp" | "cursor";
+
+/** What every screen calls each CLI. */
+export const AGENT_DISPLAY_NAMES: Record<DisplayAgentKind, string> = {
+  claude: "Claude Code",
+  codex: "Codex",
+  "claude-codex": "claude-codex",
+  grok: "Grok",
+  antigravity: "agy",
+  hermes: "Hermes",
+  omp: "Oh My Pi",
+  cursor: "Cursor",
+};
+
+/** CLIs the process monitor recognizes but whose conversation record mycmux cannot read. */
+export function isRecordlessAgentKind(kind: string | null | undefined): boolean {
+  const displayKind = normalizeDisplayAgentKind(kind);
+  return displayKind === "antigravity" || displayKind === "hermes" || displayKind === "omp" || displayKind === "cursor";
+}
 
 export const COMMAND_DISPLAY_KINDS: Record<string, DisplayAgentKind> = {
   agy: "antigravity",
@@ -23,6 +43,7 @@ export const COMMAND_DISPLAY_KINDS: Record<string, DisplayAgentKind> = {
  */
 export const LAUNCH_TARGET_DISPLAY_KINDS: Record<string, DisplayAgentKind> = {
   agy: "antigravity",
+  "agy-resume": "antigravity",
   hermes: "hermes",
   omp: "omp",
   cursor: "cursor",
@@ -34,6 +55,20 @@ export function normalizeDisplayAgentKind(kind: string | null | undefined): Disp
   return kind === "claude" || kind === "codex" || kind === "claude-codex"
     || kind === "grok" || kind === "antigravity" || kind === "hermes" || kind === "omp" || kind === "cursor"
     ? kind : null;
+}
+
+/** The trusted PTY snapshot can precede the saved conversation ID or supersede it. */
+export function presentationAgentSessionId(
+  kind: string | undefined,
+  live: PaneVolatileMetadata | undefined,
+  saved: string | undefined,
+): string | undefined {
+  if ((kind !== "claude" && kind !== "claude-codex") || !live?.liveAgentObservationKnown
+    || !live.ptyAlive || !live.liveAgentSessionId) return saved;
+  if (live.liveAgentKind === kind || (kind === "claude-codex" && live.liveAgentKind === "claude")) {
+    return live.liveAgentSessionId;
+  }
+  return undefined;
 }
 
 export function isPtyDetectableAgentKind(kind: string | null | undefined): boolean {

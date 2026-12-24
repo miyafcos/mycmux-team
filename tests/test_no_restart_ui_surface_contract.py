@@ -267,7 +267,7 @@ def test_pocket_backend_distinguishes_lookup_failure_from_unpublished_route() ->
     assert "pub async fn resolve_entry() -> Result<PocketEntry, String>" in pocket_rs
     assert "resolve_entry().await" in pocket_rs
     assert "Ok(resolve_entry().await)" not in pocket_rs
-    assert "pub fn parse_pocket_url_from_serve(json: &str) -> Result<Option<String>, String>" in pocket_rs
+    assert "pub fn parse_pocket_url_from_serve(json: &str, dns_name: &str) -> Result<Option<String>, String>" in pocket_rs
     assert "setLookupError(true);" in pocket_tab
     assert "settingsStrings.pocketEntryError" in pocket_tab
     assert "settingsStrings.pocketMissingHeading" in pocket_tab
@@ -307,7 +307,7 @@ def test_file_preview_agent_usage_and_fault_surfaces_remain_wired() -> None:
         [
             "export const BUILT_IN_AGENTS: AgentDefinition[] = [",
             'name: "Claude Code"',
-            'name: "Codex CLI"',
+            'name: "Codex"',
             "export function getDefaultAgent(integratedShell = false): AgentDefinition {", "const launcher = BUILT_IN_AGENTS[0];", "if (!integratedShell) return launcher;",
         ],
     )

@@ -9,6 +9,7 @@ export interface SessionStatusSignals {
   lastEvidenceAt: number | null;
   processStartedAt: number | null;
   hookTurnActiveAt?: number | null;
+  doneObservedAt?: number;
 }
 
 function record(value: unknown): Record<string, unknown> | null {
@@ -42,6 +43,10 @@ function health(value: unknown): SessionHealth {
 export function readSessionStatusSignals(raw: unknown): SessionStatusSignals {
   const status = record(raw);
   const process = record(status?.process);
+  // Aliased completions keep the first state_since. Only a done observation,
+  // not a later status sample or an output timestamp, can end a resumed turn.
+  const attention = record(status?.attention);
+  const doneObservedAt = attention?.kind === "done" ? timestamp(attention.observed_at) : null;
   return {
     activity: activity(status?.activity),
     health: health(status?.health),
@@ -50,5 +55,6 @@ export function readSessionStatusSignals(raw: unknown): SessionStatusSignals {
     lastEvidenceAt: timestamp(status?.last_evidence_at),
     processStartedAt: timestamp(process?.started_at),
     hookTurnActiveAt: timestamp(status?.hook_turn_active_at),
+    ...(doneObservedAt === null ? {} : { doneObservedAt }),
   };
 }

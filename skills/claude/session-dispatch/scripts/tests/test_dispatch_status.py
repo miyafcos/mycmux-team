@@ -22,6 +22,7 @@ def projects(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     directory = root / dispatch_status.slugify_cwd(CWD)
     directory.mkdir(parents=True)
     monkeypatch.setattr(dispatch_status, "PROJECTS", root)
+    monkeypatch.setattr(dispatch_status, "CLAUDE_CODEX_PROJECTS", tmp_path / "claude-codex-projects")
     return directory
 
 
@@ -231,3 +232,94 @@ def test_sk_r2_05_a_pin_decided_on_an_old_snapshot_does_not_write_after_the_run_
     activity = dispatch_status.dispatch_activity(snapshot, ledger=ledger)
     assert activity.log_name == "child-a.jsonl"  # 判定は返すが、台帳は動かさない
     assert ledger.read_bytes() == before
+
+
+# --- the child's CLI decides which conversation log, if any, is read ----------
+
+
+@pytest.mark.parametrize("named", [
+    {"target": "codex"},
+    {"target": "codex gpt-6.3-astra max"},
+    {"target": "grok"},
+    {"target": "agy"},
+    {"kind": "codex"},
+    {"launch_spec": {"agentKind": "grok"}},
+])
+def test_a_non_claude_child_never_takes_a_claude_log_in_the_same_folder(
+    tmp_path: Path, projects: Path, named: dict
+) -> None:
+    touch_log(projects, "sibling-claude")
+    ledger = make_ledger(tmp_path, **named)
+    before = ledger.read_bytes()
+    activity = dispatch_status.dispatch_activity(only(ledger), ledger=ledger)
+    assert activity.state == dispatch_status.STATE_UNKNOWN
+    assert activity.reason.startswith("non-claude:")
+    assert dispatch_status.resolve_child_session_id(only(ledger), ledger=ledger)[0] is None
+    assert ledger.read_bytes() == before
+
+
+def test_a_log_pinned_earlier_to_a_non_claude_child_is_not_read(tmp_path: Path, projects: Path) -> None:
+    touch_log(projects, "sibling-claude")
+    ledger = make_ledger(tmp_path, target="codex", claude_session_id="sibling-claude")
+    activity = dispatch_status.dispatch_activity(only(ledger), ledger=ledger)
+    assert activity.state == dispatch_status.STATE_UNKNOWN
+    assert activity.log_name == ""
+
+
+@pytest.mark.parametrize("named", [{}, {"target": "claude"}, {"kind": "bokan"}, {"target": "shell"}])
+def test_rows_that_name_claude_or_no_cli_keep_pinning(tmp_path: Path, projects: Path, named: dict) -> None:
+    touch_log(projects, "child-a")
+    ledger = make_ledger(tmp_path, **named)
+    activity = dispatch_status.dispatch_activity(only(ledger), ledger=ledger)
+    assert activity.log_name == "child-a.jsonl"
+
+
+def test_a_claude_codex_child_is_read_from_its_own_projects_folder(tmp_path: Path, projects: Path) -> None:
+    touch_log(projects, "sibling-claude")
+    ledger = make_ledger(tmp_path, target="claude-codex")
+    activity = dispatch_status.dispatch_activity(only(ledger), ledger=ledger)
+    assert activity.state == dispatch_status.STATE_UNKNOWN
+    assert "claude_session_id" not in ledger.read_text(encoding="utf-8")
+
+    own = dispatch_status.CLAUDE_CODEX_PROJECTS / dispatch_status.slugify_cwd(CWD)
+    own.mkdir(parents=True)
+    touch_log(own, "codex-child")
+    activity = dispatch_status.dispatch_activity(only(ledger), ledger=ledger)
+    assert activity.state == dispatch_status.STATE_RUNNING
+    assert activity.log_name == "codex-child.jsonl"
+    assert only(ledger).get("claude_session_id") == "codex-child"
+
+
+def test_a_plain_claude_log_pinned_to_a_claude_codex_run_is_looked_up_again(
+    tmp_path: Path, projects: Path
+) -> None:
+    touch_log(projects, "sibling-claude")
+    ledger = make_ledger(tmp_path, target="claude-codex", claude_session_id="sibling-claude")
+    activity = dispatch_status.dispatch_activity(only(ledger), ledger=ledger)
+    assert activity.state == dispatch_status.STATE_UNKNOWN
+
+    own = dispatch_status.CLAUDE_CODEX_PROJECTS / dispatch_status.slugify_cwd(CWD)
+    own.mkdir(parents=True)
+    touch_log(own, "codex-child")
+    activity = dispatch_status.dispatch_activity(only(ledger), ledger=ledger)
+    assert activity.state == dispatch_status.STATE_RUNNING
+    assert activity.log_name == "codex-child.jsonl"
+    assert only(ledger).get("claude_session_id") == "codex-child"
+
+
+@pytest.mark.parametrize("recorded,tab,expected", [
+    (None, None, None),
+    (None, "shell", None),
+    (None, "claude", "claude"),
+    (None, "grok", "grok"),
+    ("claude", "claude-codex", "claude-codex"),
+    ("claude-codex", "claude", "claude-codex"),
+    ("claude", "codex", "codex"),
+    ("codex", "claude", "codex"),
+    ("codex", "shell", "codex"),
+])
+def test_effective_kind_weighs_the_row_and_the_tab(
+    tmp_path: Path, recorded: str | None, tab: str | None, expected: str | None
+) -> None:
+    ledger = make_ledger(tmp_path, **({"target": recorded} if recorded else {}))
+    assert dispatch_status.effective_kind(only(ledger), tab) == expected

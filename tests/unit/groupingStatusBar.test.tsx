@@ -11,12 +11,17 @@ const mocks = vi.hoisted(() => ({
   runtime: {} as GroupingRuntimeState,
   relaunch: vi.fn(),
   writeText: vi.fn(),
+  trialBoot: vi.fn(() => false),
 }));
 
 vi.mock("@tauri-apps/api/app", () => ({
   getVersion: vi.fn(() => new Promise<string>(() => {})),
 }));
 vi.mock("@tauri-apps/plugin-process", () => ({ relaunch: mocks.relaunch }));
+vi.mock("../../src/lib/agentWireProduct", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../src/lib/agentWireProduct")>()),
+  agentWireTrialBoot: () => mocks.trialBoot(),
+}));
 vi.mock("../../src/stores/groupingRuntimeStore", () => ({
   useGroupingRuntimeStore: () => mocks.runtime,
 }));
@@ -61,6 +66,8 @@ beforeEach(() => {
   root = createRoot(container);
   mocks.relaunch.mockReset();
   mocks.writeText.mockReset();
+  mocks.trialBoot.mockReset();
+  mocks.trialBoot.mockReturnValue(false);
   mocks.runtime = {
     boundaryToken: {},
     schemaVersion: 1,
@@ -203,5 +210,25 @@ describe("GroupingStatusBar post-apply visibility", () => {
     act(() => buttons[2].click());
     expect(mocks.relaunch).toHaveBeenCalledTimes(1);
     expect(container.querySelector(".cmux-grouping-status-bar")?.getAttribute("role")).toBe("alert");
+  });
+  it("C3g names the agent whose child held the restart", async () => {
+    // DESIGN-C3 §3.2: the restart is held by any agent's child, and the words name that agent.
+    mocks.trialBoot.mockReturnValue(true);
+    mocks.relaunch.mockRejectedValueOnce("trial_conversation_stop_unconfirmed_claude");
+    mocks.runtime.poisoned = true;
+    mocks.runtime.diagnostic = { code: "rollback_failed", occurredAt: 1, layoutRevision: 1, operation: "undo", errors: [] };
+    act(() => {
+      releasePanel = acquireGroupingPanelOpen();
+      root.render(<GroupingStatusBar />);
+    });
+    const restart = [...container.querySelectorAll("button")]
+      .find((button) => button.textContent === tabGroupingStrings.statusRestartApp)!;
+    await act(async () => {
+      restart.click();
+      await Promise.resolve();
+    });
+    expect(mocks.relaunch).toHaveBeenCalledTimes(1);
+    expect(container.querySelector(".cmux-grouping-status-warning")?.textContent)
+      .toBe("Claude の会話が止まったことを確認できないため、先に進めません。少し待ってから、もう一度お試しください。直らない時は、PC を再起動してください。");
   });
 });

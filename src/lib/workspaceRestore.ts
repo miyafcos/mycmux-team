@@ -5,6 +5,8 @@ import {
 import type { WorkspaceConfig } from "./ipc";
 import type { Workspace } from "../types";
 import { detachedMetadata, resolveDetachedReturnTarget, type DetachedReturnTarget } from "./detachedPane";
+import { usePetSettingsStore } from "../stores/petSettingsStore";
+import { releaseTearoutPet } from "./tearout/pets";
 import { paneHeaderInsertionIndex } from "./paneHandoff";
 
 /** Select only after the merge has committed; a destination pin stays pinned. */
@@ -70,8 +72,14 @@ export function restoreWorkspaceConfigs(
   const restoredWorkspaceIds: string[] = [];
   let activePaneSessionId: string | null = null;
 
+  function returningSplit(cfg: WorkspaceConfig): boolean {
+    return !!selection.dockDetached && !cfg.preserve_workspace_identity
+      && !!cfg.detached_from && cfg.detached_from.workspace_id !== cfg.id;
+  }
+
   function recordRestored(cfg: WorkspaceConfig, workspaceId: string): void {
     restoredWorkspaceIds.push(workspaceId);
+    if (returningSplit(cfg) && workspaceId !== cfg.id && cfg.pet) releaseTearoutPet(cfg.id, cfg.pet);
     if (selection.dockDetached && !cfg.preserve_workspace_identity
       && cfg.detached_from?.workspace_id === workspaceId && !listStore.getActiveWorkspace()) {
       listStore.setActiveWorkspace(workspaceId);
@@ -99,7 +107,9 @@ export function restoreWorkspaceConfigs(
           : placement
         : undefined;
     const dockDetached = selection.dockDetached && !cfg.preserve_workspace_identity;
-    const target = validPlacement ?? (dockDetached
+    // Explicit workspace drops override the original pane, but the origin
+    // still distinguishes a split from a whole workspace for pet assignment.
+    const target = validPlacement ?? (dockDetached && placement?.kind !== "workspace" && cfg.detached !== false
       ? resolveDetachedReturnTarget(cfg, currentWorkspaces)
       : { kind: "workspace" as const });
     if (target.kind === "pane-zone" && target.zone !== "center") {
@@ -164,6 +174,8 @@ export function restoreWorkspaceConfigs(
       cfg.grid_template_id as Workspace["gridTemplateId"],
     );
 
+    const reassign = returningSplit(cfg) && cfg.pet && usePetSettingsStore.getState().petNewWorkspaceMode === "random"
+      && currentWorkspaces.some(workspace => workspace.pet === cfg.pet);
     listStore.createWorkspace(
       cfg.name,
       cfg.grid_template_id as Workspace["gridTemplateId"],
@@ -174,8 +186,8 @@ export function restoreWorkspaceConfigs(
         createdAt: cfg.created_at,
         nameSource: cfg.name_source === "auto" ? "auto" : undefined,
         color: cfg.color ?? undefined,
-        pet: cfg.pet ?? undefined,
-        restorePet: true,
+        // Omit the pet key to use the normal new-workspace draw on conflict.
+        ...(reassign ? {} : { pet: cfg.pet ?? undefined, restorePet: true }),
         columnWidths: cfg.column_widths ?? undefined,
         rowHeightsPerCol: cfg.row_heights_per_col ?? undefined,
         // buildWorkspaceRecord validates these against the restored columns and
@@ -186,7 +198,7 @@ export function restoreWorkspaceConfigs(
         activate: false,
       },
     );
-    if (cfg.detached && !dockDetached) {
+    if ((cfg.detached || cfg.detached_from) && !dockDetached) {
       const current = useWorkspaceListStore.getState();
       current._replaceWorkspaces(current.workspaces.map((workspace) =>
         workspace.id === cfg.id ? { ...workspace, ...detachedMetadata(cfg) } : workspace));

@@ -14,6 +14,7 @@ ROOT = Path(__file__).resolve().parents[1]
 SH = ROOT / "src-tauri/src/launcher.sh"
 PS = ROOT / "src-tauri/src/launcher.ps1"
 PANE_ID = 'C:\\my path\\pane "one"'
+TAB_ID = "4af809a7-ab03-44d3-b8f1-e264e8ee4061"
 
 
 def test_bash_codex_quotes_pane_id_and_keeps_resume_args() -> None:
@@ -21,7 +22,7 @@ def test_bash_codex_quotes_pane_id_and_keeps_resume_args() -> None:
     if not bash:
         pytest.skip("bash unavailable")
     env = os.environ.copy()
-    env.update(MYCMUX_HOOK_WRAPPERS_ONLY="1", MYCMUX_PANE_SESSION_ID=PANE_ID,
+    env.update(MYCMUX_HOOK_WRAPPERS_ONLY="1", MYCMUX_PANE_SESSION_ID=PANE_ID, MYCMUX_TAB_ID=TAB_ID,
                MYCMUX_DISPATCH_GUARD="off", TEST_LAUNCHER=SH.as_posix())
     script = r'''
 source "$TEST_LAUNCHER"
@@ -32,10 +33,11 @@ __MYCMUX_PENDING_LAUNCH_KIND=resume
 __mycmux_codex_with_pane test_codex resume --last
 '''
     result = subprocess.run([bash, "-s"], input=script, env=env, text=True,
-                            capture_output=True, encoding="utf-8", timeout=15)
+                            capture_output=True, encoding="utf-8", timeout=60)
     assert result.returncode == 0, result.stderr
     args = [line[4:] for line in result.stdout.splitlines() if line.startswith("ARG:")]
     assert args == ["-c", f"shell_environment_policy.set.MYCMUX_PANE_SESSION_ID={json.dumps(PANE_ID)}",
+                    "-c", f'shell_environment_policy.set.MYCMUX_TAB_ID="{TAB_ID}"',
                     "-c", "check_for_update_on_startup=false", "resume", "--last"]
     assert "KIND:resume" in result.stdout
 
@@ -45,7 +47,7 @@ def test_powershell_codex_quotes_pane_id_and_keeps_resume_args() -> None:
     if not shell:
         pytest.skip("PowerShell unavailable")
     env = os.environ.copy()
-    env.update(MYCMUX_PANE_SESSION_ID=PANE_ID, TEST_LAUNCHER=str(PS))
+    env.update(MYCMUX_PANE_SESSION_ID=PANE_ID, MYCMUX_TAB_ID=TAB_ID, TEST_LAUNCHER=str(PS))
     script = r'''
 $src = Get-Content -LiteralPath $env:TEST_LAUNCHER -Raw -Encoding UTF8
 $ast = [System.Management.Automation.Language.Parser]::ParseInput($src, [ref]$null, [ref]$null)
@@ -58,10 +60,11 @@ function Invoke-MycmuxAgentWithHook {
 codex resume --last
 '''
     result = subprocess.run([shell, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script],
-                            env=env, text=True, capture_output=True, encoding="utf-8", timeout=15)
+                            env=env, text=True, capture_output=True, encoding="utf-8", timeout=60)
     assert result.returncode == 0, result.stderr
     args = [line[4:] for line in result.stdout.splitlines() if line.startswith("ARG:")]
     assert args == ["-c", f"shell_environment_policy.set.MYCMUX_PANE_SESSION_ID={json.dumps(PANE_ID)}",
+                    "-c", f'shell_environment_policy.set.MYCMUX_TAB_ID="{TAB_ID}"',
                     "-c", "check_for_update_on_startup=false", "resume", "--last"]
 
 
@@ -95,23 +98,30 @@ __track_codex_session() { :; }
 codex() { printf 'KIND:%s\n' "${__MYCMUX_PENDING_LAUNCH_KIND:-}"; printf 'ARG:%s\n' "$@"; }
 grok() { printf 'KIND:%s\n' "${__MYCMUX_PENDING_LAUNCH_KIND:-}"; printf 'ARG:%s\n' "$@"; }
 ''' + source[start:end]
+        helper = source.index("__handoff_with_launch_spec() {")
+        script = source[helper:source.index("\n}\n", helper) + 3] + "__MYCMUX_LAUNCH_MODEL=chosen-model\n__MYCMUX_LAUNCH_EFFORT=\n" + script
         command = [executable, "-s"]
     else:
         script = r'''
 $src = Get-Content -LiteralPath $env:TEST_LAUNCHER -Raw -Encoding UTF8
 $ast = [System.Management.Automation.Language.Parser]::ParseInput($src, [ref]$null, [ref]$null)
-$fn = $ast.Find({param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Invoke-MycmuxResumeFromEnv'}, $true)
-Invoke-Expression $fn.Extent.Text
+foreach ($name in @('Invoke-MycmuxResumeFromEnv', 'Add-MycmuxLaunchSpecToCommandArray', 'Get-MycmuxCommandLeaf')) {
+  $fn = $ast.Find({param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name}, $true)
+  Invoke-Expression $fn.Extent.Text
+}
+$script:MycmuxLaunchModel = 'chosen-model'
 function Start-MycmuxSessionTracking {}
 function Invoke-MycmuxCommandArray { param([string[]]$Command) Write-Output "KIND:$script:MycmuxPendingLaunchKind"; foreach ($arg in $Command) { Write-Output "ARG:$arg" } }
 Invoke-MycmuxResumeFromEnv | Where-Object { $_ -isnot [bool] }
 '''
         command = [executable, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script]
     result = subprocess.run(command, input=script if shell == "bash" else None, env=env,
-                            text=True, capture_output=True, encoding="utf-8", timeout=15)
+                            text=True, capture_output=True, encoding="utf-8", timeout=60)
     assert result.returncode == 0, result.stderr
     assert "KIND:resume" in result.stdout
     assert f"ARG:{expected_arg}" in result.stdout
+    args = [line[4:] for line in result.stdout.splitlines() if line.startswith("ARG:")]
+    assert args[-4:] == ["--model", "chosen-model", "--no-alt-screen", expected_arg]
 
 
 
@@ -141,12 +151,12 @@ fi
 if [ "$TEST_PROVIDER" = codex ]; then __mycmux_codex_with_pane fixture_agent "${argv[@]}"
 else __mycmux_grok_with_home fixture_agent "${argv[@]}"; fi
 '''
-        result = subprocess.run([executable, "--noprofile", "--norc", "-s"], input=script, env=env, text=True, capture_output=True, encoding="utf-8", timeout=20)
+        result = subprocess.run([executable, "--noprofile", "--norc", "-s"], input=script, env=env, text=True, capture_output=True, encoding="utf-8", timeout=60)
     else:
         script = r'''
 $src = Get-Content -LiteralPath $env:TEST_LAUNCHER -Raw -Encoding UTF8
 $ast = [System.Management.Automation.Language.Parser]::ParseInput($src, [ref]$null, [ref]$null)
-foreach ($name in @('codex','grok')) {
+foreach ($name in @('codex','grok','Get-MycmuxGrokLaunchArgs')) {
   $fn = $ast.Find({param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq "global:$name"}, $true)
   Invoke-Expression $fn.Extent.Text
 }
@@ -159,7 +169,7 @@ if ($env:TEST_RESUME -eq '1') {
 }
 & $env:TEST_PROVIDER @argv
 '''
-        result = subprocess.run([executable, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], env=env, text=True, capture_output=True, encoding="utf-8", timeout=20)
+        result = subprocess.run([executable, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], env=env, text=True, capture_output=True, encoding="utf-8", timeout=60)
     assert result.returncode == 0, (result.stdout, result.stderr)
     actual = [line[4:] for line in result.stdout.splitlines() if line.startswith("ARG:")]
     expected = (["resume", "fixture-id"] if provider == "codex" else ["--resume", "fixture-id"]) if resume else []

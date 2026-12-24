@@ -4,6 +4,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { scanGroupingContext, type GroupingScan } from "../components/layout/tabGrouping";
 import { useLiveBriefStore } from "../stores/liveBriefStore";
 import { deriveAutoName } from "./autoNamePolicy";
+import { isRecordlessAgentKind, resolveDisplayAgentKind } from "./agentDisplayKind";
 import { TITLED_AGENT_KINDS, withSessionTitles } from "./sessionTitles";
 import { buildAutoNameEvidence, namingBinding, plannedNamingMaterial, namingPlanKey, type NamingMaterial, type AutoNameEvidence, type AutoNameScan } from "./autoNameMaterial";
 export { buildAutoNameEvidence, namingBinding } from "./autoNameMaterial";
@@ -14,6 +15,11 @@ export function liveNamingBinding(tab: PaneTab, pane?: Pane): string {
   return namingBinding({ ...tab, cwd: metadata?.cwd ?? tab.cwd ?? pane?.cwd ?? "",
     agentKind: metadata?.agentKind ?? tab.agentKind ?? pane?.agentKind ?? "",
     agentSessionId: metadata?.agentSessionId ?? tab.agentSessionId ?? metadata?.claudeSessionId ?? tab.claudeSessionId });
+}
+/** Whether the tab runs a CLI whose work mycmux cannot read, so no material will ever come. */
+export function isRecordlessTab(tab: PaneTab): boolean {
+  const live = usePaneMetadataStore.getState().volatileMetadata[tab.sessionId]?.liveAgentKind;
+  return isRecordlessAgentKind(live ?? resolveDisplayAgentKind(tab.agentKind, tab.commandArgv, tab.launchEnv?.MYCMUX_LAUNCH_TARGET));
 }
 export const NAMING_READ_INTERVAL_MS = 60_000;
 type LiveState = ReturnType<typeof useLiveBriefStore.getState>;

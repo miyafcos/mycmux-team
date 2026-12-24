@@ -90,7 +90,7 @@ interface CrsmListSessionsArgs { query: string | null; limit: number; refresh: b
 interface CrsmCreateHandoffArgs {
   sessionId: string;
   fromKind: CrsmSessionEntry["kind"];
-  targetKind: CrsmSessionEntry["kind"];
+  targetKind: CrsmHandoffTarget;
   recentTurns: number;
 }
 interface SessionIdsArgs { sessionIds: string[] }
@@ -173,7 +173,8 @@ export interface DispatchEntry {
   dirMtimeMs?: number | null;
   sessionLogName?: string | null;
   sessionLogAgeMinutes: number;
-  liveState: "CLOSED" | "DONE" | "DONE_NEEDS_REVIEW" | "ASK" | "NO_LOG" | "RUNNING" | "RATE_LIMITED" | "STALL";
+  sessionLogUnknown?: boolean;
+  liveState: "CLOSED" | "DONE" | "DONE_NEEDS_REVIEW" | "ASK" | "NO_LOG" | "RUNNING" | "RATE_LIMITED" | "STALL" | "UNKNOWN";
 }
 
 export async function dispatchScan(includeClosed?: boolean): Promise<DispatchEntry[]> {
@@ -1145,11 +1146,14 @@ export interface CrsmSessionEntry {
   launch_profile?: ClaudeLaunchProfile;
 }
 
+/** agy keeps no sessions crsm lists, but it can be handed one. */
+export type CrsmHandoffTarget = CrsmSessionEntry["kind"] | "agy";
+
 export interface CrsmHandoffResult {
   path: string;
   bootstrap_prompt: string;
   from_kind: "claude" | "codex" | "claude-codex" | "grok";
-  target_kind: "claude" | "codex" | "claude-codex" | "grok";
+  target_kind: CrsmHandoffTarget;
   from_session_id: string;
   cwd: string;
 }
@@ -1185,7 +1189,7 @@ export function readClaudeLaunchProfile(sessionId: string): Promise<ClaudeLaunch
 export async function crsmCreateHandoff(
   sessionId: string,
   fromKind: CrsmSessionEntry["kind"],
-  targetKind: CrsmSessionEntry["kind"],
+  targetKind: CrsmHandoffTarget,
   recentTurns = 20,
 ): Promise<CrsmHandoffResult> {
   return invoke<CrsmHandoffResult>("crsm_create_handoff", {
@@ -1201,7 +1205,9 @@ export async function crsmCreateHandoff(
 export interface PocketEntry {
   /** URL the phone should open. Empty when nothing is being served. */
   url: string;
-  /** QR for `url`. Empty when `url` is empty. */
+  /** What the QR encodes: `pocketios://pair?u=<url>&m=<PC name>` (opens the app). Empty when `url` is empty. */
+  pair_url: string;
+  /** QR for `pair_url`. Empty when `url` is empty. */
   qr_svg: string;
   /** False with a non-empty `url`: published, but not answering right now. */
   reachable: boolean;
@@ -1209,10 +1215,51 @@ export interface PocketEntry {
 
 /**
  * Where the phone app is reachable, read from `tailscale serve` each time.
- * mycmux does not serve the app itself — it only points at it.
  */
 export async function getPocketEntry(): Promise<PocketEntry> {
   return invoke<PocketEntry>("get_pocket_entry");
+}
+
+/** `waiting`: cannot be judged until an earlier step is done. */
+export type PocketStage = "ok" | "todo" | "waiting";
+
+export interface PocketStages {
+  tailscale_installed: PocketStage;
+  tailscale_login: PocketStage;
+  https_certificate: PocketStage;
+  server: PocketStage;
+  published: PocketStage;
+}
+
+export interface PocketSetup {
+  /** The user turned the feature on. */
+  enabled: boolean;
+  /** This build carries the phone server (or an existing one is used). */
+  bundle_present: boolean;
+  /** mycmux itself runs the server. */
+  managed: boolean;
+  /** An already published server on this PC is used as it is. */
+  external: boolean;
+  /** A start or a retry is running right now. */
+  starting?: boolean;
+  stages: PocketStages;
+  /** no_bundle | spawn_failed | start_timeout | server_exited | serve_failed | foreign_route | foreign_route_remote | "" */
+  error: string;
+  /** The phone server's own log file (empty when mycmux does not run it). */
+  log_path?: string;
+  /** Where the iPhone app can be installed from. Empty hides the install QR. */
+  app_install_url: string;
+  app_install_qr_svg: string;
+}
+
+/** Setup progress of the bundled phone server (read only). */
+export async function getPocketSetup(): Promise<PocketSetup> {
+  return invoke<PocketSetup>("get_pocket_setup");
+}
+
+/** Turn the bundled phone server on (start + publish) or off (stop + unpublish). */
+export async function setPocketEnabled(enabled: boolean): Promise<PocketSetup> {
+  return invoke<PocketSetup>("set_pocket_enabled", { enabled });
 }
 
 export interface AgentSessionMapping {
@@ -1462,11 +1509,18 @@ export type QuitEvent =
 /** Sent to the window that owns data.json once its peers have published. */
 export const QUIT_SAVE_EVENT = "mycmux://save-and-quit";
 
+/** What quitting would end or lose in one window. */
+export interface QuitImpact {
+  runningTabs: number;
+  unsentDrafts: boolean;
+}
+
 /** The draft answer belongs to this preparation, never an earlier window notification. */
 export async function quitPrepared(
   attempt: number, fragmentPublished: boolean, sealed: boolean, timedOut: boolean, dirtyArtifacts: boolean,
+  impact?: QuitImpact,
 ): Promise<void> {
-  return invoke<void>("quit_prepared", { attempt, fragmentPublished, sealed, timedOut, dirtyArtifacts });
+  return invoke<void>("quit_prepared", { attempt, fragmentPublished, sealed, timedOut, dirtyArtifacts, ...impact });
 }
 
 /** data.json is written; the app may exit. */

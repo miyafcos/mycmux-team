@@ -8,13 +8,13 @@ import { resolveDisplayAgentKind } from "../../src/lib/agentDisplayKind";
 import { deriveEffectiveStatus } from "../../src/lib/notificationStatus";
 import { usePaneMetadataStore } from "../../src/stores/paneMetadataStore";
 import { useWorkspaceListStore } from "../../src/stores/workspaceListStore";
-import { toConfig, toTransferConfig } from "../../src/components/layout/SocketListener";
+import { listAgyTabsToContinue, toConfig, toTransferConfig } from "../../src/components/layout/SocketListener";
 import { restoreWorkspaceConfigs } from "../../src/lib/workspaceRestore";
 import { serializePaneForSocket, handleSocketCommand } from "../../src/components/layout/socketCommands";
 import { otherWindowWorkspaces, serializeOtherWindowPanes } from "../../src/lib/socketTabWindows";
 import { buildDashboardCards } from "../../src/components/dashboard/dashboardModel";
 import { buildMinimapModel } from "../../src/components/dashboard/minimapModel";
-import { resolveActiveAgentLabel } from "../../src/components/workspace/PaneTabBar";
+import { resolveActiveAgentLabel, shouldShowPublishButton } from "../../src/components/workspace/PaneTabBar";
 
 const mocks = vi.hoisted(() => ({
   snapshot: vi.fn(), exits: new Map<string, () => void>(), unlisten: vi.fn(),
@@ -168,6 +168,79 @@ describe("live agent marks and restoration authority", () => {
     vi.setSystemTime(108_000); applyPtyMetadata(shell);
     expect(tab().agentSessionId).toBeUndefined();
     expect(tab().agentKind).toBeUndefined();
+  });
+
+  const agy = metadata({ process_name: "agy.exe", live_agent_kind: "antigravity", agent_session_trusted: false });
+  const shell = metadata({ agent_active: false, live_agent_kind: null, process_name: "bash.exe" });
+
+  it.each(["antigravity", "hermes", "omp"])("drops the saved conversation once %s has taken the tab over", kind => {
+    vi.useFakeTimers(); vi.setSystemTime(100_000);
+    const replaced = metadata({ live_agent_kind: kind, agent_session_trusted: false });
+    applyPtyMetadata(metadata());
+    // The previous CLI left less than the shell confirmation time ago.
+    applyPtyMetadata(shell);
+    vi.setSystemTime(102_000); applyPtyMetadata(replaced);
+    expect(tab().agentSessionId).toBe(A);
+    vi.setSystemTime(108_000); applyPtyMetadata(replaced);
+    expect(tab()).not.toHaveProperty("agentSessionId");
+    expect(tab()).not.toHaveProperty("claudeSessionId");
+    expect(tab().lastProcess).toBe(kind === "antigravity" ? "agy" : undefined);
+    expect(shouldShowPublishButton(tab(), usePaneMetadataStore.getState().metadata["pty-main"])).toBe(false);
+  });
+
+  it("keeps the saved conversation across one stray agy observation", () => {
+    vi.useFakeTimers(); vi.setSystemTime(100_000);
+    applyPtyMetadata(agy);
+    vi.setSystemTime(105_000); applyPtyMetadata(metadata());
+    vi.setSystemTime(120_000); applyPtyMetadata(agy);
+    expect(tab().agentSessionId).toBe(A);
+  });
+
+  it("keeps an agy tab recognizable across a restart without starting anything", () => {
+    useWorkspaceListStore.getState()._replaceWorkspaces([workspace("main", {
+      agentId: "shell-starter", agentKind: undefined, agentSessionId: undefined, claudeSessionId: undefined,
+      launchEnv: { MYCMUX_LAUNCH_TARGET: "agy" },
+    })]);
+    applyPtyMetadata(agy);
+    const config = toTransferConfig(useWorkspaceListStore.getState().workspaces[0]);
+    expect(config.panes[0].tabs?.[0].last_process).toBe("agy");
+    expect(listAgyTabsToContinue([config])).toEqual(["main / work"]);
+
+    useWorkspaceListStore.getState()._replaceWorkspaces([]);
+    usePaneMetadataStore.setState({ metadata: {}, volatileMetadata: {} });
+    restoreWorkspaceConfigs([config]);
+    expect(mark()).toMatchObject({ kind: "antigravity", source: "saved", dormant: true });
+    expect(tab().launchEnv?.MYCMUX_LAUNCH_TARGET).toBeUndefined();
+    expect(tab().agentSessionId).toBeUndefined();
+  });
+
+  it("drops the agy mark once another agent or a confirmed shell holds the tab", () => {
+    vi.useFakeTimers(); vi.setSystemTime(100_000);
+    applyPtyMetadata(agy);
+    applyPtyMetadata(metadata());
+    expect(tab().lastProcess).toBeUndefined();
+    applyPtyMetadata(agy);
+    applyPtyMetadata(shell);
+    expect(tab().lastProcess).toBe("agy");
+    vi.setSystemTime(108_000); applyPtyMetadata(shell);
+    expect(tab().lastProcess).toBeUndefined();
+    expect(listAgyTabsToContinue([toConfig(useWorkspaceListStore.getState().workspaces[0])])).toEqual([]);
+  });
+
+  it("keeps the mark of a restored agy tab while it only shows a shell", () => {
+    vi.useFakeTimers(); vi.setSystemTime(100_000);
+    useWorkspaceListStore.getState()._replaceWorkspaces([]);
+    restoreWorkspaceConfigs([toTransferConfig(workspace("restored", {
+      agentId: "shell-starter", agentKind: undefined, agentSessionId: undefined, claudeSessionId: undefined,
+      lastProcess: "agy",
+    }))]);
+    const idle = { ...shell, session_id: tab("restored").sessionId };
+    applyPtyMetadata(idle);
+    vi.setSystemTime(108_000); applyPtyMetadata(idle);
+    vi.setSystemTime(140_000); applyPtyMetadata(idle);
+    const config = toConfig(useWorkspaceListStore.getState().workspaces[0]);
+    expect(config.panes[0].tabs?.[0].last_process).toBe("agy");
+    expect(listAgyTabsToContinue([config])).toEqual(["restored / work"]);
   });
 
   it("writes live and null observations only into the volatile slice and never into data.json", () => {

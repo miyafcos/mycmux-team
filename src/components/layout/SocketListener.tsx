@@ -1,14 +1,15 @@
 import {
   confirmArtifactDiscard, dashboardDraftOwner, discardArtifactDrafts, hasDirtyArtifactDrafts,
-  pendingArtifactDiscard, unsavedMoveNotice, type ArtifactDiscardConsent,
+  pendingArtifactDiscard, type ArtifactDiscardConsent,
 } from "../../stores/artifactDraftStore";
 import { persistenceStrings } from "../../lib/persistenceStrings";
+import { preferredTabName } from "../../lib/autoNameOwnership";
 import {
-  agentWireTrialBoot, cancelTrialClose, confirmTrialClose, prepareTrialClose,
+  agentWireTrialBoot, cancelPreparedTrialClose, cancelTrialClose, confirmFreshTrialClose, prepareTrialClose,
   captureTrialCloseOwners, requireCompleteTrialClose, stoppedTrialCloseOwners, trialClosePresentation, wireTabs,
   type TrialCloseResult,
 } from "../../lib/agentWireProduct";
-import { trialError } from "../../stores/trialConversationStore";
+import { trialWindowCloseError } from "../../stores/trialConversationStore";
 import { refusePendingAccountManagementRequests, retryAccountManagementRegistration, setAppShellClosing } from "../../lib/mainDashboardRequests";
 import { delegationId, delegationTimestamp } from "../../lib/delegationMetadata";
 import { confirmPaneClose } from "../../lib/paneCloseConfirmation";
@@ -21,6 +22,8 @@ import { listenForDetachedDock, awaitDetachedDockDraftReceiver, takeDetachedPlac
 import { useComposerStore } from "../../stores/composerStore";
 import { confirmFeedbackWindowClose } from "../feedback/feedbackWindowClose";
 import { installTearoutRuntime } from "../../lib/tearout/runtime";
+import { refuseDockWithDrafts, windowComposerSessions } from "../../lib/tearout/dockDrafts";
+import { collectPaneCloseVictims, sessionsWithUnsentDrafts } from "../../lib/paneCloseImpact";
 import { terminalTransferSessions } from "../../lib/tearout/transferSessions";
 import { emit, listen } from "@tauri-apps/api/event";
 import {
@@ -49,6 +52,7 @@ import {
   openWorkspaceWindow,
   type QuitEvent,
   quitPrepared,
+  type QuitImpact,
   quitSaved,
   QUIT_PREPARE_EVENT,
   QUIT_SAVE_EVENT,
@@ -87,8 +91,7 @@ import {
   useSettingsStore,
 } from "../../stores/settingsStore";
 import { normalizeAiProvider } from "../../lib/aiModels";
-import { isShellProcess } from "../../lib/notificationStatus";
-import { confirmAgentSessionClear } from "../../lib/agentSessionClearGuard";
+import { observeSavedConversation, paneProcessIsShell } from "../../lib/liveAgentMetadata";
 import { makeSessionId } from "../../lib/constants";
 import { normalizeReadableSplitColumns, reconcileSplitColumnsForPanes } from "../../lib/layoutColumns";
 import {
@@ -100,6 +103,10 @@ import { focusController } from "../../lib/focusController";
 import { recordPerf } from "../../lib/perfTimeline";
 import { getTerminalBufferLines, getTerminalWriteCounter, hasTerminalBuffer } from "../terminal/XTermWrapper";
 import { useToastStore } from "../../stores/toastStore";
+import {
+  __resetTrialCloseForTests, beginTrialClose, clearClosingNotice, endTrialClose, isClosingNoticeShown, isTrialCloseRunning,
+  showClosingNotice, turnAwayTrialClose,
+} from "../../stores/closingNoticeStore";
 import { dashboardStrings } from "../dashboard/dashboardStrings";
 import {
   agentSessionIdentityKey,
@@ -682,6 +689,17 @@ export function installWorkspacePersistenceAutosaveController(options: {
   };
 }
 
+/** Restored tabs that were running agy, whose conversation is not resumed. */
+export function listAgyTabsToContinue(configs: WorkspaceConfig[]): string[] {
+  return configs.flatMap((config) => config.panes.flatMap((pane) => pane.tabs ?? [])
+    .filter((tab) => tab.last_process === "agy" && !tab.agent_session_id && !tab.claude_session_id)
+    .map((tab) => {
+      const name = preferredTabName({ label: tab.label ?? undefined, labelSource: tab.label_source ?? undefined,
+        displayName: tab.display_name ?? undefined });
+      return `${config.name} / ${name ?? (tab.cwd?.replace(/\\/g, "/").split("/").pop() || "端末")}`;
+    }));
+}
+
 export function collectWorkspaceConfigSessionIds(configs: WorkspaceConfig[]): string[] {
   const tabIds = new Set<string>();
   for (const config of configs) {
@@ -1154,6 +1172,7 @@ const EPHEMERAL_LAUNCH_ENV_KEYS = new Set([
   "MYCMUX_LAUNCH_COMMAND",
   "MYCMUX_LAUNCH_MODEL",
   "MYCMUX_LAUNCH_EFFORT",
+  "MYCMUX_LAUNCH_SKILL",
   "MYCMUX_LAUNCH_CODEX_COLLAB",
   "MYCMUX_LAUNCH_COLLAB",
   "MYCMUX_LAUNCH_SUBAGENT_MODELS",
@@ -1189,6 +1208,7 @@ const EPHEMERAL_LAUNCH_ENV_KEYS = new Set([
   "MYCMUX_HANDOFF_PROMPT_FILE",
   "MYCMUX_HANDOFF_FROM_SESSION",
   "MYCMUX_HANDOFF_LAUNCH_KIND",
+  "MYCMUX_HANDOFF_PROMPT_TEXT",
   "MYCMUX_LAUNCH_KIND",
   "MYCMUX_PANE_SESSION_ID",
   "MYCMUX_TAB_ID",
@@ -1215,15 +1235,14 @@ function stripEphemeralLaunchEnv(
 }
 
 function mirrorPtyMetadataForPersistence(meta: PtyMetadata): void {
-  const processIsShell = isShellProcess(meta.process_name ?? undefined);
+  const processIsShell = paneProcessIsShell(meta);
   const agentActive = meta.agent_active === true;
   const paneMetadataStore = usePaneMetadataStore.getState();
   const workspaceListStore = useWorkspaceListStore.getState();
-  const clearSuppressed = paneMetadataStore.metadata[meta.session_id]?.agentStatus === "waiting";
   // Shares the consecutive-observation guard with the live listener in
   // App.tsx — a single flappy shell reading (agent running a tool
   // subprocess) must not wipe the persisted session markers on save.
-  if (confirmAgentSessionClear(meta.session_id, processIsShell, agentActive, clearSuppressed)) {
+  if (observeSavedConversation(meta, processIsShell, agentActive)) {
     paneMetadataStore.clearAgentSessionId(meta.session_id);
     paneMetadataStore.clearClaudeSessionId(meta.session_id);
     workspaceListStore.setPaneAgentSessionFromMetadata(meta.session_id, null);
@@ -1265,11 +1284,31 @@ function mirrorPtyMetadataForPersistence(meta: PtyMetadata): void {
   });
 }
 
+/** For the quit question; absent when this window has nothing to name. */
+function quitImpact(): [] | [QuitImpact] {
+  const workspaces = useWorkspaceListStore.getState().workspaces;
+  const { metadata, volatileMetadata } = usePaneMetadataStore.getState();
+  const runningTabs = collectPaneCloseVictims(
+    workspaces.flatMap(workspace => workspace.panes), metadata, volatileMetadata).length;
+  const unsentDrafts = sessionsWithUnsentDrafts(
+    windowComposerSessions(workspaces), useComposerStore.getState()).length > 0;
+  return runningTabs || unsentDrafts ? [{ runningTabs, unsentDrafts }] : [];
+}
+
 async function flushPtyMetadataSnapshotForPersistence(): Promise<void> {
   const snapshot = await waitForWindowClose(getPtyMetadataSnapshot(), "PTY metadata");
   for (const meta of Object.values(snapshot)) {
     mirrorPtyMetadataForPersistence(meta);
   }
+}
+
+/**
+ * An empty folder is no folder (C3 R0 review R2-3): "" passed every `??` of the saved layout, so a pane
+ * whose process folder read "" (`getPtyMetadataSnapshot` for a session of another epoch) was saved and
+ * restored without one, and a conversation could not start in it.
+ */
+function filledFolder(value: string | null | undefined): string | undefined {
+  return value?.trim() ? value : undefined;
 }
 
 export function toConfig(
@@ -1345,9 +1384,9 @@ export function toConfig(
       const activeTabMeta = activeTab ? metaState[activeTab.sessionId] : undefined;
       const activeTabDeclared = isDeclaredTab(activeTab);
       const activeTabIsTerminal = activeTab.type === undefined || activeTab.type === "terminal";
-      const paneCwd = paneMeta?.cwd
-        ?? (activeTabIsTerminal ? activeTab.cwd : undefined)
-        ?? p.cwd
+      const paneCwd = filledFolder(paneMeta?.cwd)
+        ?? (activeTabIsTerminal ? filledFolder(activeTab.cwd) : undefined)
+        ?? filledFolder(p.cwd)
         ?? null;
       // 4-level fallback so live agent session metadata never disappears even
       // if the workspaceListStore mirror lags one event behind:
@@ -1437,8 +1476,9 @@ export function toConfig(
               source_kind: tab.sourceKind ?? null,
               preview_path: tab.previewPath ?? null,
             } : {}),
-            cwd: terminal ? tabMeta?.cwd ?? tab.cwd ?? paneCwd : null,
-            last_process: null,
+            cwd: terminal ? filledFolder(tabMeta?.cwd) ?? filledFolder(tab.cwd) ?? paneCwd : null,
+            // Only ever "agy": a display mark, never something to start again.
+            last_process: declared || !terminal ? null : tab.lastProcess ?? null,
             claude_session_id: tabClaudeId,
             agent_kind: tabKind,
             agent_session_id: tabAgentId,
@@ -1508,6 +1548,11 @@ function blockQuitInput(): () => void {
 }
 
 class WindowCloseTimeoutError extends Error {}
+/**
+ * The trial close's destroy went unanswered. Unlike an earlier step's timeout, Rust may still destroy
+ * the window afterwards (C3 R0 check r5 R5-0-1).
+ */
+class WindowDestroyTimeoutError extends WindowCloseTimeoutError {}
 
 async function waitForWindowClose<T>(pending: Promise<T>, step: string): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | null = null;
@@ -1595,6 +1640,8 @@ export function __resetWindowCloseStateForTests(): void {
   saveTrialWindowLayout = undefined;
   trialWindowSaveInProgress = false;
   persistLoaded = createPersistLoaded();
+  clearClosingNotice();
+  __resetTrialCloseForTests();
 }
 
 let _resolveLoaded: () => void;
@@ -1680,11 +1727,8 @@ function adoptWorkspaceConfigs(configs: WorkspaceConfig[]): string[] {
   // An initial tearout has no destination placement and keeps its detached shell.
   const dockDetached = isMainWindow() || Object.keys(placementByWorkspaceId).length > 0
     || (hadWorkspaces && detachedWorkspaceForWindow(owned, false) === null);
-  // A deliberate new-workspace drop overrides any remembered pane origin.
-  const placed = restorable.map((cfg) => placementByWorkspaceId[cfg.id]?.kind === "workspace"
-    ? { ...cfg, detached_from: undefined } : cfg);
-  const group = !hadWorkspaces ? (placed[0] as SavedWindowWorkspace | undefined)?.window_group : undefined;
-  const { restoredWorkspaceIds, activePaneSessionId } = restoreWorkspaceConfigs(placed, {
+  const group = !hadWorkspaces ? (restorable[0] as SavedWindowWorkspace | undefined)?.window_group : undefined;
+  const { restoredWorkspaceIds, activePaneSessionId } = restoreWorkspaceConfigs(restorable, {
     dockDetached, placementByWorkspaceId,
     activeWorkspaceId: group?.active_workspace_id,
     activePaneId: group?.active_pane_id,
@@ -2144,6 +2188,11 @@ export function useWorkspacePersist() {
             const savedWindows = partitionSavedWindows(restoredDedupe.configs);
             const restoredConfigs = savedWindows.main;
             reportAgentSessionDedupeConflicts(restoredDedupe.conflicts);
+            const agyTabs = listAgyTabsToContinue(restoredDedupe.configs);
+            if (agyTabs.length > 0) {
+              useToastStore.getState().pushToast(persistenceStrings.agyNotResumed(agyTabs), "warning",
+                undefined, undefined, 30_000);
+            }
             const startupRestoreTargetWorkspaceCount = restoredConfigs.filter(workspaceConfigHasRestorableAgentSession).length;
             const startupRestoreTargetPaneCount = restoredConfigs.reduce(
               (count, cfg) => count + workspaceConfigRestorableAgentSessionCount(cfg),
@@ -2742,7 +2791,7 @@ export function useWorkspacePersist() {
           if (activeQuit(attempt) && restoreQuitInput) {
             if (!sealing) quitFragmentPublished.current = fragmentPublished;
             await quitPrepared(attempt, fragmentPublished, sealing, expired || performance.now() >= deadline,
-              hasDirtyArtifactDrafts());
+              hasDirtyArtifactDrafts(), ...quitImpact());
           }
         }
       })().catch((error) => console.warn("[quit] Failed to acknowledge preparation:", error));
@@ -2909,18 +2958,37 @@ export function useWorkspacePersist() {
         await destroyLegacyDockSource().catch(error => console.warn("[detached-dock] Could not close the returned window:", error));
         return;
       }
-      if (cancelAppConfirmations()) {
+      if (!isTrialCloseRunning() && cancelAppConfirmations()) {
         event.preventDefault();
         return;
       }
-      if (closing || closePromptOpen || windowClosing || trialWindowSaveInProgress) {
+      // While the window says it is closing (C3 R0 review Q-1), Alt+F4, the taskbar or a framed
+      // window's button asking again is turned away: it would prepare and ask again, be refused as
+      // busy and take the words down. After the returned window's branch, which closes again. A close
+      // begun from a torn-out tab's band × holds the same mark (review R3-1).
+      if (closing || closePromptOpen || windowClosing || trialWindowSaveInProgress
+        || isClosingNoticeShown() || isTrialCloseRunning()) {
         event.preventDefault();
+        // The limit took the words down while the close goes on (review R2-2): say why this does nothing.
+        turnAwayTrialClose();
         return;
       }
       event.preventDefault();
+      // From here until this close returns (C3 R0 review R2-1, R2-2, R3-1): the words may not be up yet
+      // (the feedback question comes first) or may have been taken down by their limit, and another
+      // request, through this X or a band ×, must not prepare, ask or cancel this close.
+      const trialMark = agentWireTrialBoot() ? beginTrialClose() : undefined;
       let shouldQuitAfterSave = false;
       const approvedDrafts: ArtifactDiscardConsent = new Set();
       let trialPlan: TrialCloseResult | undefined;
+      // Set once the trial close destroyed the window; until then a shown closing notice is taken
+      // down when the window stays open (C3 R0 design §2.2 no. 2).
+      let trialClosed = false;
+      // The showing of the words this close put up (`clearClosingNotice` takes down only these).
+      let trialCloseNotice: number | undefined;
+      // Closing a window is not closing a workspace: what happens to the
+      // work in it depends on whether another window stays open.
+      let peerWindowCount = 0;
       try {
         closePromptOpen = true;
         if (!await confirmFeedbackWindowClose()) return;
@@ -2933,9 +3001,6 @@ export function useWorkspacePersist() {
         const panes = useWorkspaceListStore.getState().workspaces.flatMap((workspace) => workspace.panes);
         closePromptOpen = true;
         try {
-          // Closing a window is not closing a workspace: what happens to the
-          // work in it depends on whether another window stays open.
-          let peerWindowCount = 0;
           try {
             const fragments = await waitForWindowClose(getWindowFragments(), "peer windows");
             peerWindowCount = new Set(fragments
@@ -2957,7 +3022,13 @@ export function useWorkspacePersist() {
         }
 
         if (trialPlan) {
-          if (await confirmFeedbackWindowClose()) await closePreparedTrialWindow(trialPlan, approvedDrafts);
+          // The mark is up from the start: the feedback question can wait for a send (review R2-1).
+          if (await confirmFeedbackWindowClose()) {
+            // Putting the conversations away can take about a minute; say what is happening, in
+            // the words of the confirmation just answered (C3 R0 design §2.2 no. 2).
+            trialCloseNotice = showClosingNotice(peerWindowCount);
+            trialClosed = await closePreparedTrialWindow(trialPlan, approvedDrafts);
+          }
           return;
         }
         closePromptOpen = false;
@@ -3007,9 +3078,11 @@ export function useWorkspacePersist() {
             "warning",
           );
         } else if (trial && !(error instanceof WindowCloseTimeoutError)) {
-          useToastStore.getState().pushToast("窓を閉じませんでした。" + trialError(error), "error");
+          useToastStore.getState().pushToast(trialWindowCloseError(error), "error");
         }
       } finally {
+        // The window stays open (the close failed or timed out, which makes it a normal window again).
+        if (!trialClosed && trialCloseNotice !== undefined) clearClosingNotice(trialCloseNotice);
         try {
           if (shouldQuitAfterSave) {
             shouldQuitAfterSave = !isPreparingLayoutQuit() && await confirmFeedbackWindowClose() && !isPreparingLayoutQuit();
@@ -3022,11 +3095,12 @@ export function useWorkspacePersist() {
         } catch (error) {
           console.warn("[window-close] Failed to close this window:", error);
         } finally {
-          if (trialPlan) await cancelTrialClose(trialPlan.operation).catch(() => {});
+          if (trialPlan) await cancelPreparedTrialClose(trialPlan);
           if (closing && (!shouldQuitAfterSave || agentWireTrialBoot())) setAppShellClosing(false);
           const resumeSave = closing && !shouldQuitAfterSave && !agentWireTrialBoot();
           closing = false;
           closePromptOpen = false;
+          endTrialClose(trialMark);
           if (resumeSave) markDirty();
         }
       }
@@ -3317,7 +3391,9 @@ export function useWorkspacePersist() {
       if (!isLeader.current) return;
       const { id, cmd, args } = event.payload;
       try {
-        const result = await handleSocketCommand(cmd, args);
+        // Rust stops waiting after 30 s. Keep peer routing and leave 5 s for the reply.
+        const deadline = cmd === "pane.send_text" ? Date.now() + 25_000 : undefined;
+        const result = await handleSocketCommand(cmd, args, undefined, deadline);
         await sendSocketResponse(id, result, null);
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
@@ -3375,33 +3451,89 @@ export default function SocketListener() {
 }
 
 
-function destroyLegacyDockSource(): Promise<void> {
+function destroyLegacyDockSource(beforeConfirm?: () => void): Promise<void> {
   return legacyDockDestroying ??= (async () => {
+    // Set once the person was asked: a close that fails after they agreed says why, as any window's
+    // X does (C3 R0 check N3).
+    let asked = false;
     try {
       if (agentWireTrialBoot()) {
         const plan = await prepareTrialWindowClose();
         if (!plan) throw new Error("trial_document_unconfirmed");
-        await closePreparedTrialWindow(plan);
+        // Every way out cancels the plan: one left in Rust's single close slot would refuse every
+        // later close and workspace move until this window is reloaded.
+        try {
+          // The returned window should be empty. If its first close failed and work started in it
+          // since, that is stopped only after the person agreed, as in any window close (C3 R0 third
+          // review A).
+          const selected = trialClosePresentation(plan, useWorkspaceListStore.getState().workspaces, { kind: "window" });
+          const approvedDrafts: ArtifactDiscardConsent = new Set();
+          if (selected.targetLabels.length || hasDirtyArtifactDrafts()) {
+            // Counted, not assumed: the window that took this window's workspaces may have been closed
+            // since, which makes this the last window. Only an unreadable list counts as one other
+            // window, since that one normally stays open (C3 R0 check N2).
+            const peers = await waitForWindowClose(getWindowFragments(), "peer windows")
+              .then(fragments => new Set(fragments.map(fragment => fragment.window_label)
+                .filter(label => label && label !== windowLabel())).size)
+              .catch(() => 1);
+            asked = true;
+            // A late draft can prompt even on the first return. The DOM dialog needs input.
+            beforeConfirm?.();
+            if (!await confirmPaneClose(selected.panes, "window",
+              { peerWindowCount: peers, targetLabels: selected.targetLabels, approvedDrafts })) {
+              await keepLegacyDockWindow();
+              return;
+            }
+            // As on any window's X, say what is happening while the tabs are stopped (C3 R0 design
+            // §2.2 no. 2). A window with nothing to stop asks nothing and shows nothing.
+            showClosingNotice(peers);
+          }
+          if (!await closePreparedTrialWindow(plan, approvedDrafts)) await keepLegacyDockWindow();
+        } finally {
+          await cancelPreparedTrialClose(plan);
+        }
         return;
       }
       await setWindowCloseIntent(true);
       await setWindowCloseIntent(true, true);
     } catch (error) {
-      useToastStore.getState().pushToast(
-        "タブは移動しました。このウィンドウを閉じられませんでした。閉じる操作をやり直してください。", "warning",
-      );
+      if (asked) {
+        // A destroy that was not answered in time may still close the window, so nothing is said
+        // and the window stays closing (C3 R0 check r4 R4-0-3). Only the destroy step: a step before
+        // it that timed out asked for no destroy, so the window stays open (check r5 R5-0-1).
+        if (!(error instanceof WindowDestroyTimeoutError)) {
+          // The person agreed and the window stayed open with the work they keep using: it is a
+          // normal window again, as when they decline (C3 R0 check r4 R4-0-1).
+          await keepLegacyDockWindow();
+          useToastStore.getState().pushToast(trialWindowCloseError(error), "error");
+        }
+      } else {
+        useToastStore.getState().pushToast(
+          "タブは移動しました。このウィンドウを閉じられませんでした。閉じる操作をやり直してください。", "warning",
+        );
+      }
       throw error;
     } finally { legacyDockDestroying = undefined; }
   })();
 }
 
+/**
+ * Makes a returned window that stays open a normal window again: its new work is saved, workspaces
+ * dropped on it are taken in, and its next X is the normal one with its own confirmation (C3 R0
+ * check N1). Its returned workspaces are with the other window.
+ */
+async function keepLegacyDockWindow(): Promise<void> {
+  legacyDockReturned = false;
+  windowClosing = false;
+  await setWindowCloseIntent(false).catch(() => {});
+  setAppShellClosing(false);
+  clearClosingNotice();
+}
+
 /** Drag-only transfer. It preserves PTYs and targets the receiving window. */
 export async function transferWindowWorkspacesAndClose(toLabel: string): Promise<void> {
   if (toLabel === windowLabel() || windowClosing) return;
-  if (hasDirtyArtifactDrafts()) {
-    useToastStore.getState().pushToast(unsavedMoveNotice, "warning");
-    return;
-  }
+  if (refuseDockWithDrafts()) return;
   const finish = beginLayoutOperation();
   if (!finish) return;
   const source = windowLabel();
@@ -3410,6 +3542,7 @@ export async function transferWindowWorkspacesAndClose(toLabel: string): Promise
   setAppShellClosing(true);
   const sessions = terminalTransferSessions(buildWindowFragment("transfer").workspaces);
   const sendTransfer = useComposerStore.getState().startPaneSendTransfer(sessions);
+  let restoreInput: (() => void) | undefined;
   try {
     await windowSaveInFlight;
     await windowPublishInFlight;
@@ -3421,6 +3554,9 @@ export async function transferWindowWorkspacesAndClose(toLabel: string): Promise
     }
     await publishWindowFragment(fragment);
     if (sendTransfer.drafts().length) await awaitDetachedDockDraftReceiver(toLabel, source);
+    // After release, ownership has moved and this window cannot undo it.
+    restoreInput = blockQuitInput();
+    if (refuseDockWithDrafts()) return;
     const drafts = sendTransfer.drafts();
     if (workspaceIds.length && await (drafts.length
       ? releaseWorkspaces(source, workspaceIds, toLabel, drafts)
@@ -3436,15 +3572,19 @@ export async function transferWindowWorkspacesAndClose(toLabel: string): Promise
     useUiStore.setState({ activePaneId: null, zoomedPaneId: null });
     sendTransfer.finish(true);
     recordPerf("dock.release.resolved", source);
-    await destroyLegacyDockSource();
+    await destroyLegacyDockSource(() => {
+      restoreInput?.();
+      restoreInput = undefined;
+    });
   } catch (error) {
-    if (!legacyDockReturned) {
-      windowClosing = false;
-      await setWindowCloseIntent(false).catch(() => {});
-      setAppShellClosing(false);
-    }
+    if (!legacyDockReturned) await setWindowCloseIntent(false).catch(() => {});
     throw error;
   } finally {
+    restoreInput?.();
+    if (!legacyDockReturned) {
+      windowClosing = false;
+      setAppShellClosing(false);
+    }
     sendTransfer.finish(false);
     finish();
   }
@@ -3469,11 +3609,15 @@ function keepWindowForNewEdits(approved: ArtifactDiscardConsent): boolean {
   return true;
 }
 
-async function finishTrialWindowClose(plan: TrialCloseResult, approved: ArtifactDiscardConsent): Promise<boolean> {
+async function finishTrialWindowClose(active: { plan: TrialCloseResult }, approved: ArtifactDiscardConsent): Promise<boolean> {
   const scope = { kind: "window" } as const;
-  const snapshot = useWorkspaceListStore.getState().workspaces;
-  const owners = captureTrialCloseOwners(snapshot);
-  const receipt = await confirmTrialClose(plan.operation, wireTabs(snapshot, scope));
+  let owners = captureTrialCloseOwners(useWorkspaceListStore.getState().workspaces);
+  const windowTabs = () => wireTabs(useWorkspaceListStore.getState().workspaces, scope);
+  const receipt = await confirmFreshTrialClose(active.plan, windowTabs, () => prepareTrialClose(scope, windowTabs(), false), fresh => {
+    active.plan = fresh;
+    // A tab renamed before the fresh plan is a new object; the stop is checked against these.
+    owners = captureTrialCloseOwners(useWorkspaceListStore.getState().workspaces);
+  });
   const current = useWorkspaceListStore.getState().workspaces;
   const stopped = stoppedTrialCloseOwners(receipt, current, owners);
   const complete = receipt.phase === "complete" && stopped.length === receipt.targets.length
@@ -3494,7 +3638,9 @@ async function finishTrialWindowClose(plan: TrialCloseResult, approved: Artifact
     requireCompleteTrialClose(receipt);
     throw new Error("trial_close_targets_changed");
   }
-  await waitForWindowClose(setWindowCloseIntent(true, true), "destroy window");
+  await waitForWindowClose(setWindowCloseIntent(true, true), "destroy window").catch(error => {
+    throw error instanceof WindowCloseTimeoutError ? new WindowDestroyTimeoutError(error.message) : error;
+  });
   return true;
 }
 
@@ -3513,18 +3659,26 @@ export async function saveTrialRecoveredLayout(): Promise<void> {
   await saveTrialPublication(fragment, closeSaveSignature(fragment.workspaces));
 }
 
-export async function closePreparedTrialWindow(plan: TrialCloseResult, approvedDrafts: ArtifactDiscardConsent = new Set()): Promise<void> {
-  if (windowClosing || trialWindowSaveInProgress) throw new Error("trial_window_close_busy");
+export async function closePreparedTrialWindow(plan: TrialCloseResult, approvedDrafts: ArtifactDiscardConsent = new Set()): Promise<boolean> {
+  // A window whose workspaces went back to another window (legacy dock) is closing already: the
+  // transfer set windowClosing to keep new work out, and this close is the rest of it. It saves and
+  // stops like any other close, and stays closing if that fails, as the transfer left it.
+  const returned = windowClosing && legacyDockReturned;
+  if ((windowClosing && !returned) || trialWindowSaveInProgress) throw new Error("trial_window_close_busy");
   if (hasDirtyArtifactDrafts(undefined, approvedDrafts) && !await confirmArtifactDiscard(undefined, approvedDrafts)) {
     await cancelTrialClose(plan.operation).catch(() => {});
-    return;
+    return false;
   }
   const finish = beginLayoutOperation();
   if (!finish) throw new Error("trial_window_close_busy");
   trialWindowSaveInProgress = true;
+  // Only a window that saves the layout itself is refused by its own save while closing. A window
+  // that asks the saving window keeps every guard up (C3 R0 third review E).
+  if (hasWindowRole()) windowClosing = false;
   setAppShellClosing(true);
   const restoreInput = blockQuitInput();
   let destroyed = false;
+  const active = { plan };
   try {
     const signature = trialWindowPublications.get(plan);
     if (!signature) throw new Error("trial_close_save_unconfirmed");
@@ -3533,15 +3687,16 @@ export async function closePreparedTrialWindow(plan: TrialCloseResult, approvedD
     const before = buildWindowFragment();
     if (closeSaveSignature(before.workspaces) !== signature) throw new Error("trial_close_targets_changed");
     await saveTrialPublication(before, signature);
-    if (keepWindowForNewEdits(approvedDrafts)) return;
+    if (keepWindowForNewEdits(approvedDrafts)) return false;
     windowClosing = true;
-    destroyed = await finishTrialWindowClose(plan, approvedDrafts);
+    destroyed = await finishTrialWindowClose(active, approvedDrafts);
+    return destroyed;
   } finally {
     restoreInput();
-    if (!destroyed) await waitForWindowClose(cancelTrialClose(plan.operation), "cancel trial close").catch(() => {});
+    if (!destroyed) await waitForWindowClose(cancelTrialClose(active.plan.operation), "cancel trial close").catch(() => {});
     trialWindowSaveInProgress = false;
-    setAppShellClosing(false);
-    windowClosing = false;
+    setAppShellClosing(returned);
+    windowClosing = returned;
     finish();
   }
 }

@@ -73,6 +73,8 @@ describe("buildWatchdogQueue", () => {
     const noLog = queue([entry({ ts: new Date(NOW - 2 * MINUTE).toISOString(), sessionLogAgeMinutes: -1 })]);
     expect(fresh.queue).toEqual([]);
     expect(noLog.queue.map((item) => item.kind)).toEqual(["no_log"]);
+    const unread = queue([entry({ ts: new Date(NOW - 2 * MINUTE).toISOString(), sessionLogAgeMinutes: -1, sessionLogUnknown: true, liveState: "UNKNOWN" })]);
+    expect(unread.queue).toEqual([]);
   });
 
   it("keeps one confirmation chain when an evidence mtime changes", () => {

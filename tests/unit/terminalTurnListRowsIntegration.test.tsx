@@ -60,6 +60,7 @@ vi.mock("@xterm/xterm", () => {
     parser = {
       registerOscHandler: vi.fn(() => disposable()),
       registerCsiHandler: vi.fn(() => disposable()),
+      registerDcsHandler: vi.fn(() => disposable()),
       registerEscHandler: vi.fn(() => disposable()),
     };
     buffer = {

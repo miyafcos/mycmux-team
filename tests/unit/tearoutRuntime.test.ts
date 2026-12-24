@@ -22,11 +22,17 @@ vi.mock("@tauri-apps/api/window", async original => ({ ...await original<typeof 
 vi.mock("../../src/components/terminal/terminalCache", async (original) => ({
   ...await original<typeof import("../../src/components/terminal/terminalCache")>(), evictTerminalCache: vi.fn(),
 }));
-import { sendTearoutWorkspaces, installTearoutRuntime, tearoutTab, tearoutPane, useTearoutStore, isTearoutChild, markTearoutChildReady, visitTearoutLocation, regrabTearoutWindow, canRegrabTearoutTab, canRegrabTearoutPane, TEAROUT_SPARE_IDLE_MS } from "../../src/lib/tearout/runtime";
+import { sendTearoutWorkspaces, installTearoutRuntime, tearoutTab, tearoutPane, tearoutWorkspace, useTearoutStore, isTearoutChild, markTearoutChildReady, visitTearoutLocation, regrabTearoutWindow, canRegrabTearoutTab, canRegrabTearoutPane, TEAROUT_SPARE_IDLE_MS } from "../../src/lib/tearout/runtime";
 import { useWorkspaceListStore } from "../../src/stores/workspaceListStore";
+import { useComposerStore } from "../../src/stores/composerStore";
+import { DASHBOARD_INBOX_COLUMN_ID } from "../../src/stores/dashboardViewStore";
+import { usePeerWindowTabsStore } from "../../src/components/dashboard/peerWindowTabsStore";
+import { __resetToastStoreForTests, useToastStore } from "../../src/stores/toastStore";
 import { useSessionAttentionStore } from "../../src/stores/sessionAttentionStore";
 import { createPaneMoveRequest, executePaneMove } from "../../src/lib/paneMoveOperation";
 import { useWorkspaceLayoutStore } from "../../src/stores/workspaceLayoutStore";
+import { bundledPet } from "../../src/lib/pets";
+import { usePetSettingsStore } from "../../src/stores/petSettingsStore";
 import { useSettingsStore } from "../../src/stores/settingsStore";
 import { useUiStore } from "../../src/stores/uiStore";
 import { restoreTearoutSource, removeTearoutTab } from "../../src/lib/tearout/model";
@@ -99,6 +105,178 @@ afterEach(async () => {
   stop(); await Promise.resolve(); useSettingsStore.setState({ nativePaneTearoutEnabled: false }); });
 const item = { kind: "tab" as const, workspaceId: "source", paneId: "pane", tabId: "tab", label: "Terminal" };
 const gap = { x: 0, y: 0, width: 90, height: 30 };
+
+describe("workspace pets during native tear-out", () => {
+  const other = { ...bundledPet, id: "external:other" };
+  const spare = { ...bundledPet, id: "external:spare" };
+  const pets = usePetSettingsStore.getState;
+  const list = useWorkspaceListStore.getState;
+  const offset = { x: 10, y: 10 };
+  beforeEach(() => {
+    usePetSettingsStore.setState(usePetSettingsStore.getInitialState(), true);
+    pets().setPets([bundledPet, other]);
+    stop();
+    stop = installTearoutRuntime({ serialize: toTransferConfig, publish: async () => {} });
+    mocks.escape = false;
+    const base = mocks.invoke.getMockImplementation()!;
+    mocks.invoke.mockImplementation(async (command, args) => {
+      if (command !== "tearout_start_move") return base(command, args);
+      dispatch("mycmux://tearout-native", { ...args, phase: "end", at: Date.now(), escaped: mocks.escape, approval: null, error: null });
+    });
+  });
+  afterEach(() => usePetSettingsStore.setState(usePetSettingsStore.getInitialState(), true));
+
+  function splitSource(kind: "tab" | "pane" | "whole") {
+    const source = workspace();
+    source.pet = bundledPet.id;
+    source.color = "#337799";
+    const sibling = { ...source.panes[0].tabs[0], id: "sibling", sessionId: "pty-sibling" };
+    if (kind === "tab") source.panes[0].tabs.push(sibling);
+    if (kind === "pane") {
+      source.panes.push({ ...source.panes[0], id: "sibling-pane", tabs: [sibling], activeTabId: sibling.id, sessionId: sibling.sessionId });
+      source.splitColumns = [["pane"], ["sibling-pane"]];
+      source.columnWidths = [1, 1]; source.rowHeightsPerCol = [[1], [1]];
+    }
+    useWorkspaceListStore.setState({ workspaces: [source] });
+    return source;
+  }
+
+  function delivered(): WorkspaceConfig {
+    return mocks.emitTo.mock.calls.find(([, event]) => event.endsWith("tearout-delivery"))![2].configs[0];
+  }
+
+  async function dock(cfg: WorkspaceConfig, placement: { kind: "workspace" } | { kind: "pane"; workspaceId: string; paneId: string; index: number }) {
+    const token = crypto.randomUUID();
+    dispatch("mycmux://tearout-delivery", { token, source: "peer", configs: [cfg], placement }, "main");
+    await vi.waitFor(() => expect(mocks.emitTo).toHaveBeenCalledWith("peer", "mycmux://tearout-receipt",
+      expect.objectContaining({ token, ok: true })));
+    dispatch("mycmux://tearout-finalize", { token, source: "peer" }, "main");
+  }
+
+  it("selects a free pet for a tab while the original workspace keeps its pet", async () => {
+    const source = splitSource("tab");
+    await tearoutTab(item, gap, offset);
+    expect(list().getWorkspace(source.id)?.pet).toBe(bundledPet.id);
+    expect(delivered().id).not.toBe(source.id);
+    expect(delivered().pet).toBe(other.id);
+    expect(delivered().color).toBe(source.color);
+    expect(pets().petRandomBag?.remaining).toEqual([]);
+  });
+
+  it("avoids the pets of every workspace, not only the source", async () => {
+    const source = splitSource("tab");
+    pets().setPets([bundledPet, other, spare]);
+    useWorkspaceListStore.setState({ workspaces: [source, { ...workspace("neighbor"), panes: [], pet: other.id }] });
+    await tearoutTab(item, gap, offset);
+    expect(delivered().pet).toBe(spare.id);
+  });
+
+  it.each([1, 2])("keeps the new pet through a child round trip for a pane with %i tab(s), rerolling a conflict", async count => {
+    const source = splitSource("pane");
+    if (count === 2) source.panes[0].tabs.push({ ...source.panes[0].tabs[0], id: "two", sessionId: "pty-two" });
+    await tearoutPane({ kind: "pane", workspaceId: source.id, paneId: "pane", label: "Group", tabCount: count }, gap, offset);
+    const cfg = delivered();
+    expect(cfg.pet).toBe(other.id);
+    expect(cfg.detached).toBe(false);
+    const parent = list().workspaces;
+    useWorkspaceListStore.setState({ workspaces: [] });
+    restoreWorkspaceConfigs([cfg]);
+    const returned = toTransferConfig(list().getWorkspace(cfg.id)!);
+    expect(returned.pet).toBe(other.id);
+    pets().setPets([bundledPet, other, spare]);
+    useWorkspaceListStore.setState({ workspaces: [...parent, { ...workspace("neighbor"), panes: [], pet: other.id }] });
+    await dock(returned, { kind: "workspace" });
+    expect(list().getWorkspace(cfg.id)?.pet).toBe(spare.id);
+    expect(list().getWorkspace(cfg.id)?.panes[0].tabs).toHaveLength(count);
+  });
+
+  it("keeps the detached pet on explicit new-workspace return if it is still free", async () => {
+    splitSource("tab");
+    await tearoutTab(item, gap, offset);
+    pets().setPets([bundledPet, other, spare]);
+    await dock(delivered(), { kind: "workspace" });
+    expect(list().getWorkspace(delivered().id)?.pet).toBe(other.id);
+    expect(list().workspaces).toHaveLength(2);
+    expect(toTransferConfig(list().getWorkspace(delivered().id)!).detached_from).toBeUndefined();
+  });
+
+  it("rerolls a copied pet from a previous release on a new-workspace drop, even if the origin still exists", async () => {
+    splitSource("tab");
+    await tearoutTab(item, gap, offset);
+    const old = { ...delivered(), pet: bundledPet.id };
+    await dock(old, { kind: "workspace" });
+    expect(list().getWorkspace(old.id)?.pet).toBe(other.id);
+    expect(list().getWorkspace("source")?.pet).toBe(bundledPet.id);
+  });
+
+  it("keeps the destination pet on a pane drop and releases the detached pet for the next draw", async () => {
+    splitSource("tab");
+    await tearoutTab(item, gap, offset);
+    expect(pets().petRandomBag?.remaining).toEqual([]);
+    await dock(delivered(), { kind: "pane", workspaceId: "source", paneId: "pane", index: 1 });
+    expect(list().workspaces).toHaveLength(1);
+    expect(list().getWorkspace("source")?.pet).toBe(bundledPet.id);
+    expect(pets().petRandomBag?.remaining).toEqual([other.id]);
+  });
+
+  it.each(["tab", "workspace"])("keeps a whole workspace's identity and pet on a round trip via %s", async kind => {
+    const source = splitSource("whole");
+    if (kind === "tab") await tearoutTab(item, gap, offset);
+    else await tearoutWorkspace(source.id, gap, offset);
+    expect(delivered()).toMatchObject({ id: source.id, pet: bundledPet.id });
+    useWorkspaceListStore.setState({ workspaces: [{ ...workspace("neighbor"), panes: [], pet: bundledPet.id }] });
+    await dock(delivered(), { kind: "workspace" });
+    expect(list().getWorkspace(source.id)?.pet).toBe(bundledPet.id);
+  });
+
+  it("keeps duplicates during startup and interrupted startup recovery without touching the saved bag", async () => {
+    splitSource("tab");
+    await tearoutTab(item, gap, offset);
+    const cfg = { ...delivered(), pet: bundledPet.id };
+    const parent = list().workspaces;
+    const before = structuredClone(pets().petRandomBag);
+    restoreWorkspaceConfigs([cfg]);
+    expect(list().workspaces.map(ws => ws.pet)).toEqual([bundledPet.id, bundledPet.id]);
+    useWorkspaceListStore.setState({ workspaces: parent });
+    restoreWorkspaceConfigs([{ ...cfg, preserve_workspace_identity: true }], { dockDetached: true });
+    expect(list().workspaces.map(ws => ws.pet)).toEqual([bundledPet.id, bundledPet.id]);
+    expect(pets().petRandomBag).toEqual(before);
+  });
+
+  it("leaves both the original pet and the draw history untouched on Escape", async () => {
+    const source = splitSource("tab");
+    pets().setPetRandomBag({ version: 1, candidates: [bundledPet.id, other.id], remaining: [other.id] });
+    const before = structuredClone(pets().petRandomBag);
+    mocks.escape = true;
+    await tearoutTab(item, gap, offset);
+    expect(list().getWorkspace(source.id)?.pet).toBe(bundledPet.id);
+    expect(list().getWorkspace(source.id)?.panes[0].tabs).toHaveLength(2);
+    expect(pets().petRandomBag).toEqual(before);
+  });
+
+  it.each([["choose", null], ["fixed", other.id], ["random-repeat", bundledPet.id]] as const)(
+    "honors %s on detach and return without applying the no-repeat rule", async (mode, expected) => {
+      splitSource("tab");
+      pets().setPetNewWorkspaceMode(mode);
+      pets().setPetFixedId(other.id);
+      const random = vi.spyOn(Math, "random").mockReturnValue(0);
+      try { await tearoutTab(item, gap, offset); } finally { random.mockRestore(); }
+      expect(delivered().pet).toBe(expected);
+      await dock(delivered(), { kind: "workspace" });
+      expect(list().getWorkspace(delivered().id)?.pet).toBe(expected ?? undefined);
+    },
+  );
+
+  it("allows a repeated assignment when no other pet is available", async () => {
+    splitSource("tab");
+    pets().setPets([bundledPet]);
+    await tearoutTab(item, gap, offset);
+    expect(delivered().pet).toBe(bundledPet.id);
+    await dock(delivered(), { kind: "workspace" });
+    expect(list().getWorkspace(delivered().id)?.pet).toBe(bundledPet.id);
+  });
+});
+
 describe("review settled reservation recovery", () => {
   const flush = async () => { for (let n = 0; n < 40; n++) await Promise.resolve(); };
   const receivedConfig = (id: string) => {
@@ -1902,6 +2080,85 @@ it.each([false, true])("regrabs received agent tabs without publishing context, 
   expect(mocks.invoke.mock.calls.some(([cmd]) => cmd === "publish_savepoint")).toBe(false);
   expect(mocks.invoke).toHaveBeenCalledWith("tearout_restore_geometry", { label: "main", geometry: { x: 0, y: 0, width: 600, height: 400 } });
   expect(useWorkspaceListStore.getState().workspaces[0].panes[0].tabs[0]).toMatchObject({ id: "tab", sessionId: "pty-original" });
+});
+
+describe("unsent messages in a returning window", () => {
+  const inbox = DASHBOARD_INBOX_COLUMN_ID;
+  const id = "pty-original";
+  const image = new File(["image"], "unsent.png", { type: "image/png" });
+  function dock() {
+    dispatch("mycmux://tearout-outgoing", { token: "dock", deliveryToken: "return", requester: "parent",
+      approval: { receiver: "peer", token: "painted", target: { kind: "workspace" } } }, "main");
+  }
+  afterEach(() => {
+    useComposerStore.setState(useComposerStore.getInitialState());
+    usePeerWindowTabsStore.getState().acceptIndex([]);
+    __resetToastStoreForTests();
+  });
+
+  it.each([
+    ["inbox text", inbox, "受信箱"],
+    ["inbox image", inbox, "画像"],
+    ["column image", id, "画像"],
+    ["column text", id, "会話"],
+  ])("keeps the source and warns before transferring %s with the dashboard closed", async (kind, session, reason) => {
+    const store = useComposerStore.getState();
+    if (kind.endsWith("image")) store.setDashboardImages(session, [image]);
+    else store.setDraft(session, "unsent text");
+    dock();
+    await vi.waitFor(() => expect(tearoutOperationBusy()).toBe(false));
+    expect(mocks.invoke.mock.calls.some(([command]) => command === "tearout_prepare")).toBe(false);
+    expect(mocks.emitTo).toHaveBeenCalledWith("parent", "mycmux://tearout-receipt", expect.objectContaining({
+      token: "dock", ok: false, refusal: { kind: "unsaved", pre_ownership: true, source: "main", deliveryToken: "return" },
+    }));
+    expect(useToastStore.getState().transferReservationNotice?.message).toContain(reason);
+    expect(useWorkspaceListStore.getState().workspaces).toEqual([workspace()]);
+    if (kind.endsWith("image")) expect(useComposerStore.getState().dashboardImagesBySession[session][0]).toBe(image);
+    else expect(useComposerStore.getState().draftBySession[session]).toBe("unsent text");
+  });
+
+  it("keeps an inbox recipient even before the user starts typing", () => {
+    useComposerStore.getState().addMentionToken(inbox, { kind: "working-all", labelSnapshot: "all" });
+    dock();
+    expect(useToastStore.getState().transferReservationNotice?.message).toContain("受信箱に宛先");
+    expect(useComposerStore.getState().mentionTokensBySession[inbox]).toHaveLength(1);
+  });
+
+  it("waits for a dashboard send that could restore a failed draft", () => {
+    useComposerStore.getState().setPendingSend(id, Symbol(), "drafting");
+    dock();
+    expect(useToastStore.getState().transferReservationNotice?.message).toContain("送信中");
+    expect(mocks.invoke.mock.calls.some(([command]) => command === "tearout_prepare")).toBe(false);
+  });
+
+  it.each(["committed", "cleaned"])("rolls back if a draft arrives while waiting for %s", async phase => {
+    const invoke = mocks.invoke.getMockImplementation()!;
+    mocks.invoke.mockImplementation(async (command, args) => {
+      if (command === "tearout_phase" && args.phase === phase) useComposerStore.getState().setDashboardImages(id, [image]);
+      return invoke(command, args);
+    });
+    dock();
+    await vi.waitFor(() => expect(mocks.invoke).toHaveBeenCalledWith("tearout_forget", { id: "return" }));
+    expect(mocks.invoke).toHaveBeenCalledWith("tearout_phase", { id: "return", phase: "rolled_back" });
+    expect(mocks.invoke.mock.calls.some(([command]) => command === "tearout_retire")).toBe(false);
+    expect(useWorkspaceListStore.getState().workspaces).toEqual([workspace()]);
+    expect(useComposerStore.getState().dashboardImagesBySession[id][0]).toBe(image);
+    expect(useToastStore.getState().transferReservationNotice?.message).toContain("画像");
+  });
+
+  it("protects a local image for a peer column without blocking on closed tabs", async () => {
+    usePeerWindowTabsStore.getState().acceptIndex([{ window_label: "peer", pending: false, workspaces: [{
+      id: "other", name: "Other", panes: [{ id: "other-pane", tabs: [
+        { tab_id: "other-tab", session_id: "pty-other", agent_id: "shell", pty_alive: true },
+      ] }],
+    }] }]);
+    useComposerStore.getState().setDashboardImages("pty-other", [image]);
+    dock();
+    expect(useToastStore.getState().transferReservationNotice?.message).toContain("画像");
+    usePeerWindowTabsStore.getState().acceptIndex([]);
+    dock();
+    await vi.waitFor(() => expect(mocks.invoke).toHaveBeenCalledWith("tearout_retire", expect.objectContaining({ transferId: "return" })));
+  });
 });
 
 describe("editor R2 draft during transfer", () => {

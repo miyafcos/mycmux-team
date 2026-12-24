@@ -48,6 +48,17 @@ describe("getLiveEvents", () => {
     expect(mocks.invoke).toHaveBeenCalledWith("get_live_events", { ptySessionIds: ["pane-1"], limit: LIVE_EVENT_LIMIT });
   });
 
+  it("marks the first row of a slice that has older records before it", async () => {
+    const rows = [{ eventId: "a" }, { eventId: "b" }];
+    mocks.invoke.mockResolvedValueOnce([
+      { ptySessionId: "cut", olderOmitted: true, events: rows },
+      { ptySessionId: "whole", events: rows },
+    ] as never);
+    const [cut, whole] = await getLiveEvents(["cut", "whole"]);
+    expect(cut.events.map((event) => event.olderOmitted)).toEqual([true, undefined]);
+    expect(whole.events[0].olderOmitted).toBeUndefined();
+  });
+
   it("keeps the list window small and the detail window deep", () => {
     expect(LIVE_EVENT_LIST_LIMIT).toBe(12);
     expect(LIVE_EVENT_DETAIL_LIMIT).toBe(200);

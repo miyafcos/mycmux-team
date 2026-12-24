@@ -1,6 +1,6 @@
 # エージェント連携
 
-設定 → AI の「Claude Code スキル」の直後に、Claude Code・Codex・Grok の hook の状態を表示する。
+設定 → 連携とシステム → エージェント連携とスキルの「Claude Code スキル」の上に、Claude Code・Codex・Grok の hook の状態を表示する。
 
 | 状態 | 意味 |
 | --- | --- |
@@ -10,6 +10,8 @@
 | 直す必要があります | 重複、欠け、呼び先の違い、Codex の未許可、または読み取れない設定形式がある |
 
 「入れる」「直す」は選択したエージェントの設定だけを更新する。「外す」は確認を 1 回挟み、自分の group だけを外す。helper ファイルは削除しない。自分以外の handler が 1 個でも混ざった group は残す。
+
+Claude Code の連携は `~/.claude/settings.json` に加え、`~/.claude-codex/config` フォルダがあるときはその `settings.json` にも同じ hook を同じ手順で入れる。フォルダは作らない。状態はどちらか一方でも欠けると「直す必要があります」になり、「外す」は両方から外す。
 
 状態は `~/.mycmux/agent-hooks-state.json` に保存する。`version: 2` と `providers.<claude|codex|grok>.enabled` を持つ。旧形式の `enabled` は 3 エージェント共通として読み、設定画面で変更すると v2 に移す。起動時の処理もエージェントごとの値を守り、外した hook を入れ直さない。状態ファイルの形式が壊れている場合は処理を失敗として返し、全員を有効に戻さない。
 

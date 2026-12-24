@@ -114,7 +114,7 @@ pub(crate) fn locate_codex_transcript(
     let expected_cwd = norm_slashes(cwd).to_lowercase();
     let mut candidates = paths.into_iter().filter_map(|path| {
         let meta = read_codex_session_meta(&path).ok()?;
-        if meta.id != meta.root_session_id || meta.cwd.as_deref().map(norm_slashes).map(|value| value.to_lowercase()).as_deref() != Some(expected_cwd.as_str()) {
+        if !meta.automatic_candidate || meta.id != meta.root_session_id || meta.cwd.as_deref().map(norm_slashes).map(|value| value.to_lowercase()).as_deref() != Some(expected_cwd.as_str()) {
             return None;
         }
         Some((fs::metadata(&path).and_then(|value| value.modified()).ok()?, path, meta.id))
@@ -147,7 +147,7 @@ pub(crate) fn locate_agent_transcript(
 /// that merely lacks its newline is NOT torn — savepoint bundles are written that
 /// way at rest, and dropping it would silently lose the last conversation turn.
 /// Parseability, not the newline, is what separates the two cases.
-fn copy_complete_jsonl_records<R: BufRead, W: Write>(reader: &mut R, writer: &mut W) -> Result<(), String> {
+fn copy_complete_jsonl_records<R: BufRead, W: Write>(reader: &mut R, writer: &mut W, session_id: Option<&str>) -> Result<(), String> {
     let mut line = String::new();
     loop {
         line.clear();
@@ -155,7 +155,11 @@ fn copy_complete_jsonl_records<R: BufRead, W: Write>(reader: &mut R, writer: &mu
             return Ok(());
         }
         let terminated = line.ends_with('\n');
-        if serde_json::from_str::<serde_json::Value>(line.trim_end()).is_ok() {
+        if let Ok(record) = serde_json::from_str::<serde_json::Value>(line.trim_end()) {
+            // Replace only the id text so the rest of the record stays byte for byte.
+            if let (Some(new_id), Some(old_id)) = (session_id, record.get("sessionId").and_then(serde_json::Value::as_str)) {
+                line = line.replace(&format!("\"sessionId\":\"{old_id}\""), &format!("\"sessionId\":\"{new_id}\""));
+            }
             writer.write_all(line.as_bytes()).map_err(|error| format!("Failed to write transcript: {error}"))?;
             if !terminated {
                 writer.write_all(b"\n").map_err(|error| format!("Failed to write transcript: {error}"))?;
@@ -168,11 +172,22 @@ fn copy_complete_jsonl_records<R: BufRead, W: Write>(reader: &mut R, writer: &mu
 }
 
 pub(crate) fn copy_claude_transcript(transcript: &Path, target: &Path) -> Result<(), String> {
+    write_claude_transcript(transcript, target, None)
+}
+
+/// A copy that becomes its own conversation. The session list trusts the
+/// `sessionId` in the records over the file name, so a verbatim copy would be
+/// merged with its source.
+pub(crate) fn clone_claude_transcript(transcript: &Path, target: &Path, new_session_id: &str) -> Result<(), String> {
+    write_claude_transcript(transcript, target, Some(new_session_id))
+}
+
+fn write_claude_transcript(transcript: &Path, target: &Path, session_id: Option<&str>) -> Result<(), String> {
     let source = crate::transcript_io::TranscriptFile::open("agent_transcript", transcript).map_err(|error| format!("Failed to open {}: {error}", transcript.display()))?;
     let mut reader = BufReader::new(source);
     crate::util::atomic_write::AtomicWrite::new("Claude transcript clone", format!("Failed to install {}", target.display()))
         .create_parents()
-        .write_with(target, |temp_file| copy_complete_jsonl_records(&mut reader, temp_file))
+        .write_with(target, |temp_file| copy_complete_jsonl_records(&mut reader, temp_file, session_id))
 }
 
 pub(crate) fn import_codex_transcript(transcript: &Path, sessions_root: &Path, expected_session_id: &str, resolved_cwd: &str) -> Result<String, String> {
@@ -207,7 +222,69 @@ pub(crate) fn import_codex_transcript(transcript: &Path, sessions_root: &Path, e
         .write_with(&target, |temp_file| {
             serde_json::to_writer(&mut *temp_file, &session_meta).map_err(|error| format!("Failed to write Codex session metadata: {error}"))?;
             temp_file.write_all(b"\n").map_err(|error| format!("Failed to write Codex transcript import: {error}"))?;
-            copy_complete_jsonl_records(&mut reader, temp_file)
+            copy_complete_jsonl_records(&mut reader, temp_file, None)
         })?;
     Ok(import_id)
+}
+
+#[cfg(test)]
+mod samehome_savepoint_tests {
+    use super::*;
+    use std::time::{Duration, UNIX_EPOCH};
+
+    const CWD: &str = "C:/work";
+
+    fn rollout(root: &Path, originator: &str, time: u64, complete: bool) -> (PathBuf, String) {
+        let id = Uuid::new_v4().to_string();
+        let path = root.join(format!("rollout-example-{id}.jsonl"));
+        let mut line = serde_json::json!({"type":"session_meta","payload":{
+            "id":id, "session_id":id, "cwd":CWD, "originator":originator, "source":"vscode"
+        }}).to_string();
+        if complete { line.push('\n'); }
+        fs::write(&path, line).unwrap();
+        fs::File::options().write(true).open(&path).unwrap()
+            .set_modified(UNIX_EPOCH + Duration::from_secs(1_750_000_000 + time)).unwrap();
+        (path, id)
+    }
+
+    #[test]
+    fn a_newer_conversation_in_the_same_folder_does_not_take_the_terminal_savepoint() {
+        let root = tempfile::tempdir().unwrap();
+        let tty = rollout(root.path(), "codex-tui", 1, true);
+        rollout(root.path(), "mycmux", 20, true);
+        assert_eq!(locate_codex_transcript(root.path(), CWD, None).unwrap(), tty);
+    }
+
+    #[test]
+    fn no_terminal_record_keeps_the_existing_not_found_error() {
+        let root = tempfile::tempdir().unwrap();
+        let missing = locate_codex_transcript(root.path(), CWD, None).unwrap_err();
+        rollout(root.path(), "mycmux", 20, true);
+        assert_eq!(locate_codex_transcript(root.path(), CWD, None).unwrap_err(), missing);
+    }
+
+    #[test]
+    fn an_explicit_conversation_id_still_wins() {
+        let root = tempfile::tempdir().unwrap();
+        let requested = rollout(root.path(), "mycmux", 1, true);
+        rollout(root.path(), "codex-tui", 20, true);
+        assert_eq!(locate_codex_transcript(root.path(), CWD, Some(&requested.1)).unwrap(), requested);
+    }
+
+    #[test]
+    fn vscode_and_similar_originator_names_are_still_candidates() {
+        let root = tempfile::tempdir().unwrap();
+        for (i, name) in ["mycmux-extra", "MyCmux", "vscode"].iter().enumerate() {
+            let record = rollout(root.path(), name, i as u64 * 10, true);
+            assert_eq!(locate_codex_transcript(root.path(), CWD, None).unwrap(), record);
+        }
+    }
+
+    #[test]
+    fn an_unfinished_header_cannot_win_automatic_selection() {
+        let root = tempfile::tempdir().unwrap();
+        let tty = rollout(root.path(), "codex-tui", 1, true);
+        rollout(root.path(), "codex-tui", 20, false);
+        assert_eq!(locate_codex_transcript(root.path(), CWD, None).unwrap(), tty);
+    }
 }

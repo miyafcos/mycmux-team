@@ -5,6 +5,8 @@ import { terminalTurnStrings } from "./terminalTurnStrings";
 import { TERMINAL_SEARCH_EVENT } from "./terminalSearchEvents";
 import { terminalPaneStrings } from "../workspace/terminalPaneStrings";
 import { beginTerminalHistoryRequest, isTerminalHistoryRequestCurrent, useTerminalHistoryRequestCancellation } from "./terminalHistoryRequests";
+import { AGENT_DISPLAY_NAMES, isRecordlessAgentKind, normalizeDisplayAgentKind } from "../../lib/agentDisplayKind";
+import { usePaneMetadataStore } from "../../stores/paneMetadataStore";
 
 export const TERMINAL_HISTORY_EVENT = "mycmux:terminal-history";
 export const TERMINAL_HISTORY_FOCUS_EVENT = "mycmux:terminal-history-focus";
@@ -28,21 +30,23 @@ export function TerminalHistoryEntry({ sessionId, visible = true, searchTitle, v
   context.current = { sessionId, visible };
   useTerminalHistoryRequestCancellation(sessionId, visible);
   const [availability, setAvailability] = useState<{
-    sessionId: string; available: boolean;
+    sessionId: string; available: boolean; grok: boolean;
   } | null>(null);
+  // A mapping left by an earlier CLI in this pane is not this CLI's conversation.
+  const liveKind = usePaneMetadataStore((state) => sessionId ? state.volatileMetadata[sessionId]?.liveAgentKind : undefined);
+  const recordlessKind = isRecordlessAgentKind(liveKind) ? normalizeDisplayAgentKind(liveKind) : null;
 
   useEffect(() => {
     if (!enabled || !visible || !sessionId) return;
     let disposed = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const check = async (): Promise<void> => {
-      let available = false;
+      let mapping: AgentSessionMapping | undefined;
       try {
-        const mappings = await readAgentSessionMappings([sessionId]);
-        available = hasExactHistoryMapping(mappings?.[sessionId]);
+        mapping = (await readAgentSessionMappings([sessionId]))?.[sessionId];
       } catch { /* Unavailable is explicit; mapping errors never choose another conversation. */ }
       if (disposed) return;
-      setAvailability({ sessionId, available });
+      setAvailability({ sessionId, available: hasExactHistoryMapping(mapping), grok: mapping?.agent_kind === "grok" });
       timer = setTimeout(() => { void check(); }, HISTORY_MAPPING_POLL_MS);
     };
     void check();
@@ -51,14 +55,16 @@ export function TerminalHistoryEntry({ sessionId, visible = true, searchTitle, v
 
   if (!visible) return null;
   const checked = availability?.sessionId === sessionId;
-  const history = enabled && checked && availability?.available;
+  const history = !recordlessKind && enabled && checked && availability?.available;
+  const unsupported = recordlessKind ? terminalTurnStrings.historyUnsupported(AGENT_DISPLAY_NAMES[recordlessKind])
+    : checked && availability?.grok ? terminalTurnStrings.historyGrok : null;
   const menu = variant === "menu";
   const disabled = !sessionId || menu && !history;
   const label = menu || history ? terminalTurnStrings.openPanel : terminalPaneStrings.searchTerminal;
   return <button type="button" className={menu ? "pane-history-menu-button" : "pane-action-btn"} role={menu ? "menuitem" : undefined} data-terminal-magnifier="true"
     data-terminal-magnifier-destination={menu || history ? "history" : "terminal"}
     aria-label={label} aria-disabled={disabled}
-    title={menu && !history ? !enabled ? terminalTurnStrings.historyDisabled : checked ? terminalTurnStrings.historyUnlinked : terminalTurnStrings.historyChecking : !sessionId ? terminalPaneStrings.searchUnavailable : history ? label : searchTitle ?? label}
+    title={menu && !history ? unsupported ?? (!enabled ? terminalTurnStrings.historyDisabled : checked ? terminalTurnStrings.historyUnlinked : terminalTurnStrings.historyChecking) : !sessionId ? terminalPaneStrings.searchUnavailable : history ? label : searchTitle ?? label}
     style={menu ? { display: "block", width: "100%", border: 0, background: "transparent", font: "inherit", textAlign: "left", padding: "6px 12px", color: disabled ? "var(--cmux-text-tertiary)" : "var(--cmux-text)", opacity: disabled ? 0.55 : 1, cursor: disabled ? "default" : "pointer" } : { flexShrink: 0, opacity: disabled ? 0.55 : 1 }}
     onMouseEnter={event => { if (menu && !disabled) event.currentTarget.style.background = "var(--cmux-hover)"; }}
     onMouseLeave={event => { if (menu) event.currentTarget.style.background = "transparent"; }}
@@ -73,8 +79,8 @@ export function TerminalHistoryEntry({ sessionId, visible = true, searchTitle, v
       if (!isTerminalHistoryRequestCurrent(request)) return;
       const dispatch = (mapping?: AgentSessionMapping) => {
         if (!isTerminalHistoryRequestCurrent(request) || context.current.sessionId !== sessionId || !context.current.visible) return;
-        const history = useSettingsStore.getState().showTerminalHistoryButton && hasExactHistoryMapping(mapping);
-        setAvailability({ sessionId, available: hasExactHistoryMapping(mapping) });
+        const history = !recordlessKind && useSettingsStore.getState().showTerminalHistoryButton && hasExactHistoryMapping(mapping);
+        setAvailability({ sessionId, available: hasExactHistoryMapping(mapping), grok: mapping?.agent_kind === "grok" });
         if (menu && !history) return;
         window.dispatchEvent(new CustomEvent(history ? TERMINAL_HISTORY_EVENT : TERMINAL_SEARCH_EVENT, {
           detail: history ? { sessionId, request } : { sessionId },

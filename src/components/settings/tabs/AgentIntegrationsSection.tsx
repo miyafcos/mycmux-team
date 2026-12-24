@@ -3,12 +3,15 @@ import {
   agentHooksSet, agentHooksStatus,
   type AgentHooksStatus, type HookProvider,
 } from "../../../lib/agentHooksApi";
+import { AGENT_DISPLAY_NAMES } from "../../../lib/agentDisplayKind";
 
 const copy = {
   title: "エージェント連携",
-  lead: "エージェントごとに連携を選べます。連携を入れると、状態を mycmux に知らせる仕組み（hook）が設定ファイルに追加され、作業中か、完了したか、質問があるかを確認できます。",
+  lead: "エージェントごとに連携を選べます。連携を入れると、状態を mycmux に知らせる仕組み（hook）が設定ファイルに追加され、作業中か、完了したか、質問があるかを確認できます。claude-codex の設定フォルダがある場合、Claude Code の連携はその設定ファイルにも入り、外すと両方から外れます。",
   codexTrustHelp: "Codex の入力欄に /hooks と入力し、mycmux の hook を確認して許可してください。許可したら Codex のタブを開き直してください。",
-  agents: { claude: "Claude Code", codex: "Codex", grok: "Grok" },
+  grokTrustHelp: "Grok は、フォルダを信頼するまで状態を知らせません。Grok のタブに信頼の確認が出たら、内容を読んで答えてください。",
+  agents: { claude: AGENT_DISPLAY_NAMES.claude, codex: AGENT_DISPLAY_NAMES.codex, grok: AGENT_DISPLAY_NAMES.grok },
+  agyNote: `${AGENT_DISPLAY_NAMES.antigravity} は連携の対象外です。状態は画面と実行中の処理から推定します。`,
   labels: { installed: "入っています", disabled: "外しています", unavailable: "使えません", "needs-repair": "直す必要があります" },
   reasons: {
     duplicate: "同じ hook が 2 つ以上あります",
@@ -81,6 +84,7 @@ export function AgentIntegrationsSection() {
     }}>
       <h3 style={{ margin: 0, fontSize: "var(--cmux-font-size-md)" }}>{copy.title}</h3>
       <p style={{ margin: 0 }}>{copy.lead}</p>
+      <p style={{ margin: 0 }}>{copy.agyNote}</p>
       {!status && !error && <div role="status">{copy.buttons.loading}</div>}
       {status?.providers.map((entry) => (
         <div key={entry.provider} role="group" aria-label={copy.agents[entry.provider]} style={{
@@ -89,9 +93,11 @@ export function AgentIntegrationsSection() {
           <strong>{copy.agents[entry.provider]}</strong>
           <span>{copy.labels[entry.state]}</span>
           {entry.state === "needs-repair" && <span>{copy.reasons[entry.reason]}</span>}
+          {entry.file && <span>{entry.file}</span>}
           {entry.provider === "codex" && entry.state === "needs-repair" && entry.reason === "untrusted" && (
             <p style={{ flexBasis: "100%", margin: 0 }}>{copy.codexTrustHelp}</p>
           )}
+          {entry.provider === "grok" && entry.enabled && <p style={{ flexBasis: "100%", margin: 0 }}>{copy.grokTrustHelp}</p>}
           {entry.state !== "installed" && !(entry.state === "needs-repair" && entry.reason === "untrusted") && (
             <button style={buttonStyle} disabled={busy || confirm !== null} onClick={() => void run(entry.provider, true)}>
               {entry.state === "needs-repair" ? copy.buttons.repair : copy.buttons.enable}

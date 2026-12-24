@@ -22,6 +22,7 @@ import {
 import { useComposerStore } from "../../stores/composerStore";
 import { useWorkOrderStore, type WorkOrderContractState } from "../../stores/workOrderStore";
 import type { DashboardCardModel } from "./dashboardModel";
+import { AGENT_DISPLAY_NAMES } from "../../lib/agentDisplayKind";
 import { dashboardStrings } from "./dashboardStrings";
 import {
   buildContractDraft,
@@ -485,6 +486,7 @@ export function WorkOrderContract({
     ? entry
     : initialState(sourceSignature, inferredDraft, {}, 0, "preparing");
   const coverage = coverageFor(state.draft, candidates, state.preview);
+  const executorName = AGENT_DISPLAY_NAMES[card.agentKind === "none" ? "codex" : card.agentKind];
   const problem = integratorProblem(state.draft);
   const cwd = card.metadata?.cwd ?? null;
   const missingSources = coverage.missing > 0 || coverage.failed > 0;
@@ -680,7 +682,7 @@ export function WorkOrderContract({
           onClose={() => setOpenRoleId(null)}
           onChoose={(role) => setRole(pendingParticipant.logicalSessionId, role)}
         /> : null}
-        <small title={dashboardStrings.contractExecutionDetail(card.agentKind === "none" ? "codex" : card.agentKind)} aria-label={dashboardStrings.contractExecutionDetail(card.agentKind === "none" ? "codex" : card.agentKind)}>{card.agentKind === "none" ? "codex" : card.agentKind}</small>
+        <small title={dashboardStrings.contractExecutionDetail(executorName)} aria-label={dashboardStrings.contractExecutionDetail(executorName)}>{executorName}</small>
       </dd>
       <dt className="cmux-dashboard-sr-only" title={dashboardStrings.contractReferenceLabel} aria-label={dashboardStrings.contractReferenceLabel} /><dd className="cmux-dashboard-contract-mono" title={dashboardStrings.contractReferenceLabel}>{reference === dashboardStrings.contractReferencePending || reference === dashboardStrings.contractReferenceRefreshing ? <DashboardStatusMark state="running" label={reference} /> : reference}</dd>
       <dt className="cmux-dashboard-sr-only" title={dashboardStrings.contractWrite} aria-label={dashboardStrings.contractWrite} /><dd title={[dashboardStrings.contractWrite, writeText, dashboardStrings.contractBranchProtection].join(" · ")}>{state.phase === "preparing" || state.phase === "refreshing" || !writeTarget ? <DashboardStatusMark state="running" label={writeText} /> : writeUnavailable ? <DashboardStatusMark state="error" label={writeText} /> : <DashboardGlyph icon={Info} label={writeText} />}<span className="cmux-dashboard-sr-only" title={dashboardStrings.contractBranchProtection} aria-label={dashboardStrings.contractBranchProtection} /></dd>

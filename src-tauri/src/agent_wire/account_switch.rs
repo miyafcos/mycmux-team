@@ -1,3 +1,4 @@
+use super::slots::AgentKind;
 use super::{Coordinator, Lifecycle, PlacementRef};
 use crate::commands::window::{all_window_labels, is_valid_child_window_label};
 use serde_json::json;
@@ -76,19 +77,34 @@ impl AccountSwitch {
     }
 
     pub(crate) fn finish_switch<T>(
-        &self, result: Result<T, String>, account_changed: impl FnOnce(),
+        &self, result: Result<T, String>, account_changed: impl FnOnce(&'static str, bool),
     ) -> Result<T, String> {
-        self.lease.finish_switch(result, account_changed)
+        // Unchanged outcomes never emit. An error that does emit means that
+        // the CLI could not confirm which login it left in place.
+        let uncertain = result.is_err();
+        self.lease.finish_switch(result, |agent| account_changed(agent, uncertain))
+    }
+
+    /// For a switcher whose results the shared account API's table does not describe (Gemini).
+    pub(crate) fn finish_switch_as<T>(
+        &self, result: Result<T, String>, outcome: super::SwitchOutcome, account_changed: impl FnOnce(&'static str, bool),
+    ) -> Result<T, String> {
+        self.lease.finish_switch_as(result, outcome, |agent| {
+            account_changed(agent, outcome == super::SwitchOutcome::Unknown)
+        })
     }
 }
 
 impl Lifecycle {
-    fn begin_draft_flush(
+    pub(super) fn begin_draft_flush(
         &self, labels: &BTreeSet<String>,
     ) -> Result<(BTreeMap<String, Uuid>, Option<oneshot::Receiver<bool>>), &'static str> {
         let mut state = self.coordinator.lock();
         let data = state.store.as_ref().ok_or("trial_store_unavailable")?.view()?;
-        if !data.conversations.values().any(|row| !row.archived && Some(row.account) == data.visible_account()) {
+        // Only the switching agent's conversations need their drafts saved first.
+        let in_scope = |agent: AgentKind| self.agent.map_or(true, |switching| switching == agent);
+        if !data.conversations.values().any(|row| !row.archived && in_scope(row.agent))
+        {
             return Ok((BTreeMap::new(), None));
         }
         let windows = state.placements.stop_window_revisions().ok_or(UNCONFIRMED)?;
@@ -126,6 +142,15 @@ mod tests {
 
     #[test]
     fn c2ff_002_waits_for_both_windows_to_confirm_their_saved_drafts() {
+        check_draft_flush(false);
+    }
+
+    #[test]
+    fn samehome_waits_for_both_windows_to_confirm_drafts_from_an_older_account() {
+        check_draft_flush(true);
+    }
+
+    fn check_draft_flush(older: bool) {
         let (_runtime, wire) = super::super::lifecycle_tests::boot();
         let tab = Uuid::new_v4();
         let place = super::super::placement::Place { workspace_id: "sample-main".into(), pane_id: "sample-pane".into() };
@@ -140,16 +165,17 @@ mod tests {
             }
             state.store.as_mut().unwrap().edit(|data| {
                 data.conversations.insert(tab, super::super::store::Conversation {
+                    codex_home: None,
                     tab, allocation: Uuid::new_v4(), place: place.clone(), cwd: "/fixture".into(),
-                    preferences: Default::default(), thread: None, draft: "saved".into(),
-                    account: data.account, archived: false,
+                    preferences: Default::default(), agent: AgentKind::Codex, session: None, draft: "saved".into(),
+                    account: if older { Uuid::new_v4() } else { data.accounts.codex.account }, archived: false,
                 });
                 Ok(())
             }).unwrap();
             let reference = |label| state.placements.reference(label, "", 1, wire.generation()).unwrap();
             (reference("main"), reference("mycmux-w1"))
         };
-        let lease = Lifecycle::acquire(&wire).unwrap();
+        let lease = Lifecycle::acquire_for(&wire, Some(AgentKind::Codex)).unwrap();
         let labels = BTreeSet::from(["main".to_owned(), "mycmux-w1".to_owned()]);
         let (_, ready) = lease.begin_draft_flush(&labels).unwrap();
         let mut ready = ready.unwrap();

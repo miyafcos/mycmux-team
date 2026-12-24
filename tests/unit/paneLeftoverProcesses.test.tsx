@@ -202,4 +202,17 @@ describe("processes outside panes", () => {
     expect(container.querySelector("[data-pane-leftover-pid='202']")).not.toBeNull();
     expect(container.querySelector("[data-pane-leftover-pid='101']")).toBeNull();
   });
+
+  it("offers no stop for a tree that holds a program other tabs share", async () => {
+    mocks.invoke.mockResolvedValue([
+      sample({ name: "powershell.exe", shared: true }),
+      sample({ pid: 102, parentPid: 101, shared: true }),
+      sample({ pid: 201, name: "browser.exe" }),
+    ]);
+    await render();
+    const rows = [...container.querySelectorAll<HTMLElement>("[data-pane-leftover-pid]")];
+    expect(rows[0].textContent).toContain("複数のタブで共有しているプログラム");
+    expect(rows[0].querySelector("button")).toBeNull();
+    expect(rows[1].querySelector("button[aria-label='browser.exeを止める']")).not.toBeNull();
+  });
 });

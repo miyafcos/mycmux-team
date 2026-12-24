@@ -58,7 +58,7 @@ describe("narrow dashboard labels", () => {
     expect(mark.getAttribute("title")).toBe(text);
     expect(mark.getAttribute("aria-label")).toBe(text);
     const column = read("ChatColumn.tsx");
-    expect(column).toContain('const stateTooltip = stateLabels(displayState, card.agentKind !== "none").tooltip;');
+    expect(column).toContain('const stateTooltip = stateLabels(displayState, isAgentCard(card)).tooltip;');
     expect(column).toContain('className="cmux-dashboard-chat-header-meta" title={stateTooltip}');
     expect(column).toContain('label={card.neverStarted ? dashboardStrings.stateNotStarted : stateTooltip}');
     expect(stateLabels(state, true).tooltip).toBe(text);

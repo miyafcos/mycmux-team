@@ -147,7 +147,7 @@ export function restoreOrdinaryClosedPane(
           MYCMUX_SESSION_ID: closedPane.agentSessionId,
           MYCMUX_AGENT_KIND: closedPane.agentKind,
         }
-      : undefined;
+      : closedPane.restartEnv;
   addPaneToWorkspaceWithOptions(targetWs.id, anchorPane.id, "right", {
     agentId: "shell-starter",
     label: closedPane.label ?? undefined,

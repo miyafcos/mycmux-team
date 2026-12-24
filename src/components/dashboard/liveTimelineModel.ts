@@ -1,6 +1,7 @@
 // LiveBrief のイベント列を「読める行」へ畳む純関数群。
 // dashboardModel.ts と同じ約束: React も副作用も持たない。表示文言 (日本語) は
 // 呼び出し側 (dashboardStrings) の責務なので、このファイルには置かない。
+import { activityAgeMinutes } from "../../lib/activityAge";
 import type {
   LiveSessionBrief,
   PendingInputKind,
@@ -218,8 +219,5 @@ export function unresolvedQuestion(events: readonly SemanticEventEnvelope[]): Un
 
 /** 最後に何かが起きてからの経過分。基準が無ければ null。 */
 export function noUpdateMinutes(brief: LiveSessionBrief | undefined, nowMs: number): number | null {
-  if (!brief) return null;
-  const since = brief.lastEventAt ?? brief.lastSuccessfulReadAt ?? brief.updatedAt;
-  if (!since) return null;
-  return Math.max(0, Math.floor((nowMs - since) / 60_000));
+  return activityAgeMinutes(brief?.lastEventAt ?? brief?.lastSuccessfulReadAt ?? brief?.updatedAt, nowMs);
 }

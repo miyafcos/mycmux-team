@@ -13,6 +13,7 @@ import {
 import type { ProfileUsage, WindowStat } from "../../src/lib/ipc";
 import type { ResetTickets } from "../../src/lib/resetTickets";
 import { useResetTicketStore } from "../../src/stores/resetTicketStore";
+import { useUiStore } from "../../src/stores/uiStore";
 
 vi.mock("../../src/lib/appConfirmation", () => ({ cancelAppConfirmations: vi.fn(() => false), confirm: vi.fn() }));
 vi.mock("@tauri-apps/api/path", () => ({ homeDir: vi.fn() }));
@@ -325,6 +326,40 @@ describe("Gemini usage row", () => {
       expect(meter?.textContent).toBe(group + pct);
       expect(meter?.getAttribute("title")).toMatch(group === "Claude" ? /^Claude$/ : /リセット/);
     }
+  });
+});
+
+describe("Gemini usage row settings", () => {
+  it("opens the Gemini section of the account settings", async () => {
+    const container = document.createElement("div");
+    const root = createRoot(container);
+    const onClose = vi.fn();
+    vi.stubGlobal("requestAnimationFrame", (run: FrameRequestCallback) => { run(0); return 0; });
+    try {
+      await act(async () => {
+        root.render(createElement(AccountsPanel, {
+          rows: [usageRow({ profile_id: "live:gemini", provider: "gemini", label: "Gemini", registered: false })],
+          onClose, onOpenUsageSettings: () => {},
+        }));
+      });
+      const open = [...container.querySelectorAll("button")].find((button) => button.textContent === "設定で切り替え")!;
+      await act(async () => { open.click(); });
+      expect(onClose).toHaveBeenCalledOnce();
+      expect(useUiStore.getState()).toMatchObject({ requestedSettingsTab: "usage", requestedAccountProvider: "gemini" });
+    } finally {
+      await act(async () => { root.unmount(); });
+      useUiStore.getState().clearRequestedSettingsTab();
+      vi.unstubAllGlobals();
+    }
+  });
+});
+
+describe("Gemini usage row limits", () => {
+  it.each([[94, null], [95, "Gemini 5h 残量わずか"], [100, "Gemini 5h制限"]] as const)("at %i%% shows %s", (pct, label) => {
+    const holder = document.createElement("div");
+    holder.innerHTML = renderPanel(usageRow({ profile_id: "live:gemini", provider: "gemini", label: "Gemini",
+      registered: false, model_windows: [{ key: "Gemini 5h", window: stat(pct, "") }] }));
+    expect(holder.querySelector("[data-account-limit]")?.textContent ?? null).toBe(label);
   });
 });
 

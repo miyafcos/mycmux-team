@@ -22,7 +22,7 @@ import { useShallow } from "zustand/react/shallow";
 import type { Pane, PaneTab } from "../../types";
 import { getDefaultAgent } from "../../lib/agents";
 import { getTabDisplayLabel, getTabDisplayFullLabel } from "../../lib/tabDisplayLabel";
-import { resolveTabMark, tabMarkSource, type TabMark } from "../../lib/tabMark";
+import { resolveTabMark, tabMarkColor, tabMarkSource, type TabMark } from "../../lib/tabMark";
 import { AGENT_DORMANT_LABEL, dormantAgentDescription } from "../../lib/agentDormancy";
 import { openDormantCompletionRecord } from "../../lib/dormantCompletion";
 import { crsmCreateHandoff, duplicateAgentSession, type SwitchableCliProvider } from "../../lib/ipc";
@@ -30,6 +30,7 @@ import { cliAccountSessionErrorMessage } from "../../lib/cliAccounts";
 import {
   buildClonedDuplicateSessionPaneOptions,
   buildDuplicateSessionPaneOptions,
+  buildGrokForkPaneOptions,
   resolveDuplicateSessionSource,
 } from "../../lib/duplicateSession";
 import { usePaneMetadataStore, useWorkspaceListStore } from "../../stores/workspaceStore";
@@ -70,8 +71,10 @@ import {
 import { requestDashboard } from "../layout/openDashboardForTab";
 import { TAB_RESTORE_CLOSED_EVENT } from "../layout/tabSweep";
 import { peekClosedPane } from "../../stores/closedPaneStore";
-import { trialUiEnabled, type AgentWireTabProjection } from "../../lib/agentWireProduct";
-import { closeTrialConversation, openTrialConversation, selectTrialTab, useTrialConversationStore, useTrialPaneTab, useTrialTabs } from "../../stores/trialConversationStore";
+import {
+  agentWireTrialBoot, trialAgentNames, trialStartEntries, trialTabName, trialUiEnabled, type AgentWireTabProjection,
+} from "../../lib/agentWireProduct";
+import { closeTrialConversation, openTrialConversation, selectTrialTab, trialTabActivity, useTrialConversationStore, useTrialPaneTab, useTrialTabs } from "../../stores/trialConversationStore";
 import { selectClosedTab } from "../../lib/trialClosedTab";
 import { paneTabMenuStrings, paneToolbarStrings, terminalPaneStrings } from "./terminalPaneStrings";
 import { formatShortcutLabel } from "../../lib/keybindings";
@@ -84,6 +87,7 @@ import { useComposerStore } from "../../stores/composerStore";
 import { useSessionStateClock } from "../../hooks/useSessionStateClock";
 import { isManualDoneMarkValid, sessionLastActivityAt } from "../../lib/manualDoneMark";
 import { useStallStore } from "../../stores/stallStore";
+import { AGENT_DISPLAY_NAMES, presentationAgentSessionId } from "../../lib/agentDisplayKind";
 import { presentSessionState, SESSION_STATE_LABELS } from "../../lib/sessionStatePresentation";
 
 interface PaneTabBarProps {
@@ -193,6 +197,12 @@ type AgentKindStyle = CSSProperties & {
   "--agent-kind-bg"?: string;
 };
 
+export function canDuplicateSession(
+  meta: Pick<PaneMetadata, "agentKind" | "agentSessionId"> | undefined,
+): boolean {
+  return Boolean(meta?.agentKind && meta.agentSessionId);
+}
+
 export function shouldShowPublishButton(
   activeTab: PaneTab | undefined,
   activeMeta: Pick<PaneMetadata, "agentKind" | "agentSessionId" | "claudeSessionId"> | undefined,
@@ -205,6 +215,9 @@ export function shouldShowPublishButton(
   // and out every polling tick. Publishing only reads the session jsonl, so
   // showing the button while a shell is momentarily foregrounded is harmless;
   // stale markers are cleared by the guarded metadata listener on real exit.
+  // Grok has a conversation id too, but publishing cannot read its records.
+  const knownKind = activeMeta?.agentKind ?? activeTab.agentKind;
+  if (knownKind && !isSavepointAgentKind(knownKind)) return false;
   return isSavepointAgentKind(activeMeta?.agentKind)
     || isSavepointAgentKind(activeTab.agentKind)
     || Boolean(activeMeta?.agentSessionId ?? activeMeta?.claudeSessionId
@@ -441,22 +454,11 @@ const TAB_STATUS_INDICATOR_CONFIG: Record<Exclude<TabStatusIndicator, null>, { c
 
 const AGENT_LABELS: Record<string, string> = {
   "shell-starter": "起動メニュー",
-  "claude-code": "Claude Code",
+  "claude-code": AGENT_DISPLAY_NAMES.claude,
   "gemini":      "Gemini",
-  "codex":       "Codex",
+  "codex":       AGENT_DISPLAY_NAMES.codex,
   "aider":       "Aider",
   "shell":       "シェル",
-};
-
-const AGENT_KIND_LABELS: Record<string, string> = {
-  "claude": "Claude Code",
-  "codex": "Codex",
-  "claude-codex": "Claude＋Codex",
-  "grok": "Grok Build",
-  "antigravity": "Antigravity",
-  "hermes": "Hermes",
-  "omp": "Oh My Pi",
-  "cursor": "Cursor",
 };
 
 export function resolveActiveAgentLabel(
@@ -465,7 +467,7 @@ export function resolveActiveAgentLabel(
   fallbackName?: string,
 ): string {
   if (agentKind === null) return "シェル";
-  return AGENT_KIND_LABELS[agentKind ?? ""]
+  return (AGENT_DISPLAY_NAMES as Record<string, string>)[agentKind ?? ""]
     ?? AGENT_LABELS[agentId ?? ""]
     ?? fallbackName
     ?? "シェル";
@@ -572,6 +574,10 @@ function TabStatusIndicatorDot({ indicator }: { indicator: TabStatusIndicator })
     />
   );
 }
+
+/** What the dot on a conversation tab says; the other states show none. */
+const TRIAL_TAB_INDICATOR: Partial<Record<AgentWireTabProjection["activity"], TabStatusIndicator>> =
+  { sending: "working", turning: "working", awaitingAnswer: "waiting" };
 
 function TabAgentIcon({ mark, indicator }: { mark: TabMark; indicator: TabStatusIndicator }) {
   return (
@@ -1112,11 +1118,15 @@ const PaneTabBar = memo(function PaneTabBar({
   const activeStall = useStallStore((state) => state.entries[activeSessionId]);
   const stateNow = useSessionStateClock(isVisible && Boolean(activeTab) && !activeTabDeclared);
   const dashboardSentAt = useComposerStore(state => state.dashboardSentAtBySession[activeSessionId]);
+  const stateAgentKind = activeMeta?.agentKind ?? activeTab?.agentKind ?? activeVolatileMeta?.liveAgentKind ?? undefined;
   const activePresentation = presentSessionState({ attention: activeAttention, signals: activeSignals, dashboardSentAt,
     ptyAlive: activeStall?.reason !== "pty_dead" && activeVolatileMeta?.ptyAlive !== false,
+    liveAgentKind: activeVolatileMeta?.liveAgentKind,
+    liveAgentObservedAt: activeVolatileMeta?.liveAgentObservedAt,
     brief: activeBrief, observation: activeObservation, now: Math.max(stateNow, dashboardSentAt ?? 0),
-    identity: { sessionId: activeSessionId, agentKind: activeMeta?.agentKind ?? activeTab?.agentKind ?? activeVolatileMeta?.liveAgentKind ?? undefined,
-      agentSessionId: activeMeta?.agentSessionId ?? activeTab?.agentSessionId ?? activeTab?.claudeSessionId } });
+    identity: { sessionId: activeSessionId, agentKind: stateAgentKind,
+      agentSessionId: presentationAgentSessionId(stateAgentKind, activeVolatileMeta,
+        activeMeta?.agentSessionId ?? activeTab?.agentSessionId ?? activeTab?.claudeSessionId) } });
   const humanCompleted = activeDoneMark !== undefined
     && activePresentation !== "running" && activePresentation !== "needsHuman" && activePresentation !== "error"
     && isManualDoneMarkValid({
@@ -1219,31 +1229,38 @@ const PaneTabBar = memo(function PaneTabBar({
 
     try {
       let paneOptions;
-      try {
-        paneOptions = buildClonedDuplicateSessionPaneOptions(
-          source,
-          await duplicateAgentSession(source.agentKind, source.agentSessionId, source.cwd),
-        );
-      } catch (cloneError) {
-        if (cliAccountSessionErrorMessage(cloneError)) throw cloneError;
-        const message = cloneError instanceof Error ? cloneError.message : String(cloneError);
-        useToastStore.getState().pushToast(
-          `セッションの複製に失敗しました (${message})。引き継ぎ方式で開きます。`,
-          "warning",
-        );
-        paneOptions = buildDuplicateSessionPaneOptions(
-          source,
-          (await withTimeout(
-            crsmCreateHandoff(
-              source.agentSessionId,
-              source.agentKind,
-              source.agentKind,
-              20,
-            ),
-            HANDOFF_TIMEOUT_MS,
-            "CRSM handoff",
-          )).path,
-        );
+      if (source.agentKind === "grok") {
+        // Grok forks by itself; neither the clone command nor CRSM reads its records.
+        // An account tab's records are in that account's home, which a plain launch does not open.
+        if (tab.agentAccountId !== undefined) throw new Error("cli_account.error.home_session_unsupported");
+        paneOptions = buildGrokForkPaneOptions(source, crypto.randomUUID());
+      } else {
+        try {
+          paneOptions = buildClonedDuplicateSessionPaneOptions(
+            source,
+            await duplicateAgentSession(source.agentKind, source.agentSessionId, source.cwd),
+          );
+        } catch (cloneError) {
+          if (cliAccountSessionErrorMessage(cloneError)) throw cloneError;
+          const message = cloneError instanceof Error ? cloneError.message : String(cloneError);
+          useToastStore.getState().pushToast(
+            `セッションの複製に失敗しました (${message})。引き継ぎ方式で開きます。`,
+            "warning",
+          );
+          paneOptions = buildDuplicateSessionPaneOptions(
+            source,
+            (await withTimeout(
+              crsmCreateHandoff(
+                source.agentSessionId,
+                source.agentKind,
+                source.agentKind,
+                20,
+              ),
+              HANDOFF_TIMEOUT_MS,
+              "CRSM handoff",
+            )).path,
+          );
+        }
       }
       const sourcePane = useWorkspaceListStore.getState()
         .getWorkspace(workspaceId)
@@ -1520,8 +1537,13 @@ const PaneTabBar = memo(function PaneTabBar({
         if (activeTab && provider) setAccountPanelTab({ tab: activeTab, provider });
       } },
     { id: "new-tab", label: paneToolbarStrings.newTab, run: () => onAddTab?.(getDefaultAgent().id, "launcher") },
-    ...(trial ? [{ id: "start-trial-conversation", label: "新しい表示で Codex を始める",
-      disabled: !trial.ready, run: onStartTrialConversation }] : []),
+    // DESIGN-C3 §3.5: the entry list; the agents other than Codex start through their ports (C3a, C3c).
+    ...(trial ? trialStartEntries(agentWireTrialBoot(), trial.ready, !trialTab && activeTab?.agentAccountId !== undefined).map(entry => ({
+      id: entry.agent === "codex" ? "start-trial-conversation" : `start-trial-conversation-${entry.agent}`,
+      label: entry.label, disabled: entry.disabled, title: entry.reason,
+      run: entry.agent === "codex" ? onStartTrialConversation
+        : () => void openTrialConversation({ workspaceId, paneId: pane.id }, undefined, entry.agent),
+    })) : []),
     { id: "rename", label: paneTabMenuStrings.rename, show: !trialTab, disabled: !activeTab,
       run: () => { if (activeTab) startEditingTab(activeTab.id, activeTabLabel); } },
     { id: "reset-name", label: paneTabMenuStrings.resetName, show: !trialTab, disabled: activeTab?.label === undefined,
@@ -1548,7 +1570,7 @@ const PaneTabBar = memo(function PaneTabBar({
       } },
     { id: "history", show: !trialTab, content: <TerminalHistoryEntry sessionId={canSearchTerminal ? activeTab!.sessionId : null}
         visible={isVisible} variant="menu" /> },
-    { id: "duplicate", label: paneToolbarStrings.duplicateSession, show: !trialTab && Boolean(activeMeta?.agentKind && activeMeta.agentSessionId),
+    { id: "duplicate", label: paneToolbarStrings.duplicateSession, show: !trialTab && canDuplicateSession(activeMeta),
       disabled: activeTab ? duplicatingTabIds.has(activeTab.id) : true,
       run: () => { if (activeTab) void handleDuplicateSession(activeTab, activeTabLabel); } },
     { id: "split-right", label: paneToolbarStrings.splitRight, show: Boolean(onSplitRight && showSplitRightButton), run: onSplitRight },
@@ -1668,11 +1690,11 @@ const PaneTabBar = memo(function PaneTabBar({
         if (activeTabDeclared) handleLaunchDeclaredTab(tab.id);
       }}
       role="tab"
-      aria-selected={true}
+      aria-selected={!trialTab}
       tabIndex={0}
       title={tabTitle}
       aria-label={[tabTitle, activeMark?.label, activeUnreadLabel].filter(Boolean).join(": ")}
-      className={`pane-tab-pill pane-active-heading is-active${activeMark ? " has-agent-kind" : ""}${savepointDropTabId === tab.id ? " is-savepoint-write-target" : ""}`}
+      className={`pane-tab-pill pane-active-heading${trialTab ? "" : " is-active"}${activeMark ? " has-agent-kind" : ""}${savepointDropTabId === tab.id ? " is-savepoint-write-target" : ""}`}
       style={{ "--agent-kind-color": activeMark?.color.fg, opacity: dormantDescription ? 0.45 : 1 } as AgentKindStyle}
     >
       {activeMark ? <TabAgentIcon mark={activeMark} indicator={activeStatusIndicator} /> : <TabStatusIndicatorDot indicator={activeStatusIndicator} />}
@@ -1724,16 +1746,26 @@ const PaneTabBar = memo(function PaneTabBar({
           {activeHeading}
           {/* The tab's own ×, right after its name: closes this tab only (hidden tabs stay), like Ctrl+Alt+W. */}
           {activeHeading && !trialTab && headerCloseButton}
-          {trial && trial.tabs.length > 0 && <div data-trial-pane-tabs className="trial-conversation__tabs" role="group" aria-label="新しい表示のタブ">
-            {trial.tabs.map((tab, index) => <span key={tab.tabId}>
-              <button type="button" data-trial-tab={tab.tabId} aria-pressed={trialTab?.tabId === tab.tabId}
-                onPointerDown={event => event.stopPropagation()} onClick={event => {
-                  event.stopPropagation();
-                  selectTrialTab(tab.place, tab.tabId);
-                }}>{trial.tabs.length === 1 ? "Codex" : `Codex ${index + 1}`}</button>
-              {trialTab?.tabId === tab.tabId && <button type="button" aria-label="Codex のタブを閉じる"
-                onClick={() => void closeTrialConversation(tab)}><CloseIcon /></button>}
-            </span>)}
+          {trial && trial.tabs.length > 0 && <div data-trial-pane-tabs className="trial-conversation__tabs" role="group" aria-label="会話の表示のタブ">
+            {trial.tabs.map(tab => {
+              const kind = tab.agent ?? "codex";
+              const selected = trialTab?.tabId === tab.tabId;
+              const color = tabMarkColor(kind);
+              return <span key={tab.tabId} className={`trial-conversation__tab${selected ? " is-active" : ""}`}
+                style={{ "--agent-kind-color": color.fg } as AgentKindStyle}>
+                <button type="button" data-trial-tab={tab.tabId} aria-pressed={selected}
+                  onPointerDown={event => event.stopPropagation()} onClick={event => {
+                    event.stopPropagation();
+                    selectTrialTab(tab.place, tab.tabId);
+                  }}>
+                  <TrialTabIcon tab={tab} kind={kind} color={color} />
+                  <span className="trial-conversation__tab-name">{trialTabName(trial.tabs, tab)}</span>
+                </button>
+                {selected && <button type="button" className="pane-action-btn pane-header-close" title={paneToolbarStrings.closeTab}
+                  aria-label={`${trialAgentNames[kind]} のタブを閉じる`}
+                  onClick={() => void closeTrialConversation(tab)}><CloseIcon size={10} /></button>}
+              </span>;
+            })}
           </div>}
           <div className="pane-heading-spacer" aria-hidden="true" />
         </div>
@@ -1996,6 +2028,13 @@ const PaneTabBar = memo(function PaneTabBar({
     </>
   );
 });
+
+/** The state moves with every notice; the tab list is read again only when tabs change. */
+function TrialTabIcon({ tab, kind, color }: { tab: AgentWireTabProjection; kind: NonNullable<AgentWireTabProjection["agent"]>; color: TabMark["color"] }) {
+  const activity = useTrialConversationStore(state => trialTabActivity(state.entries[tab.tabId], tab));
+  return <TabAgentIcon mark={{ kind, label: trialAgentNames[kind], color, source: "live", dormant: activity === "stopped" }}
+    indicator={TRIAL_TAB_INDICATOR[activity] ?? null} />;
+}
 
 const TrialPaneTabBar = memo(function TrialPaneTabBar(props: PaneTabBarProps) {
   const place = { workspaceId: props.workspaceId, paneId: props.pane.id };

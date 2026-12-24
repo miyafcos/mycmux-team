@@ -94,7 +94,7 @@ beforeEach(() => {
   reader = {
     getSnapshot: () => state, subscribe: () => () => {},
     get snapshot() { return state; }, visible: true,
-    setBeforeMutation: vi.fn(), setVisible: vi.fn(), setSelection: vi.fn(), cancelSearch: vi.fn(),
+    setBeforeMutation: vi.fn(), setVisible: vi.fn(), setDashboardColumn: vi.fn(), setSelection: vi.fn(), cancelSearch: vi.fn(),
     setFollowing: vi.fn(), readBody,
   } as unknown as TranscriptHistoryReader;
   host = document.createElement("div"); document.body.append(host); root = createRoot(host);

@@ -52,6 +52,7 @@ spawn の stdout は mycmux socket の応答 JSON。`sessionId` (ペインの pt
    pin して台帳へ追記) の 1 ファイルの mtime で RUNNING / STALL を判定する。
    同定できなければ `UNKNOWN` を返す。**「cwd 内の最新 jsonl」で代用しない**
    (親・兄弟・無関係セッションの活動を子の活動と取り違え、closed 済みが RUNNING に見えた)。
+   claude-codex の子の記録だけは `~/.claude-codex/config/projects/<cwdスラッグ>/` を読む。
    **--cwd は案件フォルダを指定する** (母艦と同じ cwd だと同定が難しくなる)
 3. **成果物 mtime** — spec の「境界」内ファイルの更新
 
@@ -134,6 +135,7 @@ Codex の hook (`~/.codex/hooks.json`) は、手で直したときと、mycmux �
 - 返答が来ない・壊れている場合はペインを目視 (可視ペインなので画面で確認できる) → 手動判断
 - `UNKNOWN` (子ログを同定できない) は STALL ではない。まず `tab_id` / `claude_session_id` が
   台帳にあるかを見る。無ければ子に自己申告させるか、その dispatch は DONE.md と成果物だけで検収する
+- `UNKNOWN (non-claude:<種類>)` は codex・grok・agy などの便の正常な表示 (会話の記録を読まない)。DONE.md と成果物で検収する
 
 ## 実行が増え続けるとき
 

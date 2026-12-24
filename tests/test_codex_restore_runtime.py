@@ -86,7 +86,7 @@ def fixture_env(directory: Path, case: str) -> dict[str, str]:
     env = {key: os.environ[key] for key in (
         "PATH", "SystemRoot", "SystemDrive", "WINDIR", "TEMP", "TMP", "PATHEXT",
     ) if key in os.environ}
-    env.update(MYCMUX_RUNTIME_DIR=str(directory), MYCMUX_PANE_SESSION_ID=PTY, MYCMUX_TAB_ID=TAB,
+    env.update(LOCALAPPDATA=str(directory), MYCMUX_RUNTIME_DIR=str(directory), MYCMUX_PANE_SESSION_ID=PTY, MYCMUX_TAB_ID=TAB,
                MYCMUX_CODEX_RESTORE_GENERATION=GENERATION,
                MYCMUX_RESUME="codex", MYCMUX_AGENT_KIND="codex", MYCMUX_RESUME_FORK="0",
                MYCMUX_LAUNCH_KIND="resume", MYCMUX_LAUNCH_TARGET="codex",

@@ -42,8 +42,8 @@ function expectedNear(actual: string, expected: string): void {
 
 const measured = [
   ["fable-5.2", "#a73a15", "#8b5240"],
-  ["opus-5.5", "#b15233", "#976353"],
-  ["sonnet-5.5", "#bb674d", "#a27567"],
+  ["opus-5.6", "#b15233", "#976353"],
+  ["sonnet-5.6", "#bb674d", "#a27567"],
   ["haiku-5.5", "#c37c66", "#af8679"],
   ["gpt-6.3-astra", "#2460b8", "#456492"],
   ["gpt-6.2-sol", "#497ac1", "#617ba2"],
@@ -58,7 +58,7 @@ const measured = [
 const HUELESS_PROVIDERS = new Set(["local", "other"]);
 
 const legacyForRung: Record<string, string> = {
-  "fable-5.2": "fable-5.1", "opus-5.5": "opus-5", "sonnet-5.5": "sonnet-5", "haiku-5.5": "haiku-4.5",
+  "fable-5.2": "fable-5.1", "opus-5.6": "opus-5.5", "sonnet-5.6": "sonnet-5.5", "haiku-5.5": "haiku-4.5",
   "gpt-6.3-astra": "gpt-6.2-astra", "gpt-6.2-sol": "gpt-6.1-sol",
   "gpt-6-luna": "gpt-5.6-luna", "grok-4.7": "grok-4.6",
   "gemini-4-hydrogen": "gemini-3.8-flash", "gemini-3.5-flash-lite": "gemini-3.1-flash-lite",
@@ -195,8 +195,8 @@ describe("ailog OKLCH palette", () => {
     expect(modelPaint("claude-opus-5").color).toBe(modelPaint("opus-5").color);
     expect(modelPaint("claude-opus-5[1m]").color).toBe(modelPaint("opus-5").color);
     expect(hexToOklch(modelPaint("gpt-6.1-sol").color).L).toBeLessThan(hexToOklch(modelPaint("gpt-6-luna").color).L);
-    expect(hexToOklch(modelPaint("claude-fable-5-1").color).L).toBeLessThan(hexToOklch(modelPaint("opus-5.5").color).L);
-    expect(modelPaint("opus-4.8")).toEqual({ color: mutedForRung("opus-5.5"), tone: "muted" });
+    expect(hexToOklch(modelPaint("claude-fable-5-1").color).L).toBeLessThan(hexToOklch(modelPaint("opus-5.6").color).L);
+    expect(modelPaint("opus-4.8")).toEqual({ color: mutedForRung("opus-5.6"), tone: "muted" });
     expect(providerOf("grok-4.6")).toBe("xai");
     const unlisted = modelPaint("claude-totally-new-model");
     expect(unlisted).toEqual(UNTIERED_POLICY === "neutral" ? { color: NEUTRAL_COLOR, tone: "neutral" } : { color: mutedForRung("haiku-5.5"), tone: "muted" });
@@ -221,7 +221,7 @@ describe("ailog OKLCH palette", () => {
   it("M: resolves collapsed families and every tier rung as solid model series", () => {
     expect(seriesPaint("gpt-5.6", "model")).toEqual(modelPaint("gpt-5.6-terra"));
     expect(seriesPaint("gpt-6.1", "model")).toEqual(modelPaint("gpt-6.1-sol"));
-    expect(seriesPaint("opus-5.5", "model")).toEqual({ color: modelPaint("claude-opus-5-5").color, tone: "solid" });
+    expect(seriesPaint("opus-5.6", "model")).toEqual({ color: modelPaint("claude-opus-5-6").color, tone: "solid" });
     expect(seriesPaint("gpt-6.2", "model")).toEqual(modelPaint("gpt-6.2-sol"));
     expect(seriesPaint("gpt-6.3", "model")).toEqual(modelPaint("gpt-6.3-astra"));
     expect(modelPaint("gpt-6.3-astra").tone).toBe("solid");

@@ -27,5 +27,6 @@ pub struct DispatchEntry {
     pub dir_mtime_ms: Option<u64>,
     pub session_log_name: Option<String>,
     pub session_log_age_minutes: f64,
+    pub session_log_unknown: bool,
     pub live_state: String,
 }

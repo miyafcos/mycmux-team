@@ -10,6 +10,8 @@ import {
   sanitizeSavepointHandoffDraft,
   savepointTargetLabel,
 } from "../../src/lib/savepointHandoff";
+import { resolveLiveAgentTarget } from "../../src/lib/savepointHandoffRuntime";
+import { usePaneMetadataStore } from "../../src/stores/paneMetadataStore";
 import { useWorkspaceLayoutStore } from "../../src/stores/workspaceLayoutStore";
 import { useWorkspaceListStore } from "../../src/stores/workspaceListStore";
 
@@ -50,6 +52,22 @@ describe("resolveLiveSavepointTargetKind", () => {
   it("rejects Online and browser targets", () => {
     expect(resolveLiveSavepointTargetKind(tab({ type: "online" }), "claude")).toBeNull();
     expect(resolveLiveSavepointTargetKind(tab({ type: "browser" }), "codex")).toBeNull();
+  });
+});
+
+describe("resolveLiveAgentTarget", () => {
+  it("does not paste into a running agy, whose approval prompts are not recognized", () => {
+    const pane: Pane = {
+      id: "pane-agy", agentId: "shell-starter", sessionId: "agy-terminal",
+      tabs: [tab({ id: "agy-tab", sessionId: "agy-terminal" })], activeTabId: "agy-tab",
+    };
+    useWorkspaceListStore.getState().createWorkspace("Workspace", "1x1", [pane], [[pane.id]], { id: "workspace-agy" });
+    usePaneMetadataStore.setState({
+      metadata: {},
+      volatileMetadata: { "agy-terminal": { ptyAlive: true, liveAgentKind: "antigravity" } },
+    });
+    expect(resolveLiveAgentTarget("workspace-agy", "pane-agy")).toBeNull();
+    usePaneMetadataStore.setState({ volatileMetadata: {} });
   });
 });
 
@@ -210,10 +228,23 @@ describe("savepoint handoff launch", () => {
     });
   });
 
+  it("starts agy by its launch target and records no agent kind", () => {
+    expect(buildSavepointHandoffLaunchEnv("antigravity", "source-session", "C:/shared/handoff.md", "codex"))
+      .toEqual({
+        MYCMUX_LAUNCH_TARGET: "agy",
+        MYCMUX_HANDOFF: "agy",
+        MYCMUX_HANDOFF_FROM: "codex",
+        MYCMUX_HANDOFF_PROMPT_FILE: "C:/shared/handoff.md",
+        MYCMUX_HANDOFF_FROM_SESSION: "source-session",
+        MYCMUX_HANDOFF_LAUNCH_KIND: "handoff",
+      });
+    expect(savepointTargetLabel("antigravity")).toBe("agy");
+  });
+
   it("keeps human-facing target labels stable", () => {
     expect(savepointTargetLabel("claude")).toBe("Claude Code");
     expect(savepointTargetLabel("codex")).toBe("Codex");
-    expect(savepointTargetLabel("claude-codex")).toBe("Claude + Codex");
+    expect(savepointTargetLabel("claude-codex")).toBe("claude-codex");
   });
 
   it("keeps one-shot handoff state on the new tab instead of its sibling pane fallback", () => {

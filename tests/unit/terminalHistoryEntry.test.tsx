@@ -24,6 +24,7 @@ import { terminalTurnStrings } from "../../src/components/terminal/terminalTurnS
 import { focusController } from "../../src/lib/focusController";
 import { useSettingsStore } from "../../src/stores/settingsStore";
 import { useLiveBriefStore } from "../../src/stores/liveBriefStore";
+import { usePaneMetadataStore } from "../../src/stores/paneMetadataStore";
 import { useDashboardViewStore } from "../../src/stores/dashboardViewStore";
 import { useUiStore } from "../../src/stores/uiStore";
 
@@ -335,4 +336,27 @@ it.each(["revision", "focus"])("does not refocus an older terminal after a newer
   if (decision === "revision") useUiStore.getState().bumpFocusRevision(); else outside.focus();
   await act(async () => button.click()); expect(focusController.request).not.toHaveBeenCalled();
   if (decision === "focus") expect(document.activeElement).toBe(outside);
+});
+
+describe("CLIs without a conversation history", () => {
+  const menuTitle = () => container.querySelector<HTMLButtonElement>("[data-terminal-magnifier]")!.title;
+  afterEach(() => { usePaneMetadataStore.setState({ volatileMetadata: {} }); });
+
+  it("says that a Grok conversation is read in the tab view", async () => {
+    mocks.mappings.mockResolvedValue({ "pty-a": { agent_kind: "grok", session_id: "grok-conversation" } });
+    await render(<TerminalHistoryEntry sessionId="pty-a" variant="menu" />);
+    expect(menuTitle()).toBe(terminalTurnStrings.historyGrok);
+  });
+  it("says that agy is unsupported and never opens an earlier CLI's conversation", async () => {
+    usePaneMetadataStore.setState({ volatileMetadata: { "pty-a": { liveAgentKind: "antigravity", ptyAlive: true } } });
+    await render(<TerminalHistoryEntry sessionId="pty-a" variant="menu" />);
+    expect(menuTitle()).toBe(terminalTurnStrings.historyUnsupported("agy"));
+    const opened = vi.fn();
+    window.addEventListener(TERMINAL_HISTORY_EVENT, opened);
+    await clickEntry();
+    await render(<TerminalHistoryEntry sessionId="pty-a" />);
+    await clickEntry();
+    window.removeEventListener(TERMINAL_HISTORY_EVENT, opened);
+    expect(opened).not.toHaveBeenCalled();
+  });
 });

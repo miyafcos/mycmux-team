@@ -1,7 +1,9 @@
+import { activityAgeMinutes } from "../../lib/activityAge";
 import { isManualDoneMarkValid, sessionLastActivityAt } from "../../lib/manualDoneMark";
 export { isManualDoneMarkValid } from "../../lib/manualDoneMark";
 import type { AgentTelemetry, LiveSessionBrief, SemanticEventEnvelope } from "../../lib/livebrief";
 import { deriveDisplayStatus } from "../../lib/notificationStatus";
+import { presentationAgentSessionId, type DisplayAgentKind } from "../../lib/agentDisplayKind";
 import { hasActiveTurn, presentSessionState } from "../../lib/sessionStatePresentation";
 import type { SessionStatusSignals } from "../../lib/sessionStatusSignals";
 import type { LiveReadObservation } from "../../lib/livebrief";
@@ -144,6 +146,16 @@ function tieBreak(left: DashboardCardModel, right: DashboardCardModel): number {
     || left.tabIndex - right.tabIndex;
 }
 
+/** The CLI a terminal card runs, including those `agentKind` leaves as "none". */
+export function terminalAgentKind(card: Pick<DashboardCardModel, "tab" | "mark">): DisplayAgentKind | null {
+  return card.tab.type === "web" || card.tab.type === "browser" ? null
+    : (card.mark?.kind as DisplayAgentKind | undefined) ?? null;
+}
+
+export function isAgentCard(card: Pick<DashboardCardModel, "tab" | "mark" | "agentKind">): boolean {
+  return card.agentKind !== "none" || terminalAgentKind(card) !== null;
+}
+
 function normalizeAgentKind(kind: string | undefined): DashboardAgentKind {
   return kind === "claude" || kind === "codex" || kind === "claude-codex" || kind === "grok" ? kind : "none";
 }
@@ -187,11 +199,15 @@ export function resolveDisplayState(card: DashboardCardModel): DashboardDisplayS
   // Existing model consumers can omit the canonical feed. Live renderers pass
   // it explicitly, including unknown entries while the feed is unavailable.
   if (card.statusSignals !== undefined || card.readObservation !== undefined) {
+    const agentKind = card.metadata?.agentKind ?? card.tab.agentKind ?? (card.agentKind === "none" ? undefined : card.agentKind);
     const presented = presentSessionState({ attention: card.attention, signals: card.statusSignals,
       ptyAlive: card.stall?.reason !== "pty_dead" && card.volatileMetadata?.ptyAlive !== false,
+      liveAgentKind: card.volatileMetadata?.liveAgentKind,
+      liveAgentObservedAt: card.volatileMetadata?.liveAgentObservedAt,
       brief: card.brief, observation: card.readObservation, now: card.now, dashboardSentAt: card.dashboardSentAt,
-      identity: { sessionId: card.tab.sessionId, agentKind: card.metadata?.agentKind ?? card.tab.agentKind ?? (card.agentKind === "none" ? undefined : card.agentKind),
-        agentSessionId: card.metadata?.agentSessionId ?? card.tab.agentSessionId ?? card.tab.claudeSessionId } });
+      identity: { sessionId: card.tab.sessionId, agentKind,
+        agentSessionId: presentationAgentSessionId(agentKind, card.volatileMetadata,
+          card.metadata?.agentSessionId ?? card.tab.agentSessionId ?? card.tab.claudeSessionId) } });
     if (presented === "needsHuman" || presented === "error") return presented;
     if (card.stall?.reason === "pty_dead" || card.volatileMetadata?.ptyAlive === false) return "stopped";
     if (card.stall?.reason === "queued_input") return "noUpdate";
@@ -213,8 +229,8 @@ export function resolveDisplayState(card: DashboardCardModel): DashboardDisplayS
       if (card.brief.autonomy.turnState === "complete") return completedDisplayState(card);
       if (card.brief.autonomy.turnState === "idle") return "idle";
     }
-    // Grok does not publish turn boundaries. Without the canonical hook
-    // feed its previous quiet / working distinction remains useful.
+    // Grok's transcript records only the end of a turn. Without a brief or the
+    // canonical hook feed its previous quiet / working distinction remains useful.
     if ((card.brief?.agentKind || card.agentKind) === "grok" && !card.brief?.autonomy) {
       if ((card.noUpdateMinutes ?? 0) >= NO_UPDATE_THRESHOLD_MINUTES) return "noUpdate";
       if (card.operationalState === "running") return "running";
@@ -296,8 +312,11 @@ export function buildDashboardCards(workspaces: readonly Workspace[], input: Das
         const metadata = input.metadataBySession[tab.sessionId];
         const peer = peerByTab.get(tab.id);
         const declaredPeer = Boolean(peer && !peer.ptyAlive && isDeclaredTab(tab));
-        const volatileMetadata = peer && !declaredPeer ? { ...input.volatileMetadataBySession[tab.sessionId],
+        const local = input.volatileMetadataBySession[tab.sessionId];
+        // The two observations arrive separately: an exit counts only when both see no agent.
+        const volatileMetadata = peer && !declaredPeer ? { ...local,
           ptyAlive: peer.ptyAlive, liveAgentKind: peer.liveAgentKind, liveAgentObservationKnown: true,
+          liveAgentSeen: local?.liveAgentKind === null ? local.liveAgentSeen : undefined,
         } : input.volatileMetadataBySession[tab.sessionId];
         const attention = input.attentionBySession[tab.sessionId];
         const category = attentionCategory(tab.id, attention, input.seenAttentionByTab);
@@ -317,9 +336,7 @@ export function buildDashboardCards(workspaces: readonly Workspace[], input: Das
         const status: DashboardStatus = untouched ? "idle" : category === "error"
           ? "error"
           : category ?? (stall ? "stalled" : (unobserved ? "unobserved" : deriveDisplayStatus(metadata, volatileMetadata)));
-        const activityMinutes = lastActivityAt
-          ? Math.max(0, Math.floor((input.now - lastActivityAt) / 60_000))
-          : null;
+        const activityMinutes = activityAgeMinutes(lastActivityAt, input.now);
         const card: DashboardCardModel = {
           windowLabel: peer?.windowLabel,
           now: Math.max(input.now, input.dashboardSentAtBySession?.[tab.sessionId] ?? 0),

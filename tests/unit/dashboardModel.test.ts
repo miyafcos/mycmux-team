@@ -1,3 +1,4 @@
+import { peerIndex } from "./fixtures/peerWindowTabs";
 import { describe, expect, it } from "vitest";
 
 import {
@@ -94,6 +95,16 @@ function card(overrides: Partial<DashboardCardModel>): DashboardCardModel {
     ...overrides,
   };
 }
+
+it("ends a CLI of another window only when both observations see no agent", () => {
+  const seen = (local: string | null) => cards({
+    peerWindowTabs: peerIndex().map(window => ({ ...window, workspaces: window.workspaces.map(entry => ({ ...entry,
+      panes: entry.panes.map(pane => ({ ...pane, tabs: pane.tabs.map(tab => ({ ...tab, live_agent_kind: null })) })) })) })),
+    volatileMetadataBySession: { "peer-session": { liveAgentKind: local, liveAgentSeen: true } },
+  }).find(card => card.tab.sessionId === "peer-session")!.volatileMetadata!.liveAgentSeen;
+  expect(seen("codex")).toBeUndefined();
+  expect(seen(null)).toBe(true);
+});
 
 /** tab.id が同じだと並び替えの Map が潰れるので、テスト用に別 id を振る。 */
 function distinct(overrides: Partial<DashboardCardModel>, id: string): DashboardCardModel {

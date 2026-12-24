@@ -1,40 +1,64 @@
 //! Session-level agent telemetry reconstructed from transcript records that
-//! livebrief already reads. Extra I/O is not introduced here.
+//! livebrief already reads. The one other file read is claude-codex's model
+//! table, for the context limits its transcripts do not carry.
 //!
 //! Claude occupancy is the latest assistant turn's
 //! `input + cache_read + cache_creation`. Codex occupancy is
 //! `last_token_usage.total_tokens`, falling back to input + output.
-//! Cost is the ailog reference table applied through `cost_for_turn`.
+//! Cost is the ailog reference table applied through `cost_for_turn`, except
+//! for Grok, which records its own.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::ailog::parse_grok::GROK_USD_PER_TICK;
 use crate::ailog::price::{self, cost_for_turn, PriceTable};
 
 const COST_SOURCE_COMPUTED: &str = "computed";
+const COST_SOURCE_REPORTED: &str = "reported";
 const SYNTHETIC_MODEL: &str = "<synthetic>";
-/// Known families only. Unknown names omit `pct`. Claude base is 200k except
-/// Sonnet 5 / 4.6 (1M). Occupancy above a 200k window is promoted to 1M;
-/// occupancy above 1M omits `pct`. GPT family fallback is 200k (claude-codex).
+/// Known families only, used when neither the record nor claude-codex's table
+/// states a limit. Unknown names omit `pct`. Claude windows are the published
+/// ones (https://platform.claude.com/docs/en/models/overview, read 2026-12-23);
+/// Opus 4.6 has 1M only behind `[1m]` in Claude Code. A `[1m]` suffix declares 1M
+/// on a Claude id, and Claude occupancy above a 200k row is promoted to 1M;
+/// occupancy above 1M omits `pct`. GPT family fallback is 200k (claude-codex)
+/// with no promotion. Grok's are `totalContextTokens` of its own model list
+/// (tests/fixtures/agent-wire/acp-grok-stage0-*.jsonl; 4.7 from CLI 1.0.116).
 const CONTEXT_WINDOWS: &[(&str, u64)] = &[
-    ("fable-5", 200_000),
-    ("mythos-5", 200_000),
+    ("fable-5.2", 1_000_000),
+    ("fable-5.1", 1_000_000),
+    ("fable-5", 1_000_000),
+    ("mythos-5.1", 1_000_000),
+    ("mythos-5", 1_000_000),
     ("mythos-preview", 200_000),
-    ("opus-5", 200_000),
-    ("opus-4.8", 200_000),
-    ("opus-4.7", 200_000),
+    ("opus-5.6", 1_000_000),
+    ("opus-5.5", 1_000_000),
+    ("opus-5", 1_000_000),
+    ("opus-4.8", 1_000_000),
+    ("opus-4.7", 1_000_000),
     ("opus-4.6", 200_000),
     ("opus-4.5", 200_000),
     ("opus-4.1", 200_000),
     ("opus-4.0", 200_000),
+    ("sonnet-5.6", 1_000_000),
+    ("sonnet-5.5", 1_000_000),
     ("sonnet-5", 1_000_000),
     ("sonnet-4.6", 1_000_000),
     ("sonnet-4.5", 200_000),
     ("sonnet-4.0", 200_000),
+    ("haiku-5.5", 1_000_000),
     ("haiku-4.5", 200_000),
+    ("grok-4.7", 256_000),
+    ("grok-4.6", 500_000),
+    ("grok-4.5", 500_000),
+    ("gpt-6.3", 200_000),
+    ("gpt-6.2", 200_000),
+    ("gpt-6.1", 200_000),
+    ("gpt-6", 200_000),
     ("gpt-5.6", 200_000),
     ("gpt-5.5", 200_000),
     ("gpt-5.4", 200_000),
@@ -137,6 +161,9 @@ pub struct TelemetryDelta {
     pub occupancy_tokens: Option<i64>,
     pub context_window: Option<u64>,
     pub billable: Option<BillableTokens>,
+    /// Cost the CLI recorded itself, and whether a turn came without one.
+    pub reported_cost_usd: Option<f64>,
+    pub cost_unreported: bool,
     pub turn_inc: u32,
     pub compact_inc: u32,
     pub real_turn: bool,
@@ -150,6 +177,8 @@ impl TelemetryDelta {
             && self.occupancy_tokens.is_none()
             && self.context_window.is_none()
             && self.billable.is_none()
+            && self.reported_cost_usd.is_none()
+            && !self.cost_unreported
             && self.turn_inc == 0
             && self.compact_inc == 0
             && !self.real_turn
@@ -166,6 +195,7 @@ pub struct TelemetryAccumulator {
     cost_usd: f64,
     priced_turns: u32,
     unpriced_turns: u32,
+    cost_reported: bool,
     turns: u32,
     compacts: u32,
 }
@@ -205,6 +235,14 @@ impl TelemetryAccumulator {
         } else if let Some(window) = delta.context_window {
             self.context_window = Some(window);
         }
+        if let Some(usd) = delta.reported_cost_usd {
+            self.cost_reported = true;
+            self.priced_turns = self.priced_turns.saturating_add(1);
+            self.cost_usd += usd;
+        }
+        if delta.cost_unreported {
+            self.unpriced_turns = self.unpriced_turns.saturating_add(1);
+        }
         self.turns = self.turns.saturating_add(delta.turn_inc);
         self.compacts = self.compacts.saturating_add(delta.compact_inc);
         if let Some(bill) = delta.billable {
@@ -243,21 +281,19 @@ impl TelemetryAccumulator {
         {
             return None;
         }
-        let window = self
-            .context_window
-            .or_else(|| context_window_tokens(self.model.as_deref()));
         Some(AgentTelemetry {
             model: self.model.as_ref().map(|name| TelemetryModel {
                 name: display_model_name(name),
                 effort: self.effort.clone(),
             }),
             context: self.occupancy_tokens.map(|tokens| TelemetryContext {
-                pct: occupancy_pct(tokens, window),
+                pct: occupancy_pct(tokens, self.context_window, self.model.as_deref()),
                 tokens: Some(tokens),
             }),
             cost: (self.priced_turns > 0).then_some(TelemetryCost {
                 usd: self.cost_usd,
-                source: COST_SOURCE_COMPUTED.to_string(),
+                source: if self.cost_reported { COST_SOURCE_REPORTED } else { COST_SOURCE_COMPUTED }
+                    .to_string(),
                 partial: self.unpriced_turns > 0,
             }),
             turns: (self.turns > 0 || self.compacts > 0).then_some(TelemetryTurns {
@@ -273,6 +309,9 @@ pub fn context_window_tokens(model: Option<&str>) -> Option<u64> {
     if raw.is_empty() {
         return None;
     }
+    if raw.starts_with("claude-") && raw.ends_with("[1m]") {
+        return Some(1_000_000);
+    }
     let id = price::normalize(raw);
     CONTEXT_WINDOWS
         .iter()
@@ -280,18 +319,99 @@ pub fn context_window_tokens(model: Option<&str>) -> Option<u64> {
         .map(|(_, window)| *window)
 }
 
-fn occupancy_pct(tokens: i64, window: Option<u64>) -> Option<u32> {
-    let mut window = window?;
+/// A `declared` window (from the record or claude-codex's table) is taken as
+/// is, and going past it reads as full. Only a row of ours may be promoted, and
+/// only for a Claude model.
+fn occupancy_pct(tokens: i64, declared: Option<u64>, model: Option<&str>) -> Option<u32> {
+    let mut window = declared.or_else(|| context_window_tokens(model))?;
     if window == 0 || tokens < 0 {
         return None;
     }
-    if tokens as u64 > window && window == 200_000 {
+    let gpt = model.is_some_and(|name| name.trim().starts_with("gpt-"));
+    if declared.is_none() && !gpt && tokens as u64 > window && window == 200_000 {
         window = 1_000_000;
     }
     if tokens as u64 > window {
-        return None;
+        return declared.map(|_| 100);
     }
     Some(((tokens as f64) * 100.0 / window as f64).round() as u32)
+}
+
+/// `contextTokens` of each claude-codex backend, keyed by the model ids that
+/// backend serves. The smallest wins when two backends list the same id.
+pub fn claude_codex_windows(text: &str) -> HashMap<String, u64> {
+    let mut windows = HashMap::new();
+    let mut unstated = HashSet::new();
+    let Ok(root) = serde_json::from_str::<Value>(text.trim_start_matches('\u{feff}')) else {
+        return windows;
+    };
+    let Some(backends) = root.get("backends").and_then(Value::as_object) else {
+        return windows;
+    };
+    for backend in backends.values() {
+        let limit = backend.get("contextTokens").and_then(Value::as_u64).filter(|n| *n > 0);
+        let listed = backend.get("availableModels").and_then(Value::as_array);
+        let aliased = backend.get("aliases").and_then(Value::as_object);
+        let ids: HashSet<&str> = listed
+            .into_iter()
+            .flatten()
+            .chain(aliased.into_iter().flat_map(|map| map.values()))
+            .chain(backend.get("defaultModel"))
+            .filter_map(Value::as_str)
+            .map(bare_model_id)
+            .filter(|id| !id.is_empty())
+            .collect();
+        for id in ids {
+            match limit {
+                Some(limit) => keep_smallest(&mut windows, id, limit),
+                None => {
+                    unstated.insert(id.to_string());
+                }
+            }
+        }
+    }
+    // A reply may name an open model without the provider path the table lists it
+    // under. The bare name borrows the limit unless a backend serves it itself.
+    let mut bare = HashMap::new();
+    for (id, limit) in &windows {
+        if let Some((_, name)) = id.rsplit_once('/') {
+            if !windows.contains_key(name) && !unstated.contains(name) {
+                keep_smallest(&mut bare, name, *limit);
+            }
+        }
+    }
+    windows.extend(bare);
+    windows
+}
+
+fn keep_smallest(windows: &mut HashMap<String, u64>, id: &str, limit: u64) {
+    let window = windows.entry(id.to_string()).or_insert(limit);
+    *window = (*window).min(limit);
+}
+
+/// Drop the `[1m]` qualifier and the `anthropic/gateway/<family>/` spelling the
+/// model picker gives a slashed id.
+fn bare_model_id(raw: &str) -> &str {
+    let id = raw.trim();
+    let id = id.strip_suffix("[1m]").unwrap_or(id);
+    id.strip_prefix("anthropic/gateway/")
+        .and_then(|rest| rest.split_once('/'))
+        .map_or(id, |(_, id)| id)
+}
+
+pub fn claude_codex_window(windows: &HashMap<String, u64>, model: &str) -> Option<u64> {
+    windows.get(bare_model_id(model)).copied()
+}
+
+pub fn load_claude_codex_windows() -> HashMap<String, u64> {
+    // Tests hand their own table to the adapter and never read the user's.
+    if cfg!(test) {
+        return HashMap::new();
+    }
+    crate::commands::claude_codex_models::models_json_path()
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .map(|text| claude_codex_windows(&text))
+        .unwrap_or_default()
 }
 
 fn display_model_name(raw: &str) -> String {
@@ -544,6 +664,62 @@ pub fn extract_codex(
     }
 }
 
+/// Grok `updates.jsonl` telemetry, from the fields `ailog::parse_grok` reads.
+/// No record states the context window, and a turn's `inputTokens` is the full
+/// prompt summed over its model calls, so occupancy is known only for a turn
+/// with a single call.
+pub fn extract_grok(value: &Value, current_model: &mut Option<String>) -> Option<TelemetryDelta> {
+    let update = value.pointer("/params/update")?;
+    let named = update
+        .pointer("/_meta/modelId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|name| !name.is_empty());
+    let changed = named.is_some_and(|name| current_model.as_deref() != Some(name));
+    if changed {
+        *current_model = named.map(str::to_string);
+    }
+    if update.get("sessionUpdate").and_then(Value::as_str) != Some("turn_completed") {
+        return changed.then(|| TelemetryDelta {
+            model: current_model.clone(),
+            ..TelemetryDelta::default()
+        });
+    }
+    let Some(usage) = update.get("usage").filter(|usage| usage.is_object()) else {
+        // An interrupted turn: the previous turn's figure is no longer current.
+        return Some(TelemetryDelta {
+            model: current_model.clone(),
+            clear_occupancy: true,
+            ..TelemetryDelta::default()
+        });
+    };
+    // Subagents add their own keys, so several keys do not name the session's model.
+    let model = current_model.clone().or_else(|| {
+        usage
+            .get("modelUsage")
+            .and_then(Value::as_object)
+            .filter(|map| map.len() == 1)
+            .and_then(|map| map.keys().next().cloned())
+    });
+    let occupancy = (usage.get("modelCalls").and_then(Value::as_i64) == Some(1))
+        .then(|| usage.get("inputTokens").and_then(Value::as_i64))
+        .flatten();
+    let cost = usage
+        .get("costUsdTicks")
+        .and_then(Value::as_i64)
+        .map(|ticks| ticks as f64 * GROK_USD_PER_TICK);
+    Some(TelemetryDelta {
+        model,
+        occupancy_tokens: occupancy,
+        clear_occupancy: occupancy.is_none(),
+        reported_cost_usd: cost,
+        cost_unreported: cost.is_none(),
+        turn_inc: 1,
+        real_turn: true,
+        ..TelemetryDelta::default()
+    })
+}
+
 fn cache_creation_split(usage: &Value) -> (i64, i64) {
     if let Some(detail) = usage.get("cache_creation") {
         let five = json_i64(detail, "ephemeral_5m_input_tokens");
@@ -786,6 +962,162 @@ mod tests {
             ..TelemetryDelta::default()
         });
         assert_eq!(acc.to_telemetry().unwrap().context.unwrap().pct, Some(20));
+    }
+
+    fn pct_of(model: &str, tokens: i64) -> Option<u32> {
+        let mut acc = TelemetryAccumulator::default();
+        acc.apply(TelemetryDelta {
+            model: Some(model.to_string()),
+            occupancy_tokens: Some(tokens),
+            real_turn: true,
+            turn_inc: 1,
+            ..TelemetryDelta::default()
+        });
+        acc.to_telemetry().unwrap().context.unwrap().pct
+    }
+
+    #[test]
+    fn newer_families_have_a_window_and_unlisted_ones_do_not() {
+        for model in [
+            "claude-fable-5-2",
+            "claude-mythos-5-1",
+            "claude-opus-5-6",
+            "claude-opus-5-5",
+            "claude-opus-4-8",
+            "claude-sonnet-5-6",
+            "claude-sonnet-5-5",
+            "claude-haiku-5-5",
+        ] {
+            assert_eq!(pct_of(model, 100_000), Some(10), "{model}");
+        }
+        for model in [
+            "claude-opus-4-5",
+            "claude-haiku-4-5",
+            "gpt-6-astra",
+            "gpt-6-sol",
+            "gpt-6.1-sol",
+            "gpt-6.2-sol",
+            "gpt-6.3-astra",
+        ] {
+            assert_eq!(pct_of(model, 100_000), Some(50), "{model}");
+        }
+        for model in ["claude-opus-7", "glm-5.3", "qwen3.8-max"] {
+            assert_eq!(pct_of(model, 100_000), None, "{model}");
+        }
+        assert_eq!(pct_of("claude-opus-5-5[1m]", 100_000), Some(10));
+        assert_eq!(pct_of("claude-sonnet-5-5[1m]", 100_000), Some(10));
+        assert_eq!(pct_of("gpt-5.6[1m]", 100_000), Some(50));
+        assert_eq!(pct_of("glm-5.3[1m]", 100_000), None);
+    }
+
+    #[test]
+    fn only_a_claude_row_is_promoted_past_200k() {
+        assert_eq!(pct_of("claude-opus-4-6", 300_000), Some(30));
+        assert_eq!(pct_of("gpt-6.3-astra", 300_000), None);
+    }
+
+    #[test]
+    fn a_declared_window_is_not_promoted() {
+        let mut acc = TelemetryAccumulator::default();
+        acc.apply(TelemetryDelta {
+            model: Some("claude-opus-5".to_string()),
+            occupancy_tokens: Some(250_000),
+            context_window: Some(200_000),
+            ..TelemetryDelta::default()
+        });
+        assert_eq!(acc.to_telemetry().unwrap().context.unwrap().pct, Some(100));
+    }
+
+    #[test]
+    fn claude_codex_table_keys_limits_by_served_model() {
+        let windows = claude_codex_windows(
+            "\u{feff}{\"backends\":{\
+             \"gpt\":{\"contextTokens\":250000,\"availableModels\":[\"gpt-6.3-astra\"],\
+                      \"aliases\":{\"opus\":\"glm-5.3\"},\"defaultModel\":\"gpt-6-sol\"},\
+             \"fcc\":{\"contextTokens\":128000,\
+                      \"availableModels\":[\"open_router/qwen/qwen3.8-max\",\"glm-5.3\",\
+                                           \"open_router/anthropic/claude-opus-5-5\"]},\
+             \"claude\":{\"availableModels\":[\"claude-opus-5-5\"]}}}",
+        );
+        let limit = |model| claude_codex_window(&windows, model);
+        assert_eq!(limit("gpt-6.3-astra"), Some(250_000));
+        assert_eq!(limit("gpt-6.3-astra[1m]"), Some(250_000));
+        assert_eq!(limit("gpt-6-sol"), Some(250_000));
+        assert_eq!(limit("glm-5.3"), Some(128_000));
+        assert_eq!(
+            limit("anthropic/gateway/fcc/open_router/qwen/qwen3.8-max"),
+            Some(128_000)
+        );
+        assert_eq!(limit("qwen3.8-max"), Some(128_000));
+        // The claude backend serves this name itself and states no limit.
+        assert_eq!(limit("claude-opus-5-5"), None);
+        assert!(claude_codex_windows("not json").is_empty());
+    }
+
+    fn grok_update(update: Value) -> Value {
+        json!({"method": "session/update", "params": {"sessionId": "g", "update": update}})
+    }
+
+    fn grok_turn(calls: i64, input: i64, ticks: Option<i64>) -> Value {
+        let mut usage = json!({
+            "inputTokens": input,
+            "outputTokens": 100,
+            "modelCalls": calls,
+            "modelUsage": {"grok-4.6-build": {"inputTokens": input}}
+        });
+        if let Some(ticks) = ticks {
+            usage["costUsdTicks"] = json!(ticks);
+        }
+        grok_update(json!({"sessionUpdate": "turn_completed", "usage": usage}))
+    }
+
+    #[test]
+    fn grok_reports_model_cost_and_single_call_occupancy() {
+        let mut model = None;
+        let mut acc = TelemetryAccumulator::default();
+        acc.apply(extract_grok(&grok_turn(1, 40_000, Some(1_234_500_000)), &mut model).unwrap());
+        let telemetry = acc.to_telemetry().unwrap();
+        assert_eq!(telemetry.model.as_ref().unwrap().name, "grok-4.6-build");
+        let context = telemetry.context.as_ref().unwrap();
+        assert_eq!((context.tokens, context.pct), (Some(40_000), Some(8)));
+        let cost = telemetry.cost.as_ref().unwrap();
+        assert!((cost.usd - 0.12345).abs() < 1e-9);
+        assert_eq!((cost.source.as_str(), cost.partial), ("reported", false));
+
+        // Three calls sum three prompts, so the earlier figure is dropped, not kept.
+        acc.apply(extract_grok(&grok_turn(3, 150_000, None), &mut model).unwrap());
+        let telemetry = acc.to_telemetry().unwrap();
+        assert!(telemetry.context.is_none());
+        assert!(telemetry.cost.as_ref().unwrap().partial);
+        assert_eq!(telemetry.turns.as_ref().unwrap().count, 2);
+    }
+
+    #[test]
+    fn grok_turn_without_usage_drops_the_earlier_occupancy() {
+        let mut model = None;
+        let mut acc = TelemetryAccumulator::default();
+        acc.apply(extract_grok(&grok_turn(1, 40_000, None), &mut model).unwrap());
+        let ended = grok_update(json!({"sessionUpdate": "turn_completed"}));
+        acc.apply(extract_grok(&ended, &mut model).unwrap());
+        let telemetry = acc.to_telemetry().unwrap();
+        assert!(telemetry.context.is_none());
+        assert_eq!(telemetry.turns.as_ref().unwrap().count, 1);
+    }
+
+    #[test]
+    fn grok_takes_the_model_an_update_names() {
+        let mut model = None;
+        let chunk = |name: &str| {
+            grok_update(json!({"sessionUpdate": "agent_message_chunk", "_meta": {"modelId": name}}))
+        };
+        let first = extract_grok(&chunk("grok-4.6"), &mut model).unwrap();
+        assert_eq!(first.model.as_deref(), Some("grok-4.6"));
+        assert_eq!(first.turn_inc, 0);
+        assert!(extract_grok(&chunk("grok-4.6"), &mut model).is_none());
+        let turn = extract_grok(&grok_turn(1, 10, None), &mut model).unwrap();
+        assert_eq!(turn.model.as_deref(), Some("grok-4.6"));
+        let switched = extract_grok(&chunk("grok-4.7"), &mut model).unwrap();
+        assert_eq!(switched.model.as_deref(), Some("grok-4.7"));
     }
 
     #[test]

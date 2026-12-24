@@ -18,6 +18,8 @@ export const terminalTurnStrings = {
   /** In-pane transcript panel. */
   openPanel: "会話履歴を開く",
   historyUnlinked: "このタブに対応する会話の記録がまだ確認できません",
+  historyUnsupported: (name: string) => `${name} の会話の記録には対応していません`,
+  historyGrok: "この CLI の会話は会話履歴に対応していません。タブの会話の表示で読めます",
   historyChecking: "このタブの会話の記録を確認中",
   historyDisabled: "設定で会話履歴をオフにしています",
   recentHistory: "直近200件までの会話の記録",

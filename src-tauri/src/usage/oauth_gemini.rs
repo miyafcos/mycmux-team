@@ -391,7 +391,7 @@ async fn fetch_windows(
         // The per-model quotas over HTTP are not the limits agy enforces (a
         // Google AI Ultra login read 0% everywhere while agy showed 10% used).
         // agy may refresh its token while it runs, so a switch waits for it.
-        let _credential = crate::cli_accounts::gemini::CREDENTIAL_LOCK.lock().await;
+        let _credential = crate::cli_accounts::gemini::lock_credential().await;
         return parse_agy_usage(&source.usage_report(&program, AGY_REFRESH_TIMEOUT).await?);
     }
     let body = match source
@@ -588,7 +588,7 @@ impl FetchSchedule {
         }
         // A Gemini account switch waits for this agy (bounded by the timeout),
         // so agy cannot write the previous account back after the switch.
-        let _credential = crate::cli_accounts::gemini::CREDENTIAL_LOCK.lock().await;
+        let _credential = crate::cli_accounts::gemini::lock_credential().await;
         if source.refresh(&program, AGY_REFRESH_TIMEOUT).await != RefreshOutcome::Success {
             return None;
         }

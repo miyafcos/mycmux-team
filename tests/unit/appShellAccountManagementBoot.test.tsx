@@ -44,7 +44,7 @@ it("routes the detached launcher only after the booting child has registered its
       expect(ipc.published.some(fragment => fragment.window_label === ipc.child)).toBe(true);
     });
     expect(vi.mocked(listen).mock.calls.some(([name]) => name === OPEN_DASHBOARD_EVENT)).toBe(false);
-    await act(async () => button(launcherStrings.specTooltip("Grok Build")).click());
+    await act(async () => button(launcherStrings.specTooltip("Grok")).click());
     await clickRegistration();
     expect(detached.querySelector('[role="alert"]')?.textContent).toBe(launcherStrings.accountManagementFailed);
     expect(emitTo).not.toHaveBeenCalled();

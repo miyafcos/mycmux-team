@@ -291,6 +291,18 @@ fn unreadable_synced_identity_preserves_known_membership_through_skills_adapter(
     assert_eq!(skill_membership(&shelf, "anthropic-skills:pptx"), Value::Null);
 }
 
+#[test]
+fn skills_adapter_leaves_grok_only_skills_out() {
+    let f = home_with_accounts();
+    skill_file(&f, "reviewer", "reviewer");
+    write(f.home(), ".grok/skills/grok-note/SKILL.md", "---\nname: grok-note\ndescription: Synthetic.\n---\n");
+    let c = f.catalog();
+    let shelf = skill_read::catalog(f.home(), &c);
+    let ids: Vec<_> = shelf["skills"].as_array().unwrap().iter().filter_map(|row| row["id"].as_str()).collect();
+    assert!(ids.contains(&"reviewer"));
+    assert!(!ids.contains(&"grok-note"));
+}
+
 fn mixed_case_membership_home(own: &str, synced: &str) -> Fixture {
     let f = Fixture::new("empty");
     write(f.home(), ".claude.json", r#"{"oauthAccount":{"organizationUuid":"org-a","accountUuid":"account-a"},"skillUsage":{}}"#);

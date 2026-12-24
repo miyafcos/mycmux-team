@@ -10,6 +10,11 @@ const mocks = vi.hoisted(() => ({
   observeWrite: undefined as ((term: import("@xterm/xterm").Terminal, data: string | Uint8Array) => void) | undefined,
   terminalInstances: [] as any[], probeFails: false, attachFails: false, holdCallbacks: false, held: [] as Array<() => void>,
   channels: new Map<string, any>(), raw: "P\r\n", offset: 0, producerEpoch: 1, alive: true,
+  // R1: the size fit() gives the terminal (null keeps the size, as before), and a gate the
+  // attach waits on, so a test can change the pane's size while the attach is in flight.
+  fitSize: null as null | { cols: number; rows: number }, attachGate: null as null | Promise<void>,
+  // R1: a gate the read of the missed output waits on.
+  scrollbackGate: null as null | Promise<void>,
   persistedEnd: 0 as number | undefined,
 }));
 
@@ -29,6 +34,8 @@ vi.mock("@tauri-apps/api/core", () => ({
       }));
     }
     if (command === "create_session" || command === "tearout_attach") mocks.channels.set(args.sessionId, args.onData);
+    if (command === "create_session" && mocks.attachGate) await mocks.attachGate;
+    if (command === "get_session_scrollback" && mocks.scrollbackGate) await mocks.scrollbackGate;
     const result = await mocks.invoke(command, ...parameters);
     return command === "create_session" || command === "tearout_attach" ? result ?? args.attachmentContext : result;
   },
@@ -101,7 +108,15 @@ vi.mock("@xterm/xterm", async original => {
   }
   return { ...actual, Terminal: ObservedTerminal };
 });
-vi.mock("@xterm/addon-fit", () => ({ FitAddon: class { activate(): void {} dispose(): void {} fit(): void {} } }));
+vi.mock("@xterm/addon-fit", () => ({ FitAddon: class {
+  private term?: { cols: number; rows: number; resize(cols: number, rows: number): void };
+  activate(term: any): void { this.term = term; }
+  dispose(): void {}
+  fit(): void {
+    const size = mocks.fitSize;
+    if (size && this.term && (this.term.cols !== size.cols || this.term.rows !== size.rows)) this.term.resize(size.cols, size.rows);
+  }
+} }));
 vi.mock("@xterm/addon-webgl", () => ({ WebglAddon: class {
   onContextLoss() { return { dispose() {} }; }
   private term?: object;
@@ -187,6 +202,7 @@ beforeEach(() => {
   mocks.seq = 0; mocks.backendAt = 0; mocks.blockPaint = mocks.blockDomPaint = false;
   mocks.webglOwners.clear(); mocks.exit = undefined; mocks.channelMismatch = false;
   mocks.probeFails = mocks.attachFails = false;
+  mocks.fitSize = null; mocks.attachGate = null; mocks.scrollbackGate = null; mocks.observeWrite = undefined;
   mocks.persistedEnd = 0;
   useToastStore.setState({ toasts: [] });
   mocks.holdCallbacks = false; mocks.channels.clear(); mocks.raw = "P\r\n"; mocks.offset = 0; mocks.producerEpoch = 1; mocks.alive = true;
@@ -261,6 +277,427 @@ async function stallWebgl({ failRefresh = false, covered = false, withHeader = f
   }
   return { term, domRefreshes };
 }
+
+const resizeLog = () => mocks.invoke.mock.calls.filter(([command]) => command === "resize_session")
+  .map(([, args]) => `${args.cols}x${args.rows}`);
+const settle = (ms: number) => act(async () => { await new Promise(resolve => setTimeout(resolve, ms)); });
+const renderWrapper = (agentKind?: "codex") => act(async () => root.render(
+  <XTermWrapper workspaceId="w" sessionId={sessionId} command="synthetic-shell" args={[]} agentKind={agentKind} />));
+const setShown = (shown: boolean) => act(async () => {
+  host.style.display = shown ? "" : "none";
+  window.dispatchEvent(new Event("mycmux:workspace-visibility-change"));
+});
+/** Records, in order, every resize request and every write that carries `marker` with the terminal's width then. */
+function recordOrder(marker: string): string[] {
+  const events: string[] = [];
+  const base = mocks.invoke.getMockImplementation()!;
+  mocks.invoke.mockImplementation(async (command: string, ...args: any[]) => {
+    if (command === "resize_session") events.push(`resize ${args[0].cols}x${args[0].rows}`);
+    return base(command, ...args);
+  });
+  mocks.observeWrite = (term, data) => {
+    if (typeof data === "string" && data.includes(marker)) events.push(`write@${term.cols}`);
+  };
+  return events;
+}
+async function cacheAt(cols: number, rows: number, agentKind?: "codex") {
+  mocks.fitSize = { cols, rows };
+  await renderWrapper(agentKind);
+  await vi.waitFor(() => expect(liveTerms.has(sessionId)).toBe(true));
+  await vi.waitFor(() => expect(isTerminalParsingCurrentOutput(sessionId)).toBe(true));
+  await act(async () => root.render(null));
+  expect(termCache.has(sessionId)).toBe(true);
+  mocks.invoke.mockClear();
+}
+
+it("R1 a terminal remounted from the cache after its pane changed size sends the new size once, after the attach, and never its old size", async () => {
+  // A workspace that is not one of the two kept mounted is rebuilt when it is shown again. If its
+  // panes changed size meanwhile (window resized, sidebar toggled), the fit sent the new size while
+  // the attach was still in flight; the attach then sent the size the cached terminal had before the
+  // fit, and the next fit the new one again. An agent's TUI redraws its whole screen on every resize,
+  // so the person saw it garbled and redrawn several times (test machine r1lag1204). The fit now waits
+  // for the attach and the output the terminal missed (next test), so the new size goes out once.
+  await cacheAt(80, 24);
+  mocks.fitSize = { cols: 66, rows: 37 };
+  let release!: () => void;
+  mocks.attachGate = new Promise<void>(resolve => { release = resolve; });
+  await renderWrapper();
+  await settle(150);
+  expect(resizeLog()).toEqual([]);
+  await act(async () => { release(); await mocks.attachGate; });
+  await vi.waitFor(() => expect(attached().length).toBe(1));
+  await vi.waitFor(() => expect(resizeLog()).toContain("66x37"));
+  await settle(400);
+  expect(resizeLog()).toEqual(["66x37"]);
+});
+
+it("R1 output a cached terminal missed while away is written at the width it was produced at, before the terminal refits", async () => {
+  // While cached, the PTY kept its old size, so what it printed meanwhile was laid out for that width.
+  // Fitting the terminal to the new width before writing that output made xterm wrap it there, and
+  // the screen stayed garbled until the TUI redrew (R1 review MAJOR-1).
+  await cacheAt(80, 24);
+  mocks.raw += "MISSED-" + "x".repeat(70) + "\r\n";
+  const events = recordOrder("MISSED-");
+  mocks.fitSize = { cols: 66, rows: 37 };
+  let release!: () => void;
+  mocks.attachGate = new Promise<void>(resolve => { release = resolve; });
+  await renderWrapper();
+  await settle(150);
+  expect(liveTerms.get(sessionId)!.cols).toBe(80);
+  await act(async () => { release(); await mocks.attachGate; });
+  await vi.waitFor(() => expect(events).toContain("resize 66x37"));
+  await settle(300);
+  expect(events).toEqual(["write@80", "resize 66x37"]);
+  expect(liveTerms.get(sessionId)!.cols).toBe(66);
+});
+
+it("R1 a kept-mounted terminal shown again writes what it missed at the old width before it refits", async () => {
+  // The two kept-mounted workspaces only hide their terminals. Output that arrives while hidden is
+  // read back from the ring when shown; the refit that the showing starts must wait for it (R1 review MAJOR-1).
+  mocks.fitSize = { cols: 80, rows: 24 };
+  await mount();
+  await setShown(false);
+  await act(async () => output("MISSED-" + "x".repeat(70) + "\r\n"));
+  mocks.invoke.mockClear();
+  const events = recordOrder("MISSED-");
+  mocks.fitSize = { cols: 66, rows: 37 };
+  let release!: () => void;
+  mocks.scrollbackGate = new Promise<void>(resolve => { release = resolve; });
+  await setShown(true);
+  await settle(300);
+  expect(liveTerms.get(sessionId)!.cols).toBe(80);
+  expect(events).toEqual([]);
+  await act(async () => { release(); await mocks.scrollbackGate; });
+  await vi.waitFor(() => expect(events).toContain("resize 66x37"));
+  await settle(300);
+  expect(events).toEqual(["write@80", "resize 66x37"]);
+});
+
+it("R1 a cached terminal whose missed output cannot be read still refits within the wait's limit", async () => {
+  // The refit waits for the missed output only so long; a slow or failing read must not leave the
+  // terminal at the old size.
+  await cacheAt(80, 24);
+  mocks.fitSize = { cols: 66, rows: 37 };
+  let release!: () => void;
+  mocks.scrollbackGate = new Promise<void>(resolve => { release = resolve; });
+  try {
+    await renderWrapper();
+    await vi.waitFor(() => expect(attached().length).toBe(1));
+    await settle(400);
+    expect(resizeLog()).toEqual([]);
+    await vi.waitFor(() => expect(resizeLog()).toEqual(["66x37"]), { timeout: 2500 });
+  } finally {
+    await act(async () => { release(); await mocks.scrollbackGate; });
+  }
+});
+
+it("R1 an agent tab whose output passed the ring while away refits once, without the one-row-shorter redraw on top", async () => {
+  // When the 256 KB ring moved past what the cached terminal had written, the screen is rebuilt from
+  // the ring and an agent's TUI is asked to redraw with a one-row-shorter resize and back. A real
+  // resize after the rebuild already makes it redraw; the extra round trip was two more redraws,
+  // one of them a row short (R1 review MAJOR-2).
+  await cacheAt(80, 24, "codex");
+  mocks.offset += 4096;
+  mocks.raw = "\x1b[?1049h\x1b[Hfresh screen\r\n";
+  mocks.fitSize = { cols: 66, rows: 37 };
+  let release!: () => void;
+  mocks.attachGate = new Promise<void>(resolve => { release = resolve; });
+  await renderWrapper("codex");
+  await settle(120);
+  await act(async () => { release(); await mocks.attachGate; });
+  await vi.waitFor(() => expect(resizeLog()).toContain("66x37"));
+  await settle(300);
+  expect(resizeLog()).toEqual(["66x37"]);
+});
+
+it("R1 an agent tab whose output passed the ring still asks its TUI to redraw when its size did not change", async () => {
+  await cacheAt(80, 24, "codex");
+  mocks.offset += 4096;
+  mocks.raw = "\x1b[?1049h\x1b[Hfresh screen\r\n";
+  await renderWrapper("codex");
+  await vi.waitFor(() => expect(resizeLog()).toContain("80x23"));
+  await settle(300);
+  expect(resizeLog()).toEqual(["80x23", "80x24"]);
+});
+
+it("R1 the one-row-shorter redraw puts the rows back even when the pane is hidden in between", async () => {
+  // Hidden between the two resizes, the PTY stayed a row short while the terminal still counted the
+  // full rows as sent, so no later fit put them back (R1 review MINOR-7).
+  await cacheAt(80, 24, "codex");
+  mocks.offset += 4096;
+  mocks.raw = "\x1b[?1049h\x1b[Hfresh screen\r\n";
+  const base = mocks.invoke.getMockImplementation()!;
+  mocks.invoke.mockImplementation(async (command: string, ...args: any[]) => {
+    if (command === "resize_session" && args[0].rows === 23) {
+      host.style.display = "none";
+      await new Promise(resolve => setTimeout(resolve, 30));
+    }
+    return base(command, ...args);
+  });
+  await renderWrapper("codex");
+  await vi.waitFor(() => expect(resizeLog()).toContain("80x23"));
+  await settle(300);
+  expect(resizeLog()).toEqual(["80x23", "80x24"]);
+});
+
+it("R1 a terminal first built in a hidden pane does not send xterm's default size to a live session", async () => {
+  // A hidden pane cannot be measured, so its new terminal still has xterm's default 80x24. Sending
+  // that to a live TUI made it redraw at 80x24 behind the scenes and again at the real size when
+  // shown (R1 review MINOR-5).
+  host.style.display = "none";
+  mocks.fitSize = { cols: 66, rows: 37 };
+  await mount(false, undefined, false);
+  await vi.waitFor(() => expect(attached().length).toBe(1));
+  await settle(150);
+  expect(resizeLog()).toEqual([]);
+  await setShown(true);
+  await vi.waitFor(() => expect(resizeLog()).toContain("66x37"));
+  await settle(300);
+  expect(resizeLog()).toEqual(["66x37"]);
+});
+
+it("R1 a terminal first built hidden sends its size when shown, even when that is xterm's default", async () => {
+  // The hidden first build sent nothing, so the PTY's size is not known; a pane that measures exactly
+  // 80x24 when shown must still send it (R1 review MINOR-5).
+  host.style.display = "none";
+  mocks.fitSize = { cols: 80, rows: 24 };
+  await mount(false, undefined, false);
+  await vi.waitFor(() => expect(attached().length).toBe(1));
+  await settle(150);
+  expect(resizeLog()).toEqual([]);
+  await setShown(true);
+  await vi.waitFor(() => expect(resizeLog()).toContain("80x24"));
+  await settle(300);
+  expect(resizeLog()).toEqual(["80x24"]);
+});
+
+it("R1 a terminal built for the first time sends, after the attach, only the size it has then", async () => {
+  // The first build measures the pane before the attach. When the pane changes size during the
+  // attach, only the new size is sent afterwards, not the first measurement (R1 review MINOR-3).
+  mocks.fitSize = { cols: 80, rows: 24 };
+  let release!: () => void;
+  mocks.attachGate = new Promise<void>(resolve => { release = resolve; });
+  await renderWrapper();
+  await vi.waitFor(() => expect(liveTerms.has(sessionId)).toBe(true));
+  await settle(60);
+  mocks.fitSize = { cols: 66, rows: 37 };
+  await act(async () => { window.dispatchEvent(new CustomEvent("mycmux:terminal-layout-change", { detail: { workspaceId: "w" } })); });
+  await settle(300);
+  expect(resizeLog()).toEqual([]);
+  await act(async () => { release(); await mocks.attachGate; });
+  await vi.waitFor(() => expect(attached().length).toBe(1));
+  await settle(400);
+  expect(resizeLog()).toEqual(["66x37"]);
+});
+
+/** Fails the first read of the missed output; later reads go through. */
+function failFirstScrollbackRead(): void {
+  let reads = 0;
+  const base = mocks.invoke.getMockImplementation()!;
+  mocks.invoke.mockImplementation(async (command: string, ...args: any[]) => {
+    if (command === "get_session_scrollback" && ++reads === 1) throw Error("synthetic read failure");
+    return base(command, ...args);
+  });
+}
+
+it("R1 a cached terminal whose first read of its missed output fails still writes it at the old width before it refits", async () => {
+  // A failed read used to release the hold at once, so the retry wrote the missed output into the
+  // refitted terminal and it wrapped there. The retry or the limit releases it now (R1 second review MINOR-2).
+  await cacheAt(80, 24);
+  mocks.raw += "MISSED-" + "x".repeat(70) + "\r\n";
+  const events = recordOrder("MISSED-");
+  failFirstScrollbackRead();
+  mocks.fitSize = { cols: 66, rows: 37 };
+  await renderWrapper();
+  await vi.waitFor(() => expect(events).toContain("resize 66x37"), { timeout: 2500 });
+  await settle(300);
+  expect(events).toEqual(["write@80", "resize 66x37"]);
+});
+
+it("R1 a kept-mounted terminal shown again whose first read fails writes on the retry before it refits", async () => {
+  // The read of a terminal shown again is retried within the wait's limit; the refit waits for the
+  // retry, not for the failure (R1 second review MINOR-7 (c)).
+  mocks.fitSize = { cols: 80, rows: 24 };
+  await mount();
+  await setShown(false);
+  await act(async () => output("MISSED-" + "x".repeat(70) + "\r\n"));
+  mocks.invoke.mockClear();
+  const events = recordOrder("MISSED-");
+  failFirstScrollbackRead();
+  mocks.fitSize = { cols: 66, rows: 37 };
+  await setShown(true);
+  await vi.waitFor(() => expect(events).toContain("resize 66x37"), { timeout: 2500 });
+  await settle(300);
+  expect(events).toEqual(["write@80", "resize 66x37"]);
+});
+
+it("R1 a terminal shown, hidden and shown again before its read counts the wait from the last showing", async () => {
+  // A wait kept from the first showing ran out soon after the second and refitted before the read,
+  // so the output was written into the new width (R1 second review MINOR-4).
+  mocks.fitSize = { cols: 80, rows: 24 };
+  await mount();
+  await setShown(false);
+  await act(async () => output("MISSED-" + "x".repeat(70) + "\r\n"));
+  mocks.invoke.mockClear();
+  const events = recordOrder("MISSED-");
+  mocks.fitSize = { cols: 66, rows: 37 };
+  let release!: () => void;
+  mocks.scrollbackGate = new Promise<void>(resolve => { release = resolve; });
+  try {
+    await setShown(true);
+    await settle(1000);
+    await setShown(false);
+    await settle(100);
+    await setShown(true);
+    // 1.8 s after the first showing, 0.7 s after the second.
+    await settle(700);
+    expect(events).toEqual([]);
+  } finally {
+    await act(async () => { release(); await mocks.scrollbackGate; });
+  }
+  await vi.waitFor(() => expect(events).toContain("resize 66x37"));
+  await settle(300);
+  expect(events).toEqual(["write@80", "resize 66x37"]);
+});
+
+it("R1 a pane that stays on screen while its channel is recovered keeps following its pane's size", async () => {
+  // Recovery reattaches a terminal that never left the screen. Holding its fits for the read made the
+  // pane stop following a border drag until the read came back (R1 second review MINOR-1).
+  vi.useFakeTimers();
+  mocks.fitSize = { cols: 80, rows: 24 };
+  await mount();
+  let release!: () => void;
+  mocks.scrollbackGate = new Promise<void>(resolve => { release = resolve; });
+  try {
+    const attachesBefore = attached().length;
+    // The recovery's attach has told the backend the pane's visibility, which it does right where it
+    // decides whether to hold fits. Waiting for any attach let the mount's pass at once (R1 check r4
+    // T4-1-2); stopping at this point keeps the wait well inside the hold's limit.
+    const recoveryAttachShown = () => {
+      const calls = mocks.invoke.mock.calls.map(([command]) => command);
+      const at = calls.lastIndexOf("create_session");
+      return attached().length > attachesBefore && calls.indexOf("set_frontend_visible", at) > at;
+    };
+    await pollForChannelRecovery();
+    await vi.waitFor(() => expect(recovery("channel").map(row => row.event)).toContain("start"));
+    await act(async () => {
+      for (let step = 0; step < 100 && !recoveryAttachShown(); step++) await vi.advanceTimersByTimeAsync(10);
+    });
+    expect(recoveryAttachShown()).toBe(true);
+    await act(async () => { await vi.advanceTimersByTimeAsync(400); });
+    mocks.invoke.mockClear();
+    mocks.fitSize = { cols: 66, rows: 37 };
+    await act(async () => { window.dispatchEvent(new CustomEvent("mycmux:terminal-layout-change", { detail: { workspaceId: "w" } })); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(400); });
+    expect(resizeLog()).toEqual(["66x37"]);
+  } finally {
+    await act(async () => { release(); await mocks.scrollbackGate; });
+  }
+});
+
+it("R1 the one-row-shorter redraw ends on a size sent while its shorter one was in flight", async () => {
+  // A fit that sent a new size during the shorter resize could land before it, leaving the PTY a row
+  // short of a size it no longer has; that size is sent again after the shorter one (R1 review
+  // MINOR-7, second review MINOR-7 (a)).
+  await cacheAt(80, 24, "codex");
+  mocks.offset += 4096;
+  mocks.raw = "\x1b[?1049h\x1b[Hfresh screen\r\n";
+  const base = mocks.invoke.getMockImplementation()!;
+  mocks.invoke.mockImplementation(async (command: string, ...args: any[]) => {
+    if (command === "resize_session" && args[0].rows === 23) {
+      mocks.fitSize = { cols: 66, rows: 37 };
+      window.dispatchEvent(new CustomEvent("mycmux:terminal-layout-change", { detail: { workspaceId: "w" } }));
+      await new Promise(resolve => setTimeout(resolve, 200));
+    }
+    return base(command, ...args);
+  });
+  await renderWrapper("codex");
+  await vi.waitFor(() => expect(resizeLog()).toContain("80x23"));
+  await settle(600);
+  expect(resizeLog()).toEqual(["80x23", "66x37", "66x37"]);
+});
+
+it("R1 a shell tab remounted from the cache at the same size sends that size once, after the attach", async () => {
+  // A refit to the same size sends nothing, so the attach sends it itself, as it always has; once,
+  // not again for the refit (R1 second review MINOR-7 (b)).
+  await cacheAt(80, 24);
+  await renderWrapper();
+  await vi.waitFor(() => expect(attached().length).toBe(1));
+  await settle(400);
+  expect(resizeLog()).toEqual(["80x24"]);
+});
+
+it("R1 a shell tab remounted from the cache at the same size whose first read fails still sends that size once", async () => {
+  // After a failed read the attach left its send to whatever released the hold, and that refit sends
+  // nothing for an unchanged size, so no size went out at all (R1 check r4 R4-1-1).
+  await cacheAt(80, 24);
+  failFirstScrollbackRead();
+  await renderWrapper();
+  await vi.waitFor(() => expect(resizeLog()).toEqual(["80x24"]), { timeout: 2500 });
+  await settle(400);
+  expect(resizeLog()).toEqual(["80x24"]);
+});
+
+it("R1 a shell tab remounted from the cache whose first read fails after the wait's limit sends its size then", async () => {
+  // The limit released the hold while the read was still out, so nothing is left to release it
+  // when the read fails; the attach sends its size itself (R1 check r4 R4-1-1).
+  await cacheAt(80, 24);
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  let reads = 0;
+  const base = mocks.invoke.getMockImplementation()!;
+  mocks.invoke.mockImplementation(async (command: string, ...args: any[]) => {
+    if (command === "get_session_scrollback" && ++reads === 1) {
+      await gate;
+      throw Error("synthetic slow read failure");
+    }
+    return base(command, ...args);
+  });
+  await renderWrapper();
+  await vi.waitFor(() => expect(attached().length).toBe(1));
+  await settle(1700);
+  expect(resizeLog()).toEqual([]);
+  await act(async () => { release(); await gate; });
+  await vi.waitFor(() => expect(resizeLog()).toEqual(["80x24"]));
+  await settle(400);
+  expect(resizeLog()).toEqual(["80x24"]);
+});
+
+it("R1 a shell tab remounted from the cache whose reads keep failing sends its size when the wait's limit runs out", async () => {
+  // No read releases the hold, so the limit does, and it makes the attach's send (R1 check r4 R4-1-1).
+  await cacheAt(80, 24);
+  const base = mocks.invoke.getMockImplementation()!;
+  mocks.invoke.mockImplementation(async (command: string, ...args: any[]) => {
+    if (command === "get_session_scrollback") throw Error("synthetic read failure");
+    return base(command, ...args);
+  });
+  await renderWrapper();
+  await vi.waitFor(() => expect(attached().length).toBe(1));
+  await settle(1000);
+  expect(resizeLog()).toEqual([]);
+  await vi.waitFor(() => expect(resizeLog()).toEqual(["80x24"]), { timeout: 2000 });
+  await settle(400);
+  expect(resizeLog()).toEqual(["80x24"]);
+});
+
+it("R1 a cached terminal rebuilt in a hidden pane sends its old size, and writes what it missed at that width when shown", async () => {
+  // A hidden pane cannot write the missed output, so the attach releases the hold and sends the size
+  // the terminal still has, as it always has; the showing takes the hold again, so the output is
+  // written before the refit (R1 check r4 T4-1-1).
+  await cacheAt(80, 24);
+  mocks.raw += "MISSED-" + "x".repeat(70) + "\r\n";
+  const events = recordOrder("MISSED-");
+  host.style.display = "none";
+  mocks.fitSize = { cols: 66, rows: 37 };
+  await renderWrapper();
+  await vi.waitFor(() => expect(attached().length).toBe(1));
+  await settle(400);
+  expect(events).toEqual(["resize 80x24"]);
+  await setShown(true);
+  await vi.waitFor(() => expect(events).toContain("resize 66x37"));
+  await settle(300);
+  expect(events).toEqual(["resize 80x24", "write@80", "resize 66x37"]);
+});
 
 it("paintRepair switches WebGL to DOM and refreshes the whole same Terminal", async () => {
   const { term, domRefreshes } = await stallWebgl();
@@ -449,14 +886,95 @@ async function historicalEffects(reopen: () => Promise<void>) {
   } finally { window.removeEventListener("mycmux:html-out", observed, true); }
 }
 
-it("baseColdReopen measures OSC 9988, DSR, DA and OSC color queries after a real LRU eviction", async () => {
+function pauseCommand(name: string) {
+  const invoke = mocks.invoke.getMockImplementation()!;
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const started = vi.fn();
+  mocks.invoke.mockImplementation(async (command, ...args) => {
+    if (command === name) { started(); await gate; }
+    return invoke(command, ...args);
+  });
+  return { release, wait: () => vi.waitFor(() => expect(started).toHaveBeenCalled()) };
+}
+
+const colorQueries = "\x1b]10;?\x07\x1b]11;?\x1b\\";
+const terminalQueries = colorQueries + "\x1b]12;?\x07\x1b]4;1;?\x07\x1b[5n\x1b[6n\x1b[?6n"
+  + "\x1b[c\x1b[>c\x1b[?25$p\x1b[4$p\x1bP$qm\x1b\\\x1b[>q\x1b[?1004h";
+
+it("replays saved queries silently and answers a newly spawned PTY in the same first snapshot once", async () => {
+  mocks.alive = false;
+  const saved = "prior run\r\n" + terminalQueries + "\x1b]12;?";
+  mocks.persistedEnd = new TextEncoder().encode(saved).length;
+  mocks.raw = saved + "\x07new run\r\n" + colorQueries;
+  await mount();
+  await vi.waitFor(() => expect(sent()).toContain("]11;rgb:"));
+  expect(text().slice(0, 2)).toEqual(["prior run", "new run"]);
+  expect(liveTerms.get(sessionId)!.modes.sendFocusMode).toBe(false);
+  expect(sent()).toMatch(/^\x1b\]10;rgb:[\da-f/]+\x1b\\\x1b\]11;rgb:[\da-f/]+\x1b\\$/i);
+});
+
+it("replays an existing PTY silently but preserves mode changes, typed keys and live replies", async () => {
+  mocks.raw = terminalQueries + "ready\r\n";
+  await mount();
+  const term = liveTerms.get(sessionId)!;
+  expect(term.modes.sendFocusMode).toBe(true);
+  expect(sent()).toBe("");
+  term.focus();
+  await act(async () => output("\x1b[?1004l" + terminalQueries));
+  await vi.waitFor(() => expect(sent()).toContain("$y"));
+  expect(sent()).toContain("]10;rgb:");
+  expect(sent()).toContain("]11;rgb:");
+  expect(sent()).toContain("\x1b[?1;2c");
+  expect(sent()).toMatch(/\x1b\[\d+;\d+R/);
+  expect(sent()).toMatch(/\x1b\[[IO]/);
+});
+
+it("keeps user input while a tab catches up and answers only the overlapping live batch", async () => {
+  await mount();
+  const term = liveTerms.get(sessionId)!;
+  await setShown(false);
+  mocks.raw += "missed\r\n" + colorQueries;
+  const pending = pauseCommand("get_session_scrollback");
+  await setShown(true);
+  try {
+    await pending.wait();
+    await act(async () => output("live\r\n" + "\x1b[6n"));
+    mocks.observeWrite = (_, data) => {
+      if (typeof data === "string" && data.includes("missed")) {
+        term.input("typed", true);
+        term.input("\x1b[1;2R", true); // Shift+F3 has the same shape as a cursor report.
+      }
+    };
+  } finally { pending.release(); }
+  await vi.waitFor(() => expect(text()).toContain("live"));
+  await vi.waitFor(() => expect(sent()).toContain("\x1b[4;1R"));
+  expect(sent()).toBe("typed\x1b[1;2R\x1b[4;1R");
+});
+
+it("keeps keys and answers a current query received during diagnostic replay exactly once", async () => {
+  vi.useFakeTimers();
+  await mount();
+  const recorder = new PtyRecorder(sessionId, { now: () => 0 });
+  const data = new TextEncoder().encode("diagnostic" + colorQueries + "\x1b[5n");
+  recorder.record({ generation: 1, seq: 1, resync: false, scrollbackStart: 0, scrollbackEnd: data.length, data });
+  const replay = window.__mycmuxPtyReplay!(serializePtyRecording(recorder.finish()), sessionId);
+  await act(async () => { await vi.advanceTimersByTimeAsync(150); });
+  const during = text()[0];
+  liveTerms.get(sessionId)!.input("typed", true);
+  output("\x1b[5n");
+  const beforeEnd = sent();
+  await act(async () => { await vi.advanceTimersByTimeAsync(1500); await replay; });
+  expect(during).toBe("diagnostic");
+  expect(beforeEnd).toBe("typed");
+  expect(sent()).toBe("typed\x1b[0n");
+});
+
+it("cold reopen preserves OSC 9988 but never sends historical PTY replies after a real LRU eviction", async () => {
   await mount();
   await removeThroughLru();
   const result = await historicalEffects(() => mount());
-  expect(result.preview).toBe(1);
-  expect(result.dsr).toBe(true);
-  expect(result.da).toBe(true);
-  expect(result.color).toBe(true);
+  expect(result).toEqual({ preview: 1, dsr: false, da: false, color: false });
 });
 
 it("manual repaint keeps the existing parser, focus, history and draft without replaying OSC or PTY replies", async () => {
@@ -1435,18 +1953,20 @@ describe("clicks on a running alternate screen", () => {
     await live(alternate + enable + "\x1b[Hlive");
     expect(terminal().buffer.active.type).toBe("alternate");
     expect(text()[0]).toBe("live");
+    await paintRow(1);
     terminal().focus();
     return terminal();
   }
   type PointerPhase = "pointerdown" | "pointerup";
-  async function pointerAt(target: HTMLElement, ...events: PointerPhase[]) {
+  async function pointerAtY(target: HTMLElement, clientY: number, ...events: PointerPhase[]) {
     await act(async () => {
       for (const type of events) target.dispatchEvent(new PointerEvent(type, {
         bubbles: true, cancelable: true, pointerId: 7, pointerType: "mouse", isPrimary: true,
-        button: 0, buttons: type === "pointerdown" ? 1 : 0, clientX: 20, clientY: 30,
+        button: 0, buttons: type === "pointerdown" ? 1 : 0, clientX: 20, clientY,
       }));
     });
   }
+  const pointerAt = (target: HTMLElement, ...events: PointerPhase[]) => pointerAtY(target, 30, ...events);
   const pointer = (...events: PointerPhase[]) =>
     pointerAt(terminal().element!.querySelector<HTMLElement>(".xterm-screen")!, ...events);
   const click = () => pointer("pointerdown", "pointerup");
@@ -1456,17 +1976,6 @@ describe("clicks on a running alternate screen", () => {
     await act(async () => requestSync());
     await vi.waitFor(() => expect(scrollbackReads()).toBeGreaterThan(before));
     await current();
-  }
-  function pauseCommand(name: string) {
-    const invoke = mocks.invoke.getMockImplementation()!;
-    let release!: () => void;
-    const gate = new Promise<void>(resolve => { release = resolve; });
-    const started = vi.fn();
-    mocks.invoke.mockImplementation(async (command, ...args) => {
-      if (command === name) { started(); await gate; }
-      return invoke(command, ...args);
-    });
-    return { release, wait: () => vi.waitFor(() => expect(started).toHaveBeenCalled()) };
   }
 
   it("rejects the stale cached grid before reconnect and the normal shell after catch-up", async () => {
@@ -1588,6 +2097,106 @@ describe("clicks on a running alternate screen", () => {
     expect(text()[0]).toBe("recovered");
     await click();
     expect(sent()).toBe(report);
+  });
+
+  async function paintRow(row: number) {
+    const painted = vi.fn();
+    const term = terminal();
+    const subscription = term.onRender(({ start, end }) => {
+      if (start <= row && row <= end) painted();
+    });
+    try {
+      term.refresh(row, row);
+      await vi.waitFor(() => expect(painted).toHaveBeenCalled());
+    } finally { subscription.dispose(); }
+  }
+
+  it.each(["held", "new"])("allows a %s middle-row click during a top-only update from the bottom cursor", async kind => {
+    const term = await startApp();
+    const screen = term.element!.querySelector<HTMLElement>(".xterm-screen")!;
+    await live("\x1b[13;2Hmiddle\x1b[24;1H");
+    expect(term.buffer.active.cursorY).toBe(term.rows - 1);
+    await paintRow(12);
+    // The cursor seed makes xterm request rows 0..23 even though only row 0 changes.
+    mocks.blockPaint = mocks.blockDomPaint = true;
+    try {
+      if (kind === "held") await pointerAtY(screen, 250, "pointerdown");
+      await live("\x1b[Hnext");
+      expect(text()[0]).toBe("next");
+      expect(text()[12]).toBe(" middle");
+      if (kind === "new") await pointerAtY(screen, 250, "pointerdown");
+      await pointerAtY(screen, 250, "pointerup");
+      expect(reports()).toBe("\x1b[<0;2;13M\x1b[<0;2;13m");
+    } finally { mocks.blockPaint = mocks.blockDomPaint = false; }
+  });
+
+  it.each([
+    ["foreground", "A", "\x1b[31mA"],
+    ["combining mark", "e\u0301", "e\u0300"],
+  ])("blocks a stale %s in a broad refresh even with an unchanged base character", async (_kind, before, after) => {
+    await startApp();
+    await live("\x1b[2;2H" + before + "\x1b[24;1H");
+    await paintRow(1);
+    mocks.blockPaint = mocks.blockDomPaint = true;
+    try {
+      await live("\x1b[2;2H" + after);
+      await click();
+      expect(reports()).toBe("");
+    } finally { mocks.blockPaint = mocks.blockDomPaint = false; }
+    await paintRow(1);
+    await click();
+    expect(reports()).toBe(report);
+  });
+
+  it("rejects a different row scrolled into place even if the new cells look identical", async () => {
+    await startApp();
+    await live("\x1b[2;2Hsame\x1b[3;2Hsame");
+    await paintRow(1);
+    await pointer("pointerdown");
+    mocks.blockPaint = mocks.blockDomPaint = true;
+    try {
+      await live("\x1b[S");
+      expect(text().slice(0, 2)).toEqual([" same", " same"]);
+      await pointer("pointerup");
+      await click();
+      expect(reports()).toBe("");
+    } finally { mocks.blockPaint = mocks.blockDomPaint = false; }
+    await paintRow(1);
+    await click();
+    expect(reports()).toBe(report);
+  });
+
+  it("drops clicks on a parsed replacement until the target row is painted", async () => {
+    await startApp();
+    await live("\x1b[2;2HA");
+    await paintRow(1);
+    await click();
+    expect(reports()).toBe(report);
+
+    mocks.blockPaint = mocks.blockDomPaint = true;
+    try {
+      await live("\x1b[2;2HB");
+      expect(text()[1]).toBe(" B");
+      await click();
+      expect(reports()).toBe(report);
+    } finally { mocks.blockPaint = mocks.blockDomPaint = false; }
+    await paintRow(1);
+    expect(reports()).toBe(report); // Do not replay the discarded click.
+    await click();
+    expect(reports()).toBe(report.repeat(2));
+  });
+
+  it("cancels a press when its row changes even if the replacement has painted before release", async () => {
+    await startApp();
+    await live("\x1b[2;2HA");
+    await paintRow(1);
+    await pointer("pointerdown");
+    await live("\x1b[2;2HB");
+    await paintRow(1);
+    await pointer("pointerup");
+    expect(reports()).toBe("");
+    await click();
+    expect(reports()).toBe(report);
   });
 
   it("requires the current channel, parsed writes and generation without discarding ordinary completed draws", async () => {
@@ -1718,6 +2327,99 @@ describe("clicks on a running alternate screen", () => {
     expect(scrollbackReads()).toBe(before);
   });
 
+  it("rechecks click mode on window return without refitting an unchanged pane", async () => {
+    const term = await startApp();
+    const state = vi.spyOn(document, "visibilityState", "get");
+    state.mockReturnValue("hidden");
+    await act(async () => { document.dispatchEvent(new Event("visibilitychange")); });
+
+    const fit = vi.spyOn((await import("@xterm/addon-fit")).FitAddon.prototype, "fit");
+    const pending = pauseCommand("get_session_scrollback");
+    try {
+      state.mockReturnValue("visible");
+      await act(async () => { document.dispatchEvent(new Event("visibilitychange")); });
+      await pending.wait();
+      term.focus();
+      await click();
+      expect(sent()).toBe("");
+    } finally { pending.release(); }
+    await current();
+    expect(fit).not.toHaveBeenCalled();
+    await click();
+    expect(sent()).toBe(report);
+  });
+
+  function narrowWindow() {
+    mocks.fitSize = { cols: 66, rows: 24 };
+    const rect = host.getBoundingClientRect();
+    vi.mocked(HTMLElement.prototype.getBoundingClientRect).mockReturnValue({ ...rect, width: 872, right: 872 });
+  }
+
+  it.each([false, true, "enable"] as const)("R1 replays a resized window's missing tail before refitting (queued = %s)", async queued => {
+    mocks.fitSize = { cols: 80, rows: 24 };
+    if (queued === "enable") await mount();
+    else await startApp();
+    const state = vi.spyOn(document, "visibilityState", "get");
+    state.mockReturnValue("hidden");
+    await act(async () => { document.dispatchEvent(new Event("visibilitychange")); });
+    if (queued) await act(async () => output((queued === "enable" ? alternate + enable : "") + "\x1b[Hparked"));
+    mocks.raw += "\r\nMISSED-" + "x".repeat(70) + colorQueries;
+    const events = recordOrder("MISSED-");
+    narrowWindow();
+    const pending = pauseCommand("get_session_scrollback");
+    await act(async () => {
+      try {
+        state.mockReturnValue("visible");
+        document.dispatchEvent(new Event("visibilitychange"));
+        await pending.wait();
+        // Keep the read pending through all three scheduled fits.
+        await new Promise(resolve => setTimeout(resolve, 300));
+      } finally { pending.release(); }
+      await current();
+    });
+    await vi.waitFor(() => expect(events).toContain("resize 66x24"));
+    expect(events).toEqual(["write@80", "resize 66x24"]);
+    expect(sent()).toBe("");
+  });
+
+  it("refits a resized window promptly if queued output turns off click mode", async () => {
+    mocks.fitSize = { cols: 80, rows: 24 };
+    const term = await startApp();
+    const state = vi.spyOn(document, "visibilityState", "get");
+    state.mockReturnValue("hidden");
+    await act(async () => { document.dispatchEvent(new Event("visibilitychange")); });
+    await act(async () => output(disable + "\x1b[Hparked"));
+    const before = scrollbackReads();
+    narrowWindow();
+    await act(async () => {
+      state.mockReturnValue("visible");
+      document.dispatchEvent(new Event("visibilitychange"));
+      await vi.waitFor(() => expect(term.cols).toBe(66));
+    });
+    expect(text()[0]).toBe("parked");
+    expect(scrollbackReads()).toBe(before);
+  });
+
+  it.each([false, true])("retries a window tail read without refitting an unchanged pane (queued = %s)", async queued => {
+    await startApp();
+    const state = vi.spyOn(document, "visibilityState", "get");
+    state.mockReturnValue("hidden");
+    await act(async () => { document.dispatchEvent(new Event("visibilitychange")); });
+    if (queued) await act(async () => output("\x1b[Hparked"));
+    const before = scrollbackReads();
+    const fit = vi.spyOn((await import("@xterm/addon-fit")).FitAddon.prototype, "fit");
+    failFirstScrollbackRead();
+    mocks.raw += "\x1b[Hrecovered";
+    await act(async () => {
+      state.mockReturnValue("visible");
+      document.dispatchEvent(new Event("visibilitychange"));
+      await vi.waitFor(() => expect(scrollbackReads()).toBe(before + 2));
+      await current();
+    });
+    expect(text()[0]).toBe("recovered");
+    expect(fit).not.toHaveBeenCalled();
+  });
+
   it.each([false, true])("waits for a retried window visibility update before trusting the tail (queued = %s)", async queued => {
     const term = await startApp();
     const state = vi.spyOn(document, "visibilityState", "get");
@@ -1819,6 +2521,7 @@ describe("clicks on a running alternate screen", () => {
       await mount();
       await transfer.ready;
       expect(terminal().buffer.active.type).toBe("alternate");
+      await paintRow(1);
       terminal().focus();
       await click();
       expect(sent()).toBe(enabled ? report : "");
@@ -1844,6 +2547,7 @@ describe("clicks on a running alternate screen", () => {
     await mount();
     await live("9h" + enable);
     expect(terminal().buffer.active.type).toBe("alternate");
+    await paintRow(1);
     terminal().focus();
     await click();
     expect(sent()).toBe(report);
@@ -1869,6 +2573,7 @@ describe("clicks on a running alternate screen", () => {
       await mount();
       await transfer.ready;
       expect(attached().map(([command]) => command)).toEqual(["tearout_attach"]);
+      await paintRow(1);
       terminal().focus();
       await click();
       expect(sent()).toBe(report);
@@ -1881,6 +2586,7 @@ describe("clicks on a running alternate screen", () => {
     await mount();
     expect(terminal()).not.toBe(first);
     expect(terminal().buffer.active.type).toBe("alternate");
+    await paintRow(1);
     terminal().focus();
     await click();
     expect(sent()).toBe(report);
@@ -1894,6 +2600,7 @@ describe("clicks on a running alternate screen", () => {
     await mount();
     expect(terminal()).toBe(old);
     expect(text()[0]).toBe("reattached");
+    await paintRow(1);
     old.focus();
     await click();
     expect(sent()).toBe(same ? report : "");
@@ -1924,6 +2631,7 @@ describe("clicks on a running alternate screen", () => {
     await mount();
     expect(terminal().buffer.active.type).toBe("normal");
     await live(alternate + "live");
+    await paintRow(1);
     terminal().focus();
     await click();
     expect(sent()).toBe("");
@@ -1932,15 +2640,20 @@ describe("clicks on a running alternate screen", () => {
     mocks.alive = true;
     await removeThroughLru();
     await mount();
+    await paintRow(1);
     terminal().focus();
     expect(terminal().buffer.active.type).toBe("alternate");
     await click();
     expect(sent()).toBe("");
     await live(enable);
+    // The saved-screen reset leaves the cursor on the clicked row. Enabling
+    // mouse reports invalidates it, so parsing alone cannot authorize a click.
+    await paintRow(1);
     await click();
     expect(sent()).toBe(report);
     await removeThroughLru();
     await mount();
+    await paintRow(1);
     terminal().focus();
     await click();
     expect(sent()).toBe(report.repeat(2));
@@ -1950,12 +2663,13 @@ describe("clicks on a running alternate screen", () => {
     vi.useFakeTimers();
     await startApp();
     const recorder = new PtyRecorder(sessionId, { now: () => 0 });
-    const data = new TextEncoder().encode(alternate + enable + "\x1b[Hdiagnostic");
+    const data = new TextEncoder().encode(alternate + enable + colorQueries + "\x1b[Hdiagnostic");
     recorder.record({ generation: 1, seq: 1, resync: false, scrollbackStart: 0, scrollbackEnd: data.length, data });
     await pointer("pointerdown");
     const replay = window.__mycmuxPtyReplay!(serializePtyRecording(recorder.finish()), sessionId);
     await act(async () => { await vi.advanceTimersByTimeAsync(150); });
     expect(text()[0]).toBe("diagnostic");
+    expect(sent()).toBe("");
     expect(isTerminalParsingCurrentOutput(sessionId)).toBe(false);
     await pointer("pointerup");
     await click();
@@ -2230,8 +2944,8 @@ it("keeps one live preview with an implicit gap that triggers its own ring sync"
   await mount();
   const { previews, stop } = captureHtmlPreviews();
   const before = scrollbackReads();
-  const missing = "missing-from-channel\r\n";
-  const preview = "\x1b]9988;behind-gap\x07gap-preview-row\r\n";
+  const missing = "missing-from-channel\r\n" + colorQueries;
+  const preview = "\x1b]9988;behind-gap\x07gap-preview-row\r\n\x1b[6n";
   const start = mocks.raw.length + missing.length;
   try {
     mocks.raw += missing + preview;
@@ -2242,5 +2956,6 @@ it("keeps one live preview with an implicit gap that triggers its own ring sync"
     await vi.waitFor(() => expect(text()).toContain("after-gap"));
     expect(text().filter(Boolean)).toEqual(["P", "missing-from-channel", "gap-preview-row", "after-gap"]);
     expect(previews).toEqual(["behind-gap"]);
+    expect(sent()).toBe("\x1b[4;1R");
   } finally { stop(); }
 });

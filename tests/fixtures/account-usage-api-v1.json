@@ -2793,6 +2793,228 @@
         "generated_at": "2026-10-10T00:00:00Z",
         "availability_groups": []
       }
+    },
+    {
+      "id": "gemini_groups_are_separate_quotas",
+      "input": {
+        "generated_at": "2026-10-10T00:00:00Z",
+        "accounts": [
+          {
+            "profile_id": "gemini-one-group",
+            "provider": "gemini",
+            "label": "Gemini",
+            "email": "gemini-one-group@example.test",
+            "plan": null,
+            "registered": false,
+            "is_active": false,
+            "needs_relogin": false,
+            "state": "ok",
+            "five_hour": null,
+            "seven_day": null,
+            "seven_day_sonnet": null,
+            "seven_day_opus": null,
+            "model_windows": [
+              {
+                "key": "Gemini 7d",
+                "window": {
+                  "pct": 20,
+                  "resets_at": ""
+                }
+              },
+              {
+                "key": "Gemini 5h",
+                "window": {
+                  "pct": 100,
+                  "resets_at": ""
+                }
+              },
+              {
+                "key": "Claude 7d",
+                "window": {
+                  "pct": 10,
+                  "resets_at": ""
+                }
+              },
+              {
+                "key": "Claude 5h",
+                "window": {
+                  "pct": 0,
+                  "resets_at": ""
+                }
+              }
+            ],
+            "error_code": null,
+            "retry_at": null,
+            "fetched_at": "2026-10-10T00:00:00Z"
+          },
+          {
+            "profile_id": "gemini-all-groups",
+            "provider": "gemini",
+            "label": "Gemini",
+            "email": "gemini-all-groups@example.test",
+            "plan": null,
+            "registered": false,
+            "is_active": false,
+            "needs_relogin": false,
+            "state": "ok",
+            "five_hour": null,
+            "seven_day": null,
+            "seven_day_sonnet": null,
+            "seven_day_opus": null,
+            "model_windows": [
+              {
+                "key": "Gemini 7d",
+                "window": {
+                  "pct": 100,
+                  "resets_at": ""
+                }
+              },
+              {
+                "key": "Gemini 5h",
+                "window": {
+                  "pct": 10,
+                  "resets_at": ""
+                }
+              },
+              {
+                "key": "Claude 7d",
+                "window": {
+                  "pct": 10,
+                  "resets_at": ""
+                }
+              },
+              {
+                "key": "Claude 5h",
+                "window": {
+                  "pct": 100,
+                  "resets_at": ""
+                }
+              }
+            ],
+            "error_code": null,
+            "retry_at": null,
+            "fetched_at": "2026-10-10T00:00:00Z"
+          }
+        ]
+      },
+      "expected": {
+        "generated_at": "2026-10-10T00:00:00Z",
+        "accounts": [
+          {
+            "profile_id": "gemini-one-group",
+            "provider": "gemini",
+            "label": "Gemini",
+            "email": "gemini-one-group@example.test",
+            "plan": null,
+            "registered": false,
+            "is_active": false,
+            "needs_relogin": false,
+            "state": "ok",
+            "five_hour": null,
+            "seven_day": null,
+            "seven_day_sonnet": null,
+            "seven_day_opus": null,
+            "model_windows": [
+              {
+                "key": "Gemini 7d",
+                "window": {
+                  "pct": 20,
+                  "resets_at": ""
+                }
+              },
+              {
+                "key": "Gemini 5h",
+                "window": {
+                  "pct": 100,
+                  "resets_at": ""
+                }
+              },
+              {
+                "key": "Claude 7d",
+                "window": {
+                  "pct": 10,
+                  "resets_at": ""
+                }
+              },
+              {
+                "key": "Claude 5h",
+                "window": {
+                  "pct": 0,
+                  "resets_at": ""
+                }
+              }
+            ],
+            "error_code": null,
+            "retry_at": null,
+            "fetched_at": "2026-10-10T00:00:00Z",
+            "availability_group": "active",
+            "availability_order": 1,
+            "availability_label": "Gemini 5h制限"
+          },
+          {
+            "profile_id": "gemini-all-groups",
+            "provider": "gemini",
+            "label": "Gemini",
+            "email": "gemini-all-groups@example.test",
+            "plan": null,
+            "registered": false,
+            "is_active": false,
+            "needs_relogin": false,
+            "state": "ok",
+            "five_hour": null,
+            "seven_day": null,
+            "seven_day_sonnet": null,
+            "seven_day_opus": null,
+            "model_windows": [
+              {
+                "key": "Gemini 7d",
+                "window": {
+                  "pct": 100,
+                  "resets_at": ""
+                }
+              },
+              {
+                "key": "Gemini 5h",
+                "window": {
+                  "pct": 10,
+                  "resets_at": ""
+                }
+              },
+              {
+                "key": "Claude 7d",
+                "window": {
+                  "pct": 10,
+                  "resets_at": ""
+                }
+              },
+              {
+                "key": "Claude 5h",
+                "window": {
+                  "pct": 100,
+                  "resets_at": ""
+                }
+              }
+            ],
+            "error_code": null,
+            "retry_at": null,
+            "fetched_at": "2026-10-10T00:00:00Z",
+            "availability_group": "active",
+            "availability_order": 0,
+            "availability_label": "Gemini 週間制限・Claude 5h制限"
+          }
+        ],
+        "availability_groups": [
+          {
+            "id": "active",
+            "label": "使用中",
+            "collapsible": false,
+            "profile_ids": [
+              "gemini-all-groups",
+              "gemini-one-group"
+            ]
+          }
+        ]
+      }
     }
   ]
 }

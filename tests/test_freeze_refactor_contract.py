@@ -98,5 +98,5 @@ def test_mapping_ipc_reads_only_through_its_blocking_worker() -> None:
     worker = source.split("mod mapping_read_worker {", 1)[1].split("#[cfg(test)]", 1)[0]
     assert "pub fn read_agent_session_mappings(" in worker
     assert "manager.trusted_agent_identity(&pane)" in worker
-    assert "manager.requested_conversation(&pane)" in worker
+    assert "manager.current_requested_conversation(&pane)" in worker
     assert "agent_mappings_for_ids(session_ids)" not in worker

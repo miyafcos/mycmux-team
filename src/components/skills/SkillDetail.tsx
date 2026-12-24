@@ -4,14 +4,16 @@ import { Copy, Play, Share2, FolderOpen, Expand, Minimize, Pencil, Sparkles, Fil
 import { invoke } from "@tauri-apps/api/core";
 import { save } from "@tauri-apps/plugin-dialog";
 import { downloadDir, join } from "@tauri-apps/api/path";
-import { ClaudeAgentIcon, CodexAgentIcon } from "../icons/AgentIcons";
+import { ClaudeAgentIcon, CodexAgentIcon, GrokAgentIcon, HybridAgentIcon } from "../icons/AgentIcons";
+import { useAgentServiceDetectionStore } from "../../stores/agentServiceDetectionStore";
 import { skillsApi, type SkillCategory, type SkillRow, type SkillDocument, type SkillFolder, type SkillPreview, type SkillLocations, type SkillDiff } from "../../lib/skillsApi";
 import { SkillRecords, skillFileInfo } from "./SkillRecords";
 import { dateTime, sizeText } from "../agentDesign/presentation";
 import { categoryTone, SkillSymbol } from "./symbolMap";
-import { startSkill } from "./skillLaunch";
+import { startSkill, type SkillAgent } from "./skillLaunch";
 import { SkillHighlight } from "./SkillHighlight";
 import { skillsStrings as s } from "./skillsStrings";
+import { AGENT_DISPLAY_NAMES } from "../../lib/agentDisplayKind";
 import { MarkdownView } from "./MarkdownView";
 import { DocumentView } from "../agentDesign/DocumentView";
 import type { DesignDocument } from "../../lib/agentDesignApi";
@@ -25,6 +27,9 @@ interface Props {
 }
 export function SkillDetail({ row, category, api, tab, setTab, expanded, setExpanded, query, snippet, notify, close, readOnly = false }: Props) {
   const visible = useAgentServiceVisibility();
+  const installed = useAgentServiceDetectionStore(state => state.detection.installed);
+  // Offered only once the CLI is found, unlike Claude and Codex.
+  const offers = (kind: "claude-codex" | "grok") => visible(kind) && installed?.[kind] === true;
   const designApi = api as Partial<ReadOnlySkillsApi>;
   const [designDoc, setDesignDoc] = useState<DesignDocument | null>(null);
   const [content, setContent] = useState<SkillDocument | null>(null); const [folder, setFolder] = useState<SkillFolder | null>(null); const [preview, setPreview] = useState<SkillPreview | null>(null);
@@ -49,7 +54,7 @@ export function SkillDetail({ row, category, api, tab, setTab, expanded, setExpa
     return () => { live = false; };
   }, [tab, sharing, folder, row.id, row.docPath, api, readOnly]);
   const action = async (run: () => void | Promise<void>) => { try { await run(); } catch (error) { notify(s.error(String(error))); } };
-  const launch = (kind: "claude" | "codex", repair = false) => void action(() => { if (!visible(kind)) return; if (readOnly) { notify(s.readOnly); return; } startSkill(row, kind, repair); close(); });
+  const launch = (kind: SkillAgent, repair = false) => void action(() => { if (!visible(kind)) return; if (readOnly) { notify(s.readOnly); return; } startSkill(row, kind, repair); close(); });
   const showFile = async (relative: string) => { const epoch = ++fileEpoch.current; try { const value = await api.preview(row.id, relative); if (epoch === fileEpoch.current && mounted.current) setPreview(value); } catch (error) { if (epoch === fileEpoch.current && mounted.current) setError(s.error(String(error))); } };
   const openDesignFile = (relative: string, offset?: number) => {
     const epoch = ++fileEpoch.current; setDesignDoc(null);
@@ -78,8 +83,8 @@ export function SkillDetail({ row, category, api, tab, setTab, expanded, setExpa
   const tags = (value: unknown) => (Array.isArray(value) ? value : value ? [value] : []).map((v, i) => <span className="skills-chip" key={i}>{String(v)}</span>);
   return <>
     <div className="skills-detail-head"><span className="skills-big-symbol" style={{ color: categoryTone(row.category), background: `color-mix(in srgb, ${categoryTone(row.category)} 10%, var(--cmux-surface-raised))` }}><SkillSymbol symbol={row.symbol ?? category?.symbol ?? null} size={29} /></span><div className="skills-detail-title"><h2>{row.label}</h2><div className="skills-detail-meta"><code>{row.id}</code><span className="skills-chip">{category?.name ?? s.unsorted}</span><span className="skills-chip">{s.kinds[row.kind] ?? row.kind}</span><span className="skills-chip" title={s.curationHelp}>{s.curations[row.curation] ?? row.curation}</span></div><p>{row.line}</p>
-      <div className="skills-calls">{["claude", "codex"].map(kind => row.calls[kind] && <button key={kind} title={s.copyCall} onClick={() => void action(async () => { await navigator.clipboard.writeText(row.calls[kind]); notify(s.copied); })}>{kind === "claude" ? <ClaudeAgentIcon /> : <CodexAgentIcon />}<code>{row.calls[kind]}</code><span>{kind === "claude" ? "Claude の呼び方をコピー" : "Codex の呼び方をコピー"}</span><Copy size={12} /></button>)}</div>
-      <div className="skills-actions">{!readOnly && <>{visible("claude") && <button className="primary" disabled={!row.calls.claude} onClick={() => launch("claude")}><Play size={13} />{s.startClaude}</button>}{visible("codex") && <button disabled={!row.calls.codex} onClick={() => launch("codex")}><CodexAgentIcon />{s.startCodex}</button>}<button disabled={!row.docPath} onClick={() => { setSharing(true); }}><Share2 size={13} />{s.share}</button></>}<button disabled={!row.docPath} onClick={() => void action(async () => { await invoke("reveal_in_explorer", { path: row.docPath }); })}><FolderOpen size={13} />{s.folder}</button><button hidden={readOnly} onClick={() => setExpanded(!expanded)}>{expanded ? <Minimize size={13} /> : <Expand size={13} />}{expanded ? s.collapse : s.expand}</button></div>
+      <div className="skills-calls">{(["claude", "codex", ...(offers("grok") ? ["grok" as const] : [])] as const).map(kind => row.calls[kind] && <button key={kind} title={s.copyCall} onClick={() => void action(async () => { await navigator.clipboard.writeText(row.calls[kind]); notify(s.copied); })}>{kind === "claude" ? <ClaudeAgentIcon /> : kind === "grok" ? <GrokAgentIcon /> : <CodexAgentIcon />}<code>{row.calls[kind]}</code><span>{`${AGENT_DISPLAY_NAMES[kind]} の呼び方をコピー`}</span><Copy size={12} /></button>)}</div>
+      <div className="skills-actions">{!readOnly && <>{visible("claude") && <button className="primary" disabled={!row.calls.claude} onClick={() => launch("claude")}><Play size={13} />{s.startClaude}</button>}{visible("codex") && <button disabled={!row.calls.codex} onClick={() => launch("codex")}><CodexAgentIcon />{s.startCodex}</button>}{offers("claude-codex") && <button disabled={!row.calls.claude} onClick={() => launch("claude-codex")}><HybridAgentIcon />{s.startClaudeCodex}</button>}{offers("grok") && <button disabled={!row.calls.grok} onClick={() => launch("grok")}><GrokAgentIcon />{s.startGrok}</button>}<button disabled={!row.docPath} onClick={() => { setSharing(true); }}><Share2 size={13} />{s.share}</button></>}<button disabled={!row.docPath} onClick={() => void action(async () => { await invoke("reveal_in_explorer", { path: row.docPath }); })}><FolderOpen size={13} />{s.folder}</button><button hidden={readOnly} onClick={() => setExpanded(!expanded)}>{expanded ? <Minimize size={13} /> : <Expand size={13} />}{expanded ? s.collapse : s.expand}</button></div>
       {places?.duplicateCodex && <p className="skills-warning" role="note">{s.duplicateWarning}</p>}
     </div></div>
     {readOnly && <section className="skills-read-facts"><div className="ad-facts">

@@ -55,7 +55,7 @@ import { beginLayoutOperation, isPreparingLayoutQuit } from "../../lib/layoutQui
 import type { ArtifactDiscardConsent } from "../../stores/artifactDraftStore";
 import { confirmPaneClose } from "../../lib/paneCloseConfirmation";
 import { closeWorkspaceAfterConfirmation, prepareTrialWorkspaceClose } from "../../lib/workspaceClose";
-import { agentWireTrialBoot, cancelTrialClose, trialClosePresentation } from "../../lib/agentWireProduct";
+import { agentWireTrialBoot, cancelPreparedTrialClose, trialClosePresentation } from "../../lib/agentWireProduct";
 import { reopenClosedTrialWindow, restoreOrdinaryClosedPane } from "../../lib/trialClosedTab";
 import { closeTrialConversation, selectedTrialPaneTab } from "../../stores/trialConversationStore";
 import { useOnlineSavepointStore } from "../../stores/onlineSavepointStore";
@@ -483,7 +483,9 @@ export default function AppShell({ uiVariant = "default" }: AppShellProps) {
 
   const { panelInk, terminalInk, terminalBackdrop } = useSurfaceInk(currentTheme, reading?.paint ?? themeBackground, presetImagePath,
     Boolean(reading && !dashboardWallpaper && reading.paint.panelOpacity * 100 < reading.panelMin),
-    Boolean(reading && !dashboardWallpaper && reading.paint.terminalOpacity * 100 < reading.terminalMin));
+    // The manual preview still needs the light terminal's backdrop while the dashboard covers it.
+    Boolean(reading && (!dashboardWallpaper || currentTheme.colorScheme === "light")
+      && reading.paint.terminalOpacity * 100 < reading.terminalMin));
 
   const lightBackdrop = currentTheme.colorScheme === "light" && mediaActive ? terminalBackdrop : undefined;
   useLayoutEffect(() => {
@@ -609,7 +611,7 @@ export default function AppShell({ uiVariant = "default" }: AppShellProps) {
             if (!await confirmPaneClose(panes, "workspace", { workspaceName: currentName, targetLabels, approvedDrafts })) return;
             await closeWorkspaceAfterConfirmation(id, plan, approvedDrafts);
           } finally {
-            await cancelTrialClose(plan.operation).catch(() => {});
+            await cancelPreparedTrialClose(plan);
           }
           return;
         }
@@ -1016,7 +1018,7 @@ export default function AppShell({ uiVariant = "default" }: AppShellProps) {
       data-bg-reading={readable || undefined}
       data-thin-panel={panelInk}
       data-light-panel={currentTheme.colorScheme === "light" ? panelInk : undefined}
-      data-thin-terminal={terminalInk}
+      data-thin-terminal={dashboardWallpaper ? undefined : terminalInk}
       data-hanabi-glass={themeBackground.mode === "scene" && !themeBackground.solidSurfaces ? "true" : undefined}
       data-cmux-zoom-active={zoomedPaneId && !dashboardOpen ? "true" : undefined}
       style={{

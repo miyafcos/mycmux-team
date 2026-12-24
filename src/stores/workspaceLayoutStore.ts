@@ -7,7 +7,8 @@ import { confirm } from "../lib/appConfirmation";
 import { getTabDisplayLabel } from "../lib/tabDisplayLabel";
 import { v4 as uuid } from "uuid";
 import type { ArtifactSourceKind, Pane, PaneTab, GridTemplateId, SuppressedAgentSession, Workspace } from "../types";
-import { isDeclaredTab, partitionTabsForRestore, type RestorablePaneTab } from "../lib/tabLifecycle";
+import { isDeclarableTarget, isDeclaredTab, partitionTabsForRestore, type DeclarableTarget, type RestorablePaneTab } from "../lib/tabLifecycle";
+import { buildSpawnLaunchEnv } from "../lib/spawnLaunchEnv";
 import type { PaneConfig } from "../lib/ipc";
 import { delegationId, delegationTimestamp } from "../lib/delegationMetadata";
 import { agentIdForSessionKind } from "../lib/agentSessionConfig";
@@ -20,6 +21,7 @@ import {
   SHELL_TARGET,
   type PaneLaunchSpec,
 } from "../lib/agentCatalog";
+import { cachedAgyModels } from "../lib/agyModels";
 import { makeSessionId } from "../lib/constants";
 import { portableSessionId } from "../lib/detachedPane";
 import { normalizeReadableSplitColumns, reconcileSplitColumnsForPanes } from "../lib/layoutColumns";
@@ -47,6 +49,19 @@ export { clearPinIfMissing, withPinnedTabFirst } from "../lib/paneTabState";
  * Workspace Layout Store - Manages panes within workspaces
  * Handles pane CRUD and layout (splitColumns)
  */
+
+function declaredLauncherEnv(target: DeclarableTarget, prompt: string | undefined): Record<string, string> {
+  return {
+    MYCMUX_LAUNCH_TARGET: target,
+    ...(prompt ? {
+      ...(target === "agy" ? {} : { MYCMUX_AGENT_KIND: target }),
+      MYCMUX_HANDOFF: target,
+      MYCMUX_HANDOFF_PROMPT_TEXT: prompt,
+      MYCMUX_HANDOFF_FROM_SESSION: "external",
+      MYCMUX_HANDOFF_LAUNCH_KIND: "new",
+    } : {}),
+  };
+}
 
 function makeTab(
   workspaceId: string,
@@ -108,7 +123,7 @@ function restoreLaunchEnv(env: PaneConfig["launch_env"]): Record<string, string>
   if (!env) return undefined;
   const model = env.MYCMUX_LAUNCH_MODEL?.trim();
   if (!model || !["agy", "gemini", "antigravity"].includes(env.MYCMUX_LAUNCH_TARGET)) return env;
-  if (getCatalogEntry("agy")?.models.some(choice => choice.value === model)) return env;
+  if ([...(getCatalogEntry("agy")?.models ?? []), ...cachedAgyModels()].some(choice => choice.value === model)) return env;
 
   const { MYCMUX_LAUNCH_MODEL: _removed, ...restored } = env;
   useToastStore.getState().pushToast(launcherStrings.restoredAgyModelUnavailable(model), "info");
@@ -796,6 +811,7 @@ export const useWorkspaceLayoutStore = create<WorkspaceLayoutState>(() => ({
                 agentKind: tabAgentKind,
                 agentSessionId: tabAgentSessionId,
                 agentAccountId: tabConfig.agent_account_id ?? undefined,
+                lastProcess: isDeclaredRestoredTab || isWebRestoredTab ? undefined : tabConfig.last_process ?? undefined,
                 suppressedAgentSessions: isDeclaredRestoredTab || isWebRestoredTab
                   ? undefined
                   : restoreSuppressedAgentSessions(tabConfig.suppressed_agent_sessions),
@@ -1210,22 +1226,28 @@ export const useWorkspaceLayoutStore = create<WorkspaceLayoutState>(() => ({
     const pane = workspace?.panes.find((candidate) => candidate.id === paneId);
     const declared = pane?.tabs.find((candidate) => candidate.id === tabId);
     if (!workspace || !pane || !declared || !isDeclaredTab(declared)) return null;
-    const target = declared.declaredTarget === "claude" || declared.declaredTarget === "codex"
-      ? declared.declaredTarget
-      : undefined;
+    const target = declared.declaredTarget || undefined;
+    if (target !== undefined && !isDeclarableTarget(target)) return null;
+    // claude and codex take the prompt on their own command line. The launcher
+    // starts the others, which gives them their session id and permission mode.
+    const viaLauncher = target !== undefined && target !== "claude" && target !== "codex";
+    const kind = target === "agy" ? undefined : target;
     const launched: RestorablePaneTab = {
       id: declared.id,
       sessionId: declared.sessionId,
-      agentId: target ? agentIdForSessionKind(target) ?? declared.agentId : declared.agentId,
+      agentId: viaLauncher ? "shell-starter" : kind ? agentIdForSessionKind(kind) ?? declared.agentId : declared.agentId,
       label: declared.label,
       type: "terminal",
       cwd: declared.cwd,
-      agentKind: target,
+      agentKind: kind,
       origin: declared.origin,
       delegatedByTabId: declared.delegatedByTabId,
       delegatedByAgentSessionId: declared.delegatedByAgentSessionId,
       delegatedAt: declared.delegatedAt,
-      initialPrompt: declared.declaredPrompt,
+      initialPrompt: viaLauncher ? undefined : declared.declaredPrompt,
+      // Always set, even when empty: without it the tab starts from the pane's
+      // launch env and could reopen that seat's CLI or instructions.
+      launchEnv: buildSpawnLaunchEnv(pane.launchEnv, viaLauncher ? declaredLauncherEnv(target, declared.declaredPrompt) : undefined),
     };
     const shouldActivateTab = options.activationSource !== "socket"
       || useWorkspaceListStore.getState().activeWorkspaceId !== workspaceId;

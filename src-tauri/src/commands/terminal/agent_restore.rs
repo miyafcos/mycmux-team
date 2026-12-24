@@ -35,20 +35,32 @@ fn claude_session_path_from_home(home: &Path, cwd: &str, session_id: &str) -> Pa
         .join(format!("{session_id}.jsonl"))
 }
 
-/// Codex names its rollout logs `rollout-<timestamp>-<uuid>.jsonl`; the id is
-/// always the trailing 36 characters.
+/// The UUID precedes either .jsonl or .jsonl.zst in a Codex rollout name.
 fn codex_session_id_from_path(path: &Path) -> Option<String> {
-    let stem = path.file_stem()?.to_str()?;
+    let name = path.file_name()?.to_str()?;
+    let stem = name.strip_suffix(".jsonl").or_else(|| {
+        name.strip_prefix("rollout-")?.strip_suffix(".jsonl.zst")
+    })?;
     let id = stem.get(stem.len().saturating_sub(36)..)?;
     is_uuid_like(id).then(|| id.to_string())
 }
 fn codex_session_file_matches(path: &Path, session_id: &str) -> bool {
-    if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
+    if codex_session_id_from_path(path).as_deref() != Some(session_id) {
         return false;
     }
-    let path_session_id = codex_session_id_from_path(path);
-    if path_session_id.as_deref() != Some(session_id) {
-        return false;
+    if path.extension().is_some_and(|ext| ext == "zst") {
+        let Ok(meta) = std::fs::symlink_metadata(path) else { return false; };
+        if !meta.is_file() { return false; }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            if meta.file_attributes() & 0x400 != 0 { return false; }
+        }
+        // Codex decompresses and validates the rollout on resume, so only check the Zstd magic here.
+        let mut magic = [0; 4];
+        return crate::transcript_io::TranscriptFile::open("agent_restore", path)
+            .and_then(|mut file| file.read_exact(&mut magic)).is_ok()
+            && magic == [0x28, 0xb5, 0x2f, 0xfd];
     }
     let Ok(file) = crate::transcript_io::TranscriptFile::open("agent_restore", path) else {
         return false;
@@ -99,10 +111,18 @@ fn index_codex_sessions_dir(
             index_codex_sessions_dir(&path, candidates, file_count);
             continue;
         }
-        *file_count += 1;
         if let Some(session_id) = codex_session_id_from_path(&path) {
-            candidates.entry(session_id).or_default().push(path);
+            // Cache the logical path once, even if Codex restores the file during the index TTL.
+            let plain = if path.extension().is_some_and(|ext| ext == "zst") {
+                path.with_extension("")
+            } else {
+                path
+            };
+            let paths = candidates.entry(session_id).or_default();
+            if paths.contains(&plain) { continue; }
+            paths.push(plain);
         }
+        *file_count += 1;
     }
 }
 
@@ -170,9 +190,10 @@ fn codex_session_exists_in_dir(sessions_dir: &Path, session_id: &str) -> bool {
     loop {
         let (candidates, cache_hit, file_count, index_ms) =
             codex_session_candidates(sessions_dir, session_id);
-        let found = candidates
-            .iter()
-            .any(|path| codex_session_file_matches(path, session_id));
+        let found = candidates.iter().any(|path| {
+            codex_session_file_matches(path, session_id)
+                || codex_session_file_matches(&path.with_extension("jsonl.zst"), session_id)
+        });
         if should_report_codex_session_index() {
             let diagnostic = format!(
                 "[mycmux-diag codex_index] cache_hit={} files={} candidates={} index_ms={} forced_rescan={}",
@@ -329,6 +350,47 @@ impl ClaudeRestoreProjects {
         }
         wrappers().all(|root| matches!(wrapper_transcript_absent(root, &filename), Ok(true)))
     }
+
+    fn wrapper_roots(&self) -> impl Iterator<Item = &PathBuf> {
+        std::iter::once(&self.wrapper).chain(self.slim.iter())
+    }
+
+    /// Only a wrapper store that is there, can be read and holds no transcript
+    /// under this id says there is nothing to resume.
+    fn wrapper_conversation_missing(&self, session_id: &str) -> bool {
+        if !is_uuid_like(session_id) {
+            return false;
+        }
+        let filename = format!("{session_id}.jsonl");
+        self.wrapper_roots().any(|root| root.is_dir())
+            && self.wrapper_roots()
+                .all(|root| matches!(wrapper_transcript_absent(root, &filename), Ok(true)))
+    }
+}
+
+/// A pane that points the wrapper at another home keeps its transcripts there.
+pub(super) fn wrapper_store_overridden(env: &HashMap<String, String>) -> bool {
+    env.iter().any(|(key, value)| {
+        !value.is_empty()
+            && ["CLAUDE_CONFIG_DIR", "CLAUDE_CODEX_HOME", "HOME", "USERPROFILE"]
+                .iter()
+                .any(|name| key.eq_ignore_ascii_case(name))
+    })
+}
+
+fn wrapper_restore_error(
+    env: &HashMap<String, String>,
+    session_id: &str,
+    projects: impl FnOnce() -> Option<ClaudeRestoreProjects>,
+) -> Option<String> {
+    if wrapper_store_overridden(env)
+        || !projects().is_some_and(|projects| projects.wrapper_conversation_missing(session_id))
+    {
+        return None;
+    }
+    Some(format!(
+        "Cannot restore claude-codex session {session_id}. Saved session was not found."
+    ))
 }
 
 /// A failed lookup is not evidence of absence. Even an empty file in another
@@ -402,12 +464,23 @@ const TRANSCRIPT_TAIL_LIMIT: u64 = 32 * 1024 * 1024;
 /// but takes the effort from the shared settings default, and `/effort max` is
 /// never saved there, so a pane that ran at `max` would otherwise come back at
 /// the default.
-pub(super) fn last_claude_effort(cwd: Option<&str>, session_id: &str) -> Option<String> {
-    if !is_uuid_like(session_id) {
-        return None;
-    }
-    let projects_dir = crate::test_profile::agent_projects_dir("claude")?;
-    read_last_claude_effort(&find_claude_session_file(&projects_dir, cwd, session_id)?)
+pub(super) fn last_claude_effort(kind: &str, cwd: Option<&str>, session_id: &str) -> Option<String> {
+    let roots = if kind == "claude-codex" {
+        ClaudeRestoreProjects::current()?.wrapper_roots().cloned().collect()
+    } else {
+        vec![crate::test_profile::agent_projects_dir("claude")?]
+    };
+    last_effort_in(&roots, cwd, session_id)
+}
+
+/// claude-codex keeps two stores, so the transcript written last is the one the
+/// conversation ran in.
+fn last_effort_in(roots: &[PathBuf], cwd: Option<&str>, session_id: &str) -> Option<String> {
+    let path = roots
+        .iter()
+        .filter_map(|root| find_claude_session_file(root, cwd, session_id))
+        .max_by_key(|path| path.metadata().and_then(|meta| meta.modified()).ok())?;
+    read_last_claude_effort(&path)
 }
 
 /// The effort of the last real reply in a Claude transcript.
@@ -600,6 +673,7 @@ pub(crate) fn can_restore_agent_session(kind: &str, session_id: &str, cwd: Optio
         "claude" => claude_session_exists(cwd, session_id),
         "codex" => codex_session_exists(session_id),
         // claude-codex is an optional external wrapper; do not block it here.
+        // The launch path checks its store itself, see wrapper_restore_error.
         "claude-codex" => true,
         "grok" => grok_session_exists(session_id),
         _ => false,
@@ -643,10 +717,15 @@ pub(super) fn validate_agent_restore_request(cwd: Option<&str>, env: &HashMap<St
     else {
         return Ok(());
     };
-    if let Some(error) = agent_restore_error(kind, session_id, cwd) {
-        return Err(error);
+    let error = if kind == "claude-codex" {
+        wrapper_restore_error(env, session_id, ClaudeRestoreProjects::current)
+    } else {
+        agent_restore_error(kind, session_id, cwd)
+    };
+    match error {
+        Some(error) => Err(error),
+        None => Ok(()),
     }
-    Ok(())
 }
 
 pub(super) fn validate_agent_restore_request_with_home(
@@ -1195,7 +1274,7 @@ mod tests {
             None
         );
         // Refused before the home directory is looked at.
-        assert_eq!(last_claude_effort(Some(r"C:\work"), "not-a-uuid"), None);
+        assert_eq!(last_claude_effort("claude", Some(r"C:\work"), "not-a-uuid"), None);
     }
 
     #[test]
@@ -1296,6 +1375,123 @@ mod tests {
 
 
 #[cfg(test)]
+mod compressed_codex_tests {
+    use super::*;
+    use crate::cli_accounts::{account_homes, CliProvider};
+
+    const ID: &str = "019bc371-82cf-7d82-ad0b-96d026aaca73";
+    const OTHER: &str = "019bc371-82cf-7d82-ad0b-96d026aaca74";
+    const MAGIC: [u8; 4] = [0x28, 0xb5, 0x2f, 0xfd];
+
+    fn rollout(dir: &Path) -> PathBuf {
+        dir.join(format!("rollout-2026-01-15T15-55-54-{ID}.jsonl.zst"))
+    }
+
+    fn write_plain(path: &Path, id: &str) {
+        std::fs::write(path, format!("{{\"payload\":{{\"id\":\"{id}\"}}}}\n")).unwrap();
+    }
+
+    #[test]
+    fn compressed_only_in_the_normal_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let nested = dir.path().join("2026/01/15");
+        std::fs::create_dir_all(&nested).unwrap();
+        let path = rollout(&nested);
+        std::fs::write(&path, MAGIC).unwrap();
+        assert!(codex_session_exists_in_dir(dir.path(), ID));
+        assert_eq!(codex_session_id_from_path(&path).as_deref(), Some(ID));
+        assert_eq!(std::fs::read(&path).unwrap(), MAGIC);
+        assert!(!path.with_extension("").exists());
+    }
+
+    #[test]
+    fn compressed_only_in_the_selected_account_never_uses_global_sessions() {
+        let env = HashMap::from([
+            ("MYCMUX_RESUME".into(), "codex".into()),
+            ("MYCMUX_SESSION_ID".into(), ID.into()),
+        ]);
+        for location in ["sessions", "archived_sessions"] {
+            let home = tempfile::tempdir().unwrap();
+            let root = home.path().join(location).join("2026/01/15");
+            std::fs::create_dir_all(&root).unwrap();
+            let context = account_homes::test_context(CliProvider::Codex, home.path().into());
+            let check = || validate_home_restore(&env, Some(&context), || panic!("global fallback"));
+            assert_eq!(check().unwrap_err(), account_homes::ERR_HOME_NOT_READY);
+            std::fs::write(rollout(&root), MAGIC).unwrap();
+            assert!(check().is_ok());
+        }
+    }
+
+    #[test]
+    fn both_forms_count_once_and_the_index_survives_decompression() {
+        let dir = tempfile::tempdir().unwrap();
+        let compressed = rollout(dir.path());
+        let plain = compressed.with_extension("");
+        std::fs::write(&compressed, MAGIC).unwrap();
+        assert!(codex_session_exists_in_dir(dir.path(), ID));
+        write_plain(&plain, ID);
+        let index = build_codex_session_index(dir.path());
+        assert_eq!(index.candidates.len(), 1);
+        assert_eq!(index.candidates[ID].len(), 1);
+        assert_eq!(index.file_count, 1);
+        assert!(private_codex_session_exists(dir.path(), ID));
+        std::fs::rename(&compressed, dir.path().join("retired")).unwrap();
+        assert!(codex_session_exists_in_dir(dir.path(), ID));
+        write_plain(&plain, OTHER);
+        assert!(!codex_session_exists_in_dir(dir.path(), ID));
+        assert!(!private_codex_session_exists(dir.path(), ID));
+    }
+
+    #[test]
+    fn compressed_requires_the_exact_session_and_rollout_suffix() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = rollout(dir.path());
+        std::fs::write(&path, MAGIC).unwrap();
+        assert!(!codex_session_exists_in_dir(dir.path(), OTHER));
+        assert!(!private_codex_session_exists(dir.path(), OTHER));
+        for name in [format!("rollout-time-{ID}.zst"), format!("rollout-time-{ID}.jsonl.zst.tmp"),
+                     format!("other-{ID}.jsonl.zst"), format!("rollout-time-{ID}x.jsonl.zst")] {
+            let wrong = dir.path().join(name);
+            std::fs::write(&wrong, MAGIC).unwrap();
+            assert!(!codex_session_file_matches(&wrong, ID));
+        }
+    }
+
+    #[test]
+    fn absent_short_or_wrong_magic_is_not_a_compressed_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = rollout(dir.path());
+        assert!(!codex_session_exists_in_dir(dir.path(), ID));
+        for bytes in [&MAGIC[..3], &[0x28, 0xb5, 0x2f, 0x00], b"not zstd"] {
+            std::fs::write(&path, bytes).unwrap();
+            assert!(!codex_session_exists_in_dir(dir.path(), ID));
+            assert!(!private_codex_session_exists(dir.path(), ID));
+        }
+    }
+
+    #[test]
+    fn compressed_name_on_a_directory_is_not_a_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = rollout(dir.path());
+        std::fs::create_dir(&path).unwrap();
+        assert!(!codex_session_file_matches(&path, ID));
+        assert!(!codex_session_exists_in_dir(dir.path(), ID));
+        assert!(!private_codex_session_exists(dir.path(), ID));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn compressed_symlink_is_not_a_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target");
+        std::fs::write(&target, MAGIC).unwrap();
+        std::os::unix::fs::symlink(target, rollout(dir.path())).unwrap();
+        assert!(!codex_session_exists_in_dir(dir.path(), ID));
+        assert!(!private_codex_session_exists(dir.path(), ID));
+    }
+}
+
+#[cfg(test)]
 mod account_homes_restore_tests {
     use super::*;
     use crate::cli_accounts::{CliProvider, account_homes};
@@ -1351,5 +1547,57 @@ mod account_homes_grok_restore_link_test {
         std::fs::create_dir(root.path().join("ordinary-bucket")).unwrap();
         std::os::unix::fs::symlink(outside.path().join(id),root.path().join("ordinary-bucket").join(id)).unwrap();
         assert!(!private_grok_session_exists(root.path(),id));
+    }
+}
+
+#[cfg(test)]
+mod wrapper_restore_tests {
+    use super::*;
+
+    const ID: &str = "11111111-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+
+    fn write(root: &Path, effort: &str) -> PathBuf {
+        let project = root.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let path = project.join(format!("{ID}.jsonl"));
+        std::fs::write(&path, format!("{{\"type\":\"assistant\",\"effort\":\"{effort}\"}}\n")).unwrap();
+        path
+    }
+
+    #[test]
+    fn a_wrapper_conversation_is_missing_only_when_a_readable_store_lacks_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let wrapper = dir.path().join("config/projects");
+        let slim = dir.path().join("config-slim/projects");
+        let error = |env: &HashMap<String, String>| wrapper_restore_error(env, ID, || {
+            ClaudeRestoreProjects::from_dirs(dir.path().join("plain"), wrapper.clone(), true)
+        });
+        let env = HashMap::new();
+
+        // No store at all says nothing about the conversation.
+        assert!(error(&env).is_none());
+        std::fs::create_dir_all(&wrapper).unwrap();
+        assert!(error(&env).is_some());
+        let custom = HashMap::from([("CLAUDE_CODEX_HOME".to_string(), "custom".to_string())]);
+        assert!(error(&custom).is_none());
+        // A store that cannot be listed is not evidence either.
+        std::fs::create_dir_all(slim.parent().unwrap()).unwrap();
+        std::fs::write(&slim, "not a directory").unwrap();
+        assert!(error(&env).is_none());
+        std::fs::remove_file(&slim).unwrap();
+        write(&slim, "high");
+        assert!(error(&env).is_none());
+    }
+
+    #[test]
+    fn a_wrapper_effort_comes_from_the_transcript_written_last() {
+        let dir = tempfile::tempdir().unwrap();
+        let roots = [dir.path().join("config"), dir.path().join("config-slim")];
+        assert_eq!(last_effort_in(&roots, None, ID), None);
+        let older = write(&roots[0], "low");
+        write(&roots[1], "max");
+        std::fs::File::options().write(true).open(older).unwrap()
+            .set_modified(std::time::SystemTime::now() - Duration::from_secs(3600)).unwrap();
+        assert_eq!(last_effort_in(&roots, None, ID).as_deref(), Some("max"));
     }
 }

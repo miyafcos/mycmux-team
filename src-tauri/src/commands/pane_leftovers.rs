@@ -23,6 +23,7 @@ pub struct PaneLeftoverProcess {
     command: String,
     pane_session_id: String,
     pane_running: bool,
+    shared: bool,
 }
 
 fn sensitive_key(key: &str) -> bool {
@@ -141,6 +142,65 @@ fn pane_id_from_environment(environment: &[OsString]) -> Option<String> {
     })
 }
 
+/// Servers that other tabs connect to. Whichever tab started one, stopping it cuts the rest off.
+fn is_shared_service(name: &str, arguments: &[OsString]) -> bool {
+    let name = name.to_ascii_lowercase();
+    let shell = name.starts_with("powershell") || name.starts_with("pwsh");
+    let arguments: Vec<_> = arguments
+        .iter()
+        .map(|argument| argument.to_string_lossy().to_ascii_lowercase())
+        .collect();
+    let has = |words: &[&str]| {
+        arguments
+            .windows(words.len())
+            .any(|found| found.iter().zip(words).all(|(argument, word)| argument == word))
+    };
+    // The claude-codex proxy, then the Codex app server and its updater.
+    has(&["-m", "ccproxy", "serve"])
+        || (shell
+            && arguments.iter().any(|argument| {
+                argument.trim_matches(['\'', '"']).ends_with("claude-codex-proxy.ps1")
+            }))
+        || (has(&["app-server"]) && has(&["--managed-daemon"]))
+        || has(&["app-server", "daemon", "pid-update-loop"])
+}
+
+/// A tree is stopped as one, so a shared server marks everything above and below it.
+fn spread_shared(processes: &mut [PaneLeftoverProcess]) {
+    let panes: HashMap<_, _> = processes
+        .iter()
+        .map(|process| (process.pid, process.pane_session_id.clone()))
+        .collect();
+    let rows: Vec<ProcessRow> = processes
+        .iter()
+        .map(|process| {
+            let parent = process
+                .parent_pid
+                .filter(|parent| panes.get(parent) == Some(&process.pane_session_id));
+            (process.pid, parent, None)
+        })
+        .collect();
+    let parents: HashMap<_, _> = rows.iter().map(|(pid, parent, _)| (*pid, *parent)).collect();
+    let servers: Vec<_> = processes
+        .iter()
+        .filter(|process| process.shared)
+        .map(|process| process.pid)
+        .collect();
+    let mut shared = descendants(&child_index(&rows), &servers);
+    for server in servers {
+        let mut pid = server;
+        while let Some(parent) = parents.get(&pid).copied().flatten() {
+            if !shared.insert(parent) {
+                break;
+            }
+            pid = parent;
+        }
+    }
+    for process in processes {
+        process.shared = shared.contains(&process.pid);
+    }
+}
+
 fn child_index(rows: &[ProcessRow]) -> HashMap<u32, Vec<u32>> {
     let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
     for (pid, parent, _) in rows {
@@ -247,10 +307,12 @@ fn probe_pane_process(pid: Pid) -> Option<PaneLeftoverProcess> {
     );
     let process = probe.process(pid)?;
     let pane_session_id = pane_id_from_environment(process.environ())?;
+    let name = process.name().to_string_lossy().into_owned();
     Some(PaneLeftoverProcess {
         pid: pid.as_u32(),
         parent_pid: None,
-        name: process.name().to_string_lossy().into_owned(),
+        shared: is_shared_service(&name, process.cmd()),
+        name,
         started_at: process.start_time(),
         memory_bytes: process.memory(),
         command: redact_arguments(process.cmd()),
@@ -319,6 +381,7 @@ fn scan_leftovers(manager: &SessionManager) -> Vec<PaneLeftoverProcess> {
             }
         }
     }
+    spread_shared(&mut result);
     result
 }
 
@@ -350,6 +413,21 @@ fn stop_guard(
         return Err(
             "mycmux 本体や動作中のタブに影響するため、このプログラムは止められません。".to_string(),
         );
+    }
+    Ok(())
+}
+
+/// The plan is stopped as one: a shared server anywhere in it keeps all of it.
+fn shared_guard(
+    plan: &[PlannedProcess],
+    command_of: impl Fn(u32) -> Option<(String, Vec<OsString>)>,
+) -> Result<(), String> {
+    if plan
+        .iter()
+        .filter_map(|process| command_of(process.pid))
+        .any(|(name, arguments)| is_shared_service(&name, &arguments))
+    {
+        return Err("複数のタブで共有しているプログラムが含まれるため、止められません。".to_string());
     }
     Ok(())
 }
@@ -444,6 +522,18 @@ fn checked_stop_snapshot(
     {
         return Err("別のプログラムを止めるおそれがあるため、停止しませんでした。「再読み込み」で対象を確認してください。".to_string());
     }
+    let pids: Vec<_> = plan.iter().map(|process| Pid::from_u32(process.pid)).collect();
+    let mut probe = System::new();
+    probe.refresh_processes_specifics(
+        ProcessesToUpdate::Some(&pids),
+        true,
+        ProcessRefreshKind::nothing().with_cmd(UpdateKind::Always),
+    );
+    shared_guard(&plan, |pid| {
+        probe
+            .process(Pid::from_u32(pid))
+            .map(|process| (process.name().to_string_lossy().into_owned(), process.cmd().to_vec()))
+    })?;
     Ok((system, plan))
 }
 
@@ -739,6 +829,71 @@ mod tests {
             BTreeMap::from([("closed".into(), vec![30, 31]), ("live-a".into(), vec![40])])
         );
         assert!(group_leftover_pids(&rows[..1], &[], 1).is_empty());
+    }
+
+    fn arguments(command: &str) -> Vec<OsString> {
+        command.split(' ').map(OsString::from).collect()
+    }
+
+    #[test]
+    fn shared_servers_are_told_apart_from_a_tabs_own_programs() {
+        for (name, command) in [
+            ("python.exe", "python -m ccproxy serve --port 4026"),
+            ("powershell.exe", "powershell -File C:\\tools\\claude-codex-proxy.ps1"),
+            ("codex.exe", "codex app-server --managed-daemon"),
+            ("codex", "codex app-server daemon pid-update-loop"),
+        ] {
+            assert!(is_shared_service(name, &arguments(command)), "{command}");
+        }
+        for (name, command) in [
+            ("codex.exe", "codex"),
+            ("codex.exe", "codex exec review"),
+            ("codex.exe", "codex app-server --listen stdio://"),
+            ("python.exe", "python -m ccproxy status"),
+            ("code.exe", "code C:\\tools\\claude-codex-proxy.ps1"),
+        ] {
+            assert!(!is_shared_service(name, &arguments(command)), "{command}");
+        }
+    }
+
+    #[test]
+    fn an_encoded_launcher_shares_its_proxy_childs_tree_and_cannot_be_stopped() {
+        let process = |pid, parent_pid, pane: &str, shared| PaneLeftoverProcess {
+            pid,
+            parent_pid,
+            name: String::new(),
+            started_at: 100,
+            memory_bytes: 0,
+            command: String::new(),
+            pane_session_id: pane.to_string(),
+            pane_running: false,
+            shared,
+        };
+        let mut processes = [
+            process(10, None, "closed", false),
+            process(20, Some(10), "closed", true),
+            process(30, Some(20), "closed", false),
+            process(40, Some(10), "closed", false),
+            process(50, Some(10), "other", false),
+            process(60, None, "closed", false),
+        ];
+        spread_shared(&mut processes);
+        assert_eq!(
+            processes.map(|process| process.shared),
+            [true, true, true, false, false, false]
+        );
+
+        let plan = build_stop_plan(&[(10, None, 100), (20, Some(10), 110)], 10, 100);
+        let command_of = |pid: u32| {
+            let command = if pid == 20 {
+                "python -m ccproxy serve"
+            } else {
+                "powershell -EncodedCommand AAAA"
+            };
+            Some(("powershell.exe".to_string(), arguments(command)))
+        };
+        assert!(shared_guard(&plan, command_of).unwrap_err().contains("共有"));
+        assert_eq!(shared_guard(&plan[..1], command_of), Ok(()));
     }
 
     #[test]

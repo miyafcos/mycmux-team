@@ -5,7 +5,7 @@ export type RepairReason = "duplicate" | "missing" | "helper-path" | "untrusted"
 export type HookInstallState =
   | { state: "installed" | "disabled" | "unavailable" }
   | { state: "needs-repair"; reason: RepairReason };
-export type ProviderHookStatus = { provider: HookProvider; enabled: boolean } & HookInstallState;
+export type ProviderHookStatus = { provider: HookProvider; enabled: boolean; file?: string } & HookInstallState;
 export interface AgentHooksStatus { version: 2; providers: ProviderHookStatus[] }
 
 export const agentHooksStatus = () => invoke<AgentHooksStatus>("agent_hooks_status");

@@ -2,6 +2,7 @@ import type { AgentSessionKind, Pane, PaneTab, Workspace } from "../types";
 import { usePaneMetadataStore, type PaneMetadata } from "./paneMetadataStore";
 import { useWorkspaceListStore } from "./workspaceListStore";
 import { getTabDisplayLabel } from "../lib/tabDisplayLabel";
+import { getCatalogEntry } from "../lib/agentCatalog";
 import { scheduleClosedPaneLeftoverCheck } from "../lib/paneLeftoverNotifications";
 
 const CLOSED_PANE_LIMIT = 10;
@@ -32,6 +33,8 @@ export interface ClosedPaneEntry {
   displayNameSource?: "auto";
   agentKind: AgentSessionKind | null;
   agentSessionId: string | null;
+  /** Starts the tab's CLI anew when there is no conversation to resume. */
+  restartEnv?: Record<string, string>;
   /** Source workspace id; absent when it could not be resolved at close time. */
   workspaceId?: string;
   /** Source workspace name captured at close time (display/fallback). */
@@ -103,6 +106,35 @@ function resolveClosedAgentSession(
     : { agentKind: null, agentSessionId: null };
 }
 
+/** The `MYCMUX_LAUNCH_TARGET` that starts a CLI known by any of its names. */
+function restartTarget(name: string | null | undefined): string | undefined {
+  const target = name === "antigravity" || name === "gemini" ? "agy" : name ?? undefined;
+  return target === "claude-codex-open" || getCatalogEntry(target)?.kind === "agent" ? target : undefined;
+}
+
+/**
+ * agy never records a conversation id, and other CLIs may not have one yet, so
+ * reopening starts the CLI the tab was running: the observed one, else the one
+ * it was launched as, keeping that launch's choices.
+ */
+function resolveRestartEnv(pane: Pane, tab: PaneTab | undefined): Pick<ClosedPaneEntry, "restartEnv"> {
+  const saved = tab?.launchEnv ?? pane.launchEnv ?? {};
+  const launched = restartTarget(saved.MYCMUX_LAUNCH_TARGET);
+  const running = tab
+    ? restartTarget(usePaneMetadataStore.getState().volatileMetadata[tab.sessionId]?.liveAgentKind)
+    : undefined;
+  // claude-codex keeps Claude Code's screen, so it can be observed as claude.
+  const target = running === "claude" && launched?.startsWith("claude-codex") ? launched : running ?? launched;
+  if (!target) return {};
+  const restartEnv: Record<string, string> = { MYCMUX_LAUNCH_TARGET: target };
+  if (target === launched) {
+    for (const key of ["MYCMUX_LAUNCH_MODEL", "MYCMUX_LAUNCH_EFFORT", "MYCMUX_LAUNCH_ACCOUNT"]) {
+      if (saved[key]) restartEnv[key] = saved[key];
+    }
+  }
+  return { restartEnv };
+}
+
 /**
  * Resolve the origin workspace. Callers that already hold the workspace pass it
  * explicitly (workspace close pushes entries for a workspace that is about to
@@ -154,6 +186,7 @@ export function pushClosedPane(pane: Pane, origin?: ClosedPaneOrigin): void {
     displayName: activeTab?.displayName,
     displayNameSource: activeTab?.displayNameSource,
     ...agentSession,
+    ...(agentSession.agentKind ? {} : resolveRestartEnv(pane, activeTab)),
     ...resolveOrigin(pane, origin),
   });
 }
@@ -180,6 +213,7 @@ export function pushClosedTab(pane: Pane, tab: PaneTab, origin?: ClosedPaneOrigi
     displayName: tab.displayName,
     displayNameSource: tab.displayNameSource,
     ...agentSession,
+    ...(agentSession.agentKind ? {} : resolveRestartEnv(pane, tab)),
     ...resolveOrigin(pane, origin),
   });
 }

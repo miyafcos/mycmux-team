@@ -166,6 +166,8 @@ pub(crate) struct CodexSessionMeta {
     pub(crate) id: String,
     pub(crate) root_session_id: String,
     pub(crate) cwd: Option<String>,
+    /// Automatic selection only. Exact savepoint ids use their original identity rules.
+    pub(crate) automatic_candidate: bool,
     git_branch: Option<String>,
 }
 
@@ -213,6 +215,8 @@ pub(crate) fn read_codex_session_meta(jsonl_path: &Path) -> Result<CodexSessionM
         .filter(|value| !value.is_empty())
         .map(str::to_string);
     Ok(CodexSessionMeta {
+        automatic_candidate: first_line.ends_with('\n')
+            && payload.get("originator").and_then(Value::as_str) != Some("mycmux"),
         id,
         root_session_id,
         cwd,

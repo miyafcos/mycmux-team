@@ -181,9 +181,9 @@ describe("N9 plan 1 component source", () => {
 
   it("keeps the new wording in dashboardStrings", () => {
     const strings = dashboard("dashboardStrings.ts");
-    expect(strings).toContain('nextActionNotRequested: "提案はまだ表示していません"');
-    expect(strings).toContain('nextActionWaitSettle: "返答が終わると読めます"');
+    expect(strings).not.toContain("提案はまだ表示していません");
+    expect(strings).not.toContain("返答が終わると読めます");
     expect(strings).toContain('nextActionMoreDetail: "詳細"');
-    for (const key of ["nextActionNotRequested", "nextActionWaitSettle", "nextActionMoreCount", "nextActionMoreDetail", "nextActionMorePanelLabel"]) expect(strings).toContain(`${key}:`);
+    for (const key of ["nextActionMoreCount", "nextActionMoreDetail", "nextActionMorePanelLabel"]) expect(strings).toContain(`${key}:`);
   });
 });

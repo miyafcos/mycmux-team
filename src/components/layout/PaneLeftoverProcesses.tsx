@@ -5,6 +5,7 @@ import {
   formatProcessStartedAt,
   groupPaneLeftovers,
   getPaneProcessTrees,
+  isSharedTree,
   listPaneLeftoverProcesses,
   stopPaneLeftoverProcess,
   type PaneLeftoverProcess,
@@ -106,7 +107,9 @@ export function PaneLeftoverProcesses({ active }: { active: boolean }) {
                     <span style={{ color: "var(--cmux-text-secondary)" }}>{`メモリ ${(tree.memoryBytes / 1024 / 1024).toFixed(1)} MB`}</span>
                     <code style={{ flex: "1 1 200px", minWidth: 0, fontFamily: "var(--cmux-font-mono, monospace)", fontSize: 11, whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{process.command}</code>
                   </div>
-                  <button type="button" aria-label={`${process.name}を止める`} disabled={busy || loading || !active} onClick={() => void stop(tree)} style={{ ...buttonStyle, color: "var(--cmux-red)", opacity: busy || loading ? 0.5 : 1 }}>{busy ? "停止中" : "止める"}</button>
+                  {isSharedTree(tree)
+                    ? <span style={{ fontSize: 11, color: "var(--cmux-text-secondary)" }}>複数のタブで共有しているプログラム</span>
+                    : <button type="button" aria-label={`${process.name}を止める`} disabled={busy || loading || !active} onClick={() => void stop(tree)} style={{ ...buttonStyle, color: "var(--cmux-red)", opacity: busy || loading ? 0.5 : 1 }}>{busy ? "停止中" : "止める"}</button>}
                   {errors[key] ? <div role="alert" style={{ gridColumn: "1 / -1", fontSize: 11, color: "var(--cmux-red)", overflowWrap: "anywhere" }}>{errors[key]}</div> : null}
                 </div>
               );

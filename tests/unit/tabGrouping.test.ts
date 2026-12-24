@@ -198,6 +198,18 @@ describe("scanGroupingContext", () => {
     ]);
   });
 
+  it("keeps a trusted claude-codex conversation observed as claude on claude-codex", async () => {
+    const scan = await scanGroupingContext(source({
+      workspaces: [workspace("ws-a", "母艦", [{
+        id: "pane-1", agentId: "shell-starter", sessionId: "session-live", activeTabId: "live",
+        tabs: [tab("live")],
+      }])],
+      processMetadata: { "session-live": { ...liveProcess, agent_kind: "claude-codex", live_agent_kind: "claude",
+        agent_session_id: "wrapped-conversation", agent_session_trusted: true } },
+    }));
+    expect(scan.tabs[0]).toMatchObject({ agentKind: "claude-codex", agentSessionId: "wrapped-conversation" });
+  });
+
   it("uses the measured twelve-line grouping tail without changing the naming tail", async () => {
     const tail = Array.from({ length: 14 }, (_, index) => `line-${index + 1}`);
     const readTail = vi.fn(async () => tail);

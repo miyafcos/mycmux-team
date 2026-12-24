@@ -16,6 +16,7 @@ import { ensurePresendTab, forgetPresendTab, presendTab, setPresendTabEnabled } 
 import { restoreWorkspaceConfigs } from "../../src/lib/workspaceRestore";
 import { useAiSettingsStore } from "../../src/stores/aiSettingsStore";
 import { useComposerStore } from "../../src/stores/composerStore";
+import { usePetSettingsStore } from "../../src/stores/petSettingsStore";
 import { useSettingsStore } from "../../src/stores/settingsStore";
 import { termCache, type CachedTerm } from "../../src/components/terminal/terminalCache";
 import { commitPaneDragDrop } from "../../src/hooks/usePaneDragSource";
@@ -40,6 +41,25 @@ beforeEach(() => {
   mocks.open.mockResolvedValue("child"); mocks.ready.mockResolvedValue(undefined); mocks.send.mockResolvedValue("token"); mocks.invoke.mockResolvedValue(undefined);
 });
 describe("legacy tear-out confirmation and rollback", () => {
+  it("keeps the pet draw history when a staged tab is sent back after a rejected receipt", async () => {
+    const before = usePetSettingsStore.getState();
+    try {
+      usePetSettingsStore.setState({ petRandomBag: undefined });
+      mocks.send.mockRejectedValueOnce(new Error("tearout_receive_failed"));
+      const request = createPaneMoveRequest({ kind: "tab", workspaceId: "source", paneId: "pane", tabId: "one", label: "One" },
+        { kind: "window" });
+      expect(await executePaneMove(request)).toMatchObject({ phase: "rolled_back" });
+      expect(usePetSettingsStore.getState().petRandomBag).toBeUndefined();
+    } finally { usePetSettingsStore.setState(before, true); }
+  });
+
+  it("remembers the source of a bundle without turning its ordinary window into a detached tab", async () => {
+    const request = createPaneMoveRequest({ kind: "tab-bundle", workspaceId: "source", paneId: "pane",
+      tabIds: ["one", "two"], anchorTabId: "one", label: "Pair", surface: "minimap" }, { kind: "window" });
+    expect(await executePaneMove(request)).toMatchObject({ status: "moved" });
+    expect(mocks.send.mock.calls[0][1][0]).toMatchObject({ detached: false, detached_from: { workspace_id: "source" } });
+  });
+
   it.each(["open", "boot", "receive"])("restores original order, pin and selection after %s failure", async stage => {
     mocks[stage === "open" ? "open" : stage === "boot" ? "ready" : "send"].mockRejectedValue(new Error("tearout_" + stage + "_failed"));
     const before = structuredClone(useWorkspaceListStore.getState().workspaces);

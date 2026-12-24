@@ -13,6 +13,7 @@
 use std::{
     fs,
     path::{Path, PathBuf},
+    sync::atomic::{AtomicUsize, Ordering},
 };
 
 use chrono::Utc;
@@ -48,6 +49,39 @@ const KEEP_SWITCH_BACKUPS: usize = 20;
 /// had been checked and reported as done. agy sessions the user runs are not
 /// covered (the switch warning names them).
 pub(crate) static CREDENTIAL_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Switches and usage reads queued for the lock. The long `agy models` read
+/// gives it up to them.
+static CREDENTIAL_WAITERS: AtomicUsize = AtomicUsize::new(0);
+
+struct Queued;
+
+impl Queued {
+    fn new() -> Self {
+        CREDENTIAL_WAITERS.fetch_add(1, Ordering::SeqCst);
+        Queued
+    }
+}
+
+impl Drop for Queued {
+    fn drop(&mut self) {
+        CREDENTIAL_WAITERS.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+pub(crate) async fn lock_credential() -> tokio::sync::MutexGuard<'static, ()> {
+    let _queued = Queued::new();
+    CREDENTIAL_LOCK.lock().await
+}
+
+fn blocking_lock_credential() -> tokio::sync::MutexGuard<'static, ()> {
+    let _queued = Queued::new();
+    CREDENTIAL_LOCK.blocking_lock()
+}
+
+pub(crate) fn credential_wanted() -> bool {
+    CREDENTIAL_WAITERS.load(Ordering::SeqCst) > 0
+}
 
 pub const ERR_GEMINI_UNSUPPORTED: &str = "cli_account.error.gemini_unsupported";
 pub const ERR_GEMINI_CREDENTIAL_UNREADABLE: &str = "cli_account.error.gemini_credential_unreadable";
@@ -301,7 +335,7 @@ pub fn switch(base: &Path, store: &dyn CredentialStore, profile_id: &str) -> Res
     // Called on a blocking thread (never inside the async runtime). Wait for
     // the agy the usage poller started (up to AGY_REFRESH_TIMEOUT) before
     // taking the guard every provider's account change shares.
-    let _credential = CREDENTIAL_LOCK.blocking_lock();
+    let _credential = blocking_lock_credential();
     let _guard = mutation_guard()?;
     let mut file = load_registry(base)?;
     let target = file.profiles.iter().find(|profile| profile.id == profile_id).cloned()

@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { getAgent, getDefaultAgent } from "../../src/lib/agents";
 import { buildTerminalPaneLaunch } from "../../src/lib/terminalPaneLaunch";
@@ -106,6 +106,7 @@ describe("restoring saved agy model choices", () => {
     ["gemini", "gemini-3.8-flash-medium", "pane"],
     ["antigravity", "gemini-3.8-flash-low", "tab"],
     ["antigravity", "gpt-oss-120b-medium", "legacy"],
+    ["agy", "gemini-pro-orchestrator-argon", "tab"],
     ["agy", "unlisted-agy-model", "legacy"],
   ] as const)("uses the default for %s model %s saved on the %s", (target, model, source) => {
     const env = restoredLaunch(target, model, source);
@@ -114,9 +115,20 @@ describe("restoring saved agy model choices", () => {
     expect(useToastStore.getState().toasts).toMatchObject([{ kind: "info", message: expect.stringContaining(model) }]);
   });
 
+  it("retains a model the installed agy listed", () => {
+    vi.stubGlobal("localStorage", {
+      getItem: () => JSON.stringify([{ value: "gemini-neon-next-high", label: "Gemini Neon Next (High)" }]),
+    });
+    try {
+      expect(restoredLaunch("agy", "gemini-neon-next-high", "tab")).toMatchObject({ MYCMUX_LAUNCH_MODEL: "gemini-neon-next-high" });
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it.each([
     ["agy", "gemini-4-neon-xhigh"],
-    ["agy", "gemini-pro-orchestrator-argon"],
+    ["agy", "gemini-helium-xhigh"],
     ["agy", "claude-opus-5-5-low"],
     ["agy", "claude-opus-5-5-medium"],
     ["agy", "claude-opus-5-5-high"],

@@ -272,7 +272,7 @@ describe("daily stack", () => {
 
   it("propagates tone from a slice to its stack rect", () => {
     const model = buildUsageModel(
-      [bucket(AUG13, [group("claude-opus-5-5", { input: 1 })])],
+      [bucket(AUG13, [group("claude-opus-5-6", { input: 1 })])],
       "ioTokens",
     );
     const [rect] = layoutStack(model.days[0], model.max, "absolute");
@@ -431,7 +431,7 @@ describe("groupByLabel", () => {
   });
 
   it("applies kind and effort display rules", () => {
-    expect(groupLabel("claude", "kind")).toBe("Claude");
+    expect(groupLabel("claude", "kind")).toBe("Claude Code");
     expect(groupLabel("codex", "kind")).toBe("Codex");
     expect(groupLabel("(none)", "effort")).toBe("未指定");
     expect(groupLabel("xhigh", "effort")).toBe("xhigh");

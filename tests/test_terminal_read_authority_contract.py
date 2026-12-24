@@ -58,7 +58,7 @@ def test_readiness_is_tied_to_a_terminal_and_actual_parse_not_the_write_timeout(
     write = wrapper.split('const writeTerminalOutput =', 1)[1].split('const scheduleTuiRecoveryRedraw', 1)[0]
     assert 'const writeTerm = term;' in write
     assert 'const completeParse = beginTerminalBufferWrite(sessionId, writeTerm, sourceGeneration);' in write
-    callback = write.split('writeTerm.write(rewrittenOutput, () => {', 1)[1].split('});', 1)[0]
+    callback = write.split('writeTerminalChunk(writeTerm, rewrittenOutput, source === "history", () => {', 1)[1].split('});', 1)[0]
     assert 'if (completeParse(true)) markTerminalBufferReady(writeTerm, sourceGeneration);' in callback
     assert callback.index('markTerminalBufferReady(writeTerm, sourceGeneration)') < callback.index('finish()')
     timeout = write.split('const watchdog =', 1)[1].split('const finish =', 1)[0]

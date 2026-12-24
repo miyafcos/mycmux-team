@@ -142,13 +142,16 @@ impl Price {
 /// cache storage, tool fees, regional uplifts and nonstandard tiers are excluded.
 /// Grok Build retains its provider-reported costs instead of a catalog rate.
 pub const DEFAULT_PRICES: &[(&str, Price)] = &[
+    // Verified 2026-12-23.
+    ("opus-5.6", Price::anthropic_cached(4.0, 20.0, 0.05)),
+    ("sonnet-5.6", Price::anthropic_cached(2.0, 10.0, 0.05)),
     // Claude Platform pricing verified 2026-11-18; Haiku's >100K rate is applied below.
     ("fable-5.2", Price::anthropic_cached(8.0, 40.0, 0.025)),
     ("haiku-5.5", Price::anthropic(0.10, 0.50)),
     ("fable-5.1", Price::anthropic_cached(10.0, 50.0, 0.025)),
     ("mythos-5.1", Price::anthropic_cached(10.0, 50.0, 0.025)),
     ("opus-5.5", Price::anthropic_cached(4.0, 20.0, 0.05)),
-    ("sonnet-5.5", Price::anthropic(2.0, 10.0)),
+    ("sonnet-5.5", Price::anthropic_cached(2.0, 10.0, 0.05)),
     ("fable-5", Price::anthropic(10.0, 50.0)),
     ("mythos-5", Price::anthropic(10.0, 50.0)),
     ("opus-5", Price::anthropic(5.0, 25.0)),
@@ -215,6 +218,8 @@ const FAMILY_STEMS: &[(&str, &str)] = &[
     ("claude-fable-5-2", "fable-5.2"),
     ("claude-fable-5-1", "fable-5.1"),
     ("claude-mythos-5-1", "mythos-5.1"),
+    ("claude-opus-5-6", "opus-5.6"),
+    ("claude-sonnet-5-6", "sonnet-5.6"),
     ("claude-opus-5-5", "opus-5.5"),
     ("claude-sonnet-5-5", "sonnet-5.5"),
     ("claude-fable-5", "fable-5"),

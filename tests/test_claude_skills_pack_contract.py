@@ -40,6 +40,22 @@ def test_mycmux_collab_uses_the_shared_agent_cli_resolution():
     assert "MYCMUX_AGENT_CLI" in readme and "<resolved-mycmux-agent-cli>" in readme
 
 
+def test_readmes_name_every_bundled_skill_and_where_the_card_is():
+    strings = (ROOT / "src/components/settings/settingsStrings.ts").read_text(encoding="utf-8")
+    section = re.search(r'integrationsAndSystem: "([^"]+)"', strings).group(1)
+    tab = re.search(r'integrations: "([^"]+)"', strings).group(1)
+    card = f"設定 → {section} → {tab}"
+    for name in ("README.md", "docs/agent-integration.md", "skills/claude/README.md",
+                 "docs/features/implemented/agent-integrations.md"):
+        text = (ROOT / name).read_text(encoding="utf-8")
+        assert card in text, name
+        assert "3 スキル" not in text, name
+    for name in ("README.md", "docs/agent-integration.md"):
+        text = (ROOT / name).read_text(encoding="utf-8")
+        assert f"{len(NAMES)} スキル" in text, name
+        assert all(skill in text for skill in NAMES), name
+
+
 def test_manifest_covers_exact_files_and_cli():
     manifest = json.loads((PACK / "manifest.json").read_text(encoding="utf-8"))
     assert [item["name"] for item in manifest["skills"]] == list(NAMES)

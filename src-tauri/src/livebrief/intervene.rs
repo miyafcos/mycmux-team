@@ -116,6 +116,11 @@ fn process_identity_conflict(
     let current = identity.filter(|identity| identity.kind == snapshot.brief.binding.agent_kind
         && identity.session_id == snapshot.brief.binding.agent_session_id && identity.agent_started_at > 0)
         .map(super::AgentProcessIdentity::from);
+    // A Codex card can come from a conversation that only a folder scan matched
+    // to this tab, so the answer needs a proven one.
+    if current.is_none() && snapshot.brief.binding.agent_kind == "codex" {
+        return Some("agent_identity".to_string());
+    }
     snapshot.agent_process.zip(current).filter(|(old, new)| old != new).map(|_| "agent_process".to_string())
 }
 
@@ -154,12 +159,19 @@ fn prove_current_agent_ownership(service: &LiveBriefService, brief: &LiveSession
     system.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::nothing());
     let mut descendant_found = false;
     for process in system.processes().values() {
-        if process.name().to_string_lossy().to_ascii_lowercase().contains(&brief.binding.agent_kind) && is_descendant(process.pid(), Pid::from_u32(root_pid), &system) { descendant_found = true; break; }
+        if names_agent(&process.name().to_string_lossy(), &brief.binding.agent_kind) && is_descendant(process.pid(), Pid::from_u32(root_pid), &system) { descendant_found = true; break; }
     }
     if !descendant_found { return Some("foreground_agent_ownership".to_string()); }
     let metadata = service.metadata().get(&brief.binding.pty_session_id)?;
     if metadata.agent_kind.as_deref() != Some(brief.binding.agent_kind.as_str()) || metadata.agent_session_id.as_deref() != Some(brief.binding.agent_session_id.as_str()) { return Some("agent_mapping".to_string()); }
     None
+}
+
+// The PowerShell launcher of claude-codex leaves no process named after the
+// wrapper, only claude. The conversation mapping still has to name the kind.
+fn names_agent(process: &str, kind: &str) -> bool {
+    let name = process.to_ascii_lowercase();
+    name.contains(kind) || (kind == "claude-codex" && name.contains("claude"))
 }
 
 fn is_descendant(child: Pid, root: Pid, system: &System) -> bool {
@@ -307,6 +319,18 @@ mod tests {
     }
 
     #[test]
+    fn claude_codex_is_also_found_as_the_claude_process_it_wraps() {
+        for name in ["claude.exe", "claude-codex-native.exe", "Claude"] {
+            assert!(names_agent(name, "claude-codex"), "{name}");
+        }
+        for name in ["powershell.exe", "codex.exe", "node.exe"] {
+            assert!(!names_agent(name, "claude-codex"), "{name}");
+        }
+        assert!(!names_agent("codex.exe", "claude"));
+        assert!(!names_agent("claude.exe", "codex"));
+    }
+
+    #[test]
     fn descendant_walk_returns_false_on_cycles_missing_parents_and_reused_pids() {
         let cycle = [(23112, Some(444), 1), (444, Some(56876), 1),
             (56876, Some(33636), 1), (33636, Some(23112), 1)];
@@ -407,6 +431,12 @@ mod same_second_process_tests {
                 assert_eq!(same.brief.prompt_hash, prior.brief.prompt_hash);
                 assert_eq!(expectation_conflict(&same.brief, &expectation(&same.brief, &prior.brief)), None);
                 assert_eq!(process_identity_conflict(&same, Some(&old_identity)), None);
+                // Codex needs the proven conversation of this very card.
+                let unproven = (provider == "codex").then(|| "agent_identity".to_string());
+                assert_eq!(process_identity_conflict(&same, None), unproven);
+                let mut other = identity(11, old_birth);
+                other.session_id = "other".into();
+                assert_eq!(process_identity_conflict(&same, Some(&other)), unproven);
 
                 // Actual birth is S+1500; sysinfo exports only S+1000.
                 let new_identity = identity(new_pid, base + 1500);

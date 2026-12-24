@@ -1,7 +1,7 @@
 import { isTauri } from "@tauri-apps/api/core";
 import { useToastStore } from "../stores/toastStore";
 import { isDetachedDashboardHost } from "./dashboardHost";
-import { __resetPaneLeftoverLabelsForTests, getPaneProcessTrees, listPaneLeftoverProcesses, rememberClosedPaneLabel } from "./paneLeftovers";
+import { __resetPaneLeftoverLabelsForTests, getPaneProcessTrees, isSharedTree, listPaneLeftoverProcesses, rememberClosedPaneLabel } from "./paneLeftovers";
 
 export interface ClosedPaneProcessTarget {
   paneSessionId: string;
@@ -17,7 +17,8 @@ async function checkClosedPanes(): Promise<void> {
   timer = undefined;
   try {
     const processes = (await listPaneLeftoverProcesses()).filter((process) => batch.has(process.paneSessionId));
-    const trees = getPaneProcessTrees(processes);
+    // A shared server is meant to outlive the tab that started it.
+    const trees = getPaneProcessTrees(processes).filter((tree) => !isSharedTree(tree));
     if (trees.length === 0) return;
     const affected = new Set(trees.map((tree) => tree.root.paneSessionId));
     const label = batch.get(trees[0].root.paneSessionId);

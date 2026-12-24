@@ -294,6 +294,19 @@ def test_declare_tab_rejects_untracked_omp_target() -> None:
     assert error.value.code == 2
 
 
+@pytest.mark.parametrize("target", ["claude", "codex", "claude-codex", "grok", "agy"])
+def test_declare_tab_accepts_every_supported_cli(target: str) -> None:
+    _, args = request_for_declare_tab(["--session", PANE_SESSION_ID, "--label", "Later", "--target", target])
+    assert args["declaredTarget"] == target
+
+
+def test_handoff_from_grok_is_refused_with_the_reason() -> None:
+    namespace = cli.build_parser().parse_args(
+        ["spawn", "--target", "claude", "--handoff-from-session", "old", "--handoff-from-kind", "grok"])
+    with pytest.raises(RuntimeError, match="grok conversations cannot be read"):
+        cli.add_launch_mode_request_args({}, namespace)
+
+
 def test_declare_tab_forwards_explicit_human_origin_and_intent() -> None:
     assert request_for_declare_tab(
         [

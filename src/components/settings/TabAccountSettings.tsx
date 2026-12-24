@@ -283,7 +283,7 @@ function ClaudeTokenSettings({ profile, recentlyAdded }: { profile: CliAccountPr
   </section>;
 }
 
-const HOME_EXPLANATION = "ログイン前と、使用中のタブがない状態で次に起動するときに、CLI 全体の設定をタブ用にコピーします。タブで変えたモデルなどの設定は上書きし、元の設定ファイルはアカウントのフォルダに控えを残します。Codex のフォルダごとの信頼設定は引き継ぎ、同じフォルダの全体設定があればそちらを優先します。Grok 側の変更は引き継ぎません。使用中のタブの設定は上書きしません。登録を外しても会話と設定は残ります。";
+const HOME_EXPLANATION = "ログイン前と、使用中のタブがない状態で次に起動するときに、CLI 全体の設定をタブ用にコピーします。タブで変えたモデルなどの設定は上書きし、元の設定ファイルはアカウントのフォルダに控えを残します。Codex のフォルダごとの信頼設定と、このフォルダで許可した hook は引き継ぎ、同じ項目の全体設定があればそちらを優先します。Grok 側の変更は引き継ぎません。使用中のタブの設定は上書きしません。登録を外しても会話と設定は残ります。";
 
 function AccountHomeSettings({ profile, recentlyAdded, onLoginOpened }: {
   profile: CliAccountProfile;

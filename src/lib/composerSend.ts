@@ -8,6 +8,8 @@
  * into spaces and says so rather than guessing.
  */
 
+import { normalizeDisplayAgentKind } from "./agentDisplayKind";
+
 /** Maximum original draft size in UTF-16 code units, shared with pre-send reading. */
 export const MAX_SEND_CHARS = 100_000;
 
@@ -15,8 +17,16 @@ const PASTE_START = "\x1b[200~";
 const PASTE_END = "\x1b[201~";
 const CODEX_SHIFT_ENTER = "\x1b[13;2u";
 const SUBMIT = "\r";
+const AGY_DECLARED = ["agy", "antigravity", "gemini"];
 
 export type ComposerTarget = "claude" | "codex" | "shell";
+
+/** What the process monitor has seen in the pane's PTY. */
+export interface ComposerLiveAgent {
+  liveAgentKind?: string | null;
+  /** This PTY has shown a CLI, so a null kind now means it has exited. */
+  liveAgentSeen?: boolean;
+}
 
 export interface ComposerTargetInput {
   command: string;
@@ -25,6 +35,7 @@ export interface ComposerTargetInput {
   agentKind?: string;
   launchEnv?: Record<string, string>;
   processTitle?: string;
+  live?: ComposerLiveAgent;
 }
 
 function baseName(value: string): string {
@@ -35,8 +46,24 @@ function baseName(value: string): string {
     .toLowerCase() ?? "";
 }
 
+/** True once the CLI this PTY showed is gone and the shell is in front again. */
+export function composerAgentExited({ live }: ComposerTargetInput): boolean {
+  return live?.liveAgentSeen === true && live.liveAgentKind === null;
+}
+
+/**
+ * The launch records stay on a tab after its user switches CLIs or leaves one,
+ * so what runs now replaces them as soon as the monitor has seen it.
+ */
+function currentInput(input: ComposerTargetInput): ComposerTargetInput {
+  const kind = normalizeDisplayAgentKind(input.live?.liveAgentKind);
+  if (kind) return { command: "", agentKind: kind };
+  // Cursor is never detected, so the program in front still counts.
+  return composerAgentExited(input) ? { command: "", processTitle: input.processTitle } : input;
+}
+
 export function resolveComposerTarget(input: ComposerTargetInput): ComposerTarget {
-  const { command, args = [], agentId, agentKind, launchEnv, processTitle } = input;
+  const { command, args = [], agentId, agentKind, launchEnv, processTitle } = currentInput(input);
   const declared = [
     agentKind,
     agentId,
@@ -47,7 +74,7 @@ export function resolveComposerTarget(input: ComposerTargetInput): ComposerTarge
 
   if (declared.includes("codex")) return "codex";
   // claude-codex drives the Claude Code TUI, so it takes Claude's input shape.
-  if (declared.some((value) => value === "claude" || value === "claude-codex" || value === "grok" || value === "omp" || value === "cursor")) return "claude";
+  if (declared.some((value) => value === "claude" || value === "claude-codex" || value === "grok" || value === "omp" || value === "cursor" || AGY_DECLARED.includes(value))) return "claude";
 
   const names = [baseName(command), ...args.map(baseName)];
   if (processTitle) names.push(baseName(processTitle));
@@ -55,6 +82,8 @@ export function resolveComposerTarget(input: ComposerTargetInput): ComposerTarge
   if (names.includes("claude")) return "claude";
   if (names.includes("grok")) return "claude";
   if (names.includes("omp") || names.includes("cursor-agent")) return "claude";
+  // agy keeps several lines of one bracketed paste, as Claude does.
+  if (names.includes("agy") || names.includes("antigravity")) return "claude";
   return "shell";
 }
 
@@ -66,10 +95,10 @@ export function resolveComposerTarget(input: ComposerTargetInput): ComposerTarge
  * take Claude's bracketed paste, but labelling their composer "Claude" tells the
  * operator they are talking to the wrong agent.
  */
-export type ComposerAgentLabelKind = ComposerTarget | "grok" | "claude-codex" | "omp" | "cursor";
+export type ComposerAgentLabelKind = ComposerTarget | "grok" | "claude-codex" | "omp" | "cursor" | "antigravity";
 
 export function resolveComposerAgentLabelKind(input: ComposerTargetInput): ComposerAgentLabelKind {
-  const { command, args = [], agentId, agentKind, launchEnv, processTitle } = input;
+  const { command, args = [], agentId, agentKind, launchEnv, processTitle } = currentInput(input);
   const declared = [
     agentKind,
     agentId,
@@ -82,6 +111,7 @@ export function resolveComposerAgentLabelKind(input: ComposerTargetInput): Compo
   if (declared.includes("claude-codex")) return "claude-codex";
   if (declared.includes("omp")) return "omp";
   if (declared.includes("cursor")) return "cursor";
+  if (declared.some((value) => AGY_DECLARED.includes(value))) return "antigravity";
 
   const names = [baseName(command), ...args.map(baseName)];
   if (processTitle) names.push(baseName(processTitle));
@@ -89,6 +119,7 @@ export function resolveComposerAgentLabelKind(input: ComposerTargetInput): Compo
   if (names.includes("claude-codex")) return "claude-codex";
   if (names.includes("omp")) return "omp";
   if (names.includes("cursor-agent")) return "cursor";
+  if (names.includes("agy") || names.includes("antigravity")) return "antigravity";
 
   return resolveComposerTarget(input);
 }

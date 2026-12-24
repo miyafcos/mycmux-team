@@ -31,7 +31,7 @@ describe("deriveDisplayStatus", () => {
 
 describe("dispatchStateLabel", () => {
   it.each([
-    "CLOSED", "DONE", "DONE_NEEDS_REVIEW", "ASK", "NO_LOG", "RUNNING", "RATE_LIMITED", "STALL",
+    "CLOSED", "DONE", "DONE_NEEDS_REVIEW", "ASK", "NO_LOG", "RUNNING", "RATE_LIMITED", "STALL", "UNKNOWN",
   ] as const)("does not expose the internal enum %s", (state) => {
     const label = dispatchStateLabel(state);
     expect(label).not.toBe(state);
@@ -47,6 +47,18 @@ describe("WORKING_INDICATOR_PATTERNS", () => {
 
   it("matches a Claude-style working indicator", () => {
     expect(matchesWorkingPattern("Thinking... (esc to interrupt)")).toBe(true);
+  });
+
+  it.each([
+    "/ Responding\u2026 0.3s                    40s \u219343.9k [stop]",
+    "| Waiting for response\u2026 1.5s   32s [stop]",
+    "esc to cancel                      auto \u00b7 high",
+  ])("matches the running footer %s", (line) => {
+    expect(matchesWorkingPattern(line)).toBe(true);
+  });
+
+  it.each(["Esc to cancel \u00b7 Tab to amend", "press the [stop]", "? for shortcuts"])("does not match %s", (line) => {
+    expect(matchesWorkingPattern(line)).toBe(false);
   });
 
   it("does not match a plain prompt", () => {

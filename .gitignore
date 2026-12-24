@@ -66,3 +66,7 @@ src-tauri/target/
 
 # Agent working dir (DONE markers, delegation scratch)
 .mycmux/
+
+# Phone server + private Python, fetched by scripts/fetch_pocket_bundle.py
+/src-tauri/resources/pocket/*
+!/src-tauri/resources/pocket/README.txt

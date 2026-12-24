@@ -79,7 +79,7 @@ Custom user-defined agents (JSON config) are not yet implemented.
 
 ## Session Resume (v0.4.0 廃止 → v0.5.6 再導入)
 
-Claude Code / Codex / claude-codex は過去のセッションを CRSM Palette (`Ctrl+P`) から手動で resume できるほか、v0.5.6 以降は再起動時の自動 resume も正式機能として復活している。自動 resume は v0.4.0 で env 汚染事故を受けて一時廃止 → v0.5.6 で多層安全弁とセットに再導入。live セッション検出は `pty/monitor.rs`、再起動時の注入は `TerminalPane.tsx` が担い、CRSM Palette 経由の手動 resume と併存する。詳細は [search-and-command-palette.md](./search-and-command-palette.md) を参照。
+Claude Code / Codex / claude-codex は過去のセッションを CRSM Palette (`Ctrl+P`) から手動で resume できるほか、v0.5.6 以降は再起動時の自動 resume も正式機能として復活している。自動 resume は v0.4.0 で env 汚染事故を受けて一時廃止 → v0.5.6 で多層安全弁とセットに再導入。Grok Build も再起動時の自動 resume の対象だが、CRSM Palette の過去セッション一覧には出ない。live セッション検出は `pty/monitor.rs`、再起動時の注入は `TerminalPane.tsx` が担い、CRSM Palette 経由の手動 resume と併存する。詳細は [search-and-command-palette.md](./search-and-command-palette.md) を参照。
 
 ### Env Hygiene
 

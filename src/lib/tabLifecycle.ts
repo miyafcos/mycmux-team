@@ -10,6 +10,14 @@ function isKnownLifecycle(value: unknown): value is typeof KNOWN_LIFECYCLES[numb
   return KNOWN_LIFECYCLES.some((lifecycle) => lifecycle === value);
 }
 
+/** The CLIs a declared tab can name. Another name is refused, never swapped for the pane's CLI. */
+export const DECLARABLE_TARGETS = ["claude", "codex", "claude-codex", "grok", "agy"] as const;
+export type DeclarableTarget = typeof DECLARABLE_TARGETS[number];
+
+export function isDeclarableTarget(target: string): target is DeclarableTarget {
+  return DECLARABLE_TARGETS.some((name) => name === target);
+}
+
 export function isDeclaredTab(tab: PaneTab): tab is DeclaredPaneTab {
   return isKnownLifecycle(tab.lifecycle) && tab.lifecycle === "declared";
 }

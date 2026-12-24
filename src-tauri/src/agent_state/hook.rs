@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
@@ -28,6 +28,7 @@ pub const HOOK_COMMAND_MAX_BYTES: usize = 64;
 pub const HOOK_STRING_MAX_BYTES: usize = 64 * 1024;
 pub const HOOK_BODY_MAX_DEPTH: usize = 32;
 pub const HOOK_DRAINING_MS: u64 = 10_000;
+const STARTED_PROMPTS_KEPT: usize = 8;
 
 const HOOK_REPLY_TIMEOUT: Duration = Duration::from_millis(500);
 // Same window every other evidence producer uses (screen scan, codex rollout).
@@ -313,6 +314,15 @@ impl HookService {
 
     #[cfg(test)]
     pub(crate) fn for_mapping_test(mapping_dir: Option<std::path::PathBuf>) -> Self {
+        Self::for_state_test(mapping_dir, None)
+    }
+
+    /// The real worker over in-memory storage, reporting into `session_state`.
+    #[cfg(test)]
+    pub(crate) fn for_state_test(
+        mapping_dir: Option<std::path::PathBuf>,
+        session_state: Option<SessionStateStore>,
+    ) -> Self {
         let app_instance_id = AppInstanceId::try_new("app-test-service").unwrap();
         let (sender, receiver) = mpsc::sync_channel(HOOK_QUEUE_CAPACITY);
         let metrics = Arc::new(HookMetrics::default());
@@ -321,6 +331,7 @@ impl HookService {
         std::thread::spawn(move || {
             let mut worker = Worker::for_test(worker_app_instance, worker_metrics);
             worker.mapping_dir = mapping_dir;
+            worker.session_state = session_state;
             worker.run(receiver)
         });
         Self {
@@ -428,6 +439,12 @@ struct CapabilityRecord {
     mapping_kind: Option<(HookSource, HookMappingKind)>,
     claude_sessions: crate::claude_launch::HookConversations,
     observed_sessions: HashSet<String>,
+    // The turns Grok started lately, newest last. It can report an interrupted
+    // turn after the next prompt, and that must not end the newer one. A turn
+    // never seen to start still ends: a prompt hook can be lost.
+    started_prompts: VecDeque<String>,
+    // Who raised the requests still open, as (conversation, agent).
+    open_requests: Vec<(String, Option<String>)>,
 }
 
 impl CapabilityRecord {
@@ -659,6 +676,8 @@ impl Worker {
                 mapping_kind: None,
                 claude_sessions: Default::default(),
                 observed_sessions: HashSet::new(),
+                started_prompts: VecDeque::new(),
+                open_requests: Vec::new(),
             },
         );
         WorkerReply::Grant(CapabilityGrant {
@@ -834,9 +853,19 @@ impl Worker {
                 return HookWireResponse::success(id, json!({"accepted": true}));
             }
         };
-        // Claude can report a subagent's tool from the root process. It can
-        // change attention, but cannot confirm or overwrite the root's kind.
-        let updates_identity = parsed.agent_id.is_none() || record.launch.provider() != Provider::Claude;
+        // Claude and Grok can report a subagent's tool from the root process. It
+        // can change attention, but cannot confirm or overwrite the root's binding.
+        let updates_identity = parsed.agent_id.is_none() || record.launch.provider() == Provider::Codex;
+        let prompt_id = parsed.prompt_id;
+        let permission = parsed.permission;
+        let own_request_only = parsed.own_request_only;
+        let child = parsed.agent_id.is_some();
+        let requester = (mapping_session_id.clone(), parsed.agent_id.clone());
+        // The rollout names an aborted turn. Only the root's own request may end
+        // with it: a child can still be waiting after its parent was interrupted.
+        let codex_root = record.launch.provider() == Provider::Codex && parsed.agent_id.is_none();
+        let codex_abort_id = codex_root
+            .then(|| session_state::codex_abort_id(&mapping_session_id, &parsed.provider_turn_id));
         // Only a provider event from the verified root can identify its own reply.
         let reply_event = (parsed.agent_id.is_none() && event_kind == NormalizedState::TurnEnded
             && !mapping_event_id.starts_with("hook:")).then_some(mapping_event_id.as_str());
@@ -885,12 +914,40 @@ impl Worker {
                 } else {
                     Ok(())
                 };
-                let record = self.capabilities.get(hook_cap).expect("validated capability");
+                let record = self.capabilities.get_mut(hook_cap).expect("validated capability");
+                let late_cancel = event_kind == NormalizedState::Cancelled
+                    && prompt_id.as_ref().is_some_and(|id| {
+                        record.started_prompts.contains(id) && record.started_prompts.back() != Some(id)
+                    });
+                if let Some(id) = prompt_id.filter(|_| event_kind == NormalizedState::TurnActive) {
+                    record.started_prompts.retain(|started| *started != id);
+                    record.started_prompts.push_back(id);
+                    if record.started_prompts.len() > STARTED_PROMPTS_KEPT {
+                        record.started_prompts.pop_front();
+                    }
+                }
+                // A request the pane no longer shows was settled elsewhere.
+                let shown = self.session_state.as_ref()
+                    .and_then(|state| state.current_view(record.launch.terminal_session_id().as_str()))
+                    .is_some_and(|view| matches!(view.attention.kind, AttentionKind::Input | AttentionKind::Approval));
+                if !shown {
+                    record.open_requests.clear();
+                }
+                // A tool result must not end what another agent still asks, and
+                // a subagent's says nothing about a pane it asked nothing of.
+                let leaves_pane = own_request_only && {
+                    let asked = record.open_requests.iter().position(|open| *open == requester);
+                    if let Some(index) = asked {
+                        record.open_requests.remove(index);
+                    }
+                    !record.open_requests.is_empty() || (child && asked.is_none())
+                };
                 // Use sync_mapping's session guard for attention too: a delayed
                 // terminal event from a previously observed session is ledger-only.
                 let is_current_session = !event_kind.is_terminal()
                     || !record.observed_sessions.contains(&mapping_session_id)
                     || record.last_mapping_session.as_deref() == Some(mapping_session_id.as_str());
+                let applies = is_current_session && !late_cancel && !leaves_pane;
                 let attention = match event_kind {
                     NormalizedState::AttentionRequired => Some(AttentionKind::Input),
                     NormalizedState::TurnEnded => Some(AttentionKind::Done),
@@ -900,7 +957,16 @@ impl Worker {
                     | NormalizedState::Cancelled => Some(AttentionKind::None),
                     NormalizedState::Failed | NormalizedState::RateLimited => None,
                 };
-                if let Some(attention) = attention.filter(|_| is_current_session) {
+                match attention.filter(|_| applies) {
+                    Some(AttentionKind::Input) => {
+                        if !record.open_requests.contains(&requester) {
+                            record.open_requests.push(requester);
+                        }
+                    }
+                    Some(_) if !own_request_only => record.open_requests.clear(),
+                    _ => {}
+                }
+                if let Some(attention) = attention.filter(|_| applies) {
                     if let Some(session_state) = &self.session_state {
                         let session_id = record.launch.terminal_session_id().as_str().to_string();
                         let attention_id = format!(
@@ -908,6 +974,17 @@ impl Worker {
                             record.launch.launch_id().as_str(),
                             reserved.canonical.canonical_event_id,
                         );
+                        if attention == AttentionKind::Input {
+                            session_state.expect_codex_abort(
+                                &session_id,
+                                &attention_id,
+                                codex_abort_id,
+                            );
+                            session_state.expect_permission(
+                                &session_id,
+                                permission.then_some(attention_id.as_str()),
+                            );
+                        }
                         session_state.ingest_with_turn(
                             session_id.clone(),
                             Evidence {
@@ -924,10 +1001,13 @@ impl Worker {
                                     stale_after: HOOK_ATTENTION_STALE_AFTER_MS,
                                 },
                             },
-                            Some(event_kind == NormalizedState::TurnActive),
+                            // A subagent can outlive the turn, so its answered
+                            // request does not show the pane as working.
+                            (!(own_request_only && child))
+                                .then_some(event_kind == NormalizedState::TurnActive),
                         );
                     }
-                } else if is_current_session && attention.is_none() {
+                } else if applies && attention.is_none() {
                     if let Some(state) = &self.session_state {
                         state.clear_hook_turn(
                             record.launch.terminal_session_id().as_str(),
@@ -1129,6 +1209,9 @@ struct ObserveBody {
     pane_id: Option<String>,
     provider: Option<Provider>,
     agent_id: Option<String>,
+    prompt_id: Option<String>,
+    permission: bool,
+    own_request_only: bool,
     sender_pid: Option<u32>,
 }
 
@@ -1163,6 +1246,9 @@ impl ObserveBody {
             launch_id: optional_string(object, "launch_id")?,
             pane_id: optional_string(object, "pane_id")?,
             agent_id,
+            prompt_id: optional_string(object, "prompt_id")?,
+            permission: object.get("permission").and_then(Value::as_bool) == Some(true),
+            own_request_only: object.get("own_request_only").and_then(Value::as_bool) == Some(true),
             sender_pid: match object.get("sender_pid") {
                 None | Some(Value::Null) => None,
                 Some(value) => Some(value.as_u64().filter(|pid| *pid > 0 && *pid <= u32::MAX as u64).ok_or("malformed")? as u32),
@@ -2297,6 +2383,183 @@ mod tests {
         root["provider_turn_id"] = json!("root-continuation-tool");
         assert!(worker.handle(4, &grant.hook_cap, "hook.observe", root, 4).ok);
         assert_eq!(state.current_view("terminal-a").unwrap().attention.kind, AttentionKind::None);
+    }
+
+    #[test]
+    fn a_grok_subagent_asks_without_taking_over_the_tabs_conversation() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut worker = worker();
+        let state = SessionStateStore::new();
+        worker.session_state = Some(state.clone());
+        worker.mapping_dir = Some(dir.path().to_path_buf());
+        let grant = issue(&mut worker, "terminal-a", Provider::Grok);
+        let saved = || session_mapping::read_session_mapping_files_for_ids(dir.path(), ["terminal-a"])["terminal-a"].session_id.clone();
+        assert!(worker.handle(1, &grant.hook_cap, "hook.observe", body("turn_active", "root"), 1).ok);
+        let mut child = body("attention_required", "child");
+        child["provider_session_id"] = json!("child-session");
+        child["provider_turn_id"] = json!("child-turn");
+        child["agent_id"] = json!("grok-subagent");
+        assert!(worker.handle(2, &grant.hook_cap, "hook.observe", child, 2).ok);
+        assert_eq!(state.current_view("terminal-a").unwrap().attention.kind, AttentionKind::Input);
+        assert_eq!(saved(), "provider-session-a");
+        let mut stop = body("turn_ended", "root-stop");
+        stop["provider_turn_id"] = json!("turn-b");
+        assert!(worker.handle(3, &grant.hook_cap, "hook.observe", stop, 3).ok);
+        assert_eq!(state.current_view("terminal-a").unwrap().attention.kind, AttentionKind::Done);
+        assert_eq!(saved(), "provider-session-a");
+    }
+
+    #[test]
+    fn a_grok_cancel_ends_its_own_turn_and_not_a_newer_one() {
+        let mut worker = worker();
+        let state = SessionStateStore::new();
+        worker.session_state = Some(state.clone());
+        let grant = issue(&mut worker, "terminal-a", Provider::Grok);
+        let mut id = 0;
+        let mut send = |worker: &mut Worker, kind: &str, turn: &str, prompt: Option<&str>| {
+            id += 1;
+            let mut event = body(kind, &format!("event-{id}"));
+            event["provider_turn_id"] = json!(turn);
+            if let Some(prompt) = prompt {
+                event["prompt_id"] = json!(prompt);
+            }
+            assert!(worker.handle(id, &grant.hook_cap, "hook.observe", event, id).ok);
+        };
+        let view = || state.current_view("terminal-a").unwrap();
+
+        // A denial: the request and the working mark both end.
+        send(&mut worker, "turn_active", "start-1", Some("prompt-1"));
+        send(&mut worker, "attention_required", "ask-1", None);
+        send(&mut worker, "cancelled", "cancel-1", Some("prompt-1"));
+        assert_eq!(view().attention.kind, AttentionKind::None);
+        assert_eq!(view().hook_turn_active_at, None);
+
+        // The notice of an older interrupt arrives after the next prompt.
+        send(&mut worker, "turn_active", "start-2", Some("prompt-2"));
+        send(&mut worker, "cancelled", "cancel-late-1", Some("prompt-1"));
+        assert!(view().hook_turn_active_at.is_some());
+        send(&mut worker, "attention_required", "ask-2", None);
+        send(&mut worker, "cancelled", "cancel-late-2", Some("prompt-1"));
+        assert_eq!(view().attention.kind, AttentionKind::Input);
+
+        // An approved tool ends the wait without naming a prompt.
+        send(&mut worker, "turn_active", "tool-2", None);
+        assert_eq!(view().attention.kind, AttentionKind::None);
+        send(&mut worker, "cancelled", "cancel-2", Some("prompt-2"));
+        assert_eq!(view().hook_turn_active_at, None);
+
+        // The prompt hook of the next turn is lost; its interrupt still ends it.
+        send(&mut worker, "turn_active", "tool-3", None);
+        send(&mut worker, "attention_required", "ask-3", None);
+        send(&mut worker, "cancelled", "cancel-3", Some("prompt-3"));
+        assert_eq!(view().attention.kind, AttentionKind::None);
+        assert_eq!(view().hook_turn_active_at, None);
+    }
+
+    #[test]
+    fn a_grok_tool_result_ends_only_its_own_senders_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut worker = worker();
+        let state = SessionStateStore::new();
+        worker.session_state = Some(state.clone());
+        worker.mapping_dir = Some(dir.path().to_path_buf());
+        let grant = issue(&mut worker, "terminal-a", Provider::Grok);
+        let saved = || session_mapping::read_session_mapping_files_for_ids(dir.path(), ["terminal-a"])["terminal-a"].session_id.clone();
+        let mut id = 0;
+        // `None` is the tab's own agent, otherwise a subagent's conversation.
+        let mut send = |worker: &mut Worker, kind: &str, child: Option<&str>| {
+            id += 1;
+            let mut event = body(kind, &format!("event-{id}"));
+            event["provider_turn_id"] = json!(format!("turn-{id}"));
+            if let Some(child) = child {
+                event["provider_session_id"] = json!(child);
+                event["agent_id"] = json!("grok-subagent");
+            }
+            // The helper marks a tool result, and all it sends for a subagent
+            // apart from the request itself.
+            if kind == "tool_result" {
+                event["event_kind"] = json!("turn_active");
+                event["own_request_only"] = json!(true);
+            }
+            assert!(worker.handle(id, &grant.hook_cap, "hook.observe", event, id).ok);
+            assert_eq!(saved(), "provider-session-a");
+        };
+        let view = || state.current_view("terminal-a").unwrap();
+        let kind = || view().attention.kind;
+        let (a, b) = (Some("child-a"), Some("child-b"));
+
+        // A subagent waits while the tab's agent and another subagent work on.
+        send(&mut worker, "turn_active", None);
+        send(&mut worker, "attention_required", a);
+        send(&mut worker, "tool_result", None);
+        send(&mut worker, "tool_result", b);
+        assert_eq!(kind(), AttentionKind::Input);
+        send(&mut worker, "tool_result", a);
+        assert_eq!(kind(), AttentionKind::None);
+        assert_eq!(view().hook_turn_active_at, None);
+
+        // The tab's own request ends with its own result.
+        send(&mut worker, "attention_required", None);
+        send(&mut worker, "tool_result", a);
+        assert_eq!(kind(), AttentionKind::Input);
+        send(&mut worker, "tool_result", None);
+        assert_eq!(kind(), AttentionKind::None);
+        assert!(view().hook_turn_active_at.is_some());
+
+        // Two open requests: the later one's answer leaves the earlier one.
+        send(&mut worker, "attention_required", a);
+        send(&mut worker, "attention_required", None);
+        send(&mut worker, "tool_result", None);
+        assert_eq!(kind(), AttentionKind::Input);
+        send(&mut worker, "tool_result", a);
+        assert_eq!(kind(), AttentionKind::None);
+
+        // A new prompt drops them.
+        send(&mut worker, "attention_required", a);
+        send(&mut worker, "turn_active", None);
+        assert_eq!(kind(), AttentionKind::None);
+
+        // The transcript reports the reply while a subagent is still running.
+        state.ingest("terminal-a", Evidence {
+            observed_at: session_state::unix_epoch_millis(),
+            source: EvidenceSource::Hook,
+            session_epoch: None,
+            process: None,
+            signal: EvidenceSignal::Hook {
+                attention: AttentionKind::Done, attention_id: Some("reply".into()), detail: None,
+                confidence: 1.0, stale_after: HOOK_ATTENTION_STALE_AFTER_MS,
+            },
+        });
+        send(&mut worker, "tool_result", a);
+        assert_eq!(kind(), AttentionKind::Done);
+    }
+
+    #[test]
+    fn an_answered_permission_prompt_clears_and_a_question_stays() {
+        for permission in [true, false] {
+            let mut worker = worker();
+            let state = SessionStateStore::new();
+            worker.session_state = Some(state.clone());
+            let grant = issue(&mut worker, "terminal-a", Provider::Claude);
+            let screen = |attention, observed_at| Evidence {
+                observed_at,
+                source: EvidenceSource::ScreenScan,
+                session_epoch: None,
+                process: None,
+                signal: EvidenceSignal::ScreenScan {
+                    attention, attention_id: None, detail: None, confidence: 0.7,
+                    stale_after: 30_000, complete: true, resync: false,
+                },
+            };
+            let now = session_state::unix_epoch_millis();
+            state.ingest("terminal-a", screen(AttentionKind::Approval, now));
+            let mut request = body("attention_required", "request");
+            request["permission"] = json!(permission);
+            assert!(worker.handle(1, &grant.hook_cap, "hook.observe", request, 1).ok);
+            state.ingest("terminal-a", screen(AttentionKind::None, now + 60_000));
+            let expected = if permission { AttentionKind::None } else { AttentionKind::Input };
+            assert_eq!(state.current_view("terminal-a").unwrap().attention.kind, expected);
+        }
     }
 
     #[test]

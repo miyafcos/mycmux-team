@@ -142,6 +142,42 @@ async function key(textarea: HTMLTextAreaElement, keyName: string, options: Reco
   });
 }
 
+describe("ReplyComposer and the CLI that runs now", () => {
+  it("names and shapes the send for the CLI that replaced the card's Codex", async () => {
+    mocks.handleSocketCommand.mockResolvedValue({ ok: true, confirmed: true });
+    const switched = { ...first, brief: undefined, volatileMetadata: { liveAgentKind: "claude", liveAgentSeen: true, ptyAlive: true } };
+    await act(async () => {
+      root.render(<ReplyComposer card={switched} inputRef={createRef<HTMLTextAreaElement>()} mentionTargets={[switched]} />);
+    });
+    const textarea = container.querySelector("textarea")!;
+    expect(container.querySelector(".cmux-composer-badge")?.textContent).toBe("Claude Code");
+    await input(textarea, "one\ntwo");
+    await key(textarea, "Enter");
+    expect(mocks.handleSocketCommand).toHaveBeenCalledWith("pane.send_text",
+      expect.objectContaining({ text: "\x1b[200~one\ntwo\x1b[201~" }));
+  });
+});
+
+describe("ReplyComposer and agy", () => {
+  it.each([
+    ["just launched", { launchEnv: { MYCMUX_LAUNCH_TARGET: "agy" } }, {}],
+    ["restored", {}, { processTitle: "agy.exe" }],
+  ])("keeps a %s agy card's lines in one paste", async (_case, tab, volatileMetadata) => {
+    mocks.handleSocketCommand.mockResolvedValue({ ok: false, confirmed: false, reason: "delivery_unverifiable", message: "確かめられません" });
+    const agy = { ...first, brief: undefined, tab: { ...first.tab, agentId: "shell", agentKind: undefined, ...tab },
+      pane: { ...first.pane, agentId: "shell" }, volatileMetadata };
+    await act(async () => {
+      root.render(<ReplyComposer card={agy} inputRef={createRef<HTMLTextAreaElement>()} mentionTargets={[agy]} />);
+    });
+    const textarea = container.querySelector("textarea")!;
+    expect(container.querySelector(".cmux-composer-badge")?.textContent).toBe("agy");
+    await input(textarea, "one\ntwo");
+    await key(textarea, "Enter");
+    expect(mocks.handleSocketCommand).toHaveBeenCalledWith("pane.send_text",
+      expect.objectContaining({ text: "\x1b[200~one\ntwo\x1b[201~" }));
+  });
+});
+
 describe("ReplyComposer mentions", () => {
   it.each([
     "needsHuman", "error", "running", "noUpdate", "done", "acknowledged",
@@ -284,6 +320,36 @@ describe("ReplyComposer mentions", () => {
     expect(dashboardText(container)).toContain("質問カードで回答するまで通常の指示は送信できません");
   });
 
+  it.each(["free text", "terminal", "screen"])("sends only to another tab while this column has a %s question", async kind => {
+    const id = first.tab.sessionId;
+    const composer = useComposerStore.getState();
+    composer.setDraft(id, "for B");
+    const candidates = buildDashboardMentionCandidates([first, second]);
+    const self = mentionTokenFromCandidate(candidates[1]);
+    composer.addMentionToken(id, self);
+    composer.addMentionToken(id, mentionTokenFromCandidate(candidates[2]));
+    const render = (asking: boolean) => act(async () => root.render(<ReplyComposer card={first}
+      inputRef={createRef<HTMLTextAreaElement>()} questionActive={asking} mentionTargets={[first, second]} />));
+    await render(false);
+    await act(async () => {
+      if (kind === "screen") ingestAskQuestionLines(id, askFixture, NOW, 1);
+      if (kind === "free text") useLiveBriefStore.setState({ briefsBySession: { [id]: {
+        ...activeBrief(id), operationalState: "needsHuman", promptEventId: "q", promptHash: "hash", pendingInputKind: "freeText",
+      } } });
+    });
+    await render(true);
+    const button = container.querySelector<HTMLButtonElement>(".cmux-dashboard-composer-send")!;
+    mocks.handleSocketCommand.mockResolvedValue({ confirmed: true });
+    await act(async () => button.click());
+    await key(container.querySelector("textarea")!, "Enter");
+    expect(mocks.handleSocketCommand).not.toHaveBeenCalled();
+    expect(useComposerStore.getState().draftBySession[id]).toBe("for B");
+    await act(async () => composer.removeMentionToken(id, self));
+    await act(async () => button.click());
+    expect(mocks.handleSocketCommand).toHaveBeenCalledExactlyOnceWith("pane.send_text",
+      { sessionId: second.tab.sessionId, text: "for B", enter: true });
+  });
+
   it("uses the shared Codex multiline input shape before sending", async () => {
     mocks.handleSocketCommand.mockResolvedValue({ confirmed: true });
     const textarea = await renderComposer();
@@ -377,6 +443,50 @@ describe("ReplyComposer mentions", () => {
     await key(textarea, "Enter");
     expect(mocks.handleSocketCommand).not.toHaveBeenCalled();
     expect(dashboardText(container)).toContain("質問が更新されたため送信していません");
+  });
+
+  describe.each(["column", "inbox"])("sending from a %s", source => {
+    it.each(["ended", "old epoch", "read failed", "live"])("checks a mentioned screen when the recipient is %s", async kind => {
+      const { useSessionAttentionStore } = await import("../../src/stores/sessionAttentionStore");
+      const { DASHBOARD_INBOX_COLUMN_ID } = await import("../../src/stores/dashboardViewStore");
+      const previous = useSessionAttentionStore.getState().attentionBySession;
+      const id = second.tab.sessionId;
+      const from = source === "inbox" ? DASHBOARD_INBOX_COLUMN_ID : first.tab.sessionId;
+      const target: DashboardCardModel = { ...second, brief: {
+        ...activeBrief(id), ptyGeneration: 1, telemetryHealth: kind === "live" ? "live" : "ended",
+        telemetryDetail: kind === "read failed" || kind === "old epoch" ? "readFailed" : undefined,
+      }, attention: {
+        sessionId: id, sessionEpoch: kind === "old epoch" ? 2 : 1, attentionId: "question", kind: "input",
+        detail: null, sessionRevision: 1, stateSince: NOW, uiState: "waiting", occurrenceOrder: 1,
+      } };
+      const composer = useComposerStore.getState();
+      composer.setDraft(from, "for B");
+      composer.addMentionToken(from, mentionTokenFromCandidate(buildDashboardMentionCandidates([first, target])[2]));
+      ingestAskQuestionLines(id, askFixture, NOW, 1);
+      useLiveBriefStore.setState({ briefsBySession: { [id]: target.brief! } });
+      useSessionAttentionStore.setState({ attentionBySession: { [id]: target.attention! } });
+      try {
+        await act(async () => root.render(<ReplyComposer card={source === "inbox" ? null : first}
+          inbox={source === "inbox"} inputRef={createRef<HTMLTextAreaElement>()} mentionTargets={[first, target]} />));
+        const button = container.querySelector<HTMLButtonElement>(".cmux-dashboard-composer-send")!;
+        mocks.handleSocketCommand.mockResolvedValue({ confirmed: true });
+        await act(async () => button.click());
+        if (kind === "ended" || kind === "old epoch") {
+          expect(mocks.handleSocketCommand).toHaveBeenCalledExactlyOnceWith("pane.send_text",
+            { sessionId: id, text: "for B", enter: true });
+        } else {
+          await key(container.querySelector("textarea")!, "Enter");
+          expect(mocks.handleSocketCommand).not.toHaveBeenCalled();
+          expect(useComposerStore.getState().draftBySession[from]).toBe("for B");
+          const note = container.querySelector(".cmux-dashboard-composer-note");
+          expect(note?.textContent).toBe(kind === "live" ? "質問カードで回答してください" : dashboardStrings.askQuestionUseTerminal);
+          expect(note?.getAttribute("title")).toBe(kind === "live"
+            ? dashboardStrings.composerBlockedByAskQuestion : dashboardStrings.askQuestionUseTerminal);
+        }
+      } finally {
+        useSessionAttentionStore.setState({ attentionBySession: previous });
+      }
+    });
   });
 
   it("sends @ recipients as a sealed batch and retries only pre-write failures", async () => {
@@ -539,6 +649,27 @@ describe("tab composer note space", () => {
     expect(slot.getAttribute("aria-live")).toBeNull();
     expect(mocks.handleSocketCommand).toHaveBeenCalledTimes(1);
   });
+  it.each(["refusal", "exception"] as const)("does not repeat below the input a %s that the bubble above it tells", async failure => {
+    const draw = (target: DashboardCardModel, bubbles: boolean) => act(async () => root.render(<ReplyComposer key={target.tab.id}
+      card={target} inputRef={createRef()} mentionTargets={[first, second]} showSuggestions={false} showsSentBubbles={bubbles} />));
+    for (const [target, bubbles] of [[first, true], [second, false]] as const) {
+      const sessionId = target.tab.sessionId;
+      useComposerStore.setState({ dashboardOptimisticMessagesBySession: {} });
+      if (failure === "exception") mocks.handleSocketCommand.mockRejectedValueOnce(new Error("offline"));
+      else mocks.handleSocketCommand.mockResolvedValueOnce({ sent: false, message: "before write" });
+      await draw(target, bubbles);
+      const textarea = container.querySelector<HTMLTextAreaElement>("textarea")!;
+      await input(textarea, "a message");
+      await key(textarea, "Enter");
+      const words = failure === "exception" ? `${dashboardStrings.sendFailedBeforeWrite} (offline)` : "before write";
+      await vi.waitFor(() => expect(useComposerStore.getState().dashboardOptimisticMessagesBySession[sessionId])
+        .toMatchObject([{ state: "failed", error: words }]), { timeout: 5000 });
+      // A refusal hands the words back; after an exception the failed bubble keeps them.
+      expect(textarea.value).toBe(failure === "refusal" ? "a message" : "");
+      // Where no bubble is drawn (the "your turn" overlay), the note is the only place that says it.
+      expect(container.querySelector(".cmux-dashboard-composer-note")?.textContent ?? null).toBe(bubbles ? null : words);
+    }
+  });
   it("leaves a dashboard composer without a note element until there is a note", async () => {
     mocks.handleSocketCommand.mockResolvedValue({ confirmed: true });
     const textarea = await renderComposer();
@@ -565,9 +696,12 @@ describe("destination display in a tab", () => {
     expect(container.querySelector(".cmux-dashboard-composer-target")!.textContent).toContain("@で指定したタブ");
   });
   it("retains unknown-target protection and the draft", async () => {
-    useComposerStore.getState().setDraft("session-a", "retain this draft");
     await act(async () => root.render(<ReplyComposer card={null} inputRef={createRef()} mentionTargets={[first]} tabSessionId="session-a" />));
-    expect(container.querySelector(".cmux-dashboard-composer-target")).not.toBeNull();
+    expect(container.querySelector(".cmux-dashboard-composer-target")).toBeNull();
+    await act(async () => { useComposerStore.getState().setDraft("session-a", "retain this draft"); });
+    const warning = container.querySelector(".cmux-dashboard-composer-target");
+    expect(warning?.textContent).toBe("送信先を確認できないため、書きかけの文を送れません");
+    expect(warning?.getAttribute("role")).toBe("alert");
     expect(container.querySelector<HTMLTextAreaElement>("textarea")!.disabled).toBe(true);
     expect(useComposerStore.getState().draftBySession["session-a"]).toBe("retain this draft");
     expect(mocks.handleSocketCommand).not.toHaveBeenCalled();
@@ -936,7 +1070,16 @@ describe("Claude slash suggestions in tab composers", () => {
       expect((await key(textarea, "Enter", { shiftKey: true })).defaultPrevented).toBe(false);
       expect(mocks.handleSocketCommand).not.toHaveBeenCalled();
     });
-    it.each(["codex", "claude-codex", "grok"])("leaves %s tabs without slash suggestions or catalog reads", async kind => {
+    it("offers claude-codex the built-in commands without Claude's skills, and stays in the chat", async () => {
+      mocks.peek.mockReturnValue(catalog([skill("mine", { calls: { claude: "/plugin:mine" } })]));
+      const textarea = await render("claude-codex"); await input(textarea, "/plugin:mine");
+      expect(menu()).toBeNull();
+      await input(textarea, "/hel"); expect(names()).toEqual(["/help"]);
+      await input(textarea, "/init"); await key(textarea, "Enter");
+      expect(mocks.handleSocketCommand).toHaveBeenCalledOnce(); expect(mocks.terminal).not.toHaveBeenCalled();
+      expect(mocks.peek).not.toHaveBeenCalled(); expect(mocks.cached).not.toHaveBeenCalled();
+    });
+    it.each(["codex", "grok"])("leaves %s tabs without slash suggestions or catalog reads", async kind => {
       const textarea = await render(kind); await input(textarea, "/"); expect(menu()).toBeNull();
       expect((await key(textarea, "Tab")).defaultPrevented).toBe(false);
       expect(mocks.peek).not.toHaveBeenCalled(); expect(mocks.cached).not.toHaveBeenCalled();
@@ -1041,7 +1184,7 @@ describe("Claude slash suggestions in tab composers", () => {
       await vi.waitFor(() => expect(mocks.refresh).toHaveBeenCalledTimes(1), { timeout: 5000 });
       expect(options()).toHaveLength(94);
     });
-    it.each([["codex", true], ["claude-codex", true], ["grok", true], ["claude", false]] as const)
+    it.each([["codex", true], ["grok", true], ["claude", false]] as const)
       ("does not read or scan for %s with inTab=%s", async (kind, inTab) => {
         const textarea = await render(kind, inTab);
         for (const text of ["/", "/c", "/co"]) await input(textarea, text);
@@ -1056,6 +1199,46 @@ describe("Claude slash suggestions in tab composers", () => {
       await render("claude", true, "codex");
       await act(async () => finish(catalog([skill("late")])));
       expect(menu()).toBeNull(); expect(mocks.refresh).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  describe("Enter while a conversation switch is pending", () => {
+    async function switchingTab() {
+      const card = target();
+      await act(async () => root.render(<ReplyComposer card={card} inputRef={inputRef} mentionTargets={[card, second]}
+        tabSessionId={sessionId} switchPending onSlashCommandSent={mocks.terminal} showSuggestions={false} />));
+      return inputRef.current!;
+    }
+
+    it("accepts a mention without sending the draft", async () => {
+      const textarea = await switchingTab();
+      await input(textarea, "@校正");
+      expect(host.querySelector('[role=option][aria-selected=true]')?.textContent).toContain("校正");
+      expect((await key(textarea, "Enter", { isComposing: true })).defaultPrevented).toBe(false);
+      expect(textarea.value).toBe("@校正");
+      expect((await key(textarea, "Enter")).defaultPrevented).toBe(true);
+      expect(useComposerStore.getState().mentionTokensBySession[sessionId]?.[0]).toMatchObject({ sessionId: "session-b" });
+      expect(textarea.value).toBe("");
+      expect(mocks.handleSocketCommand).not.toHaveBeenCalled();
+    });
+
+    it("completes a command that still needs an argument", async () => {
+      const textarea = await switchingTab();
+      await input(textarea, "/add-d");
+      expect(selected()).toBe("/add-dir");
+      expect((await key(textarea, "Enter")).defaultPrevented).toBe(true);
+      expect(textarea.value).toBe("/add-dir ");
+      expect(menu()).toBeNull();
+      expect(mocks.handleSocketCommand).not.toHaveBeenCalled();
+    });
+
+    it.each(["/vers", "draft text"])("keeps %s intact when Enter would send", async text => {
+      const textarea = await switchingTab();
+      await input(textarea, text);
+      expect((await key(textarea, "Enter")).defaultPrevented).toBe(true);
+      expect(textarea.value).toBe(text);
+      expect(mocks.handleSocketCommand).not.toHaveBeenCalled();
+      expect(mocks.terminal).not.toHaveBeenCalled();
     });
   });
 

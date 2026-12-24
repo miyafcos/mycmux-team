@@ -102,7 +102,9 @@ describe("XTermWrapper stream wiring", () => {
     expect(source).toContain('sgrLightRewriters.get(term)!.transform(displayOutput, isLightThemeRef.current)');
     expect(source).toContain('sgrLightRewriter.transform(adaptedOutput, isLightThemeRef.current)');
     expect(source).toContain('const writeTerm = term;');
-    expect(source).toContain('writeTerm.write(rewrittenOutput, () => {');
+    expect(source).toContain('writeTerminalChunk(writeTerm, rewrittenOutput, source === "history", () => {');
+    const replay = readFileSync(new URL("../../src/components/terminal/terminalReplay.ts", import.meta.url), "utf8");
+    expect(replay).toContain("term.write(data, () => {");
     expect(source).toContain('markTerminalBufferReady(writeTerm, sourceGeneration);');
     expect(source).toContain('replayTerm.write(rewrittenOutput, () => {');
   });

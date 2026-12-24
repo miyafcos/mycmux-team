@@ -186,7 +186,7 @@ export const USAGE_AXES: UsageAxis[] = [
     series: true,
   },
   { value: "effort", label: "推論の深さ", hint: "Codex で設定した推論の深さです。作業の品質や難しさ、作業量を示す値ではありません。", series: true },
-  { value: "kind", label: "CLI", hint: agentServiceVisibilityStrings.ailogKindHint(ailogServiceNames(() => true, true)), series: true },
+  { value: "kind", label: "CLI", hint: agentServiceVisibilityStrings.ailogKindHint(ailogServiceNames(() => true)), series: true },
   { value: "origin", label: "起動元", hint: "セッションを起こした経路", series: false },
 ];
 
@@ -196,7 +196,7 @@ export const SERIES_AXES = USAGE_AXES.filter(
 );
 
 export function usageAxisHint(axis: UsageAxis, visible: (target: string) => boolean): string {
-  return axis.value === "kind" ? agentServiceVisibilityStrings.ailogKindHint(ailogServiceNames(visible, true)) : axis.hint;
+  return axis.value === "kind" ? agentServiceVisibilityStrings.ailogKindHint(ailogServiceNames(visible)) : axis.hint;
 }
 
 export function axisLabel(axis: PivotAxis): string {

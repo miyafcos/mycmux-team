@@ -48,6 +48,7 @@ import { UsageTab } from "../../src/components/settings/tabs/UsageTab";
 import { useAccountAutoSwitchStore } from "../../src/stores/accountAutoSwitchStore";
 import { __resetCliAccountStoreForTests, useCliAccountStore } from "../../src/stores/cliAccountStore";
 import { useCliLoginStore } from "../../src/stores/cliLoginStore";
+import { useSettingsStore } from "../../src/stores/settingsStore";
 import { useClaudeSetupTokenStore } from "../../src/stores/claudeSetupTokenStore";
 import { OVERLAY_EXIT_MS } from "../../src/hooks/useDeferredUnmount";
 import { __resetUsageStoreForTests, useUsageStore } from "../../src/stores/usageStore";
@@ -151,7 +152,7 @@ describe("L12b account management", () => {
         live: pending.live.map(login => login.provider === "grok" ? { ...login, matched_profile_id: "grok-owner" } : login),
       };
       await act(async () => { for (const notify of ipc.listListeners) notify(); });
-      expect(block("Grok Build").textContent).toContain("label-grok-owner");
+      expect(block("Grok").textContent).toContain("label-grok-owner");
     } finally { vi.useRealTimers(); }
   });
 });
@@ -162,7 +163,7 @@ describe("account management controls", () => {
     pending.live[2] = { ...pending.live[2], present: true, identity_key: null };
     ipc.snapshot = pending;
     await act(async () => useCliAccountStore.getState().fetch());
-    expect(block("Grok Build").textContent).toContain("Grok でログインし直してください");
+    expect(block("Grok").textContent).toContain("Grok でログインし直してください");
     const reads = vi.mocked(invoke).mock.calls.filter(([command]) => command === "list_cli_accounts").length;
     vi.useFakeTimers();
     try {
@@ -240,11 +241,20 @@ describe("アカウント・使用量 tab", () => {
     const codexSwitch = block("Codex").querySelector<HTMLInputElement>('input[role="switch"]');
     expect(codexSwitch?.disabled).toBe(true);
     expect(block("Codex").textContent).toContain("アカウントを 2 つ以上登録すると使えます。");
-    expect(block("Grok Build").textContent).toContain("登録済みアカウントはありません");
+    expect(block("Grok").textContent).toContain("登録済みアカウントはありません");
 
     // The old stand-alone section is gone; its caveat lives in the intro.
     expect(host.textContent).not.toContain("アカウントの自動切り替え");
     expect(host.textContent).toContain("新しく起動するセッションから反映");
+  });
+
+  it("says which account claude-codex spends, only while claude-codex is offered", async () => {
+    const note = "claude-codex で GPT のモデルを使うときも、このアカウントの枠を使います。";
+    expect(block("Codex").textContent).toContain(note);
+    expect(block("Claude Code").textContent).not.toContain(note);
+    await act(async () => useSettingsStore.getState().setAgentServiceVisible("claude-codex", false));
+    expect(block("Codex").textContent).not.toContain(note);
+    await act(async () => useSettingsStore.getState().setAgentServiceVisible("claude-codex", true));
   });
 
   it("shows Gemini quota and one-account help without adding a switching control", async () => {
@@ -359,7 +369,7 @@ describe("L12b round 2 settings and the launch fields", () => {
   const providerCases = [
     { provider: "claude", name: "Claude Code", id: "a" },
     { provider: "codex", name: "Codex", id: "x" },
-    { provider: "grok", name: "Grok Build", id: "grok-fixture" },
+    { provider: "grok", name: "Grok", id: "grok-fixture" },
   ] as const;
   const registrationCases = providerCases.flatMap(entry => ["pointer", "keyboard"].map(entryPoint => ({ ...entry, entryPoint })));
 

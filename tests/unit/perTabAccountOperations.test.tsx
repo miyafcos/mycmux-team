@@ -95,6 +95,37 @@ describe("E-2 duplicate and save/share UI refusals", () => {
     expect(toastMessages().join("\n")).not.toContain(key);
     expect(useWorkspaceListStore.getState().workspaces[0].panes).toHaveLength(1);
   });
+  const grokTab = (account?: string) => {
+    const state = useWorkspaceListStore.getState();
+    const [workspace] = state.workspaces;
+    const [pane] = workspace.panes;
+    useWorkspaceListStore.setState({ workspaces: [{ ...workspace, panes: [{ ...pane, agentId: "grok",
+      tabs: [{ ...pane.tabs[0], agentId: "grok", agentKind: "grok", agentSessionId: "grok-source", agentAccountId: account }] }] }] });
+    usePaneMetadataStore.setState({ metadata: { pty: { agentKind: "grok", agentSessionId: "grok-source", processIsShell: false, cwd: "fixture-work" } } });
+  };
+  it("duplicates a Grok tab with the CLI's own fork, under an id of its own", async () => {
+    grokTab();
+    await act(async () => root.render(<Bar />));
+    await menuAction("duplicate");
+    expect(calls("duplicate_agent_session")).toHaveLength(0);
+    expect(calls("crsm_create_handoff")).toHaveLength(0);
+    const { panes } = useWorkspaceListStore.getState().workspaces[0];
+    expect(panes).toHaveLength(2);
+    const [tab] = panes.find(pane => pane.id !== "p")!.tabs;
+    const fork = tab.commandArgv?.at(-1);
+    expect(fork).toMatch(/^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/);
+    expect(tab.commandArgv).toEqual(["grok", "--no-alt-screen", "--resume", "grok-source", "--fork-session", "--session-id", fork]);
+    expect(tab.agentSessionId).toBeUndefined();
+  });
+  it("refuses to duplicate a Grok tab of a named account", async () => {
+    grokTab("grok-work");
+    await act(async () => root.render(<Bar />));
+    await menuAction("duplicate");
+    expect(calls("duplicate_agent_session")).toHaveLength(0);
+    expect(toastMessages().join("\n")).not.toContain("Session duplicated.");
+    expect(toastMessages()).toHaveLength(1);
+    expect(useWorkspaceListStore.getState().workspaces[0].panes).toHaveLength(1);
+  });
   it.each(["current", "final"] as const)("translates tab %s save refusal", async kind => {
     await act(async () => root.render(<Bar />));
     await menuAction("publish");

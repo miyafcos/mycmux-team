@@ -25,6 +25,9 @@ pub const DEFAULT_BATCH_SIZE: u32 = 50;
 pub const MIN_BATCH_SIZE: u32 = 1;
 pub const MAX_BATCH_SIZE: u32 = 100;
 pub const SESSION_TIMEOUT: Duration = Duration::from_secs(120);
+// Every CLI shares this version, so raising it reruns all of their summaries.
+// It stayed at 2 when Grok's records became material: older Grok summaries are
+// kept rather than paid for again.
 pub const PROMPT_VERSION: i64 = 2;
 pub const DEFAULT_SCOPE_DAYS: u32 = 7;
 const RETRY_DELAY_MS: i64 = 15 * 60 * 1000;
@@ -485,7 +488,7 @@ fn build_input(conn: &Connection, session: &PendingSession) -> Result<InputSessi
     let raw = session
         .source_path
         .as_deref()
-        .map(read_transcript_material)
+        .map(|path| read_transcript_material(&session.kind, &session.session_id, path))
         .transpose()?
         .unwrap_or_default();
     let mut parts = Vec::new();
@@ -582,7 +585,11 @@ fn quantitative(conn: &Connection, s: &PendingSession) -> Result<String, String>
     Ok(format!("入力 {input} tokens / 出力 {output} tokens / コスト ${:.4} / ターン {} / compact {} / 所要 {}ms", s.cost_usd, s.turn_count, s.compact_count, s.wall_ms.unwrap_or(duration)))
 }
 
-fn read_transcript_material(path: &str) -> Result<TranscriptMaterial, String> {
+fn read_transcript_material(
+    kind: &str,
+    session_id: &str,
+    path: &str,
+) -> Result<TranscriptMaterial, String> {
     // Material is evidence for a prompt, not an unbounded transcript cache.
     // Read JSONL lossily under the same hard budget on every platform so a
     // malformed or very large source cannot make a summarisation worker spike.
@@ -597,6 +604,15 @@ fn read_transcript_material(path: &str) -> Result<TranscriptMaterial, String> {
             std::ops::ControlFlow::Continue(())
         },
     )?;
+    if kind == crate::ailog::KIND_GROK {
+        let material = crate::ailog::parse_grok::extract_material(&text, session_id);
+        return Ok(TranscriptMaterial {
+            user: material.user,
+            errors: material.errors,
+            assistant_last: material.assistant_last,
+            bash: Vec::new(),
+        });
+    }
     if text
         .lines()
         .find_map(|line| serde_json::from_str::<Value>(line).ok())
@@ -1354,6 +1370,68 @@ mod tests {
     }
 
     #[test]
+    fn grok_material_holds_each_instruction_the_failed_tool_and_the_last_reply() {
+        fn record(session: &str, update: Value) -> String {
+            serde_json::json!({"timestamp":1786900000,"method":"session/update","params":{"sessionId":session,"update":update}})
+                .to_string()
+                + "\n"
+        }
+        fn chunk(session: &str, kind: &str, meta: Value, text: &str) -> String {
+            record(session, serde_json::json!({"sessionUpdate":kind,"content":{"type":"text","text":text},"_meta":meta}))
+        }
+        let user = |prompt: i64, text: &str| chunk("G1", "user_message_chunk", serde_json::json!({"promptIndex":prompt}), text);
+        let agent = |prompt: &str, text: &str| chunk("G1", "agent_message_chunk", serde_json::json!({"promptId":prompt}), text);
+        let thought = |text: &str| chunk("G1", "agent_thought_chunk", Value::Null, text);
+        let tool = |id: &str, name: &str| record("G1", serde_json::json!({"sessionUpdate":"tool_call","toolCallId":id,"title":name,"status":"in_progress"}));
+        let done = |id: &str, status: &str, output: Value| record("G1", serde_json::json!({"sessionUpdate":"tool_call_update","toolCallId":id,"status":status,"rawOutput":output}));
+        let long = "x".repeat(600);
+        let records = [
+            user(0, "fix the "),
+            user(0, "parser"),
+            agent("P0", "I will look."),
+            tool("c1", "run_terminal_cmd"),
+            done("c1", "failed", serde_json::json!("permission denied")),
+            tool("c2", "read_file"),
+            done("c2", "completed", serde_json::json!({"output":"file body"})),
+            user(1, &long),
+            user(2, "[mycmux-next-action] machine input"),
+            agent("P2", "Fixed "),
+            thought("private reasoning"),
+            agent("P2", "the parser."),
+            chunk("G2", "user_message_chunk", serde_json::json!({"promptIndex":3}), "another session"),
+            // A record the CLI is still writing.
+            r#"{"params":{"sessionId":"G1","update":{"sessionUpdate":"agent_message_chunk","content":{"text":"half wri"#.to_string(),
+        ]
+        .concat();
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("updates.jsonl");
+        fs::write(&path, records).expect("fixture");
+        let conn = Connection::open_in_memory().expect("memory database");
+        crate::ailog::schema::init(&conn).expect("schema");
+        let session = PendingSession {
+            kind: crate::ailog::KIND_GROK.into(),
+            session_id: "G1".into(),
+            source_path: Some(path.to_string_lossy().into_owned()),
+            ai_title: None,
+            first_prompt: None,
+            turn_count: 3,
+            compact_count: 0,
+            wall_ms: None,
+            cost_usd: 0.0,
+        };
+
+        let material = build_input(&conn, &session).expect("input").material;
+
+        let capped = "x".repeat(500);
+        assert!(material.starts_with(&format!(
+            "\n## ユーザー発話\nfix the parser\n\n## ユーザー発話\n{capped}\n\n## エラー tool_result\nrun_terminal_cmd: permission denied\n\n## 最終アシスタントメッセージ\nFixed the parser.\n\n## 定量値\n"
+        )), "{material}");
+        for absent in ["I will look.", "file body", "machine input", "private reasoning", "another session", "half wri"] {
+            assert!(!material.contains(absent), "{absent}");
+        }
+    }
+
+    #[test]
     fn codex_rollout_material_keeps_user_answer_and_error() {
         let path =
             std::env::temp_dir().join(format!("ailog-material-{}.jsonl", std::process::id()));
@@ -1363,7 +1441,7 @@ mod tests {
             r#"{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"text":"implemented the fix"}]}}"#, "\n",
             r#"{"type":"response_item","payload":{"type":"function_call_output","is_error":true,"output":"Error: denied"}}"#,
         )).expect("fixture");
-        let material = read_transcript_material(&path.to_string_lossy()).expect("material");
+        let material = read_transcript_material("codex", "s", &path.to_string_lossy()).expect("material");
         let _ = fs::remove_file(path);
         assert_eq!(material.user, vec!["fix the parser"]);
         assert_eq!(

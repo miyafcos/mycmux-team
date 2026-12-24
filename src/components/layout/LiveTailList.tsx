@@ -15,6 +15,7 @@ import { useSessionAttentionStore } from "../../stores/sessionAttentionStore";
 import { useComposerStore } from "../../stores/composerStore";
 import { useSessionStateTick } from "../../hooks/useSessionStateClock";
 import { useStallStore } from "../../stores/stallStore";
+import { isRecordlessAgentKind, presentationAgentSessionId } from "../../lib/agentDisplayKind";
 import { presentSessionState, type PresentedSessionState } from "../../lib/sessionStatePresentation";
 import { connectLiveBriefStore, useLiveBriefStore } from "../../stores/liveBriefStore";
 import { setLiveTailRowVisible } from "../../lib/liveTail/rowVisibility";
@@ -361,7 +362,9 @@ export function LiveTailList({ workspace, targets, entries, metadataBySession = 
   const sent = useComposerStore(state => state.dashboardSentAtBySession);
   useSessionStateTick(targets.some(({ sessionId }) =>
     Boolean(signals[sessionId]?.hookTurnActiveAt || sent[sessionId] || observations[sessionId]
-      || (briefs[sessionId]?.telemetryDetail === "readFailed" && attention[sessionId]))));
+      || (briefs[sessionId]?.telemetryDetail === "readFailed" && attention[sessionId])
+      // Its state expires with the process observation, which may simply stop.
+      || isRecordlessAgentKind(volatileMetadataBySession[sessionId]?.liveAgentKind))));
   const baseTheme = useThemeStore(state => state.theme);
   const tweaks = useThemeStore(state => state.themeTweaks);
   const colors = useMemo(() => buildLiveTailThemeVars(applyThemeTweaks(baseTheme, tweaks)), [baseTheme, tweaks]);
@@ -387,10 +390,15 @@ export function LiveTailList({ workspace, targets, entries, metadataBySession = 
     // A legacy attention snapshot without the status feed has its own
     // verified crop/idle rules. Do not replace it with a guessed state.
     const hasEvidence = !!(briefs[id]?.telemetryHealth || signals[id] || sent[id]);
-    const presentation = hasEvidence && kind && ["claude", "claude-codex", "codex", "grok"].includes(kind)
+    const liveKind = volatileMetadataBySession[id]?.liveAgentKind;
+    const presentation = hasEvidence && (isRecordlessAgentKind(liveKind)
+      || kind && ["claude", "claude-codex", "codex", "grok"].includes(kind))
       ? presentSessionState({ attention: attention[id], signals: signals[id], brief: briefs[id], observation: observations[id],
           ptyAlive: stalls[id]?.reason !== "pty_dead" && volatileMetadataBySession[id]?.ptyAlive !== false,
-          dashboardSentAt: sent[id], identity: { sessionId: id, agentKind: kind, agentSessionId: meta?.agentSessionId ?? tab.agentSessionId ?? tab.claudeSessionId } })
+          liveAgentKind: liveKind, liveAgentObservedAt: volatileMetadataBySession[id]?.liveAgentObservedAt,
+          dashboardSentAt: sent[id], identity: { sessionId: id, agentKind: kind,
+            agentSessionId: presentationAgentSessionId(kind, volatileMetadataBySession[id],
+              meta?.agentSessionId ?? tab.agentSessionId ?? tab.claudeSessionId) } })
       : null;
     const inputIdle = view.inputIdle && presentation !== "running" && presentation !== "needsHuman";
     const row = <MemoTailRow key={tab.id} tab={tab} colors={colors} visual={{ presentation, ...projectTailRow({

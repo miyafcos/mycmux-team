@@ -54,7 +54,9 @@ fn c1r_018_c1fr_012_late_receipt_replays_early_notices_in_order_and_turn_stays_a
     assert_eq!(state.acknowledge(id(1), "fixture-turn").unwrap(), [first, second]);
     assert!(matches!(state.activity(), Activity::AwaitingAnswer));
     assert!(state.steer("fixture-turn").is_err());
-    state.notice("fixture-turn", Progress::Resolved("question".into())).unwrap();
+    state.release("another-question");
+    assert!(matches!(state.activity(), Activity::AwaitingAnswer));
+    state.release("question");
     assert!(state.steer("fixture-turn").is_ok());
     state.notice("fixture-turn", Progress::Completed("completed".into())).unwrap();
     assert_eq!(state.begin(id(1), Preferences::default()), Err(Refusal::Duplicate));
@@ -88,7 +90,7 @@ fn origin(turn: &str, item: &str) -> Origin {
 }
 
 fn command(command: &str) -> Prompt {
-    codex_schema::prompt("item/commandExecution/requestApproval", &json!({"command":command}), vec![]).unwrap()
+    codex_schema::prompt("item/commandExecution/requestApproval", &json!({"threadId":"thread","turnId":"turn","itemId":"item","command":command}), vec![]).unwrap()
 }
 
 #[test]

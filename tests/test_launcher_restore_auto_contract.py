@@ -51,7 +51,7 @@ def test_restore_auto_and_saved_values(shell, case, saved, tmp_path):
         transcript.write_text("{}\n", encoding="utf-8")
     home = tmp_path / "home"
     home.mkdir()
-    env.update(HOME=str(home), USERPROFILE=str(home), MYCMUX_RUNTIME_DIR=(tmp_path / "runtime").as_posix(),
+    env.update(HOME=str(home), USERPROFILE=str(home), LOCALAPPDATA=str(home), MYCMUX_RUNTIME_DIR=(tmp_path / "runtime").as_posix(),
                TEST_PROJECT_DIR=tmp_path.as_posix(), TEST_SESSION_FILE=transcript.as_posix(),
                TEST_CWD=(tmp_path / "missing" if case == "missing-cwd" else tmp_path).as_posix())
     env.update(MYCMUX_RESUME="claude", MYCMUX_SESSION_ID="" if case == "missing-id" else "saved-id",

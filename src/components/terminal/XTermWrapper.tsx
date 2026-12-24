@@ -9,6 +9,7 @@ import { cliAccountLaunchErrorMessage } from "../../lib/cliAccounts";
 import { AgentTabConversation } from "./AgentTabConversation";
 import { isAgentConversationKind } from "./agentTabConversationModel";
 import { resolveAgentConversationKind } from "../../lib/agentConversationKind";
+import { resolveDisplayAgentKind } from "../../lib/agentDisplayKind";
 import { useAgentTabViewStore } from "../../stores/agentTabViewStore";
 import { TerminalRendererBudget } from "./terminalRendererBudget";
 import { hasTearoutSessionAttachment, markTearoutSessionAttached, captureSessionAttachment, failTearoutSessionAttachment } from "../../lib/tearout/sessionAttachment";
@@ -75,6 +76,9 @@ import { consumeHandoffLaunchEnv } from "../../lib/handoffLaunchEnv";
 import { useDeferredUnmount } from "../../hooks/useDeferredUnmount";
 import { observeSessionInput } from "../../lib/inputLineDraft";
 import { getTranscriptUserPrompts, type TranscriptPrompt } from "../../lib/livebrief";
+import { useLiveBriefStore } from "../../stores/liveBriefStore";
+import { presentSessionState } from "../../lib/sessionStatePresentation";
+import { presentationAgentSessionId } from "../../lib/agentDisplayKind";
 import { TerminalTurnChip } from "./TerminalTurnChip";
 import {
   getTurnMarkData,
@@ -159,6 +163,7 @@ import {
   terminalScrollbackResyncNeeded,
   terminalSizeCache,
 } from "./terminalCache";
+import { isReplayReport, snapshotOutputRanges, writeTerminalChunk } from "./terminalReplay";
 import {
   resolveScrollbackRestorePolicy,
   shouldFinalizePersistedInitialReplay,
@@ -192,7 +197,7 @@ import { recordPerf } from "../../lib/perfTimeline";
 import { ANSI_KEYS } from "./terminalThemeColors";
 import { buildTerminalOptions, resolveTerminalTheme } from "./terminalOptions";
 export { withTerminalOpacity } from "./terminalOptions";
-import { buildLaunchRequest, buildAgentRecoveryLaunch, type TerminalLaunchParams } from "./terminalLaunchParams";
+import { buildLaunchRequest, buildAgentRecoveryLaunch, recoveredSessionMarker, type TerminalLaunchParams } from "./terminalLaunchParams";
 import { consumeCodexRestoreReason } from "../../lib/codexRestore";
 import { createAgentResumeRecovery } from "../../lib/agentResumeRecovery";
 import { parseAgentRestoreChoice } from "../../lib/agentRestoreChoice";
@@ -204,6 +209,7 @@ import {
   resolveWaitingTransition,
   scanForApproval,
 } from "../../lib/approvalScan";
+import { WORKING_INDICATOR_PATTERNS } from "../../lib/workingIndicators";
 import {
   ASK_QUESTION_TAIL_LINES,
   ingestAskQuestionLines,
@@ -247,12 +253,18 @@ export { evictTerminalCache, getTerminalWriteCounter } from "./terminalCache";
 export { isTerminalParsingCurrentOutput } from "./terminalCache";
 export { allowInactiveTerminalPointerFocus } from "./terminalFocusHelpers";
 
-export const WORKING_INDICATOR_PATTERNS: readonly RegExp[] = [
-  /esc to interrupt/i,
-];
+export { WORKING_INDICATOR_PATTERNS };
 
 // TUI input echo counts as output, so typing may keep the indicator active briefly.
 const ACTIVITY_WINDOW_MS = 7000;
+
+// How long a refit waits for the output a terminal missed while hidden or cached (R1). The PTY
+// kept its size meanwhile, so that output was laid out for it; written after a refit, xterm wraps
+// it at the new width and the screen stays garbled until the program redraws.
+const REPLAY_FIT_HOLD_MAX_MS = 1_500;
+// Terminals fitted to their pane at least once. Until then a terminal has xterm's default size,
+// which says nothing about the pane or the PTY (R1 review MINOR-5).
+const fittedTerminals = new WeakSet<Terminal>();
 
 // Notification sound via Web Audio API — short gentle chime
 let _audioCtx: AudioContext | null = null;
@@ -842,6 +854,28 @@ function ensureConfigLoaded(): Promise<void> {
 
 export { TERMINAL_SEARCH_EVENT } from "./terminalSearchEvents";
 
+/** When the turn grok is working on began, or null. Ctrl+C also clears grok's idle prompt and arms its exit, so only a
+ * turn whose start the hook reported takes it. Neither the brief's operationalState nor "working" is proof: the first
+ * stays "running" after the turn ends, and the second lasts 60 seconds after any output. */
+function grokTurnStart(sessionId: string): number | null {
+  const attention = useSessionAttentionStore.getState();
+  const current = attention.attentionBySession[sessionId];
+  const signals = attention.statusSignalsBySession[sessionId];
+  const turn = signals?.hookTurnActiveAt;
+  if (!turn || current?.uiState !== "working" || signals?.health !== "fresh") return null;
+  const live = useLiveBriefStore.getState();
+  const { metadata, volatileMetadata } = usePaneMetadataStore.getState();
+  const volatile = volatileMetadata[sessionId];
+  const brief = live.briefsBySession[sessionId];
+  return presentSessionState({
+    attention: current, signals,
+    brief, observation: live.observationsBySession[sessionId],
+    ptyAlive: volatile?.ptyAlive !== false, liveAgentObservedAt: volatile?.liveAgentObservedAt,
+    identity: { sessionId, agentKind: "grok",
+      agentSessionId: presentationAgentSessionId("grok", volatile, metadata[sessionId]?.agentSessionId) },
+  }) === "running" ? turn : null;
+}
+
 export default memo(function XTermWrapper({
   historyVisible = true,
   workspaceId,
@@ -912,7 +946,20 @@ export default memo(function XTermWrapper({
     const tabId = tabIdForSession(sessionId);
     if (tabId) useAgentTabViewStore.getState().setView(tabId, "terminal");
   }, [sessionId]);
-  const interruptConversation = useCallback(() => { chunkedWrite(sessionId, "\x1b"); }, [sessionId]);
+  const grokCancelRef = useRef<{ sessionId: string; turn: number } | null>(null);
+  const interruptConversation = useCallback(() => {
+    if (conversationAgentKind !== "grok") {
+      chunkedWrite(sessionId, "\x1b");
+      return;
+    }
+    // grok's Esc neither cancels a turn nor answers its questions; it only moves focus in its TUI.
+    const turn = grokTurnStart(sessionId);
+    // A second Ctrl+C during or after the cancel prepares grok to exit: one turn takes one.
+    const last = grokCancelRef.current;
+    if (turn === null || last?.sessionId === sessionId && last.turn === turn) return;
+    grokCancelRef.current = { sessionId, turn };
+    chunkedWrite(sessionId, "\x03");
+  }, [sessionId, conversationAgentKind]);
   const historyPanelOpeningRef = useRef(false);
   const previousConversationCovered = useRef(false);
   const previousConversationView = useRef(tabView);
@@ -1536,6 +1583,7 @@ export default memo(function XTermWrapper({
     let frontendChannelReady = false;
     let attachedInThisMount = false;
     let replayActive = false;
+    let firstSpawnRead = false;
     let scrollbackSyncInFlight: Promise<boolean> | null = null;
     let lastSynchronizedScrollbackEnd = 0;
     let verifiedClickGeneration: PtyReadGeneration | undefined;
@@ -1544,6 +1592,13 @@ export default memo(function XTermWrapper({
     let recoveryRedrawTimer: ReturnType<typeof setTimeout> | null = null;
     let recoveryRedrawDelayResolve: (() => void) | null = null;
     let recoveryRedrawInFlight: Promise<boolean> | null = null;
+    // R1: while set, fits wait for the output this terminal missed to be written at the old size.
+    let replayFitHold: ReturnType<typeof setTimeout> | null = null;
+    // R1: size sends of this mount, so the one-row-shorter redraw can tell a real resize went out.
+    let sizeSendSerial = 0;
+    // R1: the attach's own size send, owed when the read it waited for failed; whatever releases the
+    // hold makes it (R1 check r4 R4-1-1).
+    let owedAttachSizeSend: (() => void) | null = null;
     let pendingDrainTimer: ReturnType<typeof setTimeout> | null = null;
     let frontendVisible: boolean | null = null;
     let lastVisibilityUpdate: Promise<void> | undefined;
@@ -1742,8 +1797,43 @@ export default memo(function XTermWrapper({
       });
     };
 
+    // Taken when a terminal comes back (from the cache, or shown again) with output it missed still
+    // to be read. The PTY produced that output at the size it still has, which is the size this
+    // terminal still has, so a fit before it is written would wrap it (R1 review MAJOR-1). Only these
+    // two moments take it: a visible pane whose read keeps failing must still follow its pane's size.
+    // `restart` counts the limit from now for a hold already taken: a terminal hidden and shown again
+    // before its read gets the whole wait from this showing (R1 second review MINOR-4).
+    const holdFitUntilReplayed = (restart = false): void => {
+      if (replayFitHold !== null) {
+        if (!restart) return;
+        clearTimeout(replayFitHold);
+      }
+      replayFitHold = setTimeout(() => {
+        replayFitHold = null;
+        // A slow or failing read must not leave the terminal at the old size.
+        if (!disposed && !termDisposed && term && fitAddon) fitAndSyncResize(term, fitAddon, true);
+        payOwedAttachSizeSend();
+      }, REPLAY_FIT_HOLD_MAX_MS);
+    };
+
+    const releaseReplayFitHold = (): void => {
+      if (replayFitHold === null) return;
+      clearTimeout(replayFitHold);
+      replayFitHold = null;
+      if (!disposed && !termDisposed && term && fitAddon) fitAndSyncResize(term, fitAddon, true);
+      payOwedAttachSizeSend();
+    };
+
+    const payOwedAttachSizeSend = (): void => {
+      const send = owedAttachSizeSend;
+      owedAttachSizeSend = null;
+      send?.();
+    };
+
     const fitAndSyncResize = (currentTerm: Terminal, currentFitAddon: FitAddon, force = false): void => {
       if (disposed || termDisposed || !isContainerWritable()) return;
+      // The fit runs, forced, when the hold is released.
+      if (replayFitHold !== null) return;
       if (isImeComposing) {
         resizePendingDuringComposition = true;
         return;
@@ -1773,6 +1863,7 @@ export default memo(function XTermWrapper({
       if (wasPinnedToBottom) currentTerm.scrollToBottom();
 
       if (currentTerm.cols <= 0 || currentTerm.rows <= 0) return;
+      fittedTerminals.add(currentTerm);
       const nextCols = currentTerm.cols;
       const nextRows = currentTerm.rows;
       const terminalSizeChanged = nextCols !== lastSentCols || nextRows !== lastSentRows;
@@ -1805,6 +1896,7 @@ export default memo(function XTermWrapper({
       lastSentRows = nextRows;
       terminalSizeCache.set(sessionId, { cols: nextCols, rows: nextRows });
       if (sessionStarted) {
+        sizeSendSerial += 1;
         resizeSession(sessionId, nextCols, nextRows)
           .then(() => scheduleFullRefresh(currentTerm, [16, 80, 200]))
           .catch((error) => {
@@ -2078,14 +2170,18 @@ export default memo(function XTermWrapper({
       const bottom = buf.length - 1;
       const top = Math.max(0, bottom - 15);
       const scanLines: string[] = [];
+      // Rows as drawn, for the limit notice. A wrapped row continues a
+      // sentence, so it never starts one.
+      const noticeRows: string[] = [];
       let lastNonEmpty = "";
       for (let i = top; i <= bottom; i++) {
         const lineObj = buf.getLine(i);
         if (!lineObj) continue;
-        const text = lineObj
+        const row = lineObj
           .translateToString(true)
-          .replace(/\x1b\[[0-9;]*m/g, "")
-          .trim();
+          .replace(/\x1b\[[0-9;]*m/g, "");
+        if (!lineObj.isWrapped) noticeRows.push(row);
+        const text = row.trim();
         if (text.length > 0) {
           scanLines.push(text);
           lastNonEmpty = text;
@@ -2118,7 +2214,12 @@ export default memo(function XTermWrapper({
         : false;
       const askAttentionChanged = nextAskAttentionId !== visibleAskAttentionId
         || canonicalAskMismatch;
-      const scanSignature = scanLines.join("\n");
+      const scanCli = resolveAgentConversationKind(
+        usePaneMetadataStore.getState().volatileMetadata[sessionId],
+        usePaneMetadataStore.getState().metadata[sessionId]?.agentKind,
+        agentKind ?? resolveDisplayAgentKind(launchEnv?.MYCMUX_LAUNCH_TARGET, [command]) ?? undefined,
+      );
+      const scanSignature = [scanCli, ...scanLines].join("\n");
       const scanUnchanged = (
         scanSignature === lastScanSignature
         && !askAttentionChanged
@@ -2152,12 +2253,24 @@ export default memo(function XTermWrapper({
       }
 
       bumpPaintStat("scan", sessionId);
-      const rateLimit = scanRateLimit(scanLines.join("\n"));
+      const rateLimit = scanRateLimit(noticeRows.join("\n"), scanCli);
       const approvalPatternId = scanForApproval(scanLines);
+      // A question or approval waits for the user, so it outranks the limit
+      // words. It takes their place: publishing "none" would clear it too.
+      const awaitingAnswer = askScreen !== null || approvalPatternId > 0;
+      const limitStop = rateLimit.kind === "limit-reached" && !awaitingAnswer;
+      const replacesLimit = rateLimitVisible && awaitingAnswer;
+      if (replacesLimit) {
+        rateLimitVisible = false;
+        rateLimitAbsentStreak = 0;
+      }
       const askWasPublished = nextAskAttentionId !== null
         && hasPublishedAskQuestionEvidence(sessionId, nextAskAttentionId);
-      const prevStatus = usePaneMetadataStore.getState().metadata[sessionId]?.agentStatus;
-      if (rateLimit.kind === "limit-reached") {
+      // An approval that takes over from the limit has to be published again.
+      const prevStatus = replacesLimit
+        ? undefined
+        : usePaneMetadataStore.getState().metadata[sessionId]?.agentStatus;
+      if (limitStop) {
         if (visibleAskAttentionId !== null) {
           releaseAskQuestionEvidence(sessionId);
           visibleAskAttentionId = null;
@@ -2181,7 +2294,14 @@ export default memo(function XTermWrapper({
           publishScreenScanEvidence("none", null, null, resync);
         }
       }
-      if (rateLimit.kind === "limit-reached") {
+      if (limitStop) {
+        // An answered approval or question stops waiting while the notice stays.
+        const answered = resolveWaitingTransition(
+          { waiting: prevStatus === "waiting", absentStreak: approvalAbsentStreak },
+          0,
+        );
+        approvalAbsentStreak = answered.absentStreak;
+        if (answered.clear) usePaneMetadataStore.getState().clearAgentStatus(sessionId);
         if (scanStartedAt !== null) recordApprovalScan(performance.now() - scanStartedAt, sessionId);
         return;
       }
@@ -2395,9 +2515,12 @@ export default memo(function XTermWrapper({
         && Math.round(rect.height) === lastObservedHeight;
     };
 
+    const canSkipWindowRefit = (): boolean => parkedByWindowOnly && containerSizeMatchesLastFit();
+
     const canWritePendingBatches = (): boolean => {
       return Boolean(
-        frontendChannelReady
+        !replayActive
+        && frontendChannelReady
         && term
         && !termDisposed
         && isContainerWritable()
@@ -2419,10 +2542,15 @@ export default memo(function XTermWrapper({
         pendingDrainTimer = null;
         refreshFrontendVisible();
         refreshTerminalPaintedVisible();
-        if (term && fitAddon && isContainerWritable()) {
+        const needsScrollback = terminalScrollbackResyncNeeded.has(sessionId);
+        if (pendingBatches.length === 0 && !needsScrollback) return;
+        // A window retry must respect the original skipRefit decision. If the pane
+        // changed size, releasing the replay hold already takes care of the fit.
+        const catchingUpWindow = windowRevision !== synchronizedWindowRevision
+          && (needsScrollback || hasTerminalClickMode(sessionId));
+        if (!catchingUpWindow && term && fitAddon && isContainerWritable()) {
           fitAndSyncResize(term, fitAddon, true);
         }
-        if (pendingBatches.length === 0 && !terminalScrollbackResyncNeeded.has(sessionId)) return;
         if (canWritePendingBatches()) {
           void pumpTerminalWrites();
         } else if (isContainerWritable()) {
@@ -2445,7 +2573,7 @@ export default memo(function XTermWrapper({
       // behind another app is not a resize — the box is the same one the last
       // fit measured — so refitting it three times only burns frames. A pane
       // that did change size while the window was away still gets the burst.
-      const skipRefit = parkedByWindowOnly && containerSizeMatchesLastFit();
+      const skipRefit = canSkipWindowRefit();
       parkedByWindowOnly = false;
       if (skipRefit) {
         clearResizeTimer();
@@ -2487,13 +2615,26 @@ export default memo(function XTermWrapper({
 
     const setFrontendVisibleIfChanged = (visible: boolean): boolean => {
       if (frontendVisible === visible) return false;
+      const wasHidden = frontendVisible === false;
       frontendVisible = visible;
+      // A kept-mounted terminal shown again reads back what it missed while hidden; the refit that
+      // the showing starts waits for it (R1 review MAJOR-1). Only a hidden terminal shown again: an
+      // attach resets the value to null, and a pane that stayed on screen while its channel was
+      // recovered keeps following its pane's size (R1 second review MINOR-1).
+      const queued = pendingBatches.length > 0 || writingBatch;
       if (!visible) {
+        firstSpawnRead = false;
         clickRevision++;
         if (frontendChannelReady && isParkedByWindowOnly()) windowRevision++;
-      } else if (!pendingBatches.length && !writingBatch && needsWindowTailCheck()) {
+      } else if (!queued && needsWindowTailCheck()) {
         terminalScrollbackResyncNeeded.add(sessionId);
       }
+      // Queued bytes can themselves turn click mode on or off. Wait for them and any tail read
+      // they require, but never force a fit on release for an unchanged window.
+      const queuedWindowOutput = queued && windowRevision !== synchronizedWindowRevision;
+      if (visible && wasHidden && term && !termDisposed && sessionStarted && frontendChannelReady
+        && fittedTerminals.has(term) && (queuedWindowOutput || terminalScrollbackResyncNeeded.has(sessionId))
+        && !canSkipWindowRefit()) holdFitUntilReplayed(true);
       if (ownedChannelId !== undefined) lastVisibilityUpdate = queueTerminalVisibilityUpdate(sessionId, visible, ownedChannelId);
       return true;
     };
@@ -2561,6 +2702,7 @@ export default memo(function XTermWrapper({
 
     const writeTerminalOutput = (
       output: string | Uint8Array,
+      source: "history" | "live",
       watchdogMs = 2000,
       progressEnd?: number,
       progressGeneration?: number,
@@ -2604,6 +2746,7 @@ export default memo(function XTermWrapper({
             launchParamsRef.current.command,
             processTitleRef.current,
             colorAdaptCommandsRef.current,
+            { sessionId, launchTarget: launchParamsRef.current.launchEnv?.MYCMUX_LAUNCH_TARGET },
           );
           const displayOutput = typeof output === "string"
             ? colorAdapterRef.current.transform(output, colorAdaptEnabled)
@@ -2611,7 +2754,7 @@ export default memo(function XTermWrapper({
           const rewrittenOutput = typeof displayOutput === "string"
             ? sgrLightRewriters.get(term)!.transform(displayOutput, isLightThemeRef.current)
             : displayOutput;
-          writeTerm.write(rewrittenOutput, () => {
+          writeTerminalChunk(writeTerm, rewrittenOutput, source === "history", () => {
             // A timeout or thrown write is not proof that xterm parsed the bytes.
             if (completeParse(true)) markTerminalBufferReady(writeTerm, sourceGeneration);
             if (generation === pumpGeneration && !disposed && !termDisposed && writeTerm === term && !callbackObserved) {
@@ -2630,6 +2773,7 @@ export default memo(function XTermWrapper({
 
     const scheduleTuiRecoveryRedraw = (): Promise<boolean> => {
       if (recoveryRedrawInFlight) return recoveryRedrawInFlight;
+      const sizeSendsAtRequest = sizeSendSerial;
       const request = (async (): Promise<boolean> => {
         const generation = pumpGeneration;
         if (!forceWheelMouseReport || !term || termDisposed) return false;
@@ -2642,15 +2786,28 @@ export default memo(function XTermWrapper({
           }, 16);
         });
         if (disposed || termDisposed || !term) return false;
+        // A real resize since this was asked for already makes the TUI redraw its whole screen. The
+        // one-row-shorter round trip on top of it was two more redraws, one of them a row short
+        // (R1 review MAJOR-2).
+        if (sizeSendSerial !== sizeSendsAtRequest) return false;
         const cols = term.cols;
         const rows = term.rows;
         if (cols <= 0 || rows <= 0) return false;
         const temporaryRows = rows > 2 ? rows - 1 : rows + 1;
         try {
           await resizeSession(sessionId, cols, temporaryRows);
-          if (generation !== pumpGeneration || disposed || !canWritePendingBatches()) return false;
-          await resizeSession(sessionId, cols, rows);
-          return true;
+          // Put the rows back even if the pane was hidden, reattached or unmounted meanwhile: lastSent*
+          // still say `rows`, so no later fit would (R1 review MINOR-7).
+          if (sizeSendSerial === sizeSendsAtRequest) {
+            await resizeSession(sessionId, cols, rows);
+            return generation === pumpGeneration;
+          }
+          // A size sent meanwhile is where the PTY should end. Send it again after the shorter one,
+          // so the two cannot land in the wrong order.
+          if (!disposed && lastSentCols > 0 && lastSentRows > 0) {
+            await resizeSession(sessionId, lastSentCols, lastSentRows);
+          }
+          return false;
         } catch (error) {
           if (import.meta.env.DEV) {
             console.warn("[mycmux-diag xterm] failed to request TUI redraw", error);
@@ -2697,6 +2854,10 @@ export default memo(function XTermWrapper({
       invalidateContainerVisibilityMemo();
       if (!currentPtyRead(sessionId, readGeneration) || generation !== pumpGeneration || disposed || termDisposed || !term || !canWritePendingBatches()) return false;
       const scrollback = new Uint8Array(scrollbackSnapshot.data);
+      // A new PTY can issue its startup queries before its first channel
+      // frame arrives. Only the prefix from the previous process is history.
+      const spawned = firstSpawnRead;
+      firstSpawnRead = false;
       const previous = mouseModeSources.get(sessionId);
       const sameProducer = previous === readGeneration
         || (readGeneration.epoch !== undefined && previous?.epoch === readGeneration.epoch);
@@ -2746,7 +2907,7 @@ export default memo(function XTermWrapper({
           resetTerminalScreenState(term);
           outputDecoder = prepared.decoder;
           backgroundScanResync = true;
-          await writeTerminalOutput(stripTerminalMouseModeControlSequences(prepared.text), 8000, scrollbackSnapshot.endOffset, undefined, readGeneration);
+          await writeTerminalOutput(stripTerminalMouseModeControlSequences(prepared.text), "history", 8000, scrollbackSnapshot.endOffset, undefined, readGeneration);
           if (!currentPtyRead(sessionId, readGeneration) || generation !== pumpGeneration || disposed || termDisposed) return false;
           reanchorTurnMarks(sessionId, term);
           term.refresh(0, term.rows - 1);
@@ -2812,11 +2973,14 @@ export default memo(function XTermWrapper({
           const newline = replayStart > 0 && replacesVisibleBuffer ? prefix.indexOf(10) : -1;
           const savedStart = replayStart === 0 || !replacesVisibleBuffer ? 0 : newline < 0 ? savedBytes : newline + 1;
           const saved = new TextDecoder().decode(prefix.subarray(savedStart));
-          await writeTerminalOutput(stripTerminalMouseModeControlSequencesForResync(sessionId, saved, saved.length),
-            8000, replayStart + savedBytes, undefined, readGeneration);
+          // Cancel any unfinished control and the old process's focus subscription.
+          // The new process can request focus reports again in its own output.
+          const savedOutput = stripTerminalMouseModeControlSequencesForResync(sessionId, saved, saved.length);
+          await writeTerminalOutput(restoreSavedScreen ? savedOutput + "\x18\x1b[?1004l" : savedOutput,
+            "history", 8000, replayStart + savedBytes, undefined, readGeneration);
           if (!currentPtyRead(sessionId, readGeneration) || generation !== pumpGeneration || disposed || termDisposed) return false;
           if (restoreSavedScreen && replayTerm.buffer.active.type === "alternate") {
-            await writeTerminalOutput("\x1b[?1049l\x1b[?25h\x1b[0m\r\n", 2000, undefined, undefined, readGeneration);
+            await writeTerminalOutput("\x1b[?1049l\x1b[?25h\x1b[0m\r\n", "history", 2000, undefined, undefined, readGeneration);
             if (!currentPtyRead(sessionId, readGeneration) || generation !== pumpGeneration || disposed || termDisposed) return false;
           }
         }
@@ -2828,10 +2992,18 @@ export default memo(function XTermWrapper({
           }
         }
         if (savedBytes < replay.byteLength) {
-          const activeText = outputDecoder.decode(replay.subarray(savedBytes), { stream: true });
-          await writeTerminalOutput(stripTerminalMouseModeControlSequencesForResync(sessionId, activeText),
-            replacesVisibleBuffer ? 8000 : 2000, scrollbackSnapshot.endOffset, undefined, readGeneration);
-          if (!currentPtyRead(sessionId, readGeneration) || generation !== pumpGeneration || disposed || termDisposed) return false;
+          let start = replayStart + savedBytes;
+          const pending = pendingBatches.snapshot();
+          const ranges = snapshotOutputRanges(start, scrollbackSnapshot.endOffset, spawned,
+            currentPendingBatch ? [currentPendingBatch, ...pending] : pending);
+          for (const { end, live } of ranges) {
+            const bytes = replay.subarray(start - replayStart, end - replayStart);
+            const activeText = outputDecoder.decode(bytes, { stream: true });
+            await writeTerminalOutput(stripTerminalMouseModeControlSequencesForResync(sessionId, activeText),
+              live ? "live" : "history", replacesVisibleBuffer ? 8000 : 2000, end, undefined, readGeneration);
+            if (!currentPtyRead(sessionId, readGeneration) || generation !== pumpGeneration || disposed || termDisposed) return false;
+            start = end;
+          }
         }
         recordPerf("xterm.backend-replay.done", sessionId);
         reanchorTurnMarks(sessionId, replayTerm);
@@ -2882,17 +3054,30 @@ export default memo(function XTermWrapper({
     const needsWindowTailCheck = (): boolean =>
       windowRevision !== synchronizedWindowRevision && hasTerminalClickMode(sessionId);
 
-    const syncDroppedBatchScrollbackIfNeeded = async (): Promise<void> => {
-      if (!terminalScrollbackResyncNeeded.has(sessionId) && !needsWindowTailCheck()) return;
-      if (!canWritePendingBatches()) return;
+    /**
+     * "written": nothing missed is left to write. "unwritable": the terminal cannot be written to now,
+     * so a fit would do nothing either. "pending": the read failed or a newer attach took over; a
+     * retry or that attach releases the hold (R1 second review MINOR-2).
+     */
+    const syncDroppedBatchScrollbackIfNeeded = async (): Promise<"written" | "unwritable" | "pending"> => {
+      if (!terminalScrollbackResyncNeeded.has(sessionId) && !needsWindowTailCheck()) {
+        // The queued output itself may have disabled click mode, leaving no tail read to release the fit.
+        if (windowRevision !== synchronizedWindowRevision && !scrollbackSyncInFlight) releaseReplayFitHold();
+        return "written";
+      }
+      if (!canWritePendingBatches()) return "unwritable";
       const generation = pumpGeneration;
       terminalScrollbackResyncNeeded.delete(sessionId);
       const synchronized = await scrollbackRetry.run(syncBackendScrollbackToTerminal,
         () => generation === pumpGeneration && canWritePendingBatches());
-      if (generation !== pumpGeneration || disposed || termDisposed) return;
+      if (generation !== pumpGeneration || disposed || termDisposed) return "pending";
       if (!synchronized) {
         terminalScrollbackResyncNeeded.add(sessionId);
+        return "pending";
       }
+      // Written at the size it was produced at: the fit it held runs now (R1 review MAJOR-1).
+      releaseReplayFitHold();
+      return "written";
     };
 
     async function pumpTerminalWrites(): Promise<void> {
@@ -2915,7 +3100,8 @@ export default memo(function XTermWrapper({
           }
           if (terminalScrollbackResyncNeeded.has(sessionId)) {
             ackPendingBatch(pending);
-            continue;
+            pendingBatches.unshift(pending);
+            break;
           }
           if (!canWritePendingBatches()) {
             if (!isContainerWritable() && !isParkedByWindowOnly()) {
@@ -2936,6 +3122,9 @@ export default memo(function XTermWrapper({
             settleStartupSession();
             if (batch.scrollbackStart > lastSynchronizedScrollbackEnd) {
               terminalScrollbackResyncNeeded.add(sessionId);
+              // Keep this live range identifiable while reading back the gap.
+              ackPendingBatch(pending);
+              await syncDroppedBatchScrollbackIfNeeded();
               continue;
             }
             const fullChunk = batchDataToBytes(batch.data);
@@ -2963,7 +3152,7 @@ export default memo(function XTermWrapper({
             }
             bumpTerminalWriteCounter(sessionId);
             bumpPaintStat("pty-batch", sessionId);
-            await writeTerminalOutput(output, 2000, batch.scrollbackEnd, batch.generation);
+            await writeTerminalOutput(output, "live", 2000, batch.scrollbackEnd, batch.generation);
             if (generation !== pumpGeneration || disposed || termDisposed) return;
             rememberTerminalRawTail(sessionId, chunk);
             lastSynchronizedScrollbackEnd = Math.max(
@@ -3026,7 +3215,7 @@ export default memo(function XTermWrapper({
         recordPtyBatch(data.byteLength, sessionId);
         bumpPaintStat("pty-batch", sessionId);
         const decodedText = replayOutputDecoder.decode(data, { stream: true });
-        await writeTerminalOutput(replayMouseModeFilter(decodedText));
+        await writeTerminalOutput(replayMouseModeFilter(decodedText), "history");
       },
       end: async () => {
         replayActive = false;
@@ -3045,8 +3234,12 @@ export default memo(function XTermWrapper({
       recordTerminalFlowReceive(sessionId, batch.bytes, batch.resync);
       terminalProgressDiagnostics.receive(sessionId, batch.generation, batch.scrollbackEnd);
       if (replayActive) {
+        // The recording owns the display until end(). Keep live ranges in
+        // the bounded queue so the subsequent ring read can answer them.
         terminalScrollbackResyncNeeded.add(sessionId);
+        pendingBatches.push({ batch, acked: true });
         ackBatch(batch);
+        enforcePendingBatchCap();
         return;
       }
       // Replayed scrollback is historical output — only live batches count as
@@ -3139,27 +3332,63 @@ export default memo(function XTermWrapper({
       if (launch.restoreReason) consumeCodexRestoreReason(sessionId);
       ownedChannelId = getSessionChannelId(sessionId, attached.context);
       if (ownedChannelId !== attached.channelId) return;
+      firstSpawnRead = attached.context.existing_only === false && isContainerWritable();
       streamHealth.attached();
       if (launch.env?.MYCMUX_HANDOFF?.trim()) consumeHandoffLaunchEnv(sessionId);
       frontendChannelReady = true;
       attachedInThisMount = true;
       if (term) registerReadAuthority(term);
       markTearoutSessionAttached(sessionId, attached);
-      if (cols > 0 && rows > 0) {
+      // Sync the size the terminal has now, not the one captured before the attach: sending the
+      // captured size undid a fit made during the attach, and an agent's TUI redraws its whole
+      // screen on every resize, so a workspace switch looked garbled for seconds (R1, test machine
+      // r1lag1204). A terminal never fitted to its pane has xterm's default size, which a live PTY
+      // must not get (R1 review MINOR-5).
+      const syncAttachedSize = (): void => {
+        if (!term || termDisposed || !fittedTerminals.has(term)) return;
+        cols = term.cols;
+        rows = term.rows;
+        if (cols <= 0 || rows <= 0) return;
         lastSentCols = cols;
         lastSentRows = rows;
         terminalSizeCache.set(sessionId, { cols, rows });
+        sizeSendSerial += 1;
         void resizeSession(sessionId, cols, rows).catch((error) => {
           console.error("[XTermWrapper] Failed to sync backend size after attach:", error);
         });
-      }
+      };
+      // A cached terminal coming back holds its fits until the output it missed is written (R1
+      // review MAJOR-1); its size goes out once, after that.
+      const sizeWaitsForReplay = replayFitHold !== null;
+      if (!sizeWaitsForReplay) syncAttachedSize();
       // createSession replaces the backend channel and resets visibility to
       // true. Force the actual CSS visibility back into the backend after the
       // attach, even when the local boolean was already false before it.
       frontendVisible = null;
       refreshFrontendVisible();
       terminalScrollbackResyncNeeded.add(sessionId);
-      await syncDroppedBatchScrollbackIfNeeded();
+      const sizeSendsBeforeReplay = sizeSendSerial;
+      const replay = await syncDroppedBatchScrollbackIfNeeded();
+      // A failed read leaves the hold to its retry or to the limit, so the retry still writes at the
+      // old size; an attach that was overtaken leaves it to the newer one (R1 second review MINOR-2).
+      // The refit sends nothing when the size did not change. Send it anyway, as the attach always
+      // has, unless a size went out meanwhile or the one-row-shorter redraw is about to end on it.
+      const sendAttachSizeIfNoneWentOut = (): void => {
+        if (generation === pumpGeneration && !disposed && sizeSendSerial === sizeSendsBeforeReplay
+          && !recoveryRedrawInFlight) {
+          syncAttachedSize();
+        }
+      };
+      if (sizeWaitsForReplay && replay !== "pending") {
+        releaseReplayFitHold();
+        sendAttachSizeIfNoneWentOut();
+      } else if (sizeWaitsForReplay && generation === pumpGeneration && !disposed) {
+        // The read failed: the retry or the limit releases the hold, and sends this then (R1 check
+        // r4 R4-1-1). A read slower than the limit finds the hold already released. An attach that
+        // was overtaken leaves it to the newer one.
+        if (replayFitHold === null) sendAttachSizeIfNoneWentOut();
+        else owedAttachSizeSend = sendAttachSizeIfNoneWentOut;
+      }
       scheduleFrontendResync();
     };
 
@@ -3185,9 +3414,8 @@ export default memo(function XTermWrapper({
           usePaneMetadataStore.getState().clearClaudeSessionId(sessionId);
           useWorkspaceListStore.getState().setPaneAgentSessionFromMetadata(sessionId, null);
         }
-        useWorkspaceListStore.getState().setPaneAgentSessionFromMetadata(sessionId, {
-          agentKind: kind as import("../../types").AgentSessionKind, agentSessionId: id, claudeSessionId: kind === "claude" ? id : undefined,
-          });
+        useWorkspaceListStore.getState().setPaneAgentSessionFromMetadata(sessionId,
+            recoveredSessionMarker(recoveryLaunch, kind as import("../../types").AgentSessionKind, id, fresh));
         } catch (error) {
           // A renderer subscriber cannot undo an already-created PTY/channel.
           console.warn("[XTermWrapper] Recovery marker observer failed:", error);
@@ -3482,6 +3710,7 @@ export default memo(function XTermWrapper({
       });
 
       dataDisposable = currentTerm.onData((data) => {
+        if (isReplayReport(currentTerm, data)) return;
         const { data: inputData, hasNonWheelInput } = filterWheelFocusInputSequences(
           sessionId,
           filterTerminalMouseInputSequences(data),
@@ -3608,6 +3837,10 @@ export default memo(function XTermWrapper({
       }
       recoveryRedrawDelayResolve?.();
       recoveryRedrawDelayResolve = null;
+      if (replayFitHold !== null) {
+        clearTimeout(replayFitHold);
+        replayFitHold = null;
+      }
       clearScanTimers();
       if (outputActivityTimer) {
         clearTimeout(outputActivityTimer);
@@ -3697,6 +3930,9 @@ export default memo(function XTermWrapper({
       term = cached.term;
       fitAddon = cached.fitAddon;
       sessionStarted = true;
+      // The PTY kept this terminal's size while it was cached, and the output it missed was laid out
+      // for that size. The fits below wait until the attach has written that output (R1 review MAJOR-1).
+      if (fittedTerminals.has(cached.term)) holdFitUntilReplayed();
       if (sessionExitPending) reportSessionExit();
       liveTerms.set(sessionId, cached.term);
       registerReadAuthority(cached.term);
@@ -3887,6 +4123,7 @@ export default memo(function XTermWrapper({
             launchParamsRef.current.command,
             processTitleRef.current,
             colorAdaptCommandsRef.current,
+            { sessionId, launchTarget: launchParamsRef.current.launchEnv?.MYCMUX_LAUNCH_TARGET },
           );
           const adaptedOutput = colorAdapterRef.current.transform(output, colorAdaptEnabled);
           const rewrittenOutput = sgrLightRewriter.transform(adaptedOutput, isLightThemeRef.current);
@@ -3950,9 +4187,16 @@ export default memo(function XTermWrapper({
       fitAndSyncResize(term, fitAddon, true);
       const cols = term.cols;
       const rows = term.rows;
-      lastSentCols = cols;
-      lastSentRows = rows;
-      terminalSizeCache.set(sessionId, { cols, rows });
+      if (fittedTerminals.has(term)) {
+        lastSentCols = cols;
+        lastSentRows = rows;
+        terminalSizeCache.set(sessionId, { cols, rows });
+      } else {
+        // A hidden pane could not be measured, and the PTY's size is not known here: the first fit
+        // sends whatever it finds (R1 review MINOR-5).
+        lastSentCols = -1;
+        lastSentRows = -1;
+      }
 
       try {
         registerResizeObserver(term, fitAddon);

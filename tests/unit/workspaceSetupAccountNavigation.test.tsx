@@ -495,7 +495,7 @@ it("opens the company section once in the surviving launcher window after main c
   const pane = useWorkspaceListStore.getState().getWorkspace(first)!.panes[0];
   await act(async () => useUiStore.getState().setActivePaneId(pane.tabs[0].sessionId));
   const border = host.querySelector<HTMLElement>(".terminal-pane-border")!;
-  await click(launcherStrings.specTooltip("Grok Build"), border);
+  await click(launcherStrings.specTooltip("Grok"), border);
   const before = tabs().map(tab => tab.id);
   await click(launcherStrings.accountManagement, border);
 
@@ -509,7 +509,7 @@ it("requests management and raises main when it still exists alongside the launc
   const pane = useWorkspaceListStore.getState().getWorkspace(first)!.panes[0];
   await act(async () => useUiStore.getState().setActivePaneId(pane.tabs[0].sessionId));
   const border = host.querySelector<HTMLElement>(".terminal-pane-border")!;
-  await click(launcherStrings.specTooltip("Grok Build"), border);
+  await click(launcherStrings.specTooltip("Grok"), border);
   await click(launcherStrings.accountManagement, border);
 
   expect(emitTo).toHaveBeenCalledExactlyOnceWith(
@@ -558,7 +558,7 @@ it.each(["before delivery", "before focus"] as const)(
     const pane = useWorkspaceListStore.getState().getWorkspace(first)!.panes[0];
     await act(async () => useUiStore.getState().setActivePaneId(pane.tabs[0].sessionId));
     const border = host.querySelector<HTMLElement>(".terminal-pane-border")!;
-    await click(launcherStrings.specTooltip("Grok Build"), border);
+    await click(launcherStrings.specTooltip("Grok"), border);
     const settingsStart = settingsRequests.mock.calls.length;
     const focusStart = vi.mocked(invoke).mock.calls.length;
     await click(launcherStrings.accountManagement, border);
@@ -587,7 +587,7 @@ it("rechecks the settings mount when the launcher becomes detached while enumera
   const pane = ws.panes[0];
   await act(async () => useUiStore.getState().setActivePaneId(pane.tabs[0].sessionId));
   const border = host.querySelector<HTMLElement>(".terminal-pane-border")!;
-  await click(launcherStrings.specTooltip("Grok Build"), border);
+  await click(launcherStrings.specTooltip("Grok"), border);
   const open = settingsRequests;
   let finishList!: (rows: Awaited<ReturnType<typeof getAllWindows>>) => void;
   vi.mocked(getAllWindows).mockReturnValueOnce(new Promise(resolve => { finishList = resolve; }));
@@ -604,7 +604,7 @@ it("does not open local settings when quit preparation precedes the pending inde
   const pane = useWorkspaceListStore.getState().getWorkspace(first)!.panes[0];
   await act(async () => useUiStore.getState().setActivePaneId(pane.tabs[0].sessionId));
   const border = host.querySelector<HTMLElement>(".terminal-pane-border")!;
-  await click(launcherStrings.specTooltip("Grok Build"), border);
+  await click(launcherStrings.specTooltip("Grok"), border);
 
   let finishIndex!: (rows: unknown[]) => void;
   const held = new Promise(resolve => { finishIndex = resolve; });
@@ -631,7 +631,7 @@ it("keeps one delivery and no local dialog when the OS refuses to focus a live m
   const pane = useWorkspaceListStore.getState().getWorkspace(first)!.panes[0];
   await act(async () => useUiStore.getState().setActivePaneId(pane.tabs[0].sessionId));
   const border = host.querySelector<HTMLElement>(".terminal-pane-border")!;
-  await click(launcherStrings.specTooltip("Grok Build"), border);
+  await click(launcherStrings.specTooltip("Grok"), border);
   const settingsStart = settingsRequests.mock.calls.length;
   const focusStart = vi.mocked(invoke).mock.calls.length;
   await click(launcherStrings.accountManagement, border);
@@ -658,7 +658,7 @@ it("retries one failed window enumeration and still opens management in the live
   const pane = useWorkspaceListStore.getState().getWorkspace(first)!.panes[0];
   await act(async () => useUiStore.getState().setActivePaneId(pane.tabs[0].sessionId));
   const border = host.querySelector<HTMLElement>(".terminal-pane-border")!;
-  await click(launcherStrings.specTooltip("Grok Build"), border);
+  await click(launcherStrings.specTooltip("Grok"), border);
   const settingsStart = settingsRequests.mock.calls.length;
   const focusStart = vi.mocked(invoke).mock.calls.length;
   await click(launcherStrings.accountManagement, border);
@@ -703,7 +703,7 @@ it("discards a held launcher check under the dashboard and launches only after a
   const pane = useWorkspaceListStore.getState().getWorkspace(first)!.panes[0];
   await act(async () => useUiStore.getState().setActivePaneId(pane.tabs[0].sessionId));
   const border = host.querySelector<HTMLElement>(".terminal-pane-border")!;
-  await click(launcherStrings.specTooltip("Grok Build"), border);
+  await click(launcherStrings.specTooltip("Grok"), border);
   await click("Grok fixture", border);
   const added = () => tabs().filter(tab => tab.launchEnv?.MYCMUX_LAUNCH_ACCOUNT === grokHome.profile_id);
   const finishCheck = holdNextHomeRead();
@@ -739,7 +739,7 @@ it.each(["workspace creation", "usage panel", "account management", "shortcut an
     const pane = useWorkspaceListStore.getState().getWorkspace(first)!.panes[0];
     await act(async () => useUiStore.getState().setActivePaneId(pane.tabs[0].sessionId));
     const border = host.querySelector<HTMLElement>(".terminal-pane-border")!;
-    await click(launcherStrings.specTooltip("Grok Build"), border);
+    await click(launcherStrings.specTooltip("Grok"), border);
     await click("Grok fixture", border);
     const added = () => tabs().filter(tab => tab.launchEnv?.MYCMUX_LAUNCH_ACCOUNT === "grok-a");
     const finishOld = holdNextHomeRead();
@@ -792,7 +792,7 @@ it("F3-06 suppresses the local fallback when Rust is quitting before the prepare
   const pane = useWorkspaceListStore.getState().getWorkspace(first)!.panes[0];
   await act(async () => useUiStore.getState().setActivePaneId(pane.tabs[0].sessionId));
   const border = host.querySelector<HTMLElement>(".terminal-pane-border")!;
-  await click(launcherStrings.specTooltip("Grok Build"), border);
+  await click(launcherStrings.specTooltip("Grok"), border);
 
   let answerIndex!: () => void;
   const held = new Promise<void>(resolve => { answerIndex = resolve; });
@@ -827,7 +827,7 @@ it("F4-06 reports failure when the index rejects both reads after main closes", 
   const pane = useWorkspaceListStore.getState().getWorkspace(first)!.panes[0];
   await act(async () => useUiStore.getState().setActivePaneId(pane.tabs[0].sessionId));
   const border = host.querySelector<HTMLElement>(".terminal-pane-border")!;
-  await click(launcherStrings.specTooltip("Grok Build"), border);
+  await click(launcherStrings.specTooltip("Grok"), border);
 
   const invokeBase = vi.mocked(invoke).getMockImplementation()!;
   const readIndex = vi.fn().mockRejectedValue(new Error("fixture index unavailable"));

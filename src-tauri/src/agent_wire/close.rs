@@ -1,6 +1,7 @@
 use super::native_close::{terminal_epoch, StopResult};
 use super::placement::{Place, PlacementRef, Placements, RecoveryTab, Tab};
-use super::store::{ClosedTab, CloseRecord, Store};
+use super::slots::{AgentKind, ChildSlot};
+use super::store::{ClosedTab, CloseRecord, Data, Store};
 use crate::AppState;
 use serde::{Deserialize, Serialize};
 use std::time::{Duration, Instant};
@@ -44,7 +45,10 @@ impl Scope {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(tag = "action", rename_all = "camelCase", rename_all_fields = "camelCase", deny_unknown_fields)]
 pub(crate) enum Request {
-    Prepare { placement: PlacementRef, scope: Scope, tabs: Vec<Tab>, automatic: bool },
+    Prepare {
+        placement: PlacementRef, scope: Scope, tabs: Vec<Tab>, automatic: bool,
+        #[serde(default)] draft_save_failed: bool,
+    },
     Confirm { operation: Uuid, tabs: Vec<Tab> },
     Observe { operation: Uuid },
     Cancel { operation: Uuid },
@@ -110,6 +114,8 @@ pub(super) struct Close {
     normal_close_order: Option<u64>,
     /// The window keeps conversations an earlier boot's child holds; only quitting may take them.
     keeps_held: bool,
+    /// mycmux quits with this window: its conversations keep their tabs, as after an update.
+    quits: bool,
 }
 
 fn targets_in_scope(tabs: Vec<Tab>, scope: &Scope) -> Vec<Tab> {
@@ -121,14 +127,68 @@ fn sorted_tabs(mut tabs: Vec<Tab>) -> Vec<Tab> {
     tabs
 }
 
+/// Their transcripts go after the ledger was saved without them, behind any append asked
+/// before (one writer, in order).
+fn forget_transcripts(store: &Store, pruned: Vec<Uuid>) {
+    let gone = store.view().map(|data| pruned.into_iter()
+        .filter(|tab| !data.conversations.contains_key(tab)).collect()).unwrap_or_default();
+    store.transcripts().remove(gone);
+}
+
 fn owns_terminal(tab: &Tab) -> bool {
     !tab.declared && matches!(tab.kind.as_deref(), None | Some("terminal"))
 }
 
 impl Close {
+    #[cfg(test)]
     pub(super) fn prepare(
         observe_epoch: impl Fn(&str) -> Option<u64>,
         can_unload: impl Fn(Uuid) -> bool,
+        layouts: &Placements,
+        store: &Store,
+        label: &str,
+        placement: PlacementRef,
+        scope: Scope,
+        tabs: Vec<Tab>,
+        automatic: bool,
+    ) -> Result<Self, &'static str> {
+        Self::prepare_with(observe_epoch, can_unload, |_| Ok(false), layouts, store, label, placement, scope, tabs, automatic)
+    }
+
+    /// Verify the entire scope before an explicit close can stop a recorded
+    /// writer. The normal prepare checks these identities again after the wait.
+    pub(super) fn recovery_target(
+        layouts: &Placements, store: &Store, label: &str, placement: PlacementRef,
+        scope: &Scope, tabs: &[Tab], automatic: bool,
+    ) -> Result<bool, &'static str> {
+        if automatic || matches!(scope, Scope::Tabs { .. }) { return Ok(false); }
+        if tabs.len() > MAX_CLOSE_TAB_COUNT { return Err("trial_close_capacity"); }
+        let expected = targets_in_scope(layouts.tabs(label, placement).ok_or("trial_placement_unconfirmed")?, scope);
+        if sorted_tabs(expected.clone()) != sorted_tabs(tabs.to_vec()) { return Err("trial_close_targets_changed"); }
+        let data = store.view()?;
+        if data.closes.values().any(|record| record.awaiting_stop_of(&expected)) {
+            return Err("trial_close_unconfirmed");
+        }
+        let Some(child) = data.codex_child() else { return Ok(false); };
+        let mut owned = false;
+        for row in data.conversations.values().filter(|row| !row.archived
+            && layouts.pane(label, placement, &row.place).is_some()
+            && scope.contains_trial(&row.place, row.tab, row.allocation))
+        {
+            owned = true;
+            if child.targets.contains(&row.tab) { return Ok(true); }
+        }
+        if !owned && matches!(scope, Scope::TrialTab { .. }) { return Err("trial_close_targets_changed"); }
+        Ok(*scope == Scope::Window && child.targets.is_empty())
+    }
+
+    /// `uses_child_stop` covers Gemini, Grok and Claude. The close takes the conversation by interrupting,
+    /// settling and closing it, so a turn that runs is no reason to refuse (C3a step 5, D17). Codex's conversations
+    /// are refused while busy, as before.
+    pub(super) fn prepare_with(
+        observe_epoch: impl Fn(&str) -> Option<u64>,
+        can_unload: impl Fn(Uuid) -> bool,
+        uses_child_stop: impl Fn(Uuid) -> Result<bool, &'static str>,
         layouts: &Placements,
         store: &Store,
         label: &str,
@@ -154,7 +214,7 @@ impl Close {
         let mut keeps_held = false;
         let held = store.child_from_earlier_boot();
         for conversation in data.conversations.values().filter(|conversation| {
-            !conversation.archived && Some(conversation.account) == data.visible_account()
+            !conversation.archived
                 && layouts.pane(label, placement, &conversation.place).is_some()
                 && scope.contains_trial(&conversation.place, conversation.tab, conversation.allocation)
         }) {
@@ -162,14 +222,22 @@ impl Close {
                 return Err("trial_close_requires_confirmation");
             }
             let tab_id = conversation.tab;
-            let active = data.child.as_ref().is_some_and(|child| child.targets.contains(&tab_id));
-            if active && held {
-                // Nothing here can stop or unload it; it stays recorded for the next start.
+            let owned = uses_child_stop(tab_id)?;
+            // Losing a Claude subscription is not proof that its writer stopped.
+            if !owned && conversation.agent.claude_port() {
+                let slot = super::claude_child::slot_of(conversation.agent, tab_id);
+                if data.children.contains_key(&slot) && !store.slot_from_earlier_boot(slot) {
+                    return Err(super::stop_unconfirmed(conversation.agent));
+                }
+            }
+            let active = owned || data.codex_child().is_some_and(|child| child.targets.contains(&tab_id));
+            if active && held && !owned {
+                // An unresolved previous writer is never archived by a close.
                 if scope != Scope::Window { return Err("trial_recovery_held"); }
                 keeps_held = true;
                 continue;
             }
-            if active && !can_unload(tab_id) {
+            if active && !owned && !can_unload(tab_id) {
                 return Err("trial_close_conversation_busy");
             }
             trial_targets.push(TrialTarget {
@@ -195,9 +263,13 @@ impl Close {
             id: Uuid::new_v4(), window: label.into(), placement, document: None, scope,
             deadline: Instant::now() + CONFIRMATION_LIFETIME,
             targets, trial_targets, recovery, phase: Phase::Confirm, automatic, normal_close_order: None, keeps_held,
+            quits: false,
         })
     }
 
+    /// The confirmation as the ledger alone sees the children: every child of this boot holds the last
+    /// window. The product uses `confirm_from_window_with`, which also knows the ACP connections.
+    #[cfg(test)]
     pub(super) fn confirm_from_window(
         &mut self,
         observe_epoch: impl Fn(&str) -> Option<u64>,
@@ -206,7 +278,21 @@ impl Close {
         tabs: Vec<Tab>,
         would_exit: bool,
     ) -> Result<Receipt, &'static str> {
-        self.check_implicit_exit(would_exit, store)?;
+        self.confirm_from_window_with(observe_epoch, layouts, store, tabs, would_exit, &|_| None)
+    }
+
+    /// For a Gemini, Grok or Claude connection this boot holds, the callback tells whether a handshake is
+    /// under way (`Some(true)`) or not; any other slot is `None` (see `check_implicit_exit_with`).
+    pub(super) fn confirm_from_window_with(
+        &mut self,
+        observe_epoch: impl Fn(&str) -> Option<u64>,
+        layouts: &Placements,
+        store: &mut Store,
+        tabs: Vec<Tab>,
+        would_exit: bool,
+        preparing: &dyn Fn(ChildSlot) -> Option<bool>,
+    ) -> Result<Receipt, &'static str> {
+        self.check_implicit_exit_with(would_exit, store, preparing)?;
         self.confirm(observe_epoch, layouts, store, tabs)
     }
 
@@ -216,9 +302,26 @@ impl Close {
         if self.keeps_held && visible_peer_remains { Err("trial_recovery_held") } else { Ok(()) }
     }
 
+    /// The last window's close quits the app: a child this boot started (of any agent) must be
+    /// stopped by the quit's own reservation first (DESIGN-C3 §3.2, the table's `close.rs:219-224`).
+    #[cfg(test)]
     pub(super) fn check_implicit_exit(&self, would_exit: bool, store: &Store) -> Result<(), &'static str> {
-        if would_exit && self.scope == Scope::Window && store.view()?.child.is_some() && !store.child_from_earlier_boot() {
-            return Err(super::STOP_UNCONFIRMED);
+        self.check_implicit_exit_with(would_exit, store, &|_| None)
+    }
+
+    /// When preparing the close a known writer may still be stopped by the worker.
+    /// A pending handshake waits. The final checks accept no remaining Claude writer.
+    pub(super) fn check_implicit_exit_with(
+        &self, would_exit: bool, store: &Store, preparing: &dyn Fn(ChildSlot) -> Option<bool>,
+    ) -> Result<(), &'static str> {
+        if would_exit && self.scope == Scope::Window {
+            for slot in store.view()?.children.keys().filter(|slot| !store.slot_from_earlier_boot(**slot)) {
+                match preparing(*slot) {
+                    Some(false) => {}
+                    Some(true) => return Err(super::stop_waiting(slot.agent)),
+                    None => return Err(super::stop_unconfirmed(slot.agent)),
+                }
+            }
         }
         Ok(())
     }
@@ -251,7 +354,7 @@ impl Close {
     fn check_trial_targets(&self, store: &Store) -> Result<(), &'static str> {
         let data = store.view()?;
         if self.trial_targets.iter().any(|target| !data.conversations.get(&target.tab_id)
-            .is_some_and(|record| !record.archived && Some(record.account) == data.visible_account()
+            .is_some_and(|record| !record.archived
                 && record.allocation == target.allocation && record.place == target.place))
         {
             return Err("trial_close_targets_changed");
@@ -320,23 +423,48 @@ impl Close {
     }
 
     fn record_closed_history(&mut self, store: &mut Store, archive_trial: bool) -> Result<(), &'static str> {
-        self.normal_close_order = store.edit(|data| {
+        let (normal_order, pruned) = store.edit(|data| {
             let has_normal = self.targets.iter().any(|target| target.result == StopResult::Stopped);
             let normal_order = if has_normal { Some(data.next_close_order()?) } else { None };
             if !archive_trial {
                 data.closes.get_mut(&self.id).ok_or("trial_close_targets_changed")?.recovery_order = normal_order;
             }
-            for target in self.trial_targets.iter().filter(|target| archive_trial && target.result == StopResult::Stopped) {
-                let tab = target.tab_id;
-                let record = data.conversations.get_mut(&tab).ok_or("trial_close_targets_changed")?;
-                record.archived = true;
-                let order = data.next_close_order()?;
-                data.closed_tabs.insert(tab, ClosedTab { window: self.window.clone(), tab, order });
-            }
-            Ok(normal_order)
+            let pruned = if archive_trial && !self.quits { self.archive_trials(data)? } else { Vec::new() };
+            Ok((normal_order, pruned))
         })?;
+        self.normal_close_order = normal_order;
+        forget_transcripts(store, pruned);
         Ok(())
     }
+
+    fn archive_trials(&self, data: &mut Data) -> Result<Vec<Uuid>, &'static str> {
+        for target in self.trial_targets.iter().filter(|target| target.result == StopResult::Stopped) {
+            let tab = target.tab_id;
+            let record = data.conversations.get_mut(&tab).ok_or("trial_close_targets_changed")?;
+            record.archived = true;
+            let order = data.next_close_order()?;
+            data.closed_tabs.insert(tab, ClosedTab { window: self.window.clone(), tab, order });
+        }
+        // DESIGN-C3 §3.3 (C3g step 7): past `CLOSED_TABS_KEPT` closed tabs, the oldest leave the ledger.
+        Ok(data.prune_closed(super::store::CLOSED_TABS_KEPT))
+    }
+
+    /// Before each step of the worker: whether mycmux quits with this window.
+    pub(super) fn set_quits(&mut self, quits: bool) {
+        self.quits = quits && self.scope == Scope::Window;
+    }
+
+    /// Before the window goes. Another window opened since: mycmux stays open, and the conversations
+    /// would lose their place, so they are closed like any other tab.
+    pub(super) fn settle_quit(&mut self, quits: bool, store: &mut Store) -> Result<(), &'static str> {
+        if !self.quits || quits { return Ok(()); }
+        let pruned = store.edit(|data| self.archive_trials(data))?;
+        self.quits = false;
+        forget_transcripts(store, pruned);
+        Ok(())
+    }
+
+    pub(super) fn is_waiting(&self) -> bool { self.phase == Phase::Waiting }
 
     pub(super) fn retry_pending(&self) -> bool {
         matches!(self.phase, Phase::Waiting | Phase::Running)
@@ -371,6 +499,15 @@ impl Close {
     ) -> Result<(), &'static str> {
         let target = self.trial_targets.iter_mut().find(|row| row.tab_id == tab)
             .ok_or("trial_close_targets_changed")?;
+        if outcome.is_ok() {
+            let data = store.view()?;
+            if let Some(agent) = data.conversations.get(&tab).map(|row| row.agent).filter(|agent| agent.claude_port()) {
+                let slot = super::claude_child::slot_of(agent, tab);
+                if data.children.contains_key(&slot) && !store.slot_from_earlier_boot(slot) {
+                    return Err(super::stop_unconfirmed(agent));
+                }
+            }
+        }
         target.result = if outcome.is_ok() { StopResult::Stopped } else { StopResult::Waiting };
         target.error = outcome.as_ref().err().cloned();
         self.persist(store)
@@ -487,10 +624,47 @@ pub(super) fn visible_peer_remains(app: &AppHandle, label: &str) -> bool {
         crate::tearout::idle_spare_label(app).as_deref())
 }
 
+/// mycmux quits with `label`: the hidden spare does not keep it open. macOS stays open without a window.
+pub(super) fn window_quits(app: &AppHandle, label: &str) -> bool {
+    cfg!(not(target_os = "macos")) && !visible_peer_remains(app, label)
+}
+
 /// Closing `label` leaves no window that keeps the app alive. The idle tear-out
 /// spare is hidden and is destroyed with the last window (`tearout::release_idle_after_destroy`).
 pub(super) fn last_window_among(labels: &[String], label: &str, idle_spare: Option<&str>) -> bool {
     labels.iter().all(|peer| peer == label || Some(peer.as_str()) == idle_spare)
+}
+
+/// What the close does about the children this boot started: `(the close may go on, the idle children are
+/// stopped first)`. An accepted reservation still needs to stop any remaining
+/// current ACP and Claude children before the last window can close.
+pub(super) fn exit_plan(passes: bool, exits: bool, children_held: bool) -> (bool, bool) {
+    if passes { (true, exits && children_held) } else { (exits, exits) }
+}
+
+impl Store {
+    pub(super) fn has_current_claude(&self) -> bool {
+        self.view().is_ok_and(|data| data.children.keys()
+            .any(|slot| slot.agent.claude_port() && !self.slot_from_earlier_boot(*slot)))
+    }
+}
+
+/// The close worker owns the operation until it hands a failed window
+/// close to quit. A tab close stays pending for the usual retry or cancel.
+fn failed_window_exit(wire: &super::Coordinator, id: Uuid) -> Option<Uuid> {
+    let mut state = wire.lock();
+    let generation = state.failed_codex?;
+    if state.worker != Some(id) { return None; }
+    let super::Inner { placements, store, close, .. } = &mut *state;
+    let plan = close.as_ref().filter(|plan| plan.operation() == id && plan.scope == Scope::Window)?;
+    plan.check_current(placements).ok()?;
+    let store = store.as_mut()?;
+    // No terminal stop has been requested. Preserve any held ledger unchanged.
+    if store.view().is_ok() { let _ = plan.remove_record(store, true); }
+    *close = None;
+    state.worker = None;
+    wire.0.stopped.notify_all();
+    Some(generation)
 }
 
 pub(super) async fn drive(app: AppHandle, id: Uuid) {
@@ -498,19 +672,30 @@ pub(super) async fn drive(app: AppHandle, id: Uuid) {
     let state = app.state::<AppState>();
     let Some(wire) = state.window_registry.agent_wire() else { return; };
     // Closing the last window exits the app. A shared app-server that this
-    // boot started is stopped after this close unloads its conversations;
-    // anything else recorded keeps the window.
+    // boot started is stopped after this close unloads its conversations, as are remaining
+    // ACP and Claude children (`stop_idle_for_exit`); anything else recorded
+    // keeps the window.
     let (exit_allowed, stop_shared_child) = {
         let inner = wire.lock();
         match inner.close.as_ref().zip(inner.store.as_ref()).filter(|(plan, _)| plan.operation() == id) {
             Some((plan, store)) => {
                 let exits = window_would_exit(&app, plan.window());
-                if plan.check_implicit_exit(exits, store).is_ok() { (true, false) } else { (exits, exits) }
+                let checked = plan.check_implicit_exit_with(exits, store, &|slot| match slot.agent {
+                    AgentKind::Claude | AgentKind::ClaudeCodex => inner.direct.claude_preparing(slot),
+                    _ => inner.direct.acp_preparing(slot),
+                });
+                let held = !inner.direct.acp.is_empty() || !inner.direct.claude_writers().is_empty()
+                    || store.has_current_claude();
+                exit_plan(checked.is_ok(), exits, held)
             }
             None => (false, false),
         }
     };
     if !exit_allowed || wire.unload_close_targets(id).await.is_err() {
+        if let Some(generation) = failed_window_exit(wire, id) {
+            crate::commands::quit::begin_codex_quit(&app, generation);
+            return;
+        }
         wire.hold_close_unconfirmed(id);
         wire.end_worker(id);
         return;
@@ -519,9 +704,15 @@ pub(super) async fn drive(app: AppHandle, id: Uuid) {
         let worker_app = app.clone();
         let stopped = tauri::async_runtime::spawn_blocking(move || {
             let state = worker_app.state::<AppState>();
-            state.window_registry.agent_wire().ok_or("disabled")?.stop_idle_child()
+            let wire = state.window_registry.agent_wire().ok_or("disabled")?;
+            wire.finish_failed_connection(Some(id), false)?;
+            wire.stop_idle_for_exit()
         }).await;
         if !matches!(stopped, Ok(Ok(()))) {
+            if let Some(generation) = failed_window_exit(wire, id) {
+                crate::commands::quit::begin_codex_quit(&app, generation);
+                return;
+            }
             wire.hold_close_unconfirmed(id);
             wire.end_worker(id);
             return;
@@ -549,6 +740,7 @@ pub(super) async fn drive(app: AppHandle, id: Uuid) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::super::slots::SessionId;
     use crate::window_registry::WindowFragment;
     use serde_json::json;
 
@@ -685,14 +877,15 @@ mod tests {
         let trial = Uuid::new_v4();
         store.edit(|data| {
             data.conversations.insert(trial, super::super::store::Conversation {
+                codex_home: None,
                 tab: trial,
                 allocation: Uuid::new_v4(),
                 place: tabs[0].place.clone(),
                 cwd: "/fixture".into(),
                 preferences: Default::default(),
-                thread: Some(Uuid::new_v4()),
+                agent: AgentKind::Codex, session: Some(SessionId::Codex(Uuid::new_v4())),
                 draft: "synthetic draft".into(),
-                account: data.account,
+                account: data.accounts.codex.account,
                 archived: false,
             });
             Ok(())
@@ -741,14 +934,116 @@ mod tests {
     }
 
     #[test]
+    fn claude_close_never_archives_an_unconfirmed_child() {
+        use super::super::store::{ChildIntent, Conversation, Phase as ChildPhase};
+        let (_root, mut store, layouts, placement, tabs) = arrangement(0);
+        let (tab, allocation) = (Uuid::new_v4(), Uuid::new_v4());
+        let slot = super::super::claude_child::slot(tab);
+        store.edit(|data| {
+            data.conversations.insert(tab, Conversation {
+                tab, allocation, agent: AgentKind::Claude, account: data.accounts.claude.account,
+                place: Place { workspace_id: "test-workspace".into(), pane_id: "place".into() },
+                cwd: "/fixture".into(), preferences: Default::default(), codex_home: None,
+                session: Some(SessionId::Claude(Uuid::new_v4().to_string())), draft: "draft".into(), archived: false,
+            });
+            data.set_child(slot, Some(ChildIntent {
+                operation: Uuid::new_v4(), generation: Uuid::new_v4(),
+                phase: ChildPhase::Observed { pid: 72, birth: 14 }, targets: Vec::new(), boot_session: None,
+            }));
+            Ok(())
+        }).unwrap();
+        let scope = Scope::TrialTab { tab_id: tab, allocation };
+        let prepare = |held| Close::prepare_with(
+            |_| None, |_| false, |_| Ok(held), &layouts, &store, "main", placement, scope.clone(), tabs.clone(), false,
+        );
+        let blocked = super::super::stop_unconfirmed(AgentKind::Claude);
+        assert_eq!(prepare(false).err(), Some(blocked));
+        let mut close = prepare(true).unwrap();
+        close.confirm(|_| None, &layouts, &mut store, tabs).unwrap();
+        assert_eq!(close.record_trial_result(tab, &Ok(()), &mut store), Err(blocked));
+        assert_eq!(close.pending_trial_tabs().collect::<Vec<_>>(), [tab]);
+        assert!(!store.view().unwrap().conversations[&tab].archived);
+        store.edit(|data| { data.set_child(slot, None); Ok(()) }).unwrap();
+        close.record_trial_result(tab, &Ok(()), &mut store).unwrap();
+        assert_eq!(close.advance(|_| unreachable!(), &layouts, &mut store).unwrap(), Phase::Complete);
+        assert!(store.view().unwrap().conversations[&tab].archived);
+    }
+
+    #[test]
+    fn quitting_with_the_last_window_keeps_the_conversation_tabs() {
+        use super::super::store::Conversation;
+        for (quits, still) in [(true, true), (true, false), (false, false)] {
+            let (root, mut store, layouts, placement, tabs) = arrangement(1);
+            let tab = Uuid::new_v4();
+            store.edit(|data| {
+                data.conversations.insert(tab, Conversation {
+                    tab, allocation: Uuid::new_v4(), agent: AgentKind::Grok, account: data.accounts.grok.account,
+                    place: Place { workspace_id: "test-workspace".into(), pane_id: "place".into() },
+                    cwd: "/fixture".into(), preferences: Default::default(), codex_home: None,
+                    session: None, draft: "draft".into(), archived: false,
+                });
+                Ok(())
+            }).unwrap();
+            let epoch = |_: &str| Some(4);
+            let mut close = Close::prepare(epoch, |_| false, &layouts, &store, "main", placement,
+                Scope::Window, tabs.clone(), false).unwrap();
+            close.confirm(epoch, &layouts, &mut store, tabs).unwrap();
+            close.set_quits(quits);
+            assert_eq!(close.advance(|_| (StopResult::Stopped, None), &layouts, &mut store), Ok(Phase::Running));
+            assert_eq!(close.advance(|_| unreachable!(), &layouts, &mut store), Ok(Phase::Complete));
+            assert_eq!(store.view().unwrap().conversations[&tab].archived, !quits);
+            // Another window may open before this one goes.
+            for _ in 0..2 { close.settle_quit(still, &mut store).unwrap(); }
+            close.remove_record(&mut store, false).unwrap();
+            drop(store);
+            let data = Store::open(root.path()).unwrap().view().unwrap().clone();
+            assert_eq!(data.conversations[&tab].archived, !still);
+            assert_eq!(data.closed_tabs.contains_key(&tab), !still);
+            assert_eq!(data.conversations[&tab].draft, "draft");
+        }
+    }
+
+    #[test]
+    fn a_tab_closed_alone_is_never_kept_by_a_quit() {
+        let (_root, store, layouts, placement, tabs) = arrangement(1);
+        let ids = tabs.iter().map(|tab| tab.id.clone()).collect();
+        let mut close = Close::prepare(|_| Some(4), |_| false, &layouts, &store, "main", placement,
+            Scope::Tabs { tab_ids: ids }, tabs, false).unwrap();
+        close.set_quits(true);
+        assert!(!close.quits);
+    }
+
+    #[test]
+    fn claude_last_window_waits_for_the_opening_and_requires_an_owner() {
+        use super::super::store::{ChildIntent, Phase as ChildPhase};
+        let (_root, mut store, layouts, placement, tabs) = arrangement(0);
+        let slot = super::super::claude_child::slot(Uuid::new_v4());
+        store.edit(|data| {
+            data.set_child(slot, Some(ChildIntent {
+                operation: Uuid::new_v4(), generation: Uuid::new_v4(), targets: Vec::new(), boot_session: None,
+                phase: ChildPhase::Observed { pid: 72, birth: 14 },
+            }));
+            Ok(())
+        }).unwrap();
+        let close = Close::prepare(|_| None, |_| false, &layouts, &store, "main", placement,
+            Scope::Window, tabs, false).unwrap();
+        let check = |held| close.check_implicit_exit_with(true, &store, &|key| { assert_eq!(key, slot); held });
+        assert_eq!(check(None), Err(super::super::stop_unconfirmed(AgentKind::Claude)));
+        assert_eq!(check(Some(true)), Err(super::super::stop_waiting(AgentKind::Claude)));
+        assert_eq!(check(Some(false)), Ok(()));
+        assert_eq!(exit_plan(true, true, store.has_current_claude()), (true, true));
+        assert_eq!(exit_plan(true, false, store.has_current_claude()), (true, false));
+    }
+
+    #[test]
     fn c2bf_close_final_window_holds_before_any_stop_but_a_peer_window_can_close() {
         let (_root, mut store, layouts, placement, tabs) = arrangement(1);
         store.edit(|data| {
-            data.child = Some(super::super::store::ChildIntent {
+            data.set_codex_child(Some(super::super::store::ChildIntent {
                 operation: Uuid::new_v4(), generation: Uuid::new_v4(),
                 phase: super::super::store::Phase::Spawning,
                 targets: Vec::new(), boot_session: None,
-            });
+            }));
             Ok(())
         }).unwrap();
         let epoch = |_: &str| Some(17);
@@ -770,15 +1065,62 @@ mod tests {
     }
 
     #[test]
+    fn c3g_closing_one_trial_tab_too_many_removes_the_oldest_conversation_with_its_transcript() {
+        use super::super::store::{ClosedTab, Conversation, CLOSED_TABS_KEPT};
+        use super::super::transcript::{self, Entry};
+        let (_root, mut store, layouts, placement, _tabs) = arrangement(0);
+        let place = Place { workspace_id: "test-workspace".into(), pane_id: "place".into() };
+        let conversation = |tab: Uuid, account: Uuid, archived: bool| Conversation {
+            codex_home: None,
+            tab, allocation: Uuid::new_v4(), place: place.clone(), cwd: "/fixture".into(), preferences: Default::default(),
+            agent: AgentKind::Codex, session: None, draft: "synthetic draft".into(), account, archived,
+        };
+        let earlier: Vec<Uuid> = (0..CLOSED_TABS_KEPT).map(|_| Uuid::new_v4()).collect();
+        let id = Uuid::new_v4();
+        store.edit(|data| {
+            let account = data.accounts.codex.account;
+            for tab in &earlier {
+                data.conversations.insert(*tab, conversation(*tab, account, true));
+                let order = data.next_close_order()?;
+                data.closed_tabs.insert(*tab, ClosedTab { window: "main".into(), tab: *tab, order });
+            }
+            data.conversations.insert(id, conversation(id, account, false));
+            Ok(())
+        }).unwrap();
+        let writer = store.transcripts().clone();
+        for tab in [earlier[0], earlier[1], id] {
+            writer.append(tab, 0, vec![Entry::TurnEnd { status: "completed".into() }]);
+        }
+        writer.flush();
+        let epoch = |_: &str| Some(17);
+        let allocation = store.view().unwrap().conversations[&id].allocation;
+        let mut trial = Close::prepare(epoch, |_| false, &layouts, &store, "main", placement,
+            Scope::TrialTab { tab_id: id, allocation }, Vec::new(), false).unwrap();
+        trial.confirm(epoch, &layouts, &mut store, Vec::new()).unwrap();
+        trial.advance(|_| panic!("a trial tab has no process to stop here"), &layouts, &mut store).unwrap();
+        writer.flush();
+        let data = store.view().unwrap();
+        assert_eq!(data.closed_tabs.len(), CLOSED_TABS_KEPT);
+        assert!(data.conversations[&id].archived && data.closed_tabs.contains_key(&id));
+        assert!(!data.conversations.contains_key(&earlier[0]) && !data.closed_tabs.contains_key(&earlier[0]));
+        assert!(data.conversations.contains_key(&earlier[1]));
+        let dir = writer.directory();
+        assert!(!dir.join(transcript::file_name(earlier[0], 0)).exists());
+        assert_eq!(transcript::read(dir, earlier[1], 0).unwrap().len(), 1);
+        assert_eq!(transcript::read(dir, id, 0).unwrap().len(), 1);
+    }
+
+    #[test]
     fn c2bf_close_rejects_replaced_trial_ownership_even_when_the_tab_id_matches() {
         let (_root, mut store, mut layouts, placement, _tabs) = arrangement(1);
         let id = Uuid::new_v4();
         let place = Place { workspace_id: "test-workspace".into(), pane_id: "place".into() };
         store.edit(|data| {
             data.conversations.insert(id, super::super::store::Conversation {
+                codex_home: None,
                 tab: id, allocation: Uuid::new_v4(), place: place.clone(),
-                cwd: "/fixture".into(), preferences: Default::default(), thread: None,
-                draft: "synthetic draft".into(), account: data.account, archived: false,
+                cwd: "/fixture".into(), preferences: Default::default(), agent: AgentKind::Codex, session: None,
+                draft: "synthetic draft".into(), account: data.accounts.codex.account, archived: false,
             });
             Ok(())
         }).unwrap();

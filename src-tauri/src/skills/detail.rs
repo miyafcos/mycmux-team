@@ -195,6 +195,7 @@ pub fn locations(home: &Path, id: &str) -> Value {
         ".agents/skills",
         ".codex/skills",
         ".hermes/skills",
+        ".grok/skills",
     ] {
         let folder = home.join(root).join(id);
         if files::reparse(&folder) && !folder.join("SKILL.md").is_file() {

@@ -12,7 +12,9 @@ from typing import Any, Callable, Sequence
 
 DEFAULT_OBSERVATIONS = 5
 DEFAULT_POLL_SECONDS = 0.2
-AGENT_KINDS = ("claude", "codex", "claude-codex", "grok", "shell")
+AGENT_KINDS = ("claude", "codex", "claude-codex", "grok", "agy", "hermes", "omp", "cursor", "shell")
+# CLIs mycmux keeps no agent kind for: only the live or displayed kind names them.
+DISPLAY_ONLY_KINDS = {"antigravity": "agy", "agy": "agy", "hermes": "hermes", "omp": "omp", "cursor": "cursor"}
 RESULT_KINDS = {
     "observed_delivered",
     "stale_target",
@@ -933,6 +935,10 @@ def infer_agent_kind(tab: dict[str, Any]) -> str:
         return "codex"
     if "claude" in combined:
         return "claude"
+    for key in ("liveAgentKind", "displayKind"):
+        value = tab.get(key)
+        if isinstance(value, str) and value in DISPLAY_ONLY_KINDS:
+            return DISPLAY_ONLY_KINDS[value]
     return "shell"
 def screen_fingerprint(lines: Sequence[str]) -> str:
     normalized = "\n".join(line.rstrip("\r\n ") for line in lines)

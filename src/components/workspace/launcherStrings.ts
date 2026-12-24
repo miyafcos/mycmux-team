@@ -1,6 +1,9 @@
 // ランチャーペインの文言 (2026-09-04)。
 // LauncherPane.tsx 側は非 ASCII を持たず、文言はここに集約する
 // (委譲先の文字化け防止・webPaneStrings / terminalPaneStrings と同じ方針)。
+const unlistedNames = (services: readonly ("grok" | "agy")[]): string =>
+  services.map((service) => (service === "grok" ? "Grok" : "agy")).join("・");
+
 export const launcherStrings = {
   // 打っても打たなくても選べる、が S2 の狙い。
   searchPlaceholder: "入力で検索 / 一覧から選択",
@@ -69,6 +72,14 @@ export const launcherStrings = {
   resumeFailed: "履歴を読めませんでした",
   resumeSettingsUnreadable:
     "保存済みの設定を読めなかったため、画面に表示中の設定を使います。",
+  continuePreview: "直前の会話を再開",
+  // The history list reads Claude Code, Codex and claude-codex records only.
+  listScopeContinueRows: (services: readonly ("grok" | "agy")[]) => `${unlistedNames(services)} の会話は一覧に出ません。直前の会話は上の行から再開できます。`,
+  listScopeNotListed: (services: readonly ("grok" | "agy")[]) => `${unlistedNames(services)} の会話はこの一覧に出ません。`,
+  listScopeContinueElsewhere: (services: readonly ("grok" | "agy")[]) =>
+    `${unlistedNames(services)} の会話はこの一覧に出ません。直前の会話はランチャータブの「続きから」で再開できます。`,
+  listScopeCodexAccount:
+    "アカウントを指定したタブの Codex の会話は一覧に出ません。同じアカウントで Codex を起動し、/resume で選んでください。",
   // セクションに登録が無いとき (2026-09-05)。候補の件数は Phase 2 で足す。
   dirEmpty: "登録なし —",
   dirEmptyAction: "設定で登録",

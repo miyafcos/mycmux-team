@@ -60,7 +60,7 @@ describe("resolveTabMark", () => {
 
   it("keeps resolving agent tabs the way the tab bar always did", () => {
     const tab: PaneTab = { id: "t1", sessionId: "s1", agentId: "a1", agentKind: "claude" };
-    expect(resolveTabMark(tab)).toMatchObject({ kind: "claude", label: "Claude" });
+    expect(resolveTabMark(tab)).toMatchObject({ kind: "claude", label: "Claude Code" });
     // Live metadata outranks the persisted field.
     expect(resolveTabMark(tab, "codex")?.kind).toBe("codex");
     expect(resolveTabMark({ id: "t2", sessionId: "s2", agentId: "a2", commandArgv: ["agy"] })?.kind)

@@ -5,7 +5,7 @@ import {
 } from "../../src/components/dashboard/dashboardModel";
 import { groupCardsByAttentionSection } from "../../src/components/dashboard/dashboardAttentionOrder";
 import { buildAttentionFactCards } from "../../src/components/dashboard/attentionModel";
-import { dashboardActivity } from "../../src/components/dashboard/dashboardActivity";
+import { dashboardActivity, dashboardBackgroundWork } from "../../src/components/dashboard/dashboardActivity";
 import { dashboardStrings } from "../../src/components/dashboard/dashboardStrings";
 import { displayStateColor } from "../../src/components/dashboard/DashboardCardRow";
 import { buildMinimapModel, minimapWorkspaceStrip } from "../../src/components/dashboard/minimapModel";
@@ -75,7 +75,9 @@ describe("self-driving dashboard acceptance", () => {
   it.each(["T4 Monitor", "T6 background command", "T8 ScheduleWakeup", "T9 async agent"])("%s stays working with armed background work", () => {
     const item = card({ ...complete, armedBackgroundCount: 1 }, { noUpdateMinutes: 45 });
     expect(resolveDisplayState(item)).toBe("running");
-    expect(dashboardActivity(item)).toBe(dashboardStrings.backgroundWork(1));
+    // The legacy count may consist entirely of wakeups.
+    expect(dashboardActivity(item)).toBe(dashboardStrings.stateRunning);
+    expect(dashboardBackgroundWork(item)).toBeNull();
     expect(dashboardStrings.backgroundWork(1)).toBe("バックグラウンド作業 1件");
     expect(facts(item)).toEqual([]);
   });
@@ -182,5 +184,66 @@ describe("self-driving dashboard acceptance", () => {
   it("keeps never-instructed live transcripts idle and open tools ahead of completion", () => {
     expect(resolveDisplayState(card({ ...complete, turnState: "idle" }))).toBe("idle");
     expect(resolveDisplayState(card({ ...complete, openToolCount: 1 }))).toBe("running");
+  });
+});
+
+describe("background work displayed separately from the parent state", () => {
+  const work = { command: 1, agent: 1, monitor: 1 };
+  function withWork(runningBackground: typeof work & { partial?: boolean } = work, backgroundState: "known" | "unknown" = "known") {
+    const item = card({ ...complete, backgroundState, runningBackground,
+      armedBackgroundCount: 1 + runningBackground.command + runningBackground.agent + runningBackground.monitor });
+    return { ...item, agentKind: "claude" as const,
+      tab: { ...item.tab, agentKind: "claude" as const, agentSessionId: "conversation" } };
+  }
+  it("only uses the display summary, never the legacy count that includes scheduled work", () => {
+    const item = withWork();
+    expect(dashboardBackgroundWork(item)).toEqual({ count: 3, kinds: ["command", "agent", "monitor"] });
+    expect(dashboardBackgroundWork(withWork({ command: 3, agent: 0, monitor: 0 }))).toEqual({ count: 3, kinds: ["command"] });
+    expect(dashboardBackgroundWork(withWork({ command: 0, agent: 0, monitor: 0 }))).toBeNull();
+    expect(dashboardBackgroundWork(card({ ...complete, armedBackgroundCount: 3 }))).toBeNull();
+    expect(dashboardBackgroundWork(withWork(work, "unknown"))).toEqual({ count: null, kinds: ["command", "agent", "monitor"] });
+    expect(dashboardBackgroundWork(withWork({ ...work, partial: true }))?.count).toBeNull();
+    expect(dashboardBackgroundWork(withWork({ command: 0, agent: 0, monitor: 0 }, "unknown"))).toBeNull();
+    expect(dashboardActivity(item)).not.toBe(dashboardStrings.backgroundWork(4));
+  });
+
+  it.each([
+    { liveAgentKind: null },
+    { liveAgentKind: "claude", liveAgentSessionId: "replacement" },
+    { liveAgentKind: "codex", liveAgentSessionId: "conversation" },
+  ] as const)("hides a cached shell job after the live agent exits or changes (%j)", observation => {
+    const item = withWork();
+    expect(dashboardBackgroundWork({ ...item,
+      metadata: { ...item.metadata, processIsShell: true, agentKind: "claude", agentSessionId: "conversation" },
+      volatileMetadata: { ptyAlive: true, liveAgentObservationKnown: true, liveAgentObservedAt: NOW, ...observation },
+    })).toBeNull();
+  });
+
+  it("distinguishes missing process evidence from a confirmed exit in a shell", () => {
+    const item = withWork();
+    expect(dashboardBackgroundWork({ ...item, volatileMetadata: {
+      ptyAlive: true, liveAgentKind: null, liveAgentObservationKnown: false,
+    } })?.count).toBe(3);
+    expect(dashboardBackgroundWork({ ...item,
+      tab: { ...item.tab, agentKind: "claude-codex" },
+      brief: { ...item.brief!, agentKind: "claude-codex" },
+      volatileMetadata: { ptyAlive: true, liveAgentKind: "claude", liveAgentObservationKnown: true,
+        liveAgentSessionId: "conversation" },
+    })?.count).toBe(3);
+  });
+
+  it("never carries a badge over a dead process, stale observation or changed binding", () => {
+    const item = withWork();
+    const live = item.brief!;
+    const proof = { ...live, lastSuccessfulReadAt: NOW };
+    expect(dashboardBackgroundWork({ ...item, readObservation: proof })?.count).toBe(3);
+    for (const patch of [
+      { brief: { ...live, telemetryHealth: "ended" } },
+      { brief: { ...live, agentSessionId: "other" } },
+      { brief: { ...live, ptySessionId: "other" } },
+      { volatileMetadata: { ptyAlive: false } },
+      { readObservation: { ...proof, ptyGeneration: 2 } },
+      { readObservation: { ...proof, lastSuccessfulReadAt: NOW - 31_000 } },
+    ]) expect(dashboardBackgroundWork({ ...item, ...patch })).toBeNull();
   });
 });

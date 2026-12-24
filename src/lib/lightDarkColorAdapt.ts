@@ -1,3 +1,5 @@
+import { usePaneMetadataStore } from "../stores/paneMetadataStore";
+
 type Rgb = readonly [number, number, number];
 
 function clampChannel(value: number): number {
@@ -205,13 +207,32 @@ export function shouldAdaptLightColors(command: string, configuredCommands: read
   return configuredCommands.some((configured) => normalizeCommandName(configured) === normalizedCommand);
 }
 
+/** The pane a chunk belongs to, for a CLI its command and window title do not name. */
+export interface ColorAdaptPane {
+  sessionId: string;
+  launchTarget?: string;
+}
+
+// agy opened from the launcher runs under the shell's command, and the title
+// follows whatever child it runs. The observed CLI stays; a live PTY observed with
+// none is back at its shell. The launch target covers the time before the first
+// observation, which also restarts when the pane is attached again.
+function paneCliName({ sessionId, launchTarget }: ColorAdaptPane): string {
+  const observed = usePaneMetadataStore.getState().volatileMetadata[sessionId];
+  const known = observed?.ptyAlive && observed.liveAgentObservationKnown !== false;
+  const name = (known ? observed.liveAgentKind : launchTarget) ?? "";
+  return name === "antigravity" || name === "gemini" ? "agy" : name;
+}
+
 export function shouldAdaptLightColorsForPane(
   command: string,
   processTitle: string | undefined,
   configuredCommands: readonly string[],
+  pane?: ColorAdaptPane,
 ): boolean {
   return shouldAdaptLightColors(command, configuredCommands)
-    || shouldAdaptLightColors(processTitle ?? "", configuredCommands);
+    || shouldAdaptLightColors(processTitle ?? "", configuredCommands)
+    || (pane !== undefined && shouldAdaptLightColors(paneCliName(pane), configuredCommands));
 }
 
 /** Keeps a streaming adapter stateful while command eligibility changes. */

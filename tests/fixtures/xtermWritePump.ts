@@ -10,6 +10,7 @@ import { TerminalStreamHealth } from "../../src/lib/terminalStreamHealth";
 import { LightDarkColorAdaptController, shouldAdaptLightColorsForPane } from "../../src/lib/lightDarkColorAdapt";
 import { SgrLightRewriter } from "../../src/components/terminal/sgrLightTheme";
 import { ackFrontendData } from "../../src/lib/ipc";
+import { writeTerminalChunk } from "../../src/components/terminal/terminalReplay";
 import { stripTerminalMouseModeControlSequencesForSession } from "../../src/components/terminal/terminalMouseInputFilter";
 
 // Execute the component's actual private pump/authority code with a real
@@ -38,7 +39,7 @@ function construct(bindings: any, sessionId: string, term: any) {
     terminalProgressDiagnostics, LightDarkColorAdaptController, SgrLightRewriter,
     TerminalStreamHealth, shouldAdaptLightColorsForPane, sliceBatchAfterScrollbackOffset,
     rememberTerminalRawTail, terminalScrollbackResyncNeeded, bumpTerminalWriteCounter,
-    bumpPaintStat, ackFrontendData, stripTerminalMouseModeControlSequencesForSession } = bindings;
+    bumpPaintStat, ackFrontendData, writeTerminalChunk, stripTerminalMouseModeControlSequencesForSession } = bindings;
   let disposed = false, termDisposed = false, writingBatch = false, visible = true;
   let replayActive = false, scrollbackSyncInFlight = null, currentPendingBatch = null;
   let pumpGeneration = 1, lastSynchronizedScrollbackEnd = 0;
@@ -98,7 +99,7 @@ const construct = new Function(compiled)() as (bindings: object, sessionId: stri
 export function xtermWritePump(sessionId: string, term: Terminal) {
   return construct({ ...cache, ...generations, ...paint, ...flow, terminalProgressDiagnostics,
     LightDarkColorAdaptController, SgrLightRewriter, TerminalStreamHealth, shouldAdaptLightColorsForPane,
-    bumpPaintStat: paint.bump, ackFrontendData, stripTerminalMouseModeControlSequencesForSession }, sessionId, term);
+    bumpPaintStat: paint.bump, ackFrontendData, writeTerminalChunk, stripTerminalMouseModeControlSequencesForSession }, sessionId, term);
 }
 
 // The initial replay submits separately from the pump. Run that actual

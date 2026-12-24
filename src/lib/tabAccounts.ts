@@ -3,7 +3,7 @@ import { emitTo, listen } from "@tauri-apps/api/event";
 import { getAllWindows } from "@tauri-apps/api/window";
 import {
   focusWindow, getCliLaunchTokens, getWindowTabIndex, listCliAccountHomes, listCliAccounts, OPEN_DASHBOARD_EVENT,
-  type CliAccountHomeStatus, type CliLaunchTokenStatus, type SwitchableCliProvider, type WindowAccountManagementSubscription,
+  type CliAccountHomeStatus, type CliLaunchTokenStatus, type CliProvider, type SwitchableCliProvider, type WindowAccountManagementSubscription,
 } from "./ipc";
 import { MAIN_WINDOW_LABEL, windowLabel } from "./windowContext";
 import { useUiStore } from "../stores/uiStore";
@@ -18,7 +18,7 @@ export const LauncherCoveredContext = createContext(false);
 const ACCOUNT_LIST_CHANGED = "tab-account-evidence-updated";
 
 export type AccountManagementSection = {
-  provider: SwitchableCliProvider;
+  provider: CliProvider;
   profileId?: string;
   recentProfileIdAtOpen?: string;
 };

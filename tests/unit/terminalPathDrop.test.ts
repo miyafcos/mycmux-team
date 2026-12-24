@@ -4,6 +4,8 @@ const mocks = vi.hoisted(() => ({ isDirectory: vi.fn(), write: vi.fn() }));
 vi.mock("../../src/lib/ipc", () => ({ isDirectory: mocks.isDirectory, writeToSession: mocks.write }));
 import { handleTerminalPathDrop } from "../../src/components/terminal/terminalPathDrop";
 import { useComposerStore } from "../../src/stores/composerStore";
+import { usePaneMetadataStore } from "../../src/stores/paneMetadataStore";
+import { useWorkspaceListStore } from "../../src/stores/workspaceListStore";
 
 let pane: HTMLDivElement, target: HTMLSpanElement;
 beforeEach(() => {
@@ -32,6 +34,30 @@ describe("C1a-B08 native file drops", () => {
     expect.soft(mocks.write).not.toHaveBeenCalled();
     expect(mocks.isDirectory).not.toHaveBeenCalled();
   });
+  it("keeps the next draft editable while a normal send awaits confirmation", async () => {
+    conversation();
+    const owner = Symbol();
+    const store = useComposerStore.getState();
+    store.setPendingSend("drop-session", owner, "drafting");
+    try {
+      await handleTerminalPathDrop(["D:/memo.txt"], target);
+      expect(useComposerStore.getState().draftBySession["drop-session"]).toBe('"D:/memo.txt" ');
+      expect(mocks.write).not.toHaveBeenCalled();
+    } finally {
+      store.setPendingSend("drop-session", owner, false);
+    }
+  });
+  it("ignores a file dropped into a conversation during tab termination", async () => {
+    conversation();
+    useComposerStore.setState({ closingSessions: new Set(["drop-session"]) });
+    try {
+      await handleTerminalPathDrop(["D:/file.txt"], target);
+      expect(useComposerStore.getState().draftBySession).toEqual({});
+      expect(mocks.write).not.toHaveBeenCalled();
+    } finally {
+      useComposerStore.setState({ closingSessions: new Set() });
+    }
+  });
   it("adds a directory as a draft path without cd, Enter, or a directory probe", async () => {
     conversation(); mocks.isDirectory.mockResolvedValue(true);
     await handleTerminalPathDrop(["C:\\folder name"], target);
@@ -44,6 +70,34 @@ describe("C1a-B08 native file drops", () => {
     await handleTerminalPathDrop(["C:\\file.txt"], pane);
     expect.soft(useComposerStore.getState().draftBySession["drop-session"]).toBe('"C:/file.txt" ');
     expect(mocks.write).not.toHaveBeenCalled();
+  });
+  it.each([
+    ["file", "/Users/sample/資料\\メモ.txt"],
+    ["directory", "/home/sample/作業\\記録"],
+  ])("preserves a literal backslash in a POSIX %s dropped on a terminal", async (kind, path) => {
+    mocks.isDirectory.mockResolvedValue(kind === "directory");
+    await handleTerminalPathDrop([path], target);
+    expect(mocks.isDirectory).toHaveBeenCalledExactlyOnceWith(path);
+    expect(mocks.write).toHaveBeenCalledExactlyOnceWith(
+      "drop-session", kind === "directory" ? `cd "${path}"\r` : `"${path}" `,
+    );
+  });
+  it.each(["terminal", "conversation"])("preserves POSIX names in a multiple-file drop on a %s", async mode => {
+    if (mode === "conversation") conversation();
+    const paths = ["/Users/sample/資料\\メモ.txt", "/Users/sample/続き 2.txt"];
+    await handleTerminalPathDrop(paths, target);
+    const expected = `"${paths[0]}" "${paths[1]}" `;
+    if (mode === "conversation") {
+      expect(useComposerStore.getState().draftBySession["drop-session"]).toBe(expected);
+      expect(mocks.write).not.toHaveBeenCalled();
+    } else {
+      expect(mocks.write).toHaveBeenCalledExactlyOnceWith("drop-session", expected);
+    }
+    expect(mocks.isDirectory).not.toHaveBeenCalled();
+  });
+  it("normalizes Windows drive and UNC paths on a terminal", async () => {
+    await handleTerminalPathDrop(["c:\\folder\\file.txt", "\\\\server\\share\\file two.txt"], target);
+    expect(mocks.write).toHaveBeenCalledExactlyOnceWith("drop-session", '"c:/folder/file.txt" "//server/share/file two.txt" ');
   });
   it("preserves terminal file path quoting and spacing under a fallback or terminal view", async () => {
     await handleTerminalPathDrop(["C:\\file one.txt", "D:\\file two.txt"], target);
@@ -65,6 +119,57 @@ describe("C1a-B08 native file drops", () => {
     await handleTerminalPathDrop([], target);
     expect(mocks.write).not.toHaveBeenCalled();
     expect(mocks.isDirectory).not.toHaveBeenCalled();
+  });
+});
+
+describe("a folder dropped on a terminal that runs an agent", () => {
+  const initialWorkspaces = useWorkspaceListStore.getState().workspaces;
+  beforeEach(() => mocks.isDirectory.mockResolvedValue(true));
+  afterEach(() => {
+    usePaneMetadataStore.setState({ metadata: {}, volatileMetadata: {} });
+    useWorkspaceListStore.setState({ workspaces: initialWorkspaces });
+  });
+  const declare = (tab: Record<string, unknown>) => useWorkspaceListStore.setState({
+    workspaces: [{ id: "w", panes: [{ id: "p", tabs: [{ id: "t", sessionId: "drop-session", ...tab }] }] }] as never,
+  });
+  const observe = (liveAgentKind: string | null, liveAgentObservationKnown = true) => usePaneMetadataStore.setState({
+    volatileMetadata: { "drop-session": { liveAgentKind, ptyAlive: true, liveAgentObservationKnown } },
+  });
+  const drop = async () => {
+    await handleTerminalPathDrop(["C:\\folder name"], target);
+    return mocks.write.mock.calls[0]?.[1];
+  };
+
+  it.each(["claude", "codex", "claude-codex", "antigravity", "grok"])("inserts only the path while %s is observed", async kind => {
+    observe(kind);
+    expect(await drop()).toBe('"C:/folder name" ');
+  });
+
+  it.each([
+    ["a declared agent kind", { agentKind: "codex" }],
+    ["an agent command", { commandArgv: ["C:\\tools\\grok.exe"] }],
+    ["a launcher target", { launchEnv: { MYCMUX_LAUNCH_TARGET: "agy" } }],
+  ])("inserts only the path for %s that has not been observed yet", async (_name, tab) => {
+    declare(tab);
+    expect(await drop()).toBe('"C:/folder name" ');
+  });
+
+  it("keeps the saved agent kind when the observation is unknown", async () => {
+    declare({ agentKind: "claude" });
+    observe(null, false);
+    expect(await drop()).toBe('"C:/folder name" ');
+  });
+
+  it("changes directory again after the agent has returned to the shell", async () => {
+    declare({ agentKind: "claude" });
+    observe(null);
+    expect(await drop()).toBe('cd "C:/folder name"\r');
+  });
+
+  it("keeps the saved kind of an agent that process detection cannot see", async () => {
+    declare({ agentKind: "cursor" });
+    observe(null);
+    expect(await drop()).toBe('"C:/folder name" ');
   });
 });
 

@@ -1,5 +1,5 @@
 import { Fragment } from "react";
-import type { ReactNode } from "react";
+import type { CSSProperties, ReactNode } from "react";
 import "./MarkdownView.css";
 
 import { parseMarkdown, type MdBlock, type MdInline } from "./markdownModel";
@@ -18,7 +18,12 @@ function InlineContent({ inline, context, linksEnabled = true }: { inline: reado
   });
 }
 
-function MarkdownBlock({ block, context }: { block: MdBlock; context: DashboardLinkContext | null }) {
+/**
+ * `listStart`: a mark only the conversation view passes. With it an ordered list keeps the number it starts at and
+ * says how many digits its widest number has, for the gutter (`--trial-ol-digits`); without it the markup is what
+ * the dashboard has always drawn.
+ */
+export function MarkdownBlock({ block, context, listStart = false }: { block: MdBlock; context: DashboardLinkContext | null; listStart?: boolean }) {
   switch (block.type) {
     case "heading": {
       const Tag = (`h${block.level}` as "h1" | "h2" | "h3" | "h4" | "h5" | "h6");
@@ -26,7 +31,7 @@ function MarkdownBlock({ block, context }: { block: MdBlock; context: DashboardL
     }
     case "paragraph": return <p className="cmux-dashboard-markdown-paragraph"><InlineContent inline={block.inline} context={context} /></p>;
     case "list": {
-      return <MarkdownList block={block} context={context} />;
+      return <MarkdownList block={block} context={context} listStart={listStart} />;
     }
     case "code": return <pre className="cmux-dashboard-markdown-code"><code><DashboardLinkedText text={block.text} context={context} /></code></pre>;
     case "quote": return <blockquote className="cmux-dashboard-markdown-quote"><InlineContent inline={block.inline} context={context} /></blockquote>;
@@ -40,13 +45,15 @@ function MarkdownBlock({ block, context }: { block: MdBlock; context: DashboardL
   }
 }
 
-function MarkdownList({ block, context }: { block: Extract<MdBlock, { type: "list" }>; context: DashboardLinkContext | null }) {
+function MarkdownList({ block, context, listStart }: { block: Extract<MdBlock, { type: "list" }>; context: DashboardLinkContext | null; listStart: boolean }) {
   const Tag = block.ordered ? "ol" : "ul";
-  return <Tag className={`cmux-dashboard-markdown-list${block.items.some((item) => item.checked !== null) ? " is-checklist" : ""}`}>
+  const numbered = listStart && block.ordered
+    ? { start: block.start, style: { "--trial-ol-digits": String((block.start ?? 1) + block.items.length - 1).length } as CSSProperties } : {};
+  return <Tag className={`cmux-dashboard-markdown-list${block.items.some((item) => item.checked !== null) ? " is-checklist" : ""}`} {...numbered}>
     {block.items.map((item, index) => <li key={index} className={item.checked === null ? undefined : "cmux-dashboard-markdown-checkitem"}>
       {item.checked === null ? null : <span className={`cmux-dashboard-markdown-check ${item.checked ? "is-checked" : ""}`} role="img" aria-label={item.checked ? "完了" : "未完了"}>{item.checked ? "✓" : ""}</span>}
       <InlineContent inline={item.inline} context={context} />
-      {item.children.map((child, childIndex) => <MarkdownList key={childIndex} block={child} context={context} />)}
+      {item.children.map((child, childIndex) => <MarkdownList key={childIndex} block={child} context={context} listStart={listStart} />)}
     </li>)}
   </Tag>;
 }

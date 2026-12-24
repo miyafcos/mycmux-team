@@ -1,21 +1,31 @@
 import type { ArchiveItem } from "../../lib/livebrief";
 import type { TranscriptHistoryReader } from "../../stores/transcriptHistoryStore";
 
+// Claude can add two initial newlines and a newline after the closing tag.
+// Match only those delimiters; whitespace inside the paste belongs to the user.
+const PASTE_START = /^(?:\r?\n\r?\n)?<pasted_content id="([^"<>\s]+)">\r?\n/;
+export const PASTE_END = /\r?\n<\/pasted_content id="([^"<>\s]+)">(?:\r?\n)?$/;
+
 // Presentation only. Receipt matching and navigation must keep the original
 // markers, paths and paste tags, including the numbering chosen by the agent.
 export function visibleUserText(item: Pick<ArchiveItem, "text" | "bodyRef" | "wrappedPaste">, hidden: ReadonlySet<number> = new Set()): string {
   let rest = item.text, prefix = "", index = 0;
   for (;;) {
-    const marker = /^\[Image #\d+\](?: |(?=\n)|$)/.exec(rest);
+    const marker = /^\[Image #\d+\](?: |(?=\r?\n)|$)/.exec(rest);
     if (!marker) break;
     if (!hidden.has(index)) prefix += marker[0];
     rest = rest.slice(marker[0].length);
     index++;
   }
-  const wrapped = /^(?:\n\n)?<pasted_content id="([^"<>\s]+)">\n([\s\S]*)\n<\/pasted_content id="\1">$/.exec(rest);
-  if (wrapped && !item.bodyRef) rest = wrapped[2];
-  else if (item.bodyRef && item.wrappedPaste) {
-    rest = rest.replace(/^(?:\n\n)?<pasted_content id="[^"<>\s]+">\n/, "");
+  const opening = PASTE_START.exec(rest);
+  if (opening) {
+    const body = rest.slice(opening[0].length);
+    if (item.bodyRef) {
+      if (item.wrappedPaste) rest = body;
+    } else {
+      const closing = PASTE_END.exec(body);
+      if (closing && closing[1] === opening[1]) rest = body.slice(0, closing.index);
+    }
   }
   return prefix + rest;
 }

@@ -40,6 +40,7 @@
 .ad-service > span { display:flex; align-items:center; gap:8px; margin-bottom:3px; }
 .ad-service strong { font-size:var(--cmux-font-size-md); }
 .ad-service small { text-align:left; line-height:1.5; }
+.ad-service-scope { font-size:var(--cmux-font-size-xs); color:var(--cmux-text-tertiary); margin:0 8px; line-height:1.5; }
 .ad-service-mark { display:inline-flex; align-items:center; vertical-align:middle; flex:none; }
 .ad-home, .ad-folder { display:flex; gap:7px; align-items:center; border:0 !important; background:transparent !important; text-align:left; width:100%; margin:4px 0; }
 .ad-home code { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }

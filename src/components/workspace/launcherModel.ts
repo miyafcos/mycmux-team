@@ -63,7 +63,28 @@ export interface LauncherCommandItem {
 
 export type LauncherSavedItem = { kind: "saved"; entry: SavedClaudeLaunch; label: string };
 
-export type LauncherItem = LauncherLaunchItem | LauncherDirItem | LauncherResumeItem | LauncherCommandItem | LauncherSavedItem;
+/** A CLI whose records the session list cannot read: the row asks the CLI for its own last conversation. */
+export interface LauncherContinueItem {
+  kind: "continue";
+  /** `MYCMUX_LAUNCH_TARGET` both launchers dispatch on. */
+  target: "grok-resume" | "agy-resume";
+  /** The service visibility switch this row follows. */
+  service: "grok" | "agy";
+  /** agy has no tracked session kind. */
+  agentKind?: "grok";
+  label: string;
+  preview: string;
+  iconKind: string;
+}
+
+export function continueItems(): LauncherContinueItem[] {
+  return [
+    { kind: "continue", target: "grok-resume", service: "grok", agentKind: "grok", label: "Grok", preview: S.continuePreview, iconKind: "grok" },
+    { kind: "continue", target: "agy-resume", service: "agy", label: "agy", preview: S.continuePreview, iconKind: "antigravity" },
+  ];
+}
+
+export type LauncherItem = LauncherLaunchItem | LauncherDirItem | LauncherResumeItem | LauncherContinueItem | LauncherCommandItem | LauncherSavedItem;
 
 /** Separate from the agent catalog: no service visibility or model choices. */
 export function terminalLaunchItem(): LauncherLaunchItem {
@@ -93,17 +114,6 @@ export function cycleChoice(current: string, choices: readonly string[], step: 1
 }
 
 /**
- * Chip labels for the rows whose catalog name overflows 240px. Everything else
- * falls back to the catalog label with a trailing " (Web)" removed — the Web
- * section heading already says it.
- */
-const SHORT_LABELS: Record<string, string> = {
-  "claude-codex": "claude-codex",
-  agy: "agy",
-  grok: "Grok",
-};
-
-/**
  * Which mark a row gets. The web rows borrow the CLI marks where the vendor is
  * the same; Antigravity keeps its own, so `web-gemini` gets the Gemini spark
  * rather than the arch.
@@ -125,8 +135,9 @@ const ICON_KINDS: Record<string, string> = {
   ),
 };
 
+/** The Web section heading already says " (Web)". */
 export function shortLabel(entry: AgentCatalogEntry): string {
-  return SHORT_LABELS[entry.target] ?? entry.label.replace(/\s*\(Web\)$/, "");
+  return entry.label.replace(/\s*\(Web\)$/, "");
 }
 
 export function launchItems(): LauncherLaunchItem[] {

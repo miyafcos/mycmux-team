@@ -1,7 +1,7 @@
 import { listen } from "@tauri-apps/api/event";
 import { codexRestoreNoticeEpoch, invalidateCodexRestoreNotice, publishCodexRestoreNoticeEpoch, ptyExitConfirmed } from "./codexRestoreLifecycle";
 import { getPtyMetadataSnapshot, onPtyExit, type PtyMetadata } from "./ipc";
-import { usePaneMetadataStore } from "../stores/paneMetadataStore";
+import { cliHasExited, usePaneMetadataStore } from "../stores/paneMetadataStore";
 import { agentSessionIdentityKey, useWorkspaceListStore } from "../stores/workspaceListStore";
 import { confirmAgentSessionClear } from "./agentSessionClearGuard";
 import { isShellProcess } from "./notificationStatus";
@@ -69,8 +69,10 @@ export function connectLiveAgentHydration(loaded: Promise<unknown>): () => void 
     publishCodexRestoreNoticeEpoch(id, epoch);
     liveRevisions.set(id, (liveRevisions.get(id) ?? 0) + 1);
     const ended = ptyExitConfirmed(id, epoch);
+    // Keep a reattached row at "exited" until the monitor's next observation.
+    const liveAgentSeen = !ended && cliHasExited(id) ? true : undefined;
     usePaneMetadataStore.setState(state => ({ volatileMetadata: { ...state.volatileMetadata,
-      [id]: { liveAgentKind: null, ptyAlive: epoch !== null && !ended, liveAgentObservationKnown: ended } } }));
+      [id]: { liveAgentKind: null, ptyAlive: epoch !== null && !ended, liveAgentObservationKnown: ended, liveAgentSeen } } }));
   };
   const lifecycleReady = Promise.all([
     listen<{ session_id: string }>("codex-restore-invalidated", event => {
@@ -133,12 +135,44 @@ export function connectLiveAgentHydration(loaded: Promise<unknown>): () => void 
   };
 }
 
+/** An agent's tool can be the foreground process, so a shell there does not mean the pane is at its prompt. */
+export function paneProcessIsShell(meta: PtyMetadata): boolean | undefined {
+  if (meta.agent_active === true || normalizeDisplayAgentKind(meta.live_agent_kind) !== null) return false;
+  return isShellProcess(meta.process_name ?? undefined);
+}
+
+// The terminal agy was last seen running in, as session id to PTY epoch.
+const agyTerminals = new Map<string, number | undefined>();
+
+/**
+ * Whether the conversation saved on this tab is no longer the one to resume.
+ * That is so once the pane has stayed a plain shell, or has stayed on an agent
+ * that has no resume of its own. An agy tab keeps a mark, so a restart can
+ * still say what was running there. A shell removes that mark only where agy
+ * was seen: a restored tab starts as a shell or the launcher menu.
+ */
+export function observeSavedConversation(meta: PtyMetadata, processIsShell: boolean | undefined, agentActive: boolean): boolean {
+  const liveKind = normalizeDisplayAgentKind(meta.live_agent_kind);
+  const replaced = liveKind === "antigravity" || liveKind === "hermes" || liveKind === "omp";
+  const waiting = usePaneMetadataStore.getState().metadata[meta.session_id]?.agentStatus === "waiting";
+  const cleared = confirmAgentSessionClear(meta.session_id,
+    replaced || processIsShell, !replaced && agentActive, !replaced && waiting);
+  const agyLeft = cleared && agyTerminals.has(meta.session_id)
+    && agyTerminals.get(meta.session_id) === meta.session_epoch;
+  if (liveKind === "antigravity") {
+    agyTerminals.set(meta.session_id, meta.session_epoch);
+    useWorkspaceListStore.getState().setTabLastProcess(meta.session_id, "agy");
+  } else if (liveKind !== null || agyLeft) {
+    useWorkspaceListStore.getState().setTabLastProcess(meta.session_id, undefined);
+  }
+  return cleared;
+}
+
 export function applyPtyMetadata(meta: PtyMetadata): void {
   if (!currentOwner(meta)) return;
-  const foregroundIsShell = isShellProcess(meta.process_name ?? undefined);
   const liveKind = normalizeDisplayAgentKind(meta.live_agent_kind);
   const agentActive = meta.agent_active === true || liveKind !== null;
-  const processIsShell = agentActive ? false : foregroundIsShell;
+  const processIsShell = paneProcessIsShell(meta);
   if (!meta.process_name && !liveKind && meta.live_agent_kind !== undefined) {
     liveRevisions.set(meta.session_id, (liveRevisions.get(meta.session_id) ?? 0) + 1);
     usePaneMetadataStore.getState().setVolatileMetadata(meta.session_id, { ptyAlive: true, liveAgentObservationKnown: false });
@@ -146,11 +180,11 @@ export function applyPtyMetadata(meta: PtyMetadata): void {
   // Display identity never depends on winning a persistence/session-id claim.
   const resumeActive = meta.agent_session_trusted !== false && agentActive && (meta.agent_kind === "claude" || meta.agent_kind === "claude-codex"
     || meta.agent_kind === "codex" || meta.agent_kind === "grok")
-    && (meta.live_agent_kind === undefined || liveKind === meta.agent_kind);
+    && (meta.live_agent_kind === undefined || liveKind === meta.agent_kind
+      || (meta.agent_session_trusted === true && meta.agent_kind === "claude-codex" && liveKind === "claude"));
   const paneMetadataStore = usePaneMetadataStore.getState();
   const workspaceListStore = useWorkspaceListStore.getState();
-  const clearSuppressed = paneMetadataStore.metadata[meta.session_id]?.agentStatus === "waiting";
-  if (confirmAgentSessionClear(meta.session_id, processIsShell, agentActive, clearSuppressed)) {
+  if (observeSavedConversation(meta, processIsShell, agentActive)) {
     paneMetadataStore.clearAgentSessionId(meta.session_id);
     paneMetadataStore.clearClaudeSessionId(meta.session_id);
     // Also clear the persisted Pane/Tab fields so the next save doesn't

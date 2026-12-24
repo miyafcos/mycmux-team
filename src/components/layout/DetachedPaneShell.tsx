@@ -26,18 +26,22 @@ import { buildTerminalPaneLaunch } from "../../lib/terminalPaneLaunch";
 import { buildThemeVars } from "./themeVars";
 import { isMacPlatform } from "../../lib/keybindings";
 import { closePreparedTrialWindow, closeWindowWorkspacesAndDestroy, prepareTrialWindowClose } from "./SocketListener";
-import { agentWireTrialBoot, cancelTrialClose, trialClosePresentation } from "../../lib/agentWireProduct";
+import { agentWireTrialBoot, cancelPreparedTrialClose, trialClosePresentation } from "../../lib/agentWireProduct";
 import { useThemeStore } from "../../stores/themeStore";
 import { useUiStore } from "../../stores/uiStore";
 import { isRecoverablePaneSend, useComposerStore } from "../../stores/composerStore";
 import { useToastStore } from "../../stores/toastStore";
+import {
+  beginTrialClose, clearClosingNotice, endTrialClose, showTabClosingNotice, turnAwayTrialClose,
+} from "../../stores/closingNoticeStore";
 import "../composer/composer.css";
 import { getAgent, getDefaultAgent } from "../../lib/agents";
 import type { SaveEditableArtifactResult } from "../../lib/ipc";
 import { requiresLauncherDispatch } from "../../lib/launcherDispatch";
 import { focusController, registerFocusReturnOwner } from "../../lib/focusController";
 import { useWorkspaceListStore } from "../../stores/workspaceListStore";
-import type { ArtifactDiscardConsent } from "../../stores/artifactDraftStore";
+import { hasDirtyArtifactDrafts, type ArtifactDiscardConsent } from "../../stores/artifactDraftStore";
+import { windowHasUnsentDrafts } from "../../lib/tearout/dockDrafts";
 import { confirmPaneClose } from "../../lib/paneCloseConfirmation";
 import { isRestorableTab } from "../../lib/tabLifecycle";
 import { tearoutStrings } from "./tearoutStrings";
@@ -324,19 +328,35 @@ export default function DetachedPaneShell({ workspace }: { workspace: DetachedWo
   const closePane = async () => {
     if (closing) return;
     setClosing(true);
+    // The window's X, Alt+F4 and the taskbar hold the same mark (C3 R0 review R3-1): a close begun one
+    // way is not prepared, asked or cancelled by a request the other way.
+    let trialMark: number | undefined;
     try {
       const approvedDrafts: ArtifactDiscardConsent = new Set();
       if (agentWireTrialBoot()) {
+        trialMark = beginTrialClose();
+        if (trialMark === undefined) {
+          turnAwayTrialClose();
+          return;
+        }
         const plan = await prepareTrialWindowClose();
         if (!plan) return;
+        // Words shown below are taken down unless the window went (C3 R0 review Q-2); only these words
+        // (review R2-1).
+        let wordsUp: number | undefined;
         try {
           const { panes, targetLabels } = trialClosePresentation(
             plan, useWorkspaceListStore.getState().workspaces, { kind: "window" },
           );
-          if (!await confirmPaneClose(panes, "pane", { targetLabels, closingWindow: true, approvedDrafts })) return;
-          await closePreparedTrialWindow(plan, approvedDrafts);
+          if ((targetLabels.length || hasDirtyArtifactDrafts() || windowHasUnsentDrafts()) && !await confirmPaneClose(panes, "pane",
+            { targetLabels, closingWindow: true, approvedDrafts })) return;
+          // As on a window's X, say what is happening while the tabs are stopped, in the words of the
+          // confirmation just answered. A window with nothing to stop asks nothing and shows nothing.
+          if (targetLabels.length) wordsUp = showTabClosingNotice();
+          if (await closePreparedTrialWindow(plan, approvedDrafts)) wordsUp = undefined;
         } finally {
-          await cancelTrialClose(plan.operation).catch(() => {});
+          if (wordsUp !== undefined) clearClosingNotice(wordsUp);
+          await cancelPreparedTrialClose(plan);
         }
         return;
       }
@@ -346,6 +366,7 @@ export default function DetachedPaneShell({ workspace }: { workspace: DetachedWo
       setError(tearoutStrings.failed);
       console.warn("[tearout] close failed", reason);
     } finally {
+      endTrialClose(trialMark);
       setClosing(false);
     }
   };

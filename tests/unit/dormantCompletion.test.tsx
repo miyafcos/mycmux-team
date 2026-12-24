@@ -152,6 +152,20 @@ describe("the dormant conversation display", () => {
       attentionBySession: useSessionAttentionStore.getState().attentionBySession, seenAttentionByTab: new Map(),
       stallsBySession: {}, lastLogBySession: {}, lastLogAtBySession: {}, doneMarkByTab: new Map(), hasTerminalBuffer: () => false, now: 1000 })[0];
   }
+  it("marks a saved conversation as loading without a sentence and keeps the failure alert", async () => {
+    let fail!: (reason: Error) => void;
+    ipc.getAgentDormancyRecord.mockReturnValueOnce(new Promise((_, reject) => { fail = reject; }));
+    await act(async () => { root.render(<ChatColumn card={card()} events={[]} now={1000} active pinned={false} dragging={false}
+      dropPreview={false} motion={null} targetEventId={null} targetEventRequest={0} syntheticSource={null}
+      onActivate={vi.fn()} onTogglePin={vi.fn()} onClose={vi.fn()} onFocusComposer={vi.fn()} onJump={vi.fn()} onReorderKeyDown={vi.fn()} />); });
+    const status = container.querySelector('.cmux-dashboard-chat-column-body > [role="status"]')!;
+    expect(status.querySelector("svg")).not.toBeNull();
+    expect.soft(status.textContent).toBe("");
+    expect.soft(status.querySelector("[title]")).toBeNull();
+    await act(async () => fail(new Error("missing")));
+    expect(status.isConnected).toBe(false);
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain("保存した会話を開けませんでした: Error: missing");
+  });
   it("reads saved replies and exposes the existing resume callback with the process-ended wording", async () => {
     const events = mergeWebPaneTurns([], [{ role: "user", text: "Please inspect" }, { role: "assistant", text: "Saved reply" }], "tab", 1000);
     ipc.getAgentDormancyRecord.mockResolvedValue({ events, telemetryHealth: "ended" });

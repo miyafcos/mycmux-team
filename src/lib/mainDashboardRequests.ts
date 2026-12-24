@@ -1,6 +1,6 @@
 import { emitTo, listen } from "@tauri-apps/api/event";
 import {
-  type SwitchableCliProvider, layoutPublicationId, OPEN_DASHBOARD_EVENT, publishWindowAccountManagementReady,
+  type CliProvider, type SwitchableCliProvider, layoutPublicationId, OPEN_DASHBOARD_EVENT, publishWindowAccountManagementReady,
   readWindowAccountManagementDocument, WINDOW_PUBLISHER_REPLACED_ERROR, type OpenDashboardTarget,
 } from "./ipc";
 import { isDashboardSpecialColumn, useDashboardViewStore } from "../stores/dashboardViewStore";
@@ -144,7 +144,7 @@ function finishAccountManagementRequest(requestId: string, reason: "opened" | "r
   }
 }
 
-export function accountManagementSectionRendered(provider: SwitchableCliProvider) {
+export function accountManagementSectionRendered(provider: CliProvider) {
   const listener = managementListener;
   if (!listener) return;
   for (const [requestId, request] of listener.requests) {

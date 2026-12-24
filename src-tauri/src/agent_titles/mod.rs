@@ -73,10 +73,34 @@ const ADAPTERS: &[Adapter] = &[
         capabilities: TitleCapabilities {
             session_title: false,
         },
-        locate: |_| None,
+        locate: locate_grok,
+        // Names come from the shared event adapter; grok stores no title to read.
         read: |_| Evidence::default(),
     },
 ];
+fn locate_grok(request: &TitleRequest) -> Option<PathBuf> {
+    use crate::{agent_home_roots, cli_accounts::CliProvider};
+    let session = request.agent_session_id.as_deref().filter(|id| valid_session(id))?;
+    let roots = if request.tab_id.is_empty() {
+        agent_home_roots::all(CliProvider::Grok)
+    } else {
+        agent_home_roots::for_tab(CliProvider::Grok, &request.tab_id).ok()?
+    };
+    locate_grok_in_roots(&roots, session)
+}
+fn locate_grok_in_roots(roots: &[crate::agent_home_roots::RecordRoot], session: &str) -> Option<PathBuf> {
+    use crate::agent_home_roots::{find_unique_with_global, record_path_allowed};
+    let modified = |path: &Path| std::fs::metadata(path).and_then(|meta| meta.modified()).ok();
+    find_unique_with_global(roots, crate::cli_accounts::CliProvider::Grok, session,
+        // <root>/<cwd group>/<id>/updates.jsonl. Looked up directly so a name poll does not
+        // walk every conversation of the shared home; account homes are still walked.
+        |root| std::fs::read_dir(root).into_iter().flatten().flatten()
+            .map(|group| group.path().join(session).join("updates.jsonl"))
+            .filter(|path| record_path_allowed(path) && path.is_file())
+            .collect(),
+        |candidate, previous| modified(candidate) >= modified(previous))
+        .ok().flatten().map(|(_, path)| path)
+}
 pub fn capabilities(kind: &str) -> TitleCapabilities {
     ADAPTERS
         .iter()

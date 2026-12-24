@@ -1,3 +1,4 @@
+import { captureTearoutPetHistory } from "./pets";
 import { flushSync } from "react-dom";
 import type { PaneDragItem } from "../../stores/paneDragStore";
 import { useWorkspaceListStore } from "../../stores/workspaceListStore";
@@ -8,6 +9,7 @@ import { restoreTearoutGroup, restoreTearoutSource } from "./model";
 export function captureLegacyTearoutSource(item: PaneDragItem): (transferId: string) => void {
   const list = useWorkspaceListStore.getState(), ui = useUiStore.getState();
   const source = list.getWorkspace(item.workspaceId);
+  const restorePetHistory = captureTearoutPetHistory(list.workspaces);
   const index = list.workspaces.findIndex(ws => ws.id === item.workspaceId);
   const selection = { workspace: list.activeWorkspaceId, session: ui.activePaneId, zoom: ui.zoomedPaneId,
     remembered: list.lastActivePaneByWorkspace[item.workspaceId] };
@@ -25,6 +27,7 @@ export function captureLegacyTearoutSource(item: PaneDragItem): (transferId: str
     }) });
     flushSync(() => {
       current._replaceWorkspaces(next);
+      restorePetHistory();
       useWorkspaceListStore.setState(state => {
         const remembered = { ...state.lastActivePaneByWorkspace }; delete remembered[transferId];
         if (selection.remembered) remembered[source.id] = selection.remembered; else delete remembered[source.id];

@@ -31,11 +31,15 @@ function wrapperAttach(createSession: (...args: any[]) => Promise<unknown>, id: 
     recoveryLaunch: null, launchParamsRef: { current: {} }, buildLaunchRequest: () => ({ command: "shell", args: [] }),
     createSession, restoreConfirmed: false, ackBatch: vi.fn(), enqueueFrontendBatch: vi.fn(),
     getSessionChannelId: () => 7, ownedChannelId: undefined, streamHealth: { attached: vi.fn() },
-    frontendChannelReady: false, term: null, registerReadAuthority: vi.fn(),
+    frontendChannelReady: false, firstSpawnRead: false, isContainerWritable: () => true,
+    term: null, registerReadAuthority: vi.fn(),
     consumeCodexRestoreReason: vi.fn(), consumeHandoffLaunchEnv: vi.fn(),
     lastSentCols: 0, lastSentRows: 0, terminalSizeCache: new Map(), resizeSession: async () => {},
     frontendVisible: null, refreshFrontendVisible: vi.fn(), terminalScrollbackResyncNeeded: new Set(),
-    syncDroppedBatchScrollbackIfNeeded: async () => {}, scheduleFrontendResync: vi.fn(), ...extra,
+    syncDroppedBatchScrollbackIfNeeded: async () => {}, scheduleFrontendResync: vi.fn(),
+    // R1: the attach's size send waits for the refit hold of a terminal coming back from the cache.
+    replayFitHold: null, releaseReplayFitHold: vi.fn(), fittedTerminals: new WeakSet(), sizeSendSerial: 0,
+    recoveryRedrawInFlight: null, ...extra,
   };
   return new Function("scope", "with (scope) { " + code + "; return attachFrontendChannel; }")(scope) as (cols: number, rows: number) => Promise<void>;
 }

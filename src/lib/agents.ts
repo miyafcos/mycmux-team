@@ -89,7 +89,7 @@ export const BUILT_IN_AGENTS: AgentDefinition[] = [
   },
   {
     id: "codex",
-    name: "Codex CLI",
+    name: "Codex",
     description: "OpenAI coding agent",
     command: "codex",
     args: ["--no-alt-screen"],
@@ -98,7 +98,7 @@ export const BUILT_IN_AGENTS: AgentDefinition[] = [
   },
   {
     id: "grok",
-    name: "Grok Build",
+    name: "Grok",
     description: "xAI coding agent",
     command: "grok",
     args: ["--no-alt-screen"],

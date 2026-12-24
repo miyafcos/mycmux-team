@@ -57,6 +57,12 @@ fn save(runtime: &Path, day: &str, mime: &str, data: &str) -> Result<String, Str
     let folder = child_directory(&root, day)?;
     let path = folder.join(format!("{}.{ext}", uuid::Uuid::new_v4().simple()));
     let text = path.to_str().filter(|s| !s.chars().any(char::is_control)).ok_or(BAD_FOLDER)?;
+    let expected = runtime.canonicalize().map_err(io_error)?.join("attachments").join(day);
+    write_image(&path, &expected, &bytes)?;
+    Ok(text.to_owned())
+}
+
+fn write_image(path: &Path, expected: &Path, bytes: &[u8]) -> Result<(), String> {
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -64,14 +70,24 @@ fn save(runtime: &Path, day: &str, mime: &str, data: &str) -> Result<String, Str
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    let expected = runtime.canonicalize().map_err(io_error)?.join("attachments").join(day);
-    let mut file = options.open(&path).map_err(io_error)?;
-    if path.canonicalize().map_err(io_error)?.parent() != Some(expected.as_path()) {
-        return Err(BAD_FOLDER.into());
+    let mut file = options.open(path).map_err(io_error)?;
+    let error = match path.canonicalize() {
+        Ok(actual) if actual.parent() == Some(expected) => {
+            file.write_all(bytes).map_err(io_error)?;
+            return file.sync_all().map_err(io_error);
+        }
+        Ok(_) => BAD_FOLDER.to_owned(),
+        Err(error) => io_error(error),
+    };
+    // create_new succeeded, but the parent changed or could not be verified.
+    // Close our empty file before removing it, including on Windows.
+    drop(file);
+    if let Err(error) = fs::remove_file(path) {
+        if error.kind() != std::io::ErrorKind::NotFound {
+            return Err(io_error(error));
+        }
     }
-    file.write_all(&bytes).map_err(io_error)?;
-    file.sync_all().map_err(io_error)?;
-    Ok(text.to_owned())
+    Err(error)
 }
 
 #[tauri::command]
@@ -100,6 +116,21 @@ mod tests {
         assert_eq!(a.parent().unwrap(), root.join("attachments").join(DAY));
         assert_eq!(a.extension().unwrap(), "png");
         assert_eq!(fs::read(a).unwrap(), STANDARD.decode(PNG).unwrap());
+    }
+
+    #[test]
+    fn removes_only_the_new_file_when_the_day_folder_has_changed() {
+        // Simulate a redirected day folder after validation without a racy symlink swap.
+        let expected = tempfile::tempdir().unwrap();
+        let actual = tempfile::tempdir().unwrap();
+        let path = actual.path().join("image.png");
+        let day = expected.path().canonicalize().unwrap();
+        assert_eq!(write_image(&path, &day, b"data").unwrap_err(), BAD_FOLDER);
+        assert!(!path.exists());
+
+        fs::write(&path, b"existing").unwrap();
+        assert!(write_image(&path, &day, b"data").is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"existing");
     }
 
     #[test]

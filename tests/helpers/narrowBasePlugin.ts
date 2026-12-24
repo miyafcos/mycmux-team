@@ -12,9 +12,18 @@ export function narrowBasePlugin(): Plugin {
   const graphs = [
     { alias: "codex-base:", prefix: "/__codex_narrow_base__/", revision: NARROW_BASE },
     { alias: "codex-merge:", prefix: "/__codex_narrow_merge__/", revision: NARROW_CANDIDATE },
-  // Node's file URLs need a drive on Windows, including for these virtual modules.
-  ].map(graph => ({ ...graph, prefix: root.replaceAll("\\", "/") + graph.prefix,
-    files: new Set(execFileSync("git", ["ls-tree", "-r", "--name-only", graph.revision], { cwd: root, encoding: "utf8" }).trim().split("\n")) }));
+  // Node's file URLs need a drive on Windows, including for these virtual modules. The tree of a base is asked of
+  // Git only when a module of that base is first resolved, not when the plugin is built: vitest.config.ts builds it
+  // for the whole unit project, and a copy of the sources without .git must still run the tests that use no base
+  // (C3f1 stage review, round 2, F1B2-13).
+  ].map(graph => {
+    let listed: Set<string> | undefined;
+    return { ...graph, prefix: root.replaceAll("\\", "/") + graph.prefix,
+      get files() {
+        listed ??= new Set(execFileSync("git", ["ls-tree", "-r", "--name-only", graph.revision], { cwd: root, encoding: "utf8" }).trim().split("\n"));
+        return listed;
+      } };
+  });
   const shared = new Set(["src/lib/ipc.ts", "src/stores/paneMetadataStore.ts", "src/lib/windowContext.ts",
     // Detached parity compares the actual component's launch props. Use the
     // same renderer boundary in both graphs; no launch calculation is shared.

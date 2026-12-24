@@ -146,7 +146,9 @@ describe("content-free terminal progress diagnostics (P2)", () => {
 
   it("instruments real callbacks separately from timeout, ACK, and attach effects", () => {
     const source = readFileSync("src/components/terminal/XTermWrapper.tsx", "utf8");
-    const callbackStart = source.indexOf("writeTerm.write(rewrittenOutput, () => {");
+    const replay = readFileSync("src/components/terminal/terminalReplay.ts", "utf8");
+    expect(replay).toMatch(/term\.write\(data, \(\) => \{\s*queue\.shift\(\);\s*parsed\(\);\s*\}\);/);
+    const callbackStart = source.indexOf('writeTerminalChunk(writeTerm, rewrittenOutput, source === "history", () => {');
     expect(callbackStart).toBeGreaterThan(-1);
     const callbackEnd = source.indexOf("\n          });", callbackStart);
     expect(callbackEnd).toBeGreaterThan(callbackStart);

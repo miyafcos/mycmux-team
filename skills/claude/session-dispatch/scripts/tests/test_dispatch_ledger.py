@@ -647,7 +647,7 @@ def set_pane_tabs(panes, *tabs):
     write_lines(panes, [json.dumps({"panes": [{"tabs": list(tabs)}]})])
 
 
-def add_rollout(root, sid, started, *, cwd=BIND_CWD, preceding=(), source="cli"):
+def add_rollout(root, sid, started, *, cwd=BIND_CWD, preceding=(), source="cli", originator=None):
     local = started.astimezone()
     directory = root / f"{local:%Y}" / f"{local:%m}" / f"{local:%d}"
     directory.mkdir(parents=True, exist_ok=True)
@@ -658,6 +658,8 @@ def add_rollout(root, sid, started, *, cwd=BIND_CWD, preceding=(), source="cli")
     }
     if source is not None:
         meta["payload"]["source"] = source
+    if originator is not None:
+        meta["payload"]["originator"] = originator
     return write_lines(directory / f"rollout-{sid.lower()}.jsonl",
                        [json.dumps(row) for row in (*preceding, meta)])
 
@@ -1175,6 +1177,26 @@ def test_bind_compares_window_cwd_and_kind_of_unbound_peers(
     else:
         assert code == 0 and reply["wrote_fields"] == ["agent_session_id"]
         assert reply["agent_session_id"] == SESSION_A
+
+
+@pytest.mark.parametrize("originator", ["codex-tui", "mycmux-extra", "MyCmux"])
+def test_bind_ignores_only_exact_mycmux_originator_when_inferring(bind_ledger, bind_sources, capsys, originator):
+    _, codex, _ = bind_sources
+    add_rollout(codex, SESSION_A, BIND_SPAWN, originator=originator)
+    add_rollout(codex, SESSION_B, BIND_SPAWN + timedelta(seconds=3), originator="mycmux")
+    code, reply = run_bind(bind_ledger, capsys, "--find-session")
+    assert code == 0 and (reply["agent_session_id"], reply["bound_by"]) == (SESSION_A, "codex-rollout")
+
+
+def test_bind_mycmux_originator_requires_an_explicit_session_id(bind_ledger, bind_sources, capsys):
+    _, codex, _ = bind_sources
+    add_rollout(codex, SESSION_A, BIND_SPAWN, originator="mycmux")
+    before = bind_ledger.read_bytes()
+    code, reply = run_bind(bind_ledger, capsys, "--find-session")
+    assert code != 0 and "candidates=0" in reply["reason"]
+    assert bind_ledger.read_bytes() == before
+    code, reply = run_bind(bind_ledger, capsys, "--agent-session-id", SESSION_A)
+    assert code == 0 and reply["agent_session_id"] == SESSION_A
 
 
 @pytest.mark.parametrize("source", [None, "exec", "vscode"])
@@ -2134,3 +2156,38 @@ def test_bind_can_upgrade_inferred_session_and_record_deliverable_together(
     patch = json.loads(ledger.read_bytes().splitlines()[-1])
     assert patch["agent_session_id"] == SESSION_A and "replaced_agent_session_id" not in patch
     assert (patch["bound_by"], patch["deliverables_by"]) == ("given", "given")
+
+
+def test_bind_does_not_count_a_claude_log_pinned_to_a_codex_run(bind_ledger, bind_sources, capsys):
+    _, codex, _ = bind_sources
+    dispatch_ledger.update_record(bind_ledger, slug=BIND_SLUG, tab_session_id=BIND_TAB,
+                                  claude_session_id=SESSION_A)
+    add_rollout(codex, SESSION_B, BIND_SPAWN)
+    code, reply = run_bind(bind_ledger, capsys, "--find-session")
+    assert code == 0, reply
+    assert reply["agent_session_id"] == SESSION_B
+    assert reply["wrote_fields"] == ["agent_session_id"]
+
+
+def test_bind_treats_a_peer_holding_only_a_pinned_claude_log_as_unbound(
+    tmp_path, bind_sources, capsys,
+):
+    _, codex, _ = bind_sources
+    ledger = tmp_path / "ledger.jsonl"
+    peer_spawn = BIND_SPAWN - timedelta(seconds=8)
+    add_bind_run(ledger, spawn=peer_spawn, tab_session_id="pty-earlier",
+                 kind=None, target="codex", claude_session_id=SESSION_C)
+    add_bind_run(ledger, kind=None, target="codex")
+    add_rollout(codex, SESSION_A, peer_spawn + timedelta(seconds=10))
+
+    before = ledger.read_bytes()
+    code, reply = run_bind(ledger, capsys, "--find-session")
+    assert code == 2 and not reply["wrote"] and "overlapping unbound dispatch" in reply["reason"]
+    assert ledger.read_bytes() == before
+
+
+def test_bind_still_returns_the_log_pinned_to_a_claude_run(tmp_path, bind_sources, capsys):
+    ledger = tmp_path / "ledger.jsonl"
+    add_bind_run(ledger, kind="claude", claude_session_id=SESSION_A)
+    code, reply = run_bind(ledger, capsys, "--find-session")
+    assert code == 0 and reply["agent_session_id"] == SESSION_A and not reply["wrote"]

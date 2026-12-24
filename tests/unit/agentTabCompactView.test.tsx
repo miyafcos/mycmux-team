@@ -55,7 +55,7 @@ beforeEach(() => {
   }], pages: [], olderCursor: "older", newerCursor: "tail", continuation: null, reachedStart: false, reachedFence: true,
     loading: null, following: true, newTail: false, error: null, notice: null, version: 0 };
   reader = { getSnapshot: () => state, subscribe: () => () => {}, get snapshot() { return state; }, visible: true,
-    setBeforeMutation: vi.fn(), setVisible: vi.fn(), setSelection: vi.fn(), setAnchor: vi.fn(), setFollowing: vi.fn(),
+    setBeforeMutation: vi.fn(), setVisible: vi.fn(), setDashboardColumn: vi.fn(), setSelection: vi.fn(), setAnchor: vi.fn(), setFollowing: vi.fn(),
     cancelSearch: vi.fn(), reopen: vi.fn(), load: vi.fn(), latest: vi.fn(), first: vi.fn(),
   } as unknown as TranscriptHistoryReader;
   useComposerStore.setState({ draftBySession: {}, mentionTokensBySession: {}, commandKindBySession: {}, questionGuardBySession: {},

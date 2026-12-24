@@ -155,6 +155,13 @@
   --cmux-chat-icon-size: 15px;
   --cmux-chat-nav-icon-size: 14px;
   --cmux-chat-tool-max-height: 280px;
+  /* C3f1 step 6: the conversation view's column and surfaces (TrialConversation.css). T3's chat column
+     and user turn, derived from each theme's own tokens. The two surfaces are declared again at
+     [data-trial-conversation]: a var() inside a custom property resolves where it is declared, and
+     the theme's tokens start below :root, so this copy would keep the default theme. */
+  --cmux-chat-content-max-width: 46rem;
+  --cmux-chat-message-surface: color-mix(in srgb, var(--cmux-text) 8%, var(--cmux-bg-solid));
+  --cmux-chat-code-surface: color-mix(in srgb, var(--cmux-text) 4%, var(--cmux-bg-solid));
   /* Mono fallback. The themed root prepends the selected font's named faces.
      "UDEV Gothic NF" is bundled; the other faces are a safety net if its assets
      fail to load. The canonical stack stays in sync with fontAvailability. */

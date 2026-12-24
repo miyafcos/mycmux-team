@@ -1,3 +1,5 @@
+import { AGENT_DISPLAY_NAMES } from "../../lib/agentDisplayKind";
+
 export const skillsStrings = {
   title: "スキル",
   shelf: "棚",
@@ -33,12 +35,15 @@ export const skillsStrings = {
   noWorkspace: "今のワークスペースにタブを開いてから始めてください",
   noDocument: "本文のファイルはありません。エージェントで呼び出して使います",
   agentUnavailable: "選んだエージェントでは、このスキルを呼び出せません。",
-  claudeUsage: "Claude の記録",
+  claudeUsage: `${AGENT_DISPLAY_NAMES.claude} の記録`,
   codexUsage: "Codex の直近 90 日の会話数",
   noRecord: "記録なし",
-  usageNote: "Claude はスキルを呼び出した回数、Codex は直近 90 日でそのスキルが記録された会話の数です。記録がなくても、未使用とは限りません。",
-  startClaude: "Claude で始める",
+  usageNote: `${AGENT_DISPLAY_NAMES.claude} はスキルを呼び出した回数、Codex は直近 90 日でそのスキルが記録された会話の数です。記録がなくても、未使用とは限りません。`,
+  startClaude: `${AGENT_DISPLAY_NAMES.claude} で始める`,
   startCodex: "Codex で始める",
+  startClaudeCodex: "claude-codex で始める",
+  startGrok: "Grok で始める",
+  callUnsupported: "この名前のスキルは起動と同時に呼び出せません。起動してから名前を入力してください。",
   share: "共有",
   folder: "フォルダ",
   expand: "広げる",

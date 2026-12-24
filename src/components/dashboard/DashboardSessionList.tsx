@@ -1,22 +1,22 @@
-import { useEffect, useMemo, useRef } from "react";
-import { CheckCheck, ChevronLeft, ChevronRight, Ellipsis, Filter, Lightbulb, List, LoaderCircle, MessageSquareReply, Search, TriangleAlert, type LucideIcon } from "lucide-react";
+import { useLayoutEffect, useMemo, useRef } from "react";
+import { CheckCheck, ChevronLeft, ChevronRight, Filter, Lightbulb, List, Search } from "lucide-react";
 import { DashboardCount } from "./DashboardUi";
-import type { ReactNode, RefObject } from "react";
+import type { RefObject } from "react";
 
 import { DashboardCardRow } from "./DashboardCardRow";
+import { backgroundWorkKey } from "./BackgroundWorkBadge";
+import { dashboardBackgroundWork } from "./dashboardActivity";
 import { dashboardStrings } from "./dashboardStrings";
 import type { DashboardCardModel } from "./dashboardModel";
-import { groupCardsByAttentionSection } from "./dashboardAttentionOrder";
+import type { DashboardListMode } from "./dashboardTabOrder";
+import type { DashboardListSection } from "./useDashboardTabOrder";
 
 // 行の見た目と状態語は DashboardCardRow が持つ。詳細ペインが従来どおり
 // このモジュールから取れるように、ここで通しておく。
 export { displayStateColor, displayStateLabel, stallLabel, statePillStyle } from "./DashboardCardRow";
 
-/**
- * 並べ替えの凍結。ポインタが一覧の上にある間 (と検索入力にフォーカスがある間) は
- * 直前の並びを維持して、クリックしようとした行が足元で入れ替わるのを防ぐ。
- * 凍結中に現れた行は末尾に足し、消えた行は落とすだけで、既存の相対順は動かさない。
- */
+/** Flat ordering for background observation and the urgent Tab shortcut.
+ * The displayed list freezes whole sections in useDashboardTabOrder. */
 export function useFrozenCardOrder(
   cards: readonly DashboardCardModel[],
   frozen: boolean,
@@ -44,21 +44,25 @@ export function useFrozenCardOrder(
   }, [cards, frozen]);
 }
 
-function Section({ title, count, children }: { title: string; count: number; children: ReactNode }) {
-  if (count === 0) return null;
-  const icon: LucideIcon = title === dashboardStrings.sectionNeedsAnswer ? MessageSquareReply : title === dashboardStrings.sectionNeedsReview ? TriangleAlert : title === dashboardStrings.sectionWorking ? LoaderCircle : Ellipsis;
-  return <section className="cmux-dash-list-section" aria-label={title}>
-    <div className="cmux-dash-list-heading"><DashboardCount icon={icon} count={count} label={`${title} (${count})`} /></div>
-    {children}
-  </section>;
+interface ProjectScroll {
+  top: number;
+  tabId?: string;
+  offset: number;
+  selected: string | null;
+}
+
+function listRows(list: HTMLElement) {
+  return [...list.querySelectorAll<HTMLElement>("[data-dashboard-row]")];
 }
 
 export function DashboardSessionList({
-  needsHuman,
-  all,
-  deferred,
+  attentionCount,
+  mode,
+  onModeChange,
+  sections,
   hideWorkspaceBadge,
   selectedTabId,
+  replacedLauncherId,
   now,
   onSelect,
   onJump,
@@ -66,7 +70,7 @@ export function DashboardSessionList({
   query,
   searchInputRef,
   onQueryChange,
-  onSearchFocusChange,
+  onListFocusChange,
   clearDoneCount,
   onClearDone,
   filteredSummary,
@@ -76,11 +80,13 @@ export function DashboardSessionList({
   collapsed,
   onToggleCollapsed,
 }: {
-  needsHuman: readonly DashboardCardModel[];
-  all: readonly DashboardCardModel[];
-  deferred: readonly DashboardCardModel[];
+  attentionCount: number;
+  mode: DashboardListMode;
+  onModeChange: (mode: DashboardListMode) => void;
+  sections: readonly DashboardListSection[];
   hideWorkspaceBadge: boolean;
   selectedTabId: string | null;
+  replacedLauncherId?: string;
   now: number;
   onSelect: (tabId: string) => void;
   onJump: (card: DashboardCardModel) => void;
@@ -88,7 +94,7 @@ export function DashboardSessionList({
   query: string;
   searchInputRef: RefObject<HTMLInputElement | null>;
   onQueryChange: (query: string) => void;
-  onSearchFocusChange: (focused: boolean) => void;
+  onListFocusChange: (focused: boolean) => void;
   onClose: () => void;
   clearDoneCount: number;
   onClearDone: () => void;
@@ -102,33 +108,75 @@ export function DashboardSessionList({
   const openIds = openTabIds ?? [];
   const scrollRef = useRef<HTMLDivElement>(null);
   const hoveredRef = useRef(false);
+  const listPin = useRef<string | null>(null);
+  useLayoutEffect(() => {
+    const owner = listPin.current;
+    if (owner && !sections.some(section => section.rows.some(({ card }) =>
+      backgroundWorkKey(card) === owner && dashboardBackgroundWork(card)))) {
+      listPin.current = null;
+    }
+  }, [sections]);
 
-  // キーボードで選択が動いたときだけ追う。マウス操作中は勝手にスクロールしない。
-  useEffect(() => {
-    if (hoveredRef.current || !selectedTabId) return;
-    const rows = [...(scrollRef.current?.querySelectorAll("[data-dashboard-row]") ?? [])]
-      .filter((node) => node.getAttribute("data-dashboard-row") === selectedTabId);
-    rows[rows.length - 1]?.scrollIntoView({ block: "nearest" });
-  }, [selectedTabId]);
+  const listRef = useRef<HTMLDivElement>(null);
+  const focused = useRef(false);
+  const projectScroll = useRef<ProjectScroll | null>(null);
+  const previousMode = useRef(mode);
+  const previousSelection = useRef<string | null>(null);
 
-  const attentionSections = useMemo(() => {
-    const cards = [...needsHuman, ...all, ...deferred];
-    return groupCardsByAttentionSection(cards);
-  }, [all, deferred, needsHuman]);
+  function switchMode(next: DashboardListMode) {
+    if (next === mode) return;
+    const list = scrollRef.current;
+    if (list && mode === "project") {
+      const top = list.getBoundingClientRect().top;
+      const first = listRows(list).find(row => row.getBoundingClientRect().bottom > top);
+      projectScroll.current = {
+        top: list.scrollTop, tabId: first?.dataset.dashboardRow, selected: selectedTabId,
+        offset: first ? first.getBoundingClientRect().top - top : 0,
+      };
+    }
+    onModeChange(next);
+  }
 
-  const row = (card: DashboardCardModel, key: string) => <DashboardCardRow
-    key={key}
-    card={card}
-    selected={card.tab.id === selectedTabId}
-    open={openIds.includes(card.tab.id)}
-    now={now}
-    hideWorkspaceBadge={hideWorkspaceBadge}
-    onSelect={onSelect}
-    onJump={onJump}
-  />;
+  useLayoutEffect(() => {
+    const list = scrollRef.current;
+    if (!list) return;
+    const changed = previousMode.current !== mode;
+    previousMode.current = mode;
+    const previousId = previousSelection.current;
+    previousSelection.current = selectedTabId;
+    // This is the same logical selection throughout the launch handover.
+    if (!changed && (previousId === selectedTabId || previousId === replacedLauncherId)) return;
+    if (changed && mode === "activity") {
+      list.scrollTop = 0;
+      return;
+    }
+    const saved = projectScroll.current;
+    if (changed && saved && saved.selected === selectedTabId) {
+      const anchor = listRows(list).find(row => row.dataset.dashboardRow === saved.tabId);
+      if (anchor) list.scrollTop += anchor.getBoundingClientRect().top - list.getBoundingClientRect().top - saved.offset;
+      else list.scrollTop = saved.top;
+      return;
+    }
+    if (!selectedTabId || (!changed && hoveredRef.current)) return;
+    listRows(list).find(row => row.dataset.dashboardRow === selectedTabId)?.scrollIntoView({ block: "nearest" });
+  }, [mode, selectedTabId, replacedLauncherId]);
+
+  // A filtered or closed focused row can unmount without a blur event.
+  useLayoutEffect(() => {
+    if (focused.current && !listRef.current?.contains(document.activeElement)) {
+      focused.current = false;
+      onListFocusChange(false);
+    }
+  });
 
   return <div
-    ref={scrollRef}
+    ref={listRef}
+    onFocusCapture={() => { focused.current = true; onListFocusChange(true); }}
+    onBlurCapture={event => {
+      if (event.relatedTarget instanceof Node && event.currentTarget.contains(event.relatedTarget)) return;
+      focused.current = false;
+      onListFocusChange(false);
+    }}
     role="group"
     aria-label={dashboardStrings.sessionListAriaLabel}
     aria-expanded={!collapsed}
@@ -158,8 +206,6 @@ export function DashboardSessionList({
           title={dashboardStrings.searchPlaceholder}
           placeholder={dashboardStrings.searchPlaceholder}
           onChange={(event) => onQueryChange(event.target.value)}
-          onFocus={() => onSearchFocusChange(true)}
-          onBlur={() => onSearchFocusChange(false)}
         />
         {filteredSummary ? <DashboardCount icon={Filter} count={Number(filteredSummary.match(/\d+/g)?.[0] ?? 0)} total={Number(filteredSummary.match(/\d+/g)?.[1] ?? 0)} label={filteredSummary} /> : null}
       </div>
@@ -171,18 +217,40 @@ export function DashboardSessionList({
       data-attention-nav="true"
       className={`cmux-dash-attention-nav${attentionOpen ? " is-selected" : ""}`}
       aria-pressed={attentionOpen}
-      aria-label={`${dashboardStrings.attentionTitle}（一覧で対応が必要なタブ ${needsHuman.length}件）`}
+      aria-label={`${dashboardStrings.attentionTitle}（一覧で対応が必要なタブ ${attentionCount}件）`}
       title={`${dashboardStrings.attentionTitle} · ${dashboardStrings.attentionNavHint}`}
       onClick={onOpenAttention}
     >
-      <Lightbulb aria-hidden="true" /><span>{needsHuman.length}</span>
+      <Lightbulb aria-hidden="true" /><span>{attentionCount}</span>
     </button>
     </nav>
-    <div className="cmux-dash-list-scroll">
-    <Section title={dashboardStrings.sectionNeedsAnswer} count={attentionSections.needsAnswer.length}>{attentionSections.needsAnswer.map((card) => row(card, `answer-${card.tab.id}`))}</Section>
-    <Section title={dashboardStrings.sectionNeedsReview} count={attentionSections.needsReview.length}>{attentionSections.needsReview.map((card) => row(card, `review-${card.tab.id}`))}</Section>
-    <Section title={dashboardStrings.sectionWorking} count={attentionSections.working.length}>{attentionSections.working.map((card) => row(card, `working-${card.tab.id}`))}</Section>
-    <Section title={dashboardStrings.sectionOther} count={attentionSections.other.length}>{attentionSections.other.map((card) => row(card, `other-${card.tab.id}`))}</Section>
+    {!collapsed && <div className="cmux-dash-list-order" role="group" aria-label={dashboardStrings.listOrder}>
+      <button type="button" data-list-mode="project" aria-pressed={mode === "project"}
+        onMouseDown={event => event.preventDefault()} onClick={() => switchMode("project")}>{dashboardStrings.listProjectRole}</button>
+      <button type="button" data-list-mode="activity" aria-pressed={mode === "activity"}
+        onMouseDown={event => event.preventDefault()} onClick={() => switchMode(mode === "activity" ? "project" : "activity")}>{dashboardStrings.listActivity}</button>
+    </div>}
+    <div ref={scrollRef} className="cmux-dash-list-scroll">
+      {sections.map(section => <section key={section.key} className="cmux-dash-list-section" aria-label={section.title}>
+        <div className="cmux-dash-list-heading">
+          <span>{section.title}</span>
+          <DashboardCount count={section.rows.length} label={section.title + " " + section.rows.length + "件"} />
+        </div>
+        {section.rows.map(({ card, depth, parentLabel, childAnswers }) => <DashboardCardRow
+          key={card.tab.id}
+          card={card}
+          depth={depth}
+          parentLabel={parentLabel}
+          childAnswers={childAnswers}
+          listPin={listPin}
+          selected={card.tab.id === selectedTabId}
+          open={openIds.includes(card.tab.id)}
+          now={now}
+          hideWorkspaceBadge={hideWorkspaceBadge}
+          onSelect={onSelect}
+          onJump={onJump}
+        />)}
+      </section>)}
     </div>
     <div className="cmux-dash-list-footer">
       {clearDoneCount > 0 ? <button type="button" aria-label={dashboardStrings.clearDoneButton(clearDoneCount)} title={dashboardStrings.clearDoneButton(clearDoneCount)} onClick={onClearDone}><CheckCheck aria-hidden="true" />{dashboardStrings.clearDoneButton(clearDoneCount)}</button> : null}

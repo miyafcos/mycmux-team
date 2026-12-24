@@ -220,6 +220,7 @@ export function executePaneMove(request: PaneMoveRequest, options: PaneMoveOptio
       .filter(owner => (owner.type == null || owner.type === "terminal") && owner.sessionId.startsWith("pty-"))
       .map(owner => owner.sessionId));
     let restoreStagedSource: (() => void) | undefined;
+    let splitFrom: DetachedPaneOrigin | undefined;
     let restored = false;
     try {
       if (destination.kind === "native-window") {
@@ -252,6 +253,9 @@ export function executePaneMove(request: PaneMoveRequest, options: PaneMoveOptio
       if (guardRequest.source.kind !== "workspace") {
         const source = guardRequest.source;
         const restore = captureLegacyTearoutSource(source);
+        if (!dockOrigin) {
+          splitFrom = detachedOriginForDrag(original, { kind: "tab", paneId: source.paneId, tabId: request.expected.owners[0]?.tabId });
+        }
         const workspaceId = crypto.randomUUID();
         const workspaceName = `Workspace ${useWorkspaceListStore.getState().workspaces.length + 1}`;
         const layout = useWorkspaceLayoutStore.getState();
@@ -274,7 +278,7 @@ export function executePaneMove(request: PaneMoveRequest, options: PaneMoveOptio
       }
       execution.assertSource();
       const result = await performWorkspaceWindowMove(guardRequest as PaneMoveRequest<WindowMoveDestination>, execution,
-        { ...options, restoreSource: restoreStagedSource ?? options.restoreSource, sendTransfer });
+        { ...options, restoreSource: restoreStagedSource ?? options.restoreSource, sendTransfer, splitFrom });
       if (result.status === "refused") restoreStagedSource?.();
       if (result.status === "moved") discardArtifactDrafts(owners);
       return result;

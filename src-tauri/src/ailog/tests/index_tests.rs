@@ -1554,6 +1554,44 @@ fn codex_sessions_index_and_aggregate() {
 }
 
 #[test]
+fn samehome_ailog_counts_mycmux_vscode_once_as_other() {
+    let fixture = Fixture::new();
+    let name = "rollout-2026-08-04T00-00-00-CX1.jsonl";
+    let meta = r#"{"timestamp":"2026-08-04T00:00:00.000Z","type":"session_meta","payload":{"id":"CX1","originator":"mycmux","source":"vscode"}}"#;
+    let context = r#"{"timestamp":"2026-08-04T00:00:01.000Z","type":"turn_context","payload":{"turn_id":"t1","model":"gpt-5.6-terra","effort":"high"}}"#;
+    fixture.write(
+        name,
+        &[meta, context, CODEX_TOKEN_COUNTS[2], CODEX_TOKEN_COUNTS[3]],
+    );
+
+    assert_eq!(fixture.index(KIND_CODEX, false).files_done, 1);
+    let again = fixture.index(KIND_CODEX, false);
+    assert_eq!(again.files_done, 0);
+    assert_eq!(again.files_skipped, 1);
+    assert_eq!(fixture.count("session"), 1);
+    assert_eq!(fixture.count("turn"), 2);
+
+    let conn = fixture.conn();
+    let (entrypoint, origin): (String, String) = conn
+        .query_row(
+            "SELECT entrypoint, origin FROM session WHERE kind = ?1 AND session_id = ?2",
+            params![KIND_CODEX, "CX1"],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(entrypoint, "mycmux");
+    assert_eq!(origin, crate::ailog::ORIGIN_OTHER);
+
+    let overview = query::overview(&conn, &all_time(), &Filters::default(), NOW).unwrap();
+    assert_eq!(overview.totals.sessions, 1);
+    assert_eq!(overview.totals.turns, 2);
+    assert_eq!(overview.totals.input, 1_600);
+    assert_eq!(overview.totals.output, 300);
+    assert_eq!(overview.totals.cache_read, 1_400);
+    assert_eq!(overview.totals.reasoning, 90);
+}
+
+#[test]
 fn catalog_v3_prices_new_and_appended_sessions_without_repricing_untouched_history() {
     let fixture = Fixture::new();
     let conn = fixture.conn();

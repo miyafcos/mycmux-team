@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { publishCodexRestoreNoticeEpoch } from "../../src/lib/codexRestoreLifecycle";
 import { usePaneMetadataStore } from "../../src/stores/paneMetadataStore";
 
 describe("paneMetadataStore notification clearing", () => {
@@ -48,6 +49,39 @@ describe("paneMetadataStore notification clearing", () => {
     expect(usePaneMetadataStore.getState().volatileMetadata.session).toMatchObject({
       liveAgentObservedAt: now, liveAgentChangedAt: now, liveAgentIdentityUnknownSince: now, liveAgentStartUnknownSince: now,
     });
+  });
+
+  it("remembers that a PTY showed a CLI until that PTY ends", () => {
+    const store = usePaneMetadataStore.getState();
+    // The mark outlives its row, so this session must be one no other test used.
+    const seen = () => usePaneMetadataStore.getState().volatileMetadata.seen.liveAgentSeen;
+    store.setLiveAgent("seen", null, true);
+    expect(seen()).toBeUndefined();
+    store.setLiveAgent("seen", "codex", true);
+    expect(seen()).toBe(true);
+    store.setLiveAgent("seen", null, true);
+    expect(seen()).toBe(true);
+    store.setLiveAgent("seen", null, false);
+    expect(seen()).toBeUndefined();
+    store.setLiveAgent("seen", null, true);
+    expect(seen()).toBeUndefined();
+  });
+
+  it("keeps that mark while the PTY is handed to another window", () => {
+    const store = usePaneMetadataStore.getState();
+    const seen = () => usePaneMetadataStore.getState().volatileMetadata["handed-over"].liveAgentSeen;
+    publishCodexRestoreNoticeEpoch("handed-over", 4);
+    store.setLiveAgent("handed-over", "codex", true);
+    store.setLiveAgent("handed-over", null, true);
+    publishCodexRestoreNoticeEpoch("handed-over", null);
+    store.setLiveAgent("handed-over", null, false);
+    expect(seen()).toBeUndefined();
+    publishCodexRestoreNoticeEpoch("handed-over", 4);
+    store.setLiveAgent("handed-over", null, true);
+    expect(seen()).toBe(true);
+    store.setLiveAgent("handed-over", null, false);
+    store.setLiveAgent("handed-over", null, true);
+    expect(seen()).toBeUndefined();
   });
 
   it("keeps state references stable when notification counters are already zero", () => {

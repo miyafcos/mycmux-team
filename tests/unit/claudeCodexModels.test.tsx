@@ -20,6 +20,7 @@ import {
   type ModelChoice,
 } from "../../src/lib/agentCatalog";
 import { loadClaudeCodexModels, useLaunchModels } from "../../src/lib/claudeCodexModels";
+import { __resetAgyModelsForTests } from "../../src/lib/agyModels";
 
 const INSTALLED: ModelChoice[] = [
   { value: "gpt-6.1-terra", label: "GPT-6.1 Terra" },
@@ -82,9 +83,9 @@ describe("useLaunchModels", () => {
   });
 
   it("never asks for other agents", async () => {
-    await render(getCatalogEntry("agy"));
+    await render(getCatalogEntry("grok"));
     expect(invokeMock).not.toHaveBeenCalled();
-    expect(seen).toEqual(getCatalogEntry("agy")!.models);
+    expect(seen).toEqual(getCatalogEntry("grok")!.models);
   });
 
   it("offers nothing without an entry", async () => {
@@ -165,5 +166,47 @@ describe("isValidLaunchSpecValue", () => {
     for (const value of ["--model", "/etc/passwd", "a;b", "$(x)", "a b", "a".repeat(129), "\u212Aimi", ""]) {
       expect(isValidLaunchSpecValue(value)).toBe(false);
     }
+  });
+});
+
+describe("the installed agy models", () => {
+  const LISTED: ModelChoice[] = [{ value: "gemini-helium-high", label: "Gemini Helium (High)" }];
+  const agy = getCatalogEntry("agy")!;
+
+  beforeEach(() => {
+    localStorage.clear();
+    __resetAgyModelsForTests();
+  });
+
+  async function reopen() {
+    await render(undefined);
+    await render(agy);
+  }
+
+  it("opens at once with the fixed list and offers the read one from the next opening", async () => {
+    let answer: (choices: ModelChoice[]) => void = () => {};
+    invokeMock.mockReturnValue(new Promise<ModelChoice[]>((resolve) => { answer = resolve; }));
+    await render(agy);
+    expect(seen).toEqual(agy.models);
+    expect(invokeMock).toHaveBeenCalledWith("agy_model_choices");
+
+    await act(async () => answer(LISTED));
+    expect(seen).toEqual(agy.models);
+    await reopen();
+    expect(seen).toEqual(LISTED);
+    // A fresh read is not started by every opening.
+    expect(invokeMock).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ["nothing", () => invokeMock.mockResolvedValue([])],
+    ["a failure", () => invokeMock.mockRejectedValue(new Error("agy hung"))],
+    ["ids that would read as flags", () => invokeMock.mockResolvedValue([{ value: "--help", label: "x" }])],
+  ])("keeps the last list when a read answers %s", async (_name, arrange) => {
+    localStorage.setItem("mycmux.agyModels", JSON.stringify(LISTED));
+    arrange();
+    await render(agy);
+    await reopen();
+    expect(seen).toEqual(LISTED);
   });
 });

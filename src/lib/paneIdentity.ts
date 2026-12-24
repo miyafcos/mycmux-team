@@ -4,17 +4,19 @@ export interface IdentityWorkspace { id: string; name: string; nameSource?: "aut
 export interface PaneEvidence {
   id: string; workspaceId: string; label?: string | null; labelSource?: string | null;
   cwd: string; agentKind?: string; parentTabId?: string;
+  /** Evidence inherited immediately before a known middle parent closed. */
+  promotedProject?: PaneProject;
   sessionTitle?: string | null; taskTitle?: string | null;
 }
 export type ProjectReason = "readable_label" | "folder_registry" | "folder_words" | "task_title" | "session_title" | "lineage" | "alias" | "workspace_name" | null;
 export type SubjectReason = "user_label" | "readable_label" | "folder_child" | "task_title" | "session_title" | "folder_remainder" | "tool_label" | null;
 export interface PaneProject { key: string; display: string; short: string }
-interface Entry extends PaneProject { paths: string[]; tokens: string[]; identity: string[]; facets: string[] }
+interface Entry extends PaneProject { paths: string[]; tokens: string[]; identity: string[]; facets: string[]; localWorkspaceId?: string }
 export interface PaneIdentity {
   project: PaneProject | null; projectReason: ProjectReason;
   subject: string | null; subjectReason: SubjectReason; displayName: string | null;
 }
-export interface PaneIdentityInput { registry: readonly ProjectRegistration[]; workspaces: readonly IdentityWorkspace[]; tabs: readonly PaneEvidence[]; allowLabelProjects?: boolean; grouping?: boolean }
+export interface PaneIdentityInput { registry: readonly ProjectRegistration[]; workspaces: readonly IdentityWorkspace[]; tabs: readonly PaneEvidence[]; allowLabelProjects?: boolean; grouping?: boolean; dashboard?: boolean }
 export interface PaneIdentityResult { tabs: Map<string, PaneIdentity>; homes: Map<string, string>; homeScores: Map<string, number> }
 const normPath = (s: string) => s.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
 const segments = (s: string) => s.replace(/\\/g, "/").split("/").filter(Boolean);
@@ -58,19 +60,27 @@ export function identityRomaji(token: string): string | null {
   out = out.replace(/u/g, "");
   return out.length >= 5 ? out : null;
 }
-function registryEntries(registry: readonly ProjectRegistration[]): Entry[] {
+const cleanProjectLabel = (s: string) => s.trim().replace(/\s*[/／]\s*/gu, "/").replace(/\s+/gu, " ");
+
+function registryEntries(registry: readonly ProjectRegistration[], dashboard = false): Entry[] {
   const merged = new Map<string, Entry>();
-  for (const item of registry) {
-    const label = item.label.replace(/\s*\(.*?\)\s*$/, "").trim();
+  // A dashboard heading must not depend on which spelling of a merged registration arrived first.
+  const ordered = dashboard ? [...registry].sort((a, b) => a.label < b.label ? -1 : a.label > b.label ? 1 : 0) : registry;
+  for (const item of ordered) {
+    const label = dashboard
+      ? cleanProjectLabel(item.label.replace(/(?:\s*[（(][^()（）]*[)）])+\s*$/u, ""))
+      : item.label.replace(/\s*\(.*?\)\s*$/, "").trim();
     const parts = label.split("/").map(s => stripNumber(s.trim())).filter(Boolean);
     // ponytail: 資料 names storage and 標準版 a default edition, neither a client nor a product;
     // they stay in the registry shape (facets, weights) but never name the 案件.
     const meaningful = parts.filter(s => !UNNAMED_SEGMENTS.has(s));
     if (!meaningful.length) continue;
-    const display = meaningful.slice(-2).join(" ");
-    const found = merged.get(display);
+    const display = dashboard ? label : meaningful.slice(-2).join(" ");
+    const key = dashboard ? JSON.stringify([item.section, normalizeIdentityText(label)]) : label;
+    const mergeKey = dashboard ? key : display;
+    const found = merged.get(mergeKey);
     if (found) { if (!found.paths.includes(normPath(item.path))) found.paths.push(normPath(item.path)); continue; }
-    merged.set(display, { key: label, display, short: "", paths: [normPath(item.path)], tokens: parts, identity: [], facets: [] });
+    merged.set(mergeKey, { key, display, short: "", paths: [normPath(item.path)], tokens: parts, identity: [], facets: [] });
   }
   const entries = [...merged.values()];
   const children = new Map<string, Set<string>>();
@@ -101,14 +111,38 @@ export function displayNameForWorkspace(identity: PaneIdentity, workspaceId: str
   const homed = [...homes].filter(([, id]) => id === workspaceId).map(([key]) => key);
   return clipIdentityName(p && !(homed.length === 1 && homed[0] === p.key) ? p.short + " " + identity.subject : identity.subject);
 }
-export function distinctGroupingName(text: string): boolean {
+function acceptableGroupingName(text: string, registered: boolean): boolean {
   const name = normalizeIdentityText(text.trim());
   if (/^(?:今日ノ作業|新シイワークスペース|ワークスペース|制作中|確認中|レビュー|チェック|資料作成|原稿作成|作業用|ターミナル|デフォルト|main|work|workspace|terminal|default|projects?|documents|desktop|users|downloads|review|build|test|claude|codex)(?:[ _-]*\d+)?$/u.test(name)) return false;
-  return (name.match(/[\p{L}]/gu)?.length ?? 0) >= (/[ぁ-ヿ一-龯]/u.test(name) ? 3 : 4);
+  return registered || (name.match(/[\p{L}]/gu)?.length ?? 0) >= (/[ぁ-ヿ一-龯]/u.test(name) ? 3 : 4);
+}
+
+export function distinctGroupingName(text: string): boolean {
+  return acceptableGroupingName(text, false);
+}
+
+// Exact, deliberate labels can include short Japanese names such as 白樺.
+function dashboardName(text: string, byName: ReadonlyMap<string, Entry | null>): string | null {
+  const name = normalizeIdentityText(cleanProjectLabel(text));
+  if (/^(?:担当|作業|起動用|資料|原稿|確認|校正|制作|検収|判断|母艦|開発|実装|案件|編集|指揮|名前ナシ)$/u.test(name)) return null;
+  return acceptableGroupingName(name, !!byName.get(name)) || /^[ぁ-ヿ一-龯]{2}$/u.test(name) ? name : null;
+}
+
+function dashboardLabelProject(tab: PaneEvidence, byName: ReadonlyMap<string, Entry | null>): Entry | null {
+  if (!tab.label || tab.labelSource !== "user") return null;
+  const [prefix, detail] = tab.label.split(/[｜|]/u, 2);
+  const display = cleanProjectLabel(prefix);
+  const name = dashboardName(display, byName);
+  if (!name) return null;
+  // A registered name shared by different sections is ambiguous, not an unregistered label.
+  if (byName.has(name)) return byName.get(name) ?? null;
+  if (!detail?.trim()) return null;
+  return { key: JSON.stringify(["label", tab.workspaceId, name]), localWorkspaceId: tab.workspaceId,
+    display, short: display, paths: [], tokens: [display], identity: [display], facets: [] };
 }
 
 export function resolvePaneIdentities(input: PaneIdentityInput): PaneIdentityResult {
-  const entries = registryEntries(input.registry);
+  const entries = registryEntries(input.registry, input.dashboard);
   const df = new Map<string, number>();
   for (const e of entries) for (const t of new Set(e.tokens.map(normalizeIdentityText))) df.set(t, (df.get(t) ?? 0) + 1);
   const weights = new Map([...df].map(([t, n]) => [t, Math.log((entries.length + 1) / (n + 0.5))]));
@@ -123,7 +157,7 @@ export function resolvePaneIdentities(input: PaneIdentityInput): PaneIdentityRes
   // With only a handful of registrations even the complete project name
   // scores below the statistical threshold. Match a unique full name first,
   // without accepting a generic role or an ASCII fragment inside another word.
-  const fullNames = input.grouping ? entries.flatMap(entry => {
+  const fullNames = input.grouping && !input.dashboard ? entries.flatMap(entry => {
     const name = normalizeIdentityText(entry.display);
     if (!distinctGroupingName(name)) return [];
     const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -139,7 +173,13 @@ export function resolvePaneIdentities(input: PaneIdentityInput): PaneIdentityRes
     return ranked[0]?.s >= 2 && (!ranked[1] || Math.abs(ranked[0].s - ranked[1].s) >= 1e-9) ? ranked[0].e : null;
   };
   const homes = new Map<string, string>(); const homeScores = new Map<string, number>();
+  const byName = new Map<string, Entry | null>();
   for (const e of entries) {
+    if (input.dashboard) {
+      const name = normalizeIdentityText(e.display);
+      byName.set(name, byName.has(name) ? null : e);
+      continue;
+    }
     const ranked = input.workspaces.filter(w => w.nameSource !== "auto").map(w => {
       const name = normalizeIdentityText(w.name);
       const part = (tokens: string[]) => tokens.reduce((sum, t) => {
@@ -156,11 +196,32 @@ export function resolvePaneIdentities(input: PaneIdentityInput): PaneIdentityRes
     }
   }
   const resolved = new Map<string, { e: Entry | null; reason: ProjectReason; path?: string }>();
+  const conflicts = new Set<string>();
   for (const tab of input.tabs) {
     const cwd = normPath(tab.cwd); let hit: Entry | null = null; let path = "";
-    for (const e of entries) for (const p of e.paths) if (p && (cwd === p || cwd.startsWith(p + "/")) && p.length > path.length) { hit = e; path = p; }
+    for (const e of entries) for (const p of e.paths) {
+      if (!p || !(cwd === p || cwd.startsWith(p + "/"))) continue;
+      if (input.dashboard && /^(?:[a-z]:|(?:[a-z]:)?\/(?:users|home)(?:\/[^/]+)?|\/root)$/u.test(p)) continue;
+      if (p.length > path.length) { hit = e; path = p; conflicts.delete(tab.id); }
+      else if (input.dashboard && p === path && hit !== e) conflicts.add(tab.id);
+    }
+    if (conflicts.has(tab.id)) { resolved.set(tab.id, { e: null, reason: null }); continue; }
     let reason: ProjectReason = hit ? "folder_registry" : null;
-    if (!hit) {
+    if (!hit && input.dashboard) {
+      hit = dashboardLabelProject(tab, byName);
+      if (hit) reason = "readable_label";
+      const retained = tab.promotedProject;
+      if (!hit && retained) {
+        hit = entries.find(e => e.key === retained.key) ?? null;
+        const name = normalizeIdentityText(retained.display);
+        if (!hit && retained.key === JSON.stringify(["label", tab.workspaceId, name])) {
+          // The registry can arrive between the parent's exit and this render.
+          hit = byName.has(name) ? byName.get(name) ?? null
+            : { ...retained, localWorkspaceId: tab.workspaceId, paths: [], tokens: [retained.display], identity: [], facets: [] };
+        }
+        if (hit) reason = "lineage";
+      }
+    } else if (!hit) {
       const parts = segments(tab.cwd); const users = parts.findIndex(s => s.toLowerCase() === "users");
       const folderText = parts.filter((s, i) => !/^[a-z]:$/i.test(s) && s.toLowerCase() !== "users" && !(users >= 0 && i === users + 1)).join(" ");
       const readableLabel = input.allowLabelProjects && tab.labelSource !== "ai" && !isToolIdentifier(tab) ? tab.label : null;
@@ -183,9 +244,13 @@ export function resolvePaneIdentities(input: PaneIdentityInput): PaneIdentityRes
   for (let round = 0; round < input.tabs.length; round++) {
     const updates: Array<[string, Entry]> = [];
     for (const tab of input.tabs) {
-      if (resolved.get(tab.id)!.e) continue;
-      const parent = resolved.get(parents.get(tab.id) ?? "")?.e;
-      const childEntries = (children.get(tab.id) ?? []).map(id => resolved.get(id)!.e);
+      if (resolved.get(tab.id)!.e || conflicts.has(tab.id)) continue;
+      const relative = (id: string) => {
+        const e = resolved.get(id)?.e;
+        return e?.localWorkspaceId !== undefined && e.localWorkspaceId !== tab.workspaceId ? null : e;
+      };
+      const parent = relative(parents.get(tab.id) ?? "");
+      const childEntries = (children.get(tab.id) ?? []).map(relative);
       const known = childEntries.filter((e): e is Entry => !!e);
       const inherited = parent ?? (known.length > 0 && known.length === childEntries.length && new Set(known.map(e => e.key)).size === 1 ? known[0] : null);
       if (inherited) updates.push([tab.id, inherited]);
@@ -193,31 +258,72 @@ export function resolvePaneIdentities(input: PaneIdentityInput): PaneIdentityRes
     if (!updates.length) break;
     for (const [id, e] of updates) resolved.set(id, { e, reason: "lineage" });
   }
-  const aliasCounts = new Map<string, Map<string, number>>();
-  for (const tab of input.tabs) {
-    const e = resolved.get(tab.id)!.e;
-    if (!e || !isToolIdentifier(tab)) continue;
-    // Inherited siblings do not provide independent votes, but the token
-    // still belongs to another case and can rule out an ambiguous alias.
-    const vote = input.grouping && resolved.get(tab.id)?.reason === "lineage" ? 0 : 1;
-    for (const token of new Set((tab.label ?? "").toLowerCase().split(/[-_]/))) {
-      if (!/^[a-z]{4,}$/.test(token) || stop.has(token)) continue;
-      if (input.grouping && /^(?:last|first|final|worker|parent|child|agent|check|audit|verify|build|release|task|draft|edit|proof|report|research|plan|setup|impl)$/.test(token)) continue;
-      const counts = aliasCounts.get(token) ?? new Map<string, number>();
-      counts.set(e.key, (counts.get(e.key) ?? 0) + vote); aliasCounts.set(token, counts);
+  if (input.dashboard) {
+    const anchored: Array<[string, Entry]> = [];
+    // A deliberately named workspace can anchor anonymous/launcher tabs, but
+    // never guess into an automatic, ambiguous or mixed workspace.
+    for (const workspace of input.workspaces) {
+      if (workspace.nameSource === "auto") continue;
+      const name = dashboardName(workspace.name, byName);
+      if (!name) continue;
+      const members = input.tabs.filter(t => t.workspaceId === workspace.id);
+      // A shortened workspace name can confirm a resident registration,
+      // never identify one across workspaces or override a full name.
+      const resident = members.map(t => resolved.get(t.id)!.e).find(e => {
+        if (!e) return false;
+        if (e.localWorkspaceId !== undefined) {
+          return e.localWorkspaceId === workspace.id && normalizeIdentityText(e.display) === name;
+        }
+        return !byName.has(name) && normalizeIdentityText(e.tokens[e.tokens.length - 1]) === name;
+      });
+      const project = byName.get(name) ?? resident;
+      if (!project || members.some(t => {
+        const other = resolved.get(t.id)!.e;
+        return conflicts.has(t.id) || (other && other.key !== project.key);
+      })) continue;
+      for (const t of members) {
+        if (resolved.get(t.id)!.e || (t.labelSource === "user" && t.label?.trim())) continue;
+        resolved.set(t.id, { e: project, reason: "workspace_name" });
+        anchored.push([t.id, project]);
+      }
     }
-  }
-  const aliases = new Map([...aliasCounts].flatMap(([t, counts]) => counts.size === 1 && [...counts.values()][0] >= 3 ? [[t, [...counts.keys()][0]]] : []));
-  for (const tab of input.tabs) {
-    if (resolved.get(tab.id)!.e) continue;
-    const keys = [...new Set(normalizeIdentityText((tab.label ?? "") + " " + (tab.sessionTitle ?? "")).split(/[-_\s]/).flatMap(t => aliases.has(t) ? [aliases.get(t)!] : []))];
-    if (keys.length === 1) resolved.set(tab.id, { e: entries.find(e => e.key === keys[0])!, reason: "alias" });
-  }
-  for (const tab of input.tabs) {
-    if (resolved.get(tab.id)!.e) continue;
-    const homed = entries.filter(e => homes.get(e.key) === tab.workspaceId);
-    const text = normalizeIdentityText((tab.sessionTitle ?? "") + " " + (tab.taskTitle ?? ""));
-    if (homed.length === 1 && homed[0].tokens.some(t => t.length >= 2 && meaningfulIdentityToken(t) && text.includes(normalizeIdentityText(t)))) resolved.set(tab.id, { e: homed[0], reason: "workspace_name" });
+    // A workspace name is weaker than direct evidence. Pass it down only
+    // after every workspace has had a chance to identify its own residents.
+    for (const [parent, project] of anchored) {
+      for (const id of children.get(parent) ?? []) {
+        if (resolved.get(id)?.e || conflicts.has(id)) continue;
+        if (project.localWorkspaceId !== undefined && project.localWorkspaceId !== byId.get(id)?.workspaceId) continue;
+        resolved.set(id, { e: project, reason: "lineage" });
+        anchored.push([id, project]);
+      }
+    }
+  } else {
+    const aliasCounts = new Map<string, Map<string, number>>();
+    for (const tab of input.tabs) {
+      const e = resolved.get(tab.id)!.e;
+      if (!e || !isToolIdentifier(tab)) continue;
+      // Inherited siblings do not provide independent votes, but the token
+      // still belongs to another case and can rule out an ambiguous alias.
+      const vote = input.grouping && resolved.get(tab.id)?.reason === "lineage" ? 0 : 1;
+      for (const token of new Set((tab.label ?? "").toLowerCase().split(/[-_]/))) {
+        if (!/^[a-z]{4,}$/.test(token) || stop.has(token)) continue;
+        if (input.grouping && /^(?:last|first|final|worker|parent|child|agent|check|audit|verify|build|release|task|draft|edit|proof|report|research|plan|setup|impl)$/.test(token)) continue;
+        const counts = aliasCounts.get(token) ?? new Map<string, number>();
+        counts.set(e.key, (counts.get(e.key) ?? 0) + vote); aliasCounts.set(token, counts);
+      }
+    }
+    const aliases = new Map([...aliasCounts].flatMap(([t, counts]) => counts.size === 1 && [...counts.values()][0] >= 3 ? [[t, [...counts.keys()][0]]] : []));
+    for (const tab of input.tabs) {
+      if (resolved.get(tab.id)!.e) continue;
+      const keys = [...new Set(normalizeIdentityText((tab.label ?? "") + " " + (tab.sessionTitle ?? "")).split(/[-_\s]/).flatMap(t => aliases.has(t) ? [aliases.get(t)!] : []))];
+      if (keys.length === 1) resolved.set(tab.id, { e: entries.find(e => e.key === keys[0])!, reason: "alias" });
+    }
+    for (const tab of input.tabs) {
+      if (resolved.get(tab.id)!.e) continue;
+      const homed = entries.filter(e => homes.get(e.key) === tab.workspaceId);
+      const text = normalizeIdentityText((tab.sessionTitle ?? "") + " " + (tab.taskTitle ?? ""));
+      if (homed.length === 1 && homed[0].tokens.some(t => t.length >= 2 && meaningfulIdentityToken(t) && text.includes(normalizeIdentityText(t)))) resolved.set(tab.id, { e: homed[0], reason: "workspace_name" });
+    }
   }
   const stripTokens = (text: string, e: Entry | null) => {
     let out = text;

@@ -28,7 +28,7 @@ fn stage1_sources(
 fn sources(home: &Path, catalog: &Catalog) -> Vec<bridge::catalog::Document> {
     let (mut docs, _, _) = stage1_sources(home);
     docs.retain(|d| {
-        d.agent != "hermes" && !safe::private(&d.path) && !safe::private(&safe::canonical(&d.path))
+        !matches!(d.agent.as_str(), "hermes" | "grok") && !safe::private(&d.path) && !safe::private(&safe::canonical(&d.path))
     });
     let mut known: BTreeSet<_> = docs.iter().map(|d| safe::normalized(&d.path)).collect();
     for item in catalog.items.iter().filter(|i| {

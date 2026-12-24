@@ -38,6 +38,54 @@ it("shows the next-run setting separately and writes it only on explicit input",
   }
 });
 
+it.each([
+  ["ledgerUnreadable", "会話の表示の記録を読み取れないため、この起動ではオフで動いています。"],
+  ["ledgerNewer", "会話の表示の記録が新しい版の mycmux で書かれているため、この起動ではオフで動いています。"],
+  ["missing", undefined],
+  ["disabled", undefined],
+] as const)("C3g review F-07: a trial boot that ran as an OFF boot says why (%s)", async (readReason, words) => {
+  native.invoke.mockImplementation(async () => ({
+    runningEnabled: false, nextEnabled: readReason.startsWith("ledger"), readReason, generation: null, nextRevision: "0",
+  }));
+  const host = document.createElement("div");
+  const root = createRoot(host);
+  try {
+    await act(async () => root.render(<TabsAndInputTab />));
+    expect(host.textContent).toContain("現在はオフです。");
+    const line = host.querySelector("[data-trial-ran-as-off]");
+    if (words) expect(line?.textContent).toContain(words);
+    else expect(line).toBeNull();
+  } finally {
+    await act(async () => root.unmount());
+  }
+});
+
+it.each([
+  ["ledgerUnreadable", "次の起動でもう一度読みます。", undefined],
+  ["ledgerNewer", "mycmux を更新すると使えます。", "mycmux を更新し、上の切替をオンにすると使えます。"],
+] as const)("C3g review SB2-08: what the next boot does follows its value (%s)", async (readReason, whenOn, whenOff) => {
+  const ran = { runningEnabled: false, nextEnabled: true, readReason, generation: null, nextRevision: "0" };
+  native.invoke.mockImplementation(async (name: string) => name === "agent_wire_status"
+    ? ran
+    : { ...ran, nextEnabled: false, nextRevision: "1" });
+  const host = document.createElement("div");
+  const root = createRoot(host);
+  try {
+    await act(async () => root.render(<TabsAndInputTab />));
+    const line = () => host.querySelector("[data-trial-ran-as-off]")?.textContent ?? "";
+    expect(line()).toContain("この起動ではオフで動いています。");
+    expect(line()).toContain(whenOn);
+    const box = host.querySelector<HTMLInputElement>("[data-trial-conversation-setting]")!;
+    await act(async () => box.click());
+    expect(box.checked).toBe(false);
+    expect(line()).toContain("この起動ではオフで動いています。");
+    expect(line()).not.toContain(whenOn);
+    if (whenOff) expect(line()).toContain(whenOff);
+  } finally {
+    await act(async () => root.unmount());
+  }
+});
+
 it("C2CR-020 ignores an older save response after receiving a newer next-run setting", async () => {
   const initial = { runningEnabled: false, nextEnabled: false, readReason: "missing", generation: null, nextRevision: "0" };
   let sendUpdate!: (event: { payload: unknown }) => void;

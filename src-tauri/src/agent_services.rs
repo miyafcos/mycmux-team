@@ -14,6 +14,9 @@ const SERVICE_RULES: &[(&str, &str)] = &[
     ("cursor", "cursor-agent"),
 ];
 
+// agy's installer does not always reach PATH; the launchers and the usage readout look here too.
+const AGY_WINDOWS_INSTALL: &[&str] = &["agy", "bin", "agy.exe"];
+
 #[derive(Clone, Copy)]
 enum Platform { Windows, Posix }
 
@@ -51,6 +54,8 @@ fn detect_with(platform: Platform, env: &SearchEnv, available: impl Fn(&Path) ->
             Platform::Windows => match target {
                 "claude" | "claude-codex" => at(&env.home, &["bin", &shim], &available),
                 "codex" => at(&env.appdata, &["npm", &shim], &available),
+                "agy" => at(&env.localappdata, AGY_WINDOWS_INSTALL, &available)
+                    || on_path(command, platform, env, &available),
                 "hermes" => at(&env.localappdata, &["hermes", "bin", "hermes.exe"], &available),
                 "omp" => at(&env.localappdata, &["omp", "omp.exe"], &available),
                 "cursor" => at(&env.localappdata, &["cursor-agent", &shim], &available)
@@ -82,6 +87,7 @@ fn detect_collab_with(
             (Platform::Windows, "codex") => at(&env.appdata, &["npm", crate::ai::CODEX_WINDOWS_SHIM], &available),
             (Platform::Windows, "grok") => at(&env.home, &[".grok", "bin", "grok.exe"], &available),
             (Platform::Posix, "grok") => at(&env.home, &[".grok", "bin", "grok"], &available),
+            (Platform::Windows, "agy") => at(&env.localappdata, AGY_WINDOWS_INSTALL, &available),
             _ => false,
         };
         (id.into(), on_bash_path || fallback)
@@ -219,6 +225,15 @@ mod tests {
             assert!(!installed["grok"]);
             if matches!(platform, Platform::Windows) { assert!(!installed["codex"]); }
         }
+    }
+
+    #[test]
+    fn windows_finds_agy_in_its_install_directory_without_path() {
+        let env = env();
+        let installed = env.localappdata.as_ref().unwrap().join("agy/bin/agy.exe");
+        assert!(detect_with(Platform::Windows, &env, |p| p == installed)["agy"]);
+        assert!(detect_collab_with(Platform::Windows, &env, |p| p == installed)["agy"]);
+        assert!(!detect_with(Platform::Posix, &env, |p| p == installed)["agy"]);
     }
 
     #[test]

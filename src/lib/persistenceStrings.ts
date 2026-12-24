@@ -7,4 +7,8 @@ export const persistenceStrings = {
   openWindowFailed: "新しいウィンドウを開けませんでした。",
   detachedWindowFallback: (count: number): string =>
     `前回のウィンドウを開けなかったため、ワークスペース ${count} 件をこのウィンドウに戻しました。`,
+  agyNotResumed: (tabs: readonly string[]): string => {
+    const names = tabs.slice(0, 3).join("、") + (tabs.length > 3 ? `、ほか ${tabs.length - 3} 件` : "");
+    return `agy を使っていたタブが ${tabs.length} 件あります (${names})。agy の会話は自動では再開しません。続けるには、そのタブで agy --continue (直近の会話) か agy --conversation <ID> を実行してください。`;
+  },
 } as const;

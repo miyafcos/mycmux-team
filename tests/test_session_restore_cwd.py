@@ -19,10 +19,14 @@ def test_cwd_round_trip_contract_remains_wired() -> None:
     layout_store = read_repo_text("src/stores/workspaceLayoutStore.ts")
     terminal_pane = read_repo_text("src/components/workspace/TerminalPane.tsx")
 
+    # C3 R0 review R2-3: the same order of sources, each skipped when empty ("" or blanks), so a pane
+    # whose process folder read "" is not saved and restored without a folder.
     for snippet in [
-        "?? (activeTabIsTerminal ? activeTab.cwd : undefined)",
+        "function filledFolder(value: string | null | undefined): string | undefined {\n  return value?.trim() ? value : undefined;\n}",
+        "const paneCwd = filledFolder(paneMeta?.cwd)",
+        "?? (activeTabIsTerminal ? filledFolder(activeTab.cwd) : undefined)\n        ?? filledFolder(p.cwd)",
         "cwd: paneCwd",
-        "cwd: terminal ? tabMeta?.cwd ?? tab.cwd ?? paneCwd : null",
+        "cwd: terminal ? filledFolder(tabMeta?.cwd) ?? filledFolder(tab.cwd) ?? paneCwd : null",
     ]:
         assert_contains(socket_listener, snippet, "src/components/layout/SocketListener.tsx")
 

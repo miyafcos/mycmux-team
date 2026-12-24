@@ -16,6 +16,8 @@ export interface MdListItem {
 export interface MdListBlock {
   type: "list";
   ordered: boolean;
+  /** The number the first item of an ordered list has, when it is not 1 (only the conversation view draws it). */
+  start?: number;
   items: MdListItem[];
 }
 
@@ -90,12 +92,13 @@ export function parseInline(text: string): MdInline[] {
   return parts;
 }
 
-function listMatch(line: string): { indent: number; ordered: boolean; text: string } | null {
+function listMatch(line: string): { indent: number; ordered: boolean; text: string; number?: number } | null {
   const match = /^([ \t]*)(?:([-+*])|(\d+)[.)])\s+(.*)$/u.exec(line);
   if (!match) return null;
   return {
     indent: match[1].replace(/\t/gu, "  ").length,
     ordered: Boolean(match[3]),
+    ...(match[3] ? { number: Number(match[3]) } : {}),
     text: match[4],
   };
 }
@@ -109,6 +112,8 @@ function parseChecklist(text: string): { checked: boolean | null; text: string }
 function parseList(lines: readonly string[], start: number, indent: number, ordered: boolean): { block: MdListBlock; next: number } {
   const items: MdListItem[] = [];
   let index = start;
+  const first = ordered ? listMatch(lines[start])?.number : undefined;
+  const firstNumber = first !== undefined && Number.isSafeInteger(first) && first !== 1 ? first : undefined;
 
   while (index < lines.length) {
     const item = listMatch(lines[index]);
@@ -132,7 +137,7 @@ function parseList(lines: readonly string[], start: number, indent: number, orde
     index += 1;
   }
 
-  return { block: { type: "list", ordered, items }, next: index };
+  return { block: { type: "list", ordered, ...(firstNumber !== undefined ? { start: firstNumber } : {}), items }, next: index };
 }
 
 function isHorizontalRule(line: string): boolean {

@@ -496,12 +496,9 @@ fn create_session_blocking(
                             );
                             if matches!(kind, "claude" | "claude-codex") {
                                 restore_notice = true;
-                                if kind == "claude" && !command_leaf(&requested_command).eq_ignore_ascii_case("claude") {
-                                    env_map.insert("MYCMUX_LAUNCH_TARGET".to_string(), "claude".to_string());
-                                }
-                                if cwd.as_deref().is_some_and(|value| !Path::new(value).is_dir()) {
-                                    cwd = None;
-                                }
+                            }
+                            if cwd.as_deref().is_some_and(|value| !Path::new(value).is_dir()) {
+                                cwd = None;
                             }
                             // The pane is about to hold a different
                             // conversation, so the mapping that still points at
@@ -519,8 +516,7 @@ fn create_session_blocking(
                                     "could not drop the mapping for {session_id}: {error}"
                                 );
                             }
-                            env_map.remove("MYCMUX_SESSION_ID");
-                            env_map.remove("MYCMUX_RESUME");
+                            drop_missing_resume(&mut env_map, &requested_command, kind);
                         }
                     }
                 } else {
@@ -575,6 +571,13 @@ fn create_session_blocking(
         let provider = if *key == "CODEX_HOME" { crate::cli_accounts::CliProvider::Codex } else if *key == "GROK_HOME" { crate::cli_accounts::CliProvider::Grok } else { crate::cli_accounts::CliProvider::Claude };
         env_map.retain(|name, _| !crate::cli_accounts::account_homes::provider_auth_keys(provider).iter().any(|key| name.eq_ignore_ascii_case(key)));
         env_map.insert((*key).into(), home.to_string_lossy().into_owned());
+    }
+    if !reattach && login_launch.is_none() {
+        grant_direct_hook_capability(&mut env_map, &requested_command, codex_restore, |provider| {
+            tauri::async_runtime::block_on(state.hook_service.issue_capability(
+                session_id.clone(), provider, crate::socket::pane_id_from_terminal_session(&session_id),
+            )).ok().map(|grant| grant.hook_cap)
+        });
     }
     if let Some(reason) = codex_downgrade_reason { env_map.insert("MYCMUX_CODEX_RESTORE_REASON".into(), reason.into()); }
     if let Some(generation) = codex_generation.as_ref() { env_map.insert("MYCMUX_CODEX_RESTORE_GENERATION".into(), generation.clone()); }
@@ -951,7 +954,7 @@ fn validate_terminal_shell_launch(env: &mut HashMap<String, String>) -> Result<(
     if let Some(target) = env.get("MYCMUX_LAUNCH_TARGET") {
         if !matches!(target.as_str(), "shell" | "claude" | "codex" | "claude-codex" | "grok"
             | "hermes" | "omp" | "cursor" | "agy" | "gemini" | "antigravity" | "aider"
-            | "claude-resume" | "codex-resume" | "claude-codex-resume" | "grok-resume"
+            | "claude-resume" | "codex-resume" | "claude-codex-resume" | "grok-resume" | "agy-resume"
             | "claude-codex-open" | "fcc" | "fcc-claude" | "custom" | "chatgpt"
             | "web-chatgpt" | "web-gemini" | "gemini-web" | "web-grok" | "grok-web"
             | "web-claude" | "claude-web" | "claude-ai" | "web-notebooklm" | "notebooklm"
@@ -1007,19 +1010,26 @@ fn normalize_claude_launch_args(args: &mut Vec<String>, env: &HashMap<String, St
 /// default. The level read from the transcript goes into
 /// `MYCMUX_LAUNCH_EFFORT`, which `normalize_claude_launch_args` (direct
 /// launch) and launcher.ps1 / launcher.sh (launcher resume) already turn into
-/// `--effort`. Only a Claude
-/// resume is looked at, and an effort the caller chose, in the env or on the
-/// command line, is left alone. `lookup` is `last_claude_effort` outside
-/// tests.
+/// `--effort`. Only a Claude or claude-codex
+/// resume is looked at (the wrapper would otherwise run a GPT model at its own
+/// default), and an effort the caller chose, in the env or on the command line,
+/// is left alone. `lookup` is `last_claude_effort` outside tests.
 fn inherit_claude_resume_effort<F>(
     args: &[String],
     env: &mut HashMap<String, String>,
     cwd: Option<&str>,
     lookup: F,
 ) where
-    F: FnOnce(Option<&str>, &str) -> Option<String>,
+    F: FnOnce(&str, Option<&str>, &str) -> Option<String>,
 {
-    if env.get("MYCMUX_RESUME").map(String::as_str) != Some("claude") {
+    let Some(kind) = env
+        .get("MYCMUX_RESUME")
+        .filter(|kind| matches!(kind.as_str(), "claude" | "claude-codex"))
+        .cloned()
+    else {
+        return;
+    };
+    if kind == "claude-codex" && agent_restore::wrapper_store_overridden(env) {
         return;
     }
     let effort_in_env = env
@@ -1038,11 +1048,11 @@ fn inherit_claude_resume_effort<F>(
     else {
         return;
     };
-    let Some(effort) = lookup(cwd, &session_id) else {
+    let Some(effort) = lookup(&kind, cwd, &session_id) else {
         return;
     };
     crate::diag::log(&format!(
-        "[restore] claude session {session_id} resumes at effort {effort} (last reply in transcript)"
+        "[restore] {kind} session {session_id} resumes at effort {effort} (last reply in transcript)"
     ));
     env.insert("MYCMUX_LAUNCH_EFFORT".to_string(), effort);
 }
@@ -1090,7 +1100,14 @@ fn apply_agent_restore_fallback_args(command: &str, args: &mut Vec<String>, kind
         }
         ("claude-codex", "claude-codex") => *args = Vec::new(),
         ("grok", "grok") => {
-            *args = vec!["--no-alt-screen".to_string()];
+            // A direct pane needs a new id of its own to be found again after
+            // the next restart. Grok refuses an id it already holds, so the
+            // missing one is not reused. The permission mode stays the user's
+            // own: this pane was not started from the menu.
+            *args = ["--no-alt-screen", "--session-id"]
+                .map(str::to_string)
+                .to_vec();
+            args.push(uuid::Uuid::new_v4().to_string());
         }
         _ => {}
     }
@@ -1121,7 +1138,8 @@ fn apply_agent_restore_recovery_args(
         _fallback_session_ids,
         cwd,
         |kind, session_id, cwd| {
-            !(kind == "claude" && (session_id.trim().is_empty()
+            // Only a missing wrapper transcript fails a claude-codex restore.
+            kind != "claude-codex" && !(kind == "claude" && (session_id.trim().is_empty()
                 || cwd.is_some_and(|value| !Path::new(value).is_dir())))
                 && can_restore_agent_session(kind, session_id, cwd)
         },
@@ -1159,6 +1177,41 @@ where
     }
     apply_agent_restore_fallback_args(command, args, kind);
     AgentRestoreRecovery::Downgrade
+}
+
+/// Take the resume request off a restore that cannot happen. A launcher pane
+/// is told which agent to start instead, or it falls back to its menu.
+fn drop_missing_resume(env: &mut HashMap<String, String>, command: &str, kind: &str) {
+    if !command_leaf(command).eq_ignore_ascii_case(kind) {
+        env.insert("MYCMUX_LAUNCH_TARGET".to_string(), kind.to_string());
+    }
+    env.remove("MYCMUX_SESSION_ID");
+    env.remove("MYCMUX_RESUME");
+}
+
+/// The agent whose CLI this session starts itself, so its hooks need a grant
+/// from here. A launcher asks for one per agent it starts, and the Codex
+/// restore supervisor does the same.
+fn direct_hook_provider(command: &str, codex_restore: bool) -> Option<crate::agent_state::Provider> {
+    use crate::agent_state::Provider;
+    match command_leaf(&command.to_ascii_lowercase()) {
+        "claude" | "claude-codex" => Some(Provider::Claude),
+        "grok" => Some(Provider::Grok),
+        "codex" if !codex_restore => Some(Provider::Codex),
+        _ => None,
+    }
+}
+
+/// Without a grant the CLI still starts; its hooks just stay silent.
+fn grant_direct_hook_capability(
+    env: &mut HashMap<String, String>,
+    command: &str,
+    codex_restore: bool,
+    issue: impl FnOnce(crate::agent_state::Provider) -> Option<String>,
+) {
+    if let Some(capability) = direct_hook_provider(command, codex_restore).and_then(issue) {
+        env.insert("MYCMUX_HOOK_CAP".to_string(), capability);
+    }
 }
 
 /// Start Claude under a given id rather than resuming it.
@@ -1285,6 +1338,7 @@ pub(crate) fn sanitize_launch_env(env: &mut HashMap<String, String>) {
         "MYCMUX_HANDOFF_PROMPT_FILE",
         "MYCMUX_HANDOFF_FROM_SESSION",
         "MYCMUX_HANDOFF_LAUNCH_KIND",
+        "MYCMUX_HANDOFF_PROMPT_TEXT",
     ];
 
     // Windows environment names are case-insensitive. Keep canonical keys for
@@ -1990,7 +2044,7 @@ mod tests {
             &strings(&["--resume", RESUMED_CLAUDE_ID]),
             &mut launch_env,
             Some(r"C:\work"),
-            |cwd, session_id| {
+            |_, cwd, session_id| {
                 asked.push((cwd.map(str::to_string), session_id.to_string()));
                 Some("max".to_string())
             },
@@ -2008,7 +2062,7 @@ mod tests {
         for blank in ["", "  "] {
             let mut launch_env = resume_env("claude");
             launch_env.insert("MYCMUX_LAUNCH_EFFORT".to_string(), blank.to_string());
-            inherit_claude_resume_effort(&[], &mut launch_env, None, |_, _| {
+            inherit_claude_resume_effort(&[], &mut launch_env, None, |_, _, _| {
                 Some("xhigh".to_string())
             });
             assert_eq!(launch_effort(&launch_env), Some("xhigh"), "{blank:?}");
@@ -2019,14 +2073,14 @@ mod tests {
     fn a_claude_resume_without_a_known_effort_leaves_the_env_alone() {
         let mut launch_env = resume_env("claude");
         let before = launch_env.clone();
-        inherit_claude_resume_effort(&[], &mut launch_env, None, |_, _| None);
+        inherit_claude_resume_effort(&[], &mut launch_env, None, |_, _, _| None);
         assert_eq!(launch_env, before);
     }
 
     #[test]
     fn an_effort_the_caller_chose_is_not_replaced() {
         let calls = std::cell::Cell::new(0);
-        let lookup = |_: Option<&str>, _: &str| {
+        let lookup = |_: &str, _: Option<&str>, _: &str| {
             calls.set(calls.get() + 1);
             Some("max".to_string())
         };
@@ -2054,12 +2108,12 @@ mod tests {
     #[test]
     fn only_a_claude_resume_inherits_an_effort() {
         let calls = std::cell::Cell::new(0);
-        let lookup = |_: Option<&str>, _: &str| {
+        let lookup = |_: &str, _: Option<&str>, _: &str| {
             calls.set(calls.get() + 1);
             Some("max".to_string())
         };
 
-        for kind in ["claude-codex", "codex", "grok"] {
+        for kind in ["codex", "grok"] {
             let mut launch_env = resume_env(kind);
             inherit_claude_resume_effort(&[], &mut launch_env, None, lookup);
             assert_eq!(launch_effort(&launch_env), None, "{kind}");
@@ -2072,9 +2126,101 @@ mod tests {
     }
 
     #[test]
+    fn a_claude_codex_resume_takes_the_effort_of_its_own_transcript() {
+        let mut launch_env = resume_env("claude-codex");
+        inherit_claude_resume_effort(&[], &mut launch_env, None, |kind, _, _| {
+            assert_eq!(kind, "claude-codex");
+            Some("max".to_string())
+        });
+        assert_eq!(launch_effort(&launch_env), Some("max"));
+
+        for key in ["CLAUDE_CODEX_HOME", "claude_config_dir"] {
+            let mut launch_env = resume_env("claude-codex");
+            launch_env.insert(key.to_string(), "custom".to_string());
+            inherit_claude_resume_effort(&[], &mut launch_env, None, |_, _, _| Some("max".to_string()));
+            assert_eq!(launch_effort(&launch_env), None, "{key}");
+        }
+    }
+
+    #[test]
+    fn a_missing_resume_tells_a_launcher_pane_which_agent_to_start() {
+        for kind in ["claude", "claude-codex", "grok"] {
+            let mut launcher = resume_env(kind);
+            drop_missing_resume(&mut launcher, "powershell.exe", kind);
+            assert_eq!(launcher.get("MYCMUX_LAUNCH_TARGET").map(String::as_str), Some(kind));
+            assert!(!launcher.contains_key("MYCMUX_RESUME"), "{kind}");
+            assert!(!launcher.contains_key("MYCMUX_SESSION_ID"), "{kind}");
+
+            let mut direct = resume_env(kind);
+            drop_missing_resume(&mut direct, &format!("{kind}.cmd"), kind);
+            assert!(!direct.contains_key("MYCMUX_LAUNCH_TARGET"), "{kind}");
+            assert!(!direct.contains_key("MYCMUX_RESUME"), "{kind}");
+        }
+    }
+
+    #[test]
+    fn a_missing_wrapper_transcript_takes_the_resume_off_the_launch() {
+        // The general check accepts every claude-codex id, so this goes through
+        // the caller that the launch path uses after wrapper_restore_error.
+        let original = strings(&["-NoLogo", "-File", "launcher.ps1"]);
+        let mut args = original.clone();
+        let recovery = apply_agent_restore_recovery_args(
+            "powershell.exe", &mut args, "claude-codex", RESUMED_CLAUDE_ID, &[], None,
+        );
+        assert_eq!(recovery, AgentRestoreRecovery::Downgrade);
+        assert_eq!(args, original);
+    }
+
+    #[test]
+    fn a_missing_grok_session_starts_under_a_new_id_that_can_be_tracked() {
+        let mut args = strings(&["--no-alt-screen", "--resume", RESUMED_CLAUDE_ID]);
+        apply_agent_restore_fallback_args("grok", &mut args, "grok");
+
+        let request = requested_conversation("grok", &args, &HashMap::new()).unwrap();
+        assert_eq!(request.kind, "grok");
+        assert_ne!(request.agent_session_id, RESUMED_CLAUDE_ID);
+        assert!(is_uuid_like(&request.agent_session_id));
+        assert_eq!(args[..2], ["--no-alt-screen", "--session-id"]);
+        assert_eq!(args.len(), 3, "nothing is added about permissions");
+    }
+
+    #[test]
+    fn a_fresh_direct_grok_keeps_the_id_it_was_given() {
+        // What the recovery panel sends for "start a new conversation".
+        let args = strings(&["--no-alt-screen", "--session-id", RESUMED_CLAUDE_ID]);
+        let request = requested_conversation("grok", &args, &HashMap::new()).unwrap();
+        assert_eq!(request.agent_session_id, RESUMED_CLAUDE_ID);
+    }
+
+    #[test]
+    fn only_a_cli_started_from_here_is_handed_its_own_hook_grant() {
+        use crate::agent_state::{parse_provider, Provider};
+        for (command, provider) in [
+            ("claude", "claude"), ("C:\\bin\\CLAUDE.EXE", "claude"), ("claude-codex.cmd", "claude"),
+            ("/usr/bin/grok", "grok"), ("codex", "codex"),
+        ] {
+            let mut launch_env = HashMap::new();
+            grant_direct_hook_capability(&mut launch_env, command, false, |asked| {
+                assert_eq!(Some(asked), parse_provider(provider), "{command}");
+                Some(format!("grant-{provider}"))
+            });
+            assert_eq!(launch_env.get("MYCMUX_HOOK_CAP"), Some(&format!("grant-{provider}")));
+
+            let mut refused = HashMap::new();
+            grant_direct_hook_capability(&mut refused, command, false, |_| None);
+            assert!(refused.is_empty(), "{command}");
+        }
+        for command in ["powershell.exe", "/bin/bash", "agy"] {
+            assert!(direct_hook_provider(command, false).is_none(), "{command}");
+        }
+        assert!(matches!(direct_hook_provider("claude", true), Some(Provider::Claude)));
+        assert!(direct_hook_provider("codex", true).is_none(), "the restore supervisor asks for its own");
+    }
+
+    #[test]
     fn a_session_id_that_is_not_a_uuid_is_never_looked_up() {
         let calls = std::cell::Cell::new(0);
-        let lookup = |_: Option<&str>, _: &str| {
+        let lookup = |_: &str, _: Option<&str>, _: &str| {
             calls.set(calls.get() + 1);
             Some("max".to_string())
         };
@@ -2102,7 +2248,7 @@ mod tests {
     fn an_inherited_effort_reaches_the_direct_claude_command_line() {
         let mut args = strings(&["--resume", RESUMED_CLAUDE_ID]);
         let mut launch_env = resume_env("claude");
-        inherit_claude_resume_effort(&args, &mut launch_env, None, |_, _| Some("max".to_string()));
+        inherit_claude_resume_effort(&args, &mut launch_env, None, |_, _, _| Some("max".to_string()));
         normalize_claude_launch_args(&mut args, &launch_env);
 
         assert_eq!(
@@ -2127,7 +2273,7 @@ mod tests {
             &strings(&["-NoLogo", "-NoExit", "-File", "launcher.ps1"]),
             &mut launch_env,
             None,
-            |_, _| Some("max".to_string()),
+            |_, _, _| Some("max".to_string()),
         );
         sanitize_launch_env(&mut launch_env);
 
@@ -2501,6 +2647,24 @@ mod tests {
     }
 
     #[test]
+    fn agy_continue_target_and_agy_handoff_reach_the_launcher() {
+        let mut resume = env(&[("MYCMUX_LAUNCH_TARGET", "agy-resume")]);
+        assert!(validate_terminal_shell_launch(&mut resume).is_ok());
+        sanitize_launch_env(&mut resume);
+        assert_eq!(resume.get("MYCMUX_LAUNCH_TARGET").map(String::as_str), Some("agy-resume"));
+
+        let mut handoff = env(&[
+            ("MYCMUX_LAUNCH_TARGET", "agy"),
+            ("MYCMUX_HANDOFF", "agy"),
+            ("MYCMUX_HANDOFF_PROMPT_FILE", "C:/prompts/task.md"),
+            ("MYCMUX_HANDOFF_FROM_SESSION", "caller-session"),
+        ]);
+        sanitize_launch_env(&mut handoff);
+        assert_eq!(handoff.get("MYCMUX_HANDOFF").map(String::as_str), Some("agy"));
+        assert_eq!(handoff.get("MYCMUX_HANDOFF_PROMPT_FILE").map(String::as_str), Some("C:/prompts/task.md"));
+    }
+
+    #[test]
     fn sanitize_keeps_cursor_fresh_prompt_payload() {
         for from_session in ["external", "caller-session"] {
             let mut e = env(&[
@@ -2619,6 +2783,9 @@ mod tests {
                 }),
                 "{kind} restore args unexpectedly retained a resume fallback: {args:?}",
             );
+            if kind == "grok" {
+                assert_eq!(args[..2], ["--no-alt-screen", "--session-id"]);
+            }
         }
     }
 

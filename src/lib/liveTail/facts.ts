@@ -47,8 +47,9 @@ export function fingerprintLiveTail(crop: LiveTailCrop): string {
     }
     return line
       .replace(/^[\u00b7\u2722\u2733\u2736\u273b\u273d*]\s+(?=[^\s\u2026]+\u2026)/, "<spinner> ")
+      .replace(/^(?:[\u2800-\u28ff]|[/|\\-](?=\s.*\[stop\]$))\s+/, "<spinner> ")
       .replace(/\u2193\s*[\d.]+(?:k|m)?\s*tokens/g, "\u2193 # tokens")
-      .replace(/\b(?:\d+h\s*)?(?:\d+m\s*)?\d+s\b/g, "#");
+      .replace(/\b(?:\d+h\s*)?(?:\d+m\s*)?\d+(?:\.\d+)?s\b/g, "#");
   }));
 }
 

@@ -11,6 +11,8 @@ import {
   resolveComposerTarget,
   type ComposerTargetInput,
 } from "../../lib/composerSend";
+import { normalizeDroppedPath } from "../../lib/droppedPath";
+import { isMacPlatform } from "../../lib/keybindings";
 import { eraseSequenceFor, resetSessionDraft, restorableText, sessionDraft } from "../../lib/inputLineDraft";
 import { focusController } from "../../lib/focusController";
 import { handleSocketCommand } from "../layout/socketCommands";
@@ -18,6 +20,8 @@ import { DASHBOARD_IMAGE_DRAFT_WARNING, isRecoverablePaneSend, sameAnswerConvers
 import { useLiveBriefStore } from "../../stores/liveBriefStore";
 import { useToastStore } from "../../stores/toastStore";
 import { COMPOSER_LINE_HEIGHT, COMPOSER_MAX_ROWS, COMPOSER_PLACEHOLDER, TARGET_LABEL } from "./composerLook";
+import { addPathsToDraft, attachedImagesLast, caretAfterAppend, caretOf, compositionGate, pastedFiles, type Caret } from "./draftImages";
+import { clipboardReplyImages, droppedReplyPaths, REPLY_IMAGE_DROP, withReplyImages } from "../dashboard/replyImages";
 import "./composer.css";
 
 function errorText(error: unknown): string {
@@ -32,6 +36,7 @@ interface PaneSendOutcome {
   message?: string;
   textWritten?: boolean;
   writeMayHaveOccurred?: boolean;
+  checkDelivery?: () => Promise<string | null | undefined>;
 }
 
 export interface PaneComposerProps {
@@ -47,6 +52,7 @@ export interface PaneComposerProps {
  * sees the finished text, sent as the keystrokes that program understands.
  */
 export function PaneComposer({ sessionId, target, presendVisible = true }: PaneComposerProps) {
+  const closing = useComposerStore(state => state.closingSessions.has(sessionId));
   const draft = useComposerStore((state) => state.draftBySession[sessionId] ?? "");
   const setDraft = useComposerStore((state) => state.setDraft);
   const clearDraft = useComposerStore((state) => state.clearDraft);
@@ -57,16 +63,26 @@ export function PaneComposer({ sessionId, target, presendVisible = true }: PaneC
   });
   const [focused, setFocused] = useState(false);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
-  const appendedCaret = useRef<number | null>(null);
+  const appendedCaret = useRef<[number, number] | null>(null);
   /** True between issuing an adopt's erase and that erase landing. */
   const adoptingRef = useRef(false);
+  const rootRef = useRef<HTMLDivElement | null>(null);
+  // One instance serves every tab of the pane, so image work is kept per session.
+  const imageWork = useRef(new Set<string>());
+  const shownSession = useRef(sessionId);
+  shownSession.current = sessionId;
+  const [, setImageWorkTick] = useState(0);
+  const readingImages = imageWork.current.has(sessionId);
+  const [composition] = useState(compositionGate);
+  // A conversion does not survive its tab, so nothing keeps waiting for it.
+  useEffect(() => () => composition.end(), [composition, sessionId]);
 
   const resolved = resolveComposerTarget(target);
   const presend = usePresendReading(sessionId, draft, resolved, presendVisible);
   // The badge names the agent; the payload follows the input shape it shares.
   const label = TARGET_LABEL[resolveComposerAgentLabelKind(target)];
-  const payload = buildComposerPayload({ text: draft, target: resolved });
-  const canSend = payload.body.length > 0;
+  const payload = buildComposerPayload({ text: attachedImagesLast(draft), target: resolved });
+  const canSend = !closing && !readingImages && payload.body.length > 0;
 
   // Grow with the text, then scroll: the terminal keeps the rest of the pane.
   useEffect(() => {
@@ -87,14 +103,14 @@ export function PaneComposer({ sessionId, target, presendVisible = true }: PaneC
 
   useLayoutEffect(() => {
     if (appendedCaret.current === null) return;
-    const caret = appendedCaret.current;
+    const [start, end] = appendedCaret.current;
     appendedCaret.current = null;
     textareaRef.current?.focus();
-    textareaRef.current?.setSelectionRange(caret, caret);
+    textareaRef.current?.setSelectionRange(start, end);
   }, [draft]);
 
   const editDraft = (next: string): void => {
-    if (next === (useComposerStore.getState().draftBySession[sessionId] ?? "")) return;
+    if (closing || next === (useComposerStore.getState().draftBySession[sessionId] ?? "")) return;
     presend.recordEdit(next);
     setDraft(sessionId, next);
   };
@@ -102,9 +118,66 @@ export function PaneComposer({ sessionId, target, presendVisible = true }: PaneC
   const appendReading = (kind: "assumption" | "missing", value: string): void => {
     const current = useComposerStore.getState().draftBySession[sessionId] ?? "";
     const next = appendPresendLine(current, kind, value);
-    appendedCaret.current = next.length;
+    appendedCaret.current = [next.length, next.length];
     editDraft(next);
   };
+
+  const addPaths = async (paths: string, ownLines: boolean, before: Caret | null): Promise<void> => {
+    if (shownSession.current === sessionId) await composition.settled();
+    // The tab may have changed while an image was being saved.
+    const field = shownSession.current === sessionId ? textareaRef.current : null;
+    const now = document.activeElement === field ? caretOf(field) : null;
+    const next = addPathsToDraft(sessionId, paths, ownLines);
+    if (next === null || shownSession.current !== sessionId) return;
+    presend.recordEdit(next);
+    if (now) appendedCaret.current = caretAfterAppend(before, now, next);
+  };
+
+  // The send carries text only, so an attached image is its path in the draft.
+  const attach = async (read: () => Promise<string>): Promise<void> => {
+    if (closing) return;
+    if (imageWork.current.has(sessionId)) {
+      useToastStore.getState().pushToast("画像の読み込みが終わってからもう一度お試しください。", "warning");
+      return;
+    }
+    const before = caretOf(textareaRef.current);
+    imageWork.current.add(sessionId);
+    setImageWorkTick(tick => tick + 1);
+    try {
+      const paths = await read();
+      // A shell gets its newlines folded into spaces, so each path is quoted there.
+      if (resolved !== "shell") await addPaths(paths, true, before);
+      else await addPaths(paths.split("\n").map(path => JSON.stringify(normalizeDroppedPath(path))).join(" "), false, before);
+    } catch (error) {
+      useToastStore.getState().pushToast(errorText(error), "warning");
+    } finally {
+      imageWork.current.delete(sessionId);
+      setImageWorkTick(tick => tick + 1);
+    }
+  };
+
+  // Native file drops arrive as the event the dashboard column listens for.
+  const receiveDrop = useRef<(paths: string[]) => void>(() => {});
+  receiveDrop.current = paths => {
+    textareaRef.current?.focus();
+    const before = caretOf(textareaRef.current);
+    void (async () => {
+      try {
+        const quoted = await droppedReplyPaths(paths);
+        // Images are already files, so their own paths are attached.
+        if (quoted === null) await attach(async () => paths.map(normalizeDroppedPath).join("\n"));
+        else await addPaths(quoted, false, before);
+      } catch (error) {
+        useToastStore.getState().pushToast(errorText(error), "warning");
+      }
+    })();
+  };
+  useEffect(() => {
+    const node = rootRef.current;
+    const drop = (event: Event): void => receiveDrop.current((event as CustomEvent<string[]>).detail);
+    node?.addEventListener(REPLY_IMAGE_DROP, drop);
+    return () => node?.removeEventListener(REPLY_IMAGE_DROP, drop);
+  }, []);
 
   /** Every byte this composer puts into the pane goes through here. */
   const writeToPane = (text: string, submit = false): Promise<PaneSendOutcome> =>
@@ -125,7 +198,7 @@ export function PaneComposer({ sessionId, target, presendVisible = true }: PaneC
     // the line was edited in ways we cannot model, leave the pane alone. A TUI
     // rewrites its own input line, so our mirror can read clean while the real
     // line holds something else — erasing that would eat the user's text.
-    if (resolved !== "shell") return;
+    if (closing || resolved !== "shell") return;
     // The mirror is only cleared once the erase lands, so a blur/focus inside
     // that window would read the same pending line and fire a second set of
     // backspaces -- which would eat the characters the first set uncovered.
@@ -165,6 +238,13 @@ export function PaneComposer({ sessionId, target, presendVisible = true }: PaneC
   const send = (): void => {
     if (!canSend) return;
     const composer = useComposerStore.getState();
+    if (composer.mentionTokensBySession[sessionId]?.length) {
+      useToastStore.getState().pushToast(
+        "宛先（@）付きの文です。ダッシュボードの列かタブの会話で、宛先を確認して送信してください。",
+        "warning",
+      );
+      return;
+    }
     if (composer.dashboardImagesBySession[sessionId]?.length) {
       useToastStore.getState().pushToast(DASHBOARD_IMAGE_DRAFT_WARNING, "warning");
       return;
@@ -209,12 +289,15 @@ export function PaneComposer({ sessionId, target, presendVisible = true }: PaneC
       // already in progress gets cut in half, with the first part in the editor
       // and the rest going straight to the PTY.
       if (!useComposerStore.getState().draftBySession[sessionId]) returnToTerminal();
-      // Resolving is not the same as landing: an unmounted or unreadable pane
-      // comes back ok:false, and staying quiet there is the silence this whole
-      // change exists to remove.
       if (outcome?.confirmed === true) {
         result = "sent";
-      } else {
+      } else if (outcome?.checkDelivery) {
+        // Keep the recovery entry unconfirmed, and release the editor immediately.
+        void outcome.checkDelivery().then(message => {
+          if (message) useToastStore.getState().pushToast(message, "warning");
+        });
+      } else if (outcome?.reason !== "delivery_unverifiable") {
+        // agy keeps no record to check against, so a warning would follow every send.
         useToastStore.getState().pushToast(
           outcome?.message ?? `送信を確認できませんでした${outcome?.reason ? ` (${outcome.reason})` : ""}。再送せず、タブの入力行を確認してください`,
           "warning",
@@ -237,6 +320,8 @@ export function PaneComposer({ sessionId, target, presendVisible = true }: PaneC
 
   return (
     <div
+      ref={rootRef}
+      data-dashboard-image-drop="true"
       data-livebrief-interactive="true"
       data-composer-session={sessionId}
       className="cmux-composer-root"
@@ -251,11 +336,11 @@ export function PaneComposer({ sessionId, target, presendVisible = true }: PaneC
           <span>{recoverySource === "reload"
             ? "画面を読み込み直す前の入力が残っています。すでに送ったか、タブの入力行に残っているかを確認してください。"
             : "タブを移動したときに送信を確認できなかった本文があります。タブの入力行を確認してください。"}</span>
-          <button type="button" onClick={() => useComposerStore.getState().restoreMovedPaneSends(sessionId)}>
+          <button type="button" disabled={closing} onClick={() => useComposerStore.getState().restoreMovedPaneSends(sessionId)}>
             下書きに戻す
           </button>
           {recoverySource === "reload" ? (
-            <button type="button" onClick={() => useComposerStore.getState().discardReloadedPaneSends(sessionId)}>
+            <button type="button" disabled={closing} onClick={() => useComposerStore.getState().discardReloadedPaneSends(sessionId)}>
               捨てる
             </button>
           ) : null}
@@ -267,14 +352,31 @@ export function PaneComposer({ sessionId, target, presendVisible = true }: PaneC
           ref={textareaRef}
           rows={1}
           value={draft}
+          readOnly={closing}
           aria-label={`${label} へ送るメッセージ`}
           placeholder={COMPOSER_PLACEHOLDER}
           onChange={(event) => editDraft(event.target.value)}
-          onCompositionStart={presend.compositionStart}
-          onCompositionEnd={event => presend.compositionEnd(event.currentTarget.value)}
+          onPaste={(event) => {
+            const files = pastedFiles(event.clipboardData);
+            if (!files.length) return;
+            event.preventDefault();
+            void attach(() => withReplyImages("", files));
+          }}
+          onCompositionStart={() => { composition.start(); presend.compositionStart(); }}
+          onCompositionEnd={event => { presend.compositionEnd(event.currentTarget.value); composition.end(); }}
           onFocus={() => { setFocused(true); adoptPendingLine(); }}
           onBlur={() => setFocused(false)}
           onKeyDown={(event) => {
+            // Alt+V pastes an image in the agents' own input, and in the dashboard column.
+            if (!isMacPlatform() && event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey
+              && (event.code === "KeyV" || event.key.toLowerCase() === "v")) {
+              event.preventDefault();
+              event.stopPropagation();
+              if (!event.repeat) void attach(async () => withReplyImages("", await clipboardReplyImages().catch(() => {
+                throw new Error("画像を読み取れませんでした。画像をコピーし、Ctrl+V で貼り付けてください。");
+              })));
+              return;
+            }
             const intent = composerKeyIntent({
               key: event.key,
               shiftKey: event.shiftKey,
@@ -296,6 +398,9 @@ export function PaneComposer({ sessionId, target, presendVisible = true }: PaneC
             meant for the caret into a send. */}
         <button
           type="button"
+          // Keep the caret in the editor. Sending disables this button, and a
+          // disabled button drops its focus to the terminal in mid-send.
+          onMouseDown={(event) => event.preventDefault()}
           onClick={send}
           disabled={!canSend}
           aria-label="送信"
@@ -308,6 +413,7 @@ export function PaneComposer({ sessionId, target, presendVisible = true }: PaneC
           focusing the composer never resizes the terminal above it. */}
       <div className={`cmux-composer-hint${focused ? " is-visible" : ""}`}>
         <span>Shift+Enter で改行・Esc で端末へ</span>
+        {readingImages ? <span role="status">画像を読み込んでいます…</span> : null}
         {payload.foldedNewlines ? <span>改行を半角スペースにして1行で送ります</span> : null}
       </div>
     </div>

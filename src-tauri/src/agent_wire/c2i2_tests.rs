@@ -1,6 +1,7 @@
 //! C2I2: what the person can still do after mycmux was killed while a trial child
 //! ran, closing several trial conversations at once, and the boot script.
 use super::placement::Place;
+use super::slots::{AgentKind, SessionId};
 use super::{close, store, Coordinator, Lifecycle, PlacementRef, Trial, STOP_UNCONFIRMED};
 use crate::window_registry::WindowFragment;
 use serde_json::{json, Value};
@@ -14,36 +15,39 @@ fn place() -> Place {
 
 fn conversation(tab: Uuid, thread: Uuid, account: Uuid) -> store::Conversation {
     store::Conversation {
-        tab, thread: Some(thread), allocation: Uuid::new_v4(), account, place: place(),
+        codex_home: None,
+        tab, agent: AgentKind::Codex, session: Some(SessionId::Codex(thread)), allocation: Uuid::new_v4(), account, place: place(),
         cwd: "fixture-cwd".into(), preferences: Default::default(), draft: String::new(), archived: false,
     }
 }
 
-/// The boot after mycmux was killed while the OS kept running: the store already
-/// holds the child an earlier boot started, and nothing in this boot holds it.
-fn boot_after_kill() -> (tempfile::TempDir, Coordinator, Uuid) {
+/// The prior Codex pid still exists but its start time cannot be read. Neither opening
+/// the ledger nor a subsequent user action may signal that process.
+pub(super) fn boot_after_kill() -> (tempfile::TempDir, Coordinator, Uuid) {
+    use super::tree_stop::fake::{Ends, FakeProcesses};
+    let processes = Arc::new(FakeProcesses::with(&[(4242, 0, Ends::PanicsWhenAsked)]));
     let runtime = tempfile::tempdir().unwrap();
     std::fs::write(runtime.path().join("agent-wire-trial.v1"), "1\n").unwrap();
     let tab = Uuid::new_v4();
     {
-        let mut ledger = store::Store::open(runtime.path()).unwrap();
-        let account = ledger.view().unwrap().account;
+        let mut ledger = store::Store::open_with(runtime.path(), processes.as_ref()).unwrap();
+        let account = ledger.view().unwrap().accounts.codex.account;
         ledger.edit(|data| {
             data.conversations.insert(tab, conversation(tab, Uuid::new_v4(), account));
-            data.child = Some(store::ChildIntent {
+            data.set_codex_child(Some(store::ChildIntent {
                 operation: Uuid::new_v4(), generation: Uuid::new_v4(),
                 phase: store::Phase::Observed { pid: 4242, birth: 4343 }, targets: vec![tab],
                 boot_session: super::connection::os_boot(),
-            });
+            }));
             Ok(())
         }).unwrap();
     }
     let trial = Trial::read_at_startup(Ok(runtime.path().to_owned()));
-    let coordinator = Coordinator::from_boot(&trial).unwrap();
+    let coordinator = Coordinator::build(&trial, processes).unwrap();
     (runtime, coordinator, tab)
 }
 
-fn show_window(coordinator: &Coordinator) -> PlacementRef {
+pub(super) fn show_window(coordinator: &Coordinator) -> PlacementRef {
     let mut state = coordinator.lock();
     state.placements.accept(&WindowFragment {
         window_label: "main".into(),
@@ -61,11 +65,54 @@ fn ledger_bytes(runtime: &tempfile::TempDir) -> Vec<u8> {
 }
 
 #[test]
-fn c2i2_quit_is_allowed_after_a_kill_and_the_earlier_childs_record_stays() {
+fn recovery5_boot_a_held_codex_cannot_be_stopped_for_a_forged_or_replaced_target() {
+    let (_runtime, coordinator, tab) = boot_after_kill();
+    let placement = show_window(&coordinator);
+    let mut state = coordinator.lock();
+    let allocation = state.store.as_ref().unwrap().view().unwrap().conversations[&tab].allocation;
+    let check = |state: &super::Inner, allocation| close::Close::prepare(
+        |_| None, |_| false, &state.placements, state.store.as_ref().unwrap(), "main", placement,
+        close::Scope::TrialTab { tab_id: tab, allocation }, Vec::new(), false,
+    ).err();
+    let recovery = |state: &super::Inner, allocation| close::Close::recovery_target(
+        &state.placements, state.store.as_ref().unwrap(), "main", placement,
+        &close::Scope::TrialTab { tab_id: tab, allocation }, &[], false,
+    );
+    assert_eq!(recovery(&state, allocation), Ok(true));
+    assert_eq!(recovery(&state, Uuid::new_v4()), Err("trial_close_targets_changed"));
+    assert_eq!(check(&state, Uuid::new_v4()), Some("trial_close_targets_changed"));
+    assert!(state.stopping.is_empty());
+    assert!(state.store.as_ref().unwrap().child_from_earlier_boot());
+    // Even if the original request was checked, it cannot use the old document after a wait.
+    state.placements.invalidate("main");
+    assert_eq!(recovery(&state, allocation), Err("trial_placement_unconfirmed"));
+    assert_eq!(check(&state, allocation), Some("trial_placement_unconfirmed"));
+    assert!(state.stopping.is_empty());
+    assert!(state.store.as_ref().unwrap().child_from_earlier_boot());
+}
+
+#[test]
+fn recovery5_boot_keeps_reboot_guidance_for_an_unidentified_child_only() {
+    let (_runtime, coordinator, tab) = boot_after_kill();
+    let placement = show_window(&coordinator);
+    {
+        let mut state = coordinator.lock();
+        state.store.as_mut().unwrap().edit(|data| {
+            data.codex_child_mut().unwrap().phase = store::Phase::Spawning;
+            data.conversations.get_mut(&tab).unwrap().codex_home = Some(store::CodexHome::Terminal);
+            Ok(())
+        }).unwrap();
+    }
+    let status = coordinator.conversation_status("main", placement, tab, None).unwrap();
+    assert_eq!(status["activity"], "unknown");
+    assert_eq!(status["reason"], "trial_recovery_held_start");
+}
+
+#[test]
+fn c2i2_quit_needs_confirmation_after_a_kill_and_the_earlier_childs_record_stays() {
     let (runtime, coordinator, _tab) = boot_after_kill();
     let before = ledger_bytes(&runtime);
-    let lease = super::reserve_quit(&coordinator).expect("quitting does not need the earlier child stopped");
-    drop(lease);
+    assert_eq!(super::reserve_quit(&coordinator).err().as_deref(), Some("trial_connection_stop_failed"));
     assert_eq!(ledger_bytes(&runtime), before, "the record stays for the next start's check");
     // Update, restart and the Codex switch still wait for a proven stop.
     assert_eq!(Lifecycle::acquire(&coordinator).err().as_deref(), Some(STOP_UNCONFIRMED));
@@ -75,10 +122,10 @@ fn c2i2_quit_is_allowed_after_a_kill_and_the_earlier_childs_record_stays() {
 fn c2i2_a_child_this_boot_recorded_still_holds_the_quit() {
     let (_runtime, coordinator) = super::lifecycle_tests::boot();
     coordinator.lock().store.as_mut().unwrap().edit(|data| {
-        data.child = Some(store::ChildIntent {
+        data.set_codex_child(Some(store::ChildIntent {
             operation: Uuid::new_v4(), generation: Uuid::new_v4(),
             phase: store::Phase::Observed { pid: 4242, birth: 4343 }, targets: Vec::new(), boot_session: None,
-        });
+        }));
         Ok(())
     }).unwrap();
     assert_eq!(super::reserve_quit(&coordinator).err().as_deref(), Some(STOP_UNCONFIRMED));
@@ -117,6 +164,62 @@ fn c2i2_closing_a_held_conversation_by_itself_says_why() {
 }
 
 #[tokio::test]
+async fn review7_quit_after_a_failed_tab_stop_waits_for_its_worker_and_keeps_the_record() {
+    let (runtime, wire) = super::lifecycle_tests::boot();
+    let placement = show_window(&wire);
+    let tab = Uuid::new_v4();
+    let (_, _, generation, _transport) = super::native_stop::tests::attach(&wire, vec![tab]);
+    wire.bind_fixture_live(tab, generation);
+    let operation = {
+        let mut state = wire.lock();
+        let super::Inner { store, direct, placements, close, worker, .. } = &mut *state;
+        let ledger = store.as_mut().unwrap();
+        let mut row = conversation(tab, tab, ledger.view().unwrap().accounts.codex.account);
+        row.codex_home = Some(store::CodexHome::Terminal);
+        let scope = close::Scope::TrialTab { tab_id: tab, allocation: row.allocation };
+        ledger.edit(|data| { data.conversations.insert(tab, row); Ok(()) }).unwrap();
+        let mut plan = close::Close::prepare(
+            |_| None, |id| direct.can_unload(id), placements, ledger, "main", placement, scope, vec![], false,
+        ).unwrap();
+        plan.confirm(|_| None, placements, ledger, vec![]).unwrap();
+        let id = plan.operation();
+        *close = Some(plan);
+        *worker = Some(id);
+        id
+    };
+    // The close owns recovery. Only the write releasing this fixture child's record fails.
+    wire.lose_fixture_connection();
+    let recovery = wire.clone();
+    let failed = tokio::task::spawn_blocking(move ||
+        store::fail_saves_for_test(|| recovery.finish_failed_connection(Some(operation), false))
+    ).await.unwrap();
+    wire.hold_close_unconfirmed(operation);
+    let busy = wire.reserve_failed_codex_quit(Some(generation)).err();
+    wire.end_worker(operation);
+    assert_eq!(failed, Err(super::CODEX_STOP_FAILED));
+    assert_eq!(busy.as_deref(), Some("trial_lifecycle_busy"), "a worker still owns the close");
+    let receipt = serde_json::to_value(wire.lock().close.as_ref().unwrap().receipt()).unwrap();
+    assert_eq!(receipt["phase"], "waiting");
+    assert_eq!(super::reserve_quit(&wire).err().as_deref(), Some(super::CODEX_STOP_FAILED));
+    let before = ledger_bytes(&runtime);
+    let lease = wire.reserve_failed_codex_quit(None).expect("an idle waiting close must allow the quit confirmation");
+    assert_eq!(ledger_bytes(&runtime), before, "neither the close nor the child can be forgotten");
+    assert_eq!(wire.save_draft("main", placement, tab, "not requested".into()), Err("trial_lifecycle_busy"));
+    let (_, ready) = lease.begin_draft_flush(&std::collections::BTreeSet::from(["main".into()])).unwrap();
+    wire.save_draft("main", placement, tab, "before quit".into()).unwrap();
+    wire.acknowledge_account_drafts("main", placement, lease.id, true).unwrap();
+    assert!(ready.unwrap().await.unwrap());
+    drop(lease);
+    let state = wire.lock();
+    assert!(state.close.as_ref().is_some_and(|plan| plan.operation() == operation && plan.is_waiting()));
+    let data = state.store.as_ref().unwrap().view().unwrap();
+    assert_eq!(data.codex_child().unwrap().generation, generation);
+    assert_eq!(data.closes[&operation].trial_tabs, [tab]);
+    assert_eq!(data.conversations[&tab].draft, "before quit");
+    assert!(!data.conversations[&tab].archived);
+}
+
+#[tokio::test]
 async fn c2i2_several_closed_conversations_share_one_wait_for_codex_to_unload_them() {
     let (_runtime, coordinator) = super::lifecycle_tests::boot();
     let placement = show_window(&coordinator);
@@ -125,13 +228,13 @@ async fn c2i2_several_closed_conversations_share_one_wait_for_codex_to_unload_th
     {
         let mut state = coordinator.lock();
         let ledger = state.store.as_mut().unwrap();
-        let account = ledger.view().unwrap().account;
+        let account = ledger.view().unwrap().accounts.codex.account;
         ledger.edit(|data| {
             for (tab, thread) in &pairs { data.conversations.insert(*tab, conversation(*tab, *thread, account)); }
-            data.child = Some(store::ChildIntent {
+            data.set_codex_child(Some(store::ChildIntent {
                 operation: Uuid::new_v4(), generation, phase: store::Phase::Observed { pid: 4242, birth: 4343 },
                 targets: pairs.iter().map(|(tab, _)| *tab).collect(), boot_session: None,
-            });
+            }));
             Ok(())
         }).unwrap();
     }
@@ -181,19 +284,19 @@ async fn c2i2_several_closed_conversations_share_one_wait_for_codex_to_unload_th
     coordinator.unload_close_targets(operation).await.expect("both conversations unload");
     let state = coordinator.lock();
     assert!(state.direct.is_idle());
-    assert!(state.store.as_ref().unwrap().view().unwrap().child.as_ref().unwrap().targets.is_empty());
+    assert!(state.store.as_ref().unwrap().view().unwrap().codex_child().unwrap().targets.is_empty());
     // One shared wait: three readings cover both threads (one at a time needs six).
     assert_eq!(*lists.lock().unwrap(), 3);
 }
 
 #[test]
-fn c2i2_the_boot_script_names_the_dedicated_home_for_the_login_guidance() {
+fn samehome3_only_an_owned_old_tab_can_expose_its_previous_home() {
     let runtime = tempfile::tempdir().unwrap();
     std::fs::write(runtime.path().join("agent-wire-trial.v1"), "1\n").unwrap();
     let trial = Trial::read_at_startup(Ok(runtime.path().to_owned()));
     let script = super::trial_boot_script(&trial).unwrap();
-    let home = runtime.path().join("agent-wire").join("v1").join("codex-home").display().to_string();
-    assert!(script.contains(&format!("codexHome: {}", serde_json::to_string(&home).unwrap())), "{script}");
+    assert!(!script.contains("codexHome") && !script.contains("codex-home"));
+    assert!(!runtime.path().join("agent-wire/v1/codex-home").exists());
 }
 
 /// Every ON boot warms a hidden tear-out spare (`mycmux-w1`), and the spare is
@@ -229,10 +332,10 @@ fn c2i2_a_new_start_after_a_kill_says_the_earlier_child_is_held() {
     // A child this boot recorded without a connection keeps the old answer.
     let (_runtime, coordinator) = super::lifecycle_tests::boot();
     coordinator.lock().store.as_mut().unwrap().edit(|data| {
-        data.child = Some(store::ChildIntent {
+        data.set_codex_child(Some(store::ChildIntent {
             operation: Uuid::new_v4(), generation: Uuid::new_v4(), phase: store::Phase::Spawning,
             targets: Vec::new(), boot_session: None,
-        });
+        }));
         Ok(())
     }).unwrap();
     assert_eq!(super::direct::recorded_child_refusal(coordinator.lock().store.as_ref().unwrap()), "trial_recovery_required");

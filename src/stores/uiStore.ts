@@ -1,6 +1,6 @@
 import { create } from "zustand";
 import type { SettingsTabId } from "../components/settings/SettingsDialog";
-import type { SwitchableCliProvider } from "../lib/ipc";
+import type { CliProvider } from "../lib/ipc";
 import { clampSidebarWidth, SIDEBAR_DEFAULT_WIDTH } from "../lib/constants";
 import { isolateSubscribers } from "../lib/isolatedStoreListeners";
 
@@ -18,10 +18,10 @@ interface UiState {
   zoomedPaneId: string | null;
   requestedSettingsTab: SettingsTabId | null;
   requestedSettingsTabSeq: number;
-  requestedAccountProvider: SwitchableCliProvider | null;
+  requestedAccountProvider: CliProvider | null;
   requestedAccountProfileId: string | null;
   requestedAccountManagementId: string | null;
-  requestSettingsTab: (tab: SettingsTabId, provider?: SwitchableCliProvider, profileId?: string, managementRequestId?: string) => void;
+  requestSettingsTab: (tab: SettingsTabId, provider?: CliProvider, profileId?: string, managementRequestId?: string) => void;
   clearRequestedSettingsTab: () => void;
   workspaceSetupVisible: boolean;
   setWorkspaceSetupVisible: (visible: boolean) => void;

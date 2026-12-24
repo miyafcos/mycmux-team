@@ -1,7 +1,8 @@
 import { CLI_LOGIN_TIMEOUT_MS, type CliAccountProfile, type CliLiveLogin, type CliLoginMode, type CliProvider, type SwitchableCliProvider } from "./ipc";
 import type { AgentSessionKind } from "../types";
 import { grokAccountStrings } from "./grokAccountStrings";
-import { TRIAL_ACCOUNT_DRAFTS_UNCONFIRMED, TRIAL_STOP_UNCONFIRMED, trialStopUnconfirmedMessage } from "./agentWireLifecycle";
+import { TRIAL_SWITCH_HOLDS, trialHoldMessage } from "./agentWireLifecycle";
+import { AGENT_DISPLAY_NAMES } from "./agentDisplayKind";
 
 export const CLI_ACCOUNT_POLL_INTERVAL_MS = 60_000;
 
@@ -16,17 +17,16 @@ export const PROVIDER_SHORT: Record<CliProvider, string> = {
 };
 
 export const PROVIDER_TITLE: Record<SwitchableCliProvider, string> = {
-  claude: "Claude Code",
-  codex: "Codex",
-  grok: "Grok Build",
+  claude: AGENT_DISPLAY_NAMES.claude,
+  codex: AGENT_DISPLAY_NAMES.codex,
+  grok: AGENT_DISPLAY_NAMES.grok,
 };
 
 export { listCliAccountHomes, getCliAccountHomeLogin, unregisterCliAccountHome } from "./ipc";
 export type { CliAccountHomeStatus, CliAccountHomeLoginStatus, CliLoginPurpose } from "./ipc";
 
 const CLI_ACCOUNT_MESSAGES: Record<string, string | { readonly ja: string; readonly en: string }> = {
-  [TRIAL_STOP_UNCONFIRMED]: trialStopUnconfirmedMessage,
-  [TRIAL_ACCOUNT_DRAFTS_UNCONFIRMED]: "会話の入力欄にある下書きを保存できたか確認できませんでした。各ウィンドウの下書きを確認してから切り替えてください。",
+  ...Object.fromEntries([...TRIAL_SWITCH_HOLDS].map((code) => [code, trialHoldMessage(code)!])),
   "cli_account.error.home_session_unsupported":
     "このアカウント用のタブの会話は、複製と共有にまだ対応していません。元のタブで続けてください。",
   "cli_account.error.home_login_timeout":

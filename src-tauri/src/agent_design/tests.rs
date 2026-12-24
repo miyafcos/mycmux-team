@@ -1240,6 +1240,29 @@ fn claude_selects_latest_start_instead_of_resumed_record_mtime() {
     }
 }
 #[test]
+fn samehome_selecting_codex_settings_skips_only_the_exact_mycmux_originator() {
+    let root = tempfile::tempdir().unwrap();
+    let cwd = root.path().canonicalize().unwrap();
+    let directory = cwd.join("sessions");
+    fs::create_dir(&directory).unwrap();
+    let add = |name: &str, second: u8| {
+        let path = directory.join(format!("rollout-{name}.jsonl"));
+        let value = serde_json::json!({
+            "type":"session_meta", "timestamp":format!("2026-10-07T08:00:{second:02}Z"),
+            "payload":{"cwd":cwd,"source":"vscode","originator":name}
+        });
+        fs::write(&path, format!("{value}\n")).unwrap();
+        path
+    };
+    add("mycmux", 30);
+    assert_eq!(records::latest_codex(&cwd, &cwd), None);
+    let tty = add("codex-tui", 1);
+    assert_eq!(records::latest_codex(&cwd, &cwd), Some(tty));
+    let other = add("mycmux-tools", 15);
+    assert_eq!(records::latest_codex(&cwd, &cwd), Some(other));
+}
+
+#[test]
 fn codex_selects_latest_session_meta_start_instead_of_resumed_record_mtime() {
     let temp = tempfile::tempdir().unwrap();
     let cwd = temp.path().canonicalize().unwrap();

@@ -17,6 +17,8 @@
  * handed to the backend are the freshest ones that exist at the moment the PTY
  * is actually spawned.
  */
+import type { AgentSessionKind } from "../../types";
+
 export interface TerminalLaunchParams {
   command: string;
   args: string[];
@@ -139,9 +141,19 @@ export function buildAgentRecoveryLaunch(params: TerminalLaunchParams, kind: str
     // The existing launcher owns shell quoting and provider-specific options.
     env.MYCMUX_LAUNCH_TARGET = kind;
   }
-  if (kind === "codex" && fresh) {
+  if (fresh) {
+    // A new conversation is not a resume: the backend would look for a transcript that cannot exist yet.
     for (const key of ["MYCMUX_RESUME", "MYCMUX_SESSION_ID", "MYCMUX_AGENT_KIND", "MYCMUX_RESUME_FORK", "MYCMUX_CODEX_RESTORE_REASON"]) delete env[key];
     return { ...params, args, launchEnv: env, restoreReason: undefined };
   }
   return { ...params, args, launchEnv: env };
+}
+
+/**
+ * What the tab remembers after a recovery. A new conversation only has the id
+ * its arguments carry; a launcher or Codex chooses its own, reported later.
+ */
+export function recoveredSessionMarker(launch: TerminalLaunchParams, kind: AgentSessionKind, sessionId: string, fresh: boolean) {
+  const id = !fresh || launch.args.includes(sessionId) ? sessionId : undefined;
+  return { agentKind: kind, agentSessionId: id, claudeSessionId: kind === "claude" ? id : undefined };
 }

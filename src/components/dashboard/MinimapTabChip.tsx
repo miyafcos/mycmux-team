@@ -133,8 +133,8 @@ export function MinimapTabChip({ chip, workspaceId, paneId, selected, open, colu
     : dragItem.kind === "tab-bundle" && dragItem.tabIds.includes(chip.tabId));
   // A declared tab has never produced output, so it carries no elapsed value.
   const timestamp = chip.declared ? null : chip.lastOutputAt ?? null;
-  const ageSentence = timestamp === null ? null : formatLastOutputAge(timestamp, now);
   const age = formatLastOutputAgeCompact(timestamp, now);
+  const ageSentence = age === null ? null : formatLastOutputAge(timestamp, now);
   const agentSegment = chip.declared ? DECLARED_META_LABEL : chip.mark?.label;
   const metaRef = useRef<HTMLSpanElement>(null);
   const agentRef = useRef<HTMLSpanElement>(null);

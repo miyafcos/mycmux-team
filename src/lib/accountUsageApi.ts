@@ -40,6 +40,12 @@ export function presentAccountUsage(report: AccountUsageReport): PresentedAccoun
 
 export const USAGE_PROVIDERS = ["claude", "codex", "gemini", "grok"] as const;
 
+// agy's fixed group names. Any other window name stays unprinted.
+const GEMINI_BRIEF_NAMES: Record<string, string> = {
+  "Gemini 7d": "gemini-7d", "Gemini 5h": "gemini-5h",
+  "Claude 7d": "claude-7d", "Claude 5h": "claude-5h",
+};
+
 function utcTime(value: string | null | undefined): string {
   const ms = value ? Date.parse(value) : NaN;
   return Number.isFinite(ms) ? new Date(ms).toISOString() : "?";
@@ -56,18 +62,29 @@ export function briefAccountUsage(report: AccountUsageReport): { lines: string[]
       const used = (window: ProfileUsage["seven_day"]) => window && Number.isFinite(window.pct)
         ? String(Math.round(window.pct)) + "%/" + utcTime(window.resets_at)
         : "?";
-      if (row.provider === "grok" && ![row.five_hour, row.seven_day].some((w) => w && Number.isFinite(w.pct))
-          && !row.model_windows.some(({ window }) => Number.isFinite(window?.pct))) {
+      // Grok is judged by its weekly total alone, as on the screen.
+      if (row.provider === "grok" && !(row.seven_day && Number.isFinite(row.seven_day.pct))) {
         return ["grok #" + n + " 利用枠不明"];
       }
       const mins = Math.floor((now - Date.parse(row.fetched_at)) / 60000);
       const age = Number.isFinite(mins) ? String(Math.max(0, mins)) + "m" : "?";
-      const windows = row.provider === "gemini" || (row.provider === "grok" && row.model_windows.length > 0)
-        ? row.model_windows.map(({ window }, index) => "w" + (index + 1) + "=" + used(window)).join(" ") || "usage=?"
-        : "5h=" + used(row.five_hour) + " 7d=" + used(row.seven_day);
+      const windows = row.provider === "gemini"
+        ? row.model_windows.map(({ key, window }, index) =>
+          (GEMINI_BRIEF_NAMES[key] ?? "w" + (index + 1)) + "=" + used(window)).join(" ") || "usage=?"
+        : row.provider === "grok"
+          ? "7d=" + used(row.seven_day)
+          : "5h=" + used(row.five_hour) + " 7d=" + used(row.seven_day);
       return [row.provider + " #" + n + " " + windows + " age=" + age + (row.is_active ? " active" : "")];
     }),
   };
+}
+
+/** The full list carries Gemini's last reading too; it never asks Google. */
+async function withCachedGemini(report: AccountUsageReport): Promise<AccountUsageReport> {
+  if (report.accounts.some((row) => row.provider === "gemini")) return report;
+  const gemini = await getCachedGeminiUsageForApi().catch(() => null);
+  const rows = gemini?.accounts.filter((row) => row.provider === "gemini") ?? [];
+  return rows.length > 0 ? { ...report, accounts: [...report.accounts, ...rows] } : report;
 }
 
 export async function getAccountUsageForApi(args?: Record<string, unknown> | null) {
@@ -80,6 +97,7 @@ export async function getAccountUsageForApi(args?: Record<string, unknown> | nul
   let report: AccountUsageReport;
   try {
     report = provider === "gemini" ? await getCachedGeminiUsageForApi() : await getAccountUsage(false, "account.usage");
+    if (provider === undefined) report = await withCachedGemini(report);
   } catch (error) {
     if (provider === "grok" && brief) return { lines: ["grok 利用枠不明"] };
     throw error;

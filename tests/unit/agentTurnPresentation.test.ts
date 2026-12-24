@@ -110,9 +110,67 @@ describe("read failure with a current attention request", () => {
     expect(presentSessionState({ ...sample, attention: request, signals: updated })).toBe("needsHuman");
     expect(needsDashboardAttention({ ...card, attention: request, statusSignals: updated })).toBe(true);
   });
-  it("does not revive a request from a stale monitor or override a real stop", () => {
+  it.each(["input", "approval"] as const)("keeps an unchanged agent %s through ten minutes without monitor events", kind => {
+    const since = now - 10 * 60_000;
+    const request = { ...sample.attention, kind, stateSince: since };
+    const quiet = { ...signals, lastMonitorAt: since, lastEvidenceAt: since };
+    const item = { ...card, attention: request, statusSignals: quiet };
+    expect(presentSessionState({ ...sample, attention: request, signals: quiet, ptyAlive: true })).toBe("needsHuman");
+    expect(resolveDisplayState(item)).toBe("needsHuman");
+    expect(needsDashboardAttention(item)).toBe(true);
+    expect(matchesDashboardStateFilter(item, "needsHuman")).toBe(true);
+    expect(needsHumanCards([item])).toEqual([item]);
+  });
+  it.each(["input", "approval"] as const)("drops %s after the monitor returns to the shell without an end hook", kind => {
+    const pending = { ...sample.attention, kind, uiState: "waiting" as const, stateSince: now - 120_000 };
+    const shell = readSessionStatusSignals({ activity: "idle", health: "fresh",
+      last_monitor_at: now, last_evidence_at: now, last_output_at: now - 1_000 });
+    const item = { ...card, attention: pending, statusSignals: shell };
+    expect(presentSessionState({ ...sample, ptyAlive: true, attention: pending, signals: shell })).toBe("unknown");
+    expect(resolveDisplayState(item)).toBe("unknown");
+    expect(needsHumanCards([item])).toEqual([]);
+    expect(matchesDashboardStateFilter(item, "needsHuman")).toBe(false);
+  });
+  it("preserves a silent foreground agent despite an old monitor timestamp", () => {
+    const since = now - 600_000;
+    const silent = readSessionStatusSignals({ activity: "running_silent", health: "fresh",
+      last_monitor_at: since, last_evidence_at: since, last_output_at: since - 60_000 });
+    expect(presentSessionState({ ...sample, ptyAlive: true, signals: silent,
+      attention: { ...sample.attention, stateSince: since, uiState: "waiting" } })).toBe("needsHuman");
+  });
+  it("keeps an agent request that arrived after the last idle observation", () => {
+    const earlierIdle = readSessionStatusSignals({ activity: "idle", health: "fresh",
+      last_monitor_at: now - 1_000, last_evidence_at: sample.attention.stateSince });
+    expect(presentSessionState({ ...sample, ptyAlive: true, signals: earlierIdle })).toBe("needsHuman");
+  });
+  it("drops a cached request when periodic process observations stop despite fresh status", () => {
+    const since = now - 600_000;
+    const item = { ...card,
+      attention: { ...sample.attention, stateSince: since },
+      statusSignals: { ...signals, lastOutputAt: since, lastEvidenceAt: since, lastMonitorAt: since },
+      volatileMetadata: { ptyAlive: true, liveAgentObservationKnown: true, liveAgentKind: "claude",
+        liveAgentObservedAt: now - 120_000 },
+    };
+    expect(resolveDisplayState(item)).toBe("unknown");
+    expect(needsHumanCards([item])).toEqual([]);
+    const running = { ...item, volatileMetadata: { ...item.volatileMetadata, liveAgentObservedAt: now - 40_000 } };
+    expect(resolveDisplayState(running)).toBe("needsHuman");
+    expect(needsHumanCards([running])).toEqual([running]);
+  });
+  it("keeps a newer question when only the previous process observation is old", () => {
+    const item = { ...card,
+      volatileMetadata: { ptyAlive: true, liveAgentObservationKnown: true, liveAgentKind: "claude",
+        liveAgentObservedAt: now - 600_000 },
+    };
+    expect(resolveDisplayState(item)).toBe("needsHuman");
+  });
+  it("still requires recent evidence for a non-agent terminal", () => {
     const old = { ...signals, lastMonitorAt: now - 30_001, lastEvidenceAt: now - 60_000 };
-    expect(presentSessionState({ ...sample, signals: old })).toBe("unknown");
+    expect(presentSessionState({ ...sample, signals: old, identity: { ...identity, agentKind: "none" },
+      brief: { ...failed, agentKind: "none" } })).toBe("unknown");
+  });
+  it("does not revive a request from a stale monitor or override a real stop", () => {
+    expect(presentSessionState({ ...sample, ptyAlive: false })).toBe("unknown");
     expect(presentSessionState({ ...sample, signals: { ...signals, health: "stale" } })).toBe("unknown");
     expect(presentSessionState({ ...sample, attention: undefined })).toBe("unknown");
     expect(presentSessionState({ ...sample, brief: { ...failed, telemetryDetail: null } })).toBe("stopped");
@@ -170,5 +228,80 @@ describe("Rust state samples at the 15 second dashboard clock", () => {
     expect(presentSessionState({ ...quiet, brief:current, observation })).toBe("running");
     expect(presentSessionState({ ...quiet, brief:current, observation: { ...observation, lastSuccessfulReadAt: now } })).toBe("unknown");
     expect(presentSessionState({ ...quiet, brief:current, observation: { ...observation, ptyGeneration:3 } })).toBe("unknown");
+  });
+});
+
+describe("F-07 parent resumption after delivery", () => {
+  const done = { ...attention, kind: "done" as const, uiState: "done" as const };
+  const start = done.stateSince + 1;
+  const proof = { turnState: "active" as const, turnStartedAt: start, notificationTurnStartedAt: start };
+  const resumed = { ...base, attention: done, brief: brief(proof) };
+
+  it.each(["claude", "claude-codex"])("shows %s working immediately, before the next tool", agentKind => {
+    const state = { ...resumed, identity: { ...identity, agentKind }, brief: { ...resumed.brief, agentKind } };
+    expect(presentSessionState(state)).toBe("running");
+    const card = { tab: state.identity, brief: state.brief, telemetryHealth: "live",
+      agentKind, attention: done, statusSignals: signals, now } as DashboardCardModel;
+    expect(resolveDisplayState(card)).toBe("running");
+    expect(presentSessionState({ ...state, attention: { ...done, stateSince: start } })).toBe("done");
+    expect(presentSessionState({ ...state, attention: { ...done, stateSince: start + 1 } })).toBe("done");
+    expect(presentSessionState({ ...state, attention: { ...done, kind: "approval" } })).toBe("needsHuman");
+    expect(presentSessionState({ ...state, attention: { ...done, kind: "error" } })).toBe("error");
+  });
+
+  it("requires a later matching active start, not activity, reads, children or pending messages", () => {
+    for (const patch of [
+      { turnState: "complete" as const }, { turnStartedAt: null }, { turnStartedAt: start + 1 },
+      { notificationTurnStartedAt: null, pendingNotificationCount: 1 },
+      { notificationTurnStartedAt: null, runningBackground: { command: 0, agent: 2, monitor: 0 } },
+      { turnStartedAt: now + 60_000, notificationTurnStartedAt: now + 60_000 },
+    ]) {
+      const updated = { ...brief({ ...proof, ...patch }), lastSuccessfulReadAt: now, lastEventAt: now };
+      expect(presentSessionState({ ...resumed, brief: updated })).toBe("done");
+    }
+    expect(presentSessionState({ ...resumed, ptyAlive: false })).not.toBe("running");
+    expect(presentSessionState({ ...resumed, identity: undefined })).not.toBe("running");
+    expect(presentSessionState({ ...resumed, identity: { ...identity, agentSessionId: "other" } })).toBe("unknown");
+    expect(presentSessionState({ ...resumed, brief: { ...resumed.brief, ptyGeneration: 5 } })).toBe("unknown");
+    expect(presentSessionState({ ...resumed, identity: { ...identity, agentKind: "codex" },
+      brief: { ...resumed.brief, agentKind: "codex" } })).toBe("done");
+  });
+});
+
+describe("a CLI without a conversation record keeps its quiet state", () => {
+  const since = now - 600_000;
+  const silent = (activity: string, health = "fresh") => readSessionStatusSignals({ health, activity,
+    last_monitor_at: since, last_evidence_at: since, last_output_at: since });
+  const agy = (uiState: SessionAttention["uiState"], patch: Partial<Parameters<typeof presentSessionState>[0]> = {}) =>
+    presentSessionState({ now, signals: silent("idle"), attention: { ...attention, uiState, stateSince: since },
+      ptyAlive: true, liveAgentKind: "antigravity", liveAgentObservedAt: now - 40_000,
+      identity: { sessionId: identity.sessionId }, ...patch });
+
+  it.each([["working", "running"], ["idle", "idle"]] as const)("keeps %s past thirty seconds", (uiState, shown) => {
+    expect(agy(uiState)).toBe(shown);
+  });
+  it("keeps a request the screen reported", () => {
+    expect(agy("waiting", { attention: { ...attention, kind: "approval", stateSince: since } })).toBe("needsHuman");
+  });
+  it("stops trusting it once the process is no longer observed or the monitor is stale", () => {
+    expect(agy("working", { liveAgentObservedAt: now - 120_000 })).toBe("unknown");
+    expect(agy("working", { signals: silent("idle", "stale") })).toBe("unknown");
+    expect(agy("working", { ptyAlive: false })).toBe("unknown");
+  });
+  it("leaves a plain terminal on the thirty second rule", () => {
+    expect(agy("working", { liveAgentKind: null })).toBe("unknown");
+  });
+  it("does not let a saved kind and record from the CLI before it decide", () => {
+    const stale = { identity, brief: brief() };
+    expect(agy("working", stale)).toBe("running");
+    expect(agy("working", { ...stale, brief: { ...brief(), telemetryHealth: "ended" } })).toBe("running");
+    expect(agy("working", { ...stale, liveAgentObservedAt: now - 120_000 })).toBe("unknown");
+  });
+  it("applies to the dashboard row of an agy tab started from the launcher", () => {
+    const card = { now, tab: { sessionId: identity.sessionId }, agentKind: "none", lastActivityAt: since, group: "idle",
+      statusSignals: silent("idle"), attention: { ...attention, uiState: "idle", stateSince: since },
+      volatileMetadata: { ptyAlive: true, liveAgentKind: "antigravity", liveAgentObservedAt: now - 40_000 },
+    } as unknown as DashboardCardModel;
+    expect(resolveDisplayState(card)).toBe("idle");
   });
 });

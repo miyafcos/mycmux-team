@@ -161,7 +161,7 @@ export function buildWatchdogQueue(input: BuildWatchdogQueueInput): { queue: Wat
     // no_log intentionally remains eligible after 90 seconds. Applying the
     // broader five-minute spawn grace first would make this documented state
     // unreachable.
-    if (entry.sessionLogAgeMinutes < 0 && elapsed >= NO_LOG_MIN_MS && elapsed < SPAWN_GRACE_MS) {
+    if (entry.sessionLogAgeMinutes < 0 && !entry.sessionLogUnknown && elapsed >= NO_LOG_MIN_MS && elapsed < SPAWN_GRACE_MS) {
       item = ledgerItem(entry, "no_log", spawnedAt);
     } else if (elapsed < SPAWN_GRACE_MS) {
       continue;

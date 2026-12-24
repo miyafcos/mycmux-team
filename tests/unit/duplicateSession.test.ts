@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   buildClonedDuplicateSessionPaneOptions,
   buildDuplicateSessionPaneOptions,
+  buildGrokForkPaneOptions,
   resolveDuplicateSessionSource,
 } from "../../src/lib/duplicateSession";
 import { agentIdForSessionKind } from "../../src/lib/agentSessionConfig";
@@ -13,6 +14,23 @@ describe("agentIdForSessionKind", () => {
     ["claude-codex", "shell-starter"],
   ] as const)("maps %s to %s", (kind, agentId) => {
     expect(agentIdForSessionKind(kind)).toBe(agentId);
+  });
+});
+
+describe("buildGrokForkPaneOptions", () => {
+  it("forks the source into the chosen id without saving it as the tab's session", () => {
+    expect(buildGrokForkPaneOptions({
+      agentKind: "grok",
+      agentSessionId: "source-session",
+      cwd: "C:\\source",
+      label: "Source task",
+    }, "copy-session")).toEqual({
+      agentId: "grok",
+      label: "Source task",
+      cwd: "C:\\source",
+      agentKind: "grok",
+      commandArgv: ["grok", "--no-alt-screen", "--resume", "source-session", "--fork-session", "--session-id", "copy-session"],
+    });
   });
 });
 

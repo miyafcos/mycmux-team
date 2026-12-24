@@ -12,6 +12,10 @@ import {
 } from "../../src/lib/theme/backgroundPresets";
 import { DEFAULT_THEME_BACKGROUND, READABLE_THEME_BACKGROUND } from "../../src/lib/themeBackgrounds";
 import { readingPlan } from "../../src/lib/theme/readingSurfaces";
+import { compositeOver } from "../../src/lib/theme/oklab";
+import { backgroundPixel } from "../../src/lib/theme/surfaceInk";
+import { resolveTerminalTheme } from "../../src/components/terminal/terminalOptions";
+import { useCompositionStore } from "../../src/stores/compositionStore";
 import { useThemeStore } from "../../src/stores/themeStore";
 
 function Harness() {
@@ -44,6 +48,7 @@ describe("BackgroundPresetSegment writes the theme store", () => {
       root.unmount();
     });
     host.remove();
+    useCompositionStore.setState({ mediaActive: false, terminalBackdrop: undefined });
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
   });
@@ -138,6 +143,36 @@ describe("BackgroundPresetSegment writes the theme store", () => {
     expect(radios().map((button) => button.getAttribute("aria-label"))).not.toContain(
       "手動調整",
     );
+  });
+
+  it("matches the live terminal ink as a hand-tuned light scene darkens and brightens", () => {
+    act(() => {
+      useThemeStore.getState().hydrateSettings({
+        themeId: "geppaku",
+        themeTweaks: { background: { ...DEFAULT_THEME_BACKGROUND, mode: "scene", surfacePolicy: "direct-v2",
+          sceneOpacity: 1, sceneTone: -0.85, terminalOpacity: 0 } },
+      });
+    });
+    const custom = host.querySelector<HTMLElement>('[data-surface-thumbnail="custom"] .bg-terminal')!;
+    const solid = host.querySelector<HTMLElement>('[data-surface-thumbnail="solid"] .bg-terminal')!;
+    const css = document.createElement("span").style;
+    for (const [tone, ink] of [[-0.85, "#ffffff"], [0.85, "#000000"]] as const) {
+      act(() => { useThemeStore.getState().setThemeBackground({ sceneTone: tone }); });
+      const { theme, themeTweaks } = useThemeStore.getState();
+      const { paint, terminalMin } = readingPlan(theme, themeTweaks.background);
+      expect(paint.terminalOpacity * 100).toBeLessThan(terminalMin);
+      // Publish the same composite as AppShell, after the settings update.
+      const backdrop = compositeOver(theme.terminal.background, paint.terminalOpacity, backgroundPixel(theme, paint));
+      act(() => { useCompositionStore.setState({ mediaActive: true, terminalBackdrop: backdrop }); });
+      const terminal = resolveTerminalTheme(theme.terminal, paint.terminalOpacity, true, backdrop);
+      expect(terminal.foreground).toBe(ink);
+      css.color = ink;
+      expect(custom.style.color).toBe(css.color);
+      css.color = terminal.green!;
+      expect(custom.querySelector<HTMLElement>("span:last-child")!.style.color).toBe(css.color);
+      css.color = theme.terminal.foreground;
+      expect(solid.style.color).toBe(css.color);
+    }
   });
 
   it("shows identical art and words and applies the exact advertised opacities", () => {

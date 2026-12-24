@@ -3,7 +3,7 @@ import { useWorkspaceListStore } from "../stores/workspaceListStore";
 import { useAutoNameRuntimeStore, clearNamingHolds, holdRestoredNames, resetNamingPolicies } from "../stores/autoNameRuntimeStore";
 import { beginNamingRecovery, undoNamingRecovery } from "./autoNameRecovery";
 import { createAutoNamePolicy, isAutomaticNameTarget } from "./autoNamePolicy";
-import { readAutoNameScan, liveNamingBinding, namingScanStillCurrent } from "./autoNameEvidence";
+import { readAutoNameScan, isRecordlessTab, liveNamingBinding, namingScanStillCurrent } from "./autoNameEvidence";
 import { namingBinding } from "./autoNameMaterial";
 import { aggregateWorkspaceName } from "./autoWorkspaceNaming";
 import { paneRegistry } from "./paneEvidence";
@@ -52,7 +52,7 @@ export async function recoverNamesFromContent(workspaceId?: string, feedback?: N
     const workspaceNames = record.beforeWorkspaces.flatMap(before => {
       const live = current.workspaces.find(w => w.id === before.id);
       if (!live || live.nameSource !== "auto") return [];
-      const summary = aggregateWorkspaceName(live, meanings, liveNamingBinding);
+      const summary = aggregateWorkspaceName(live, meanings, liveNamingBinding, isRecordlessTab);
       return summary.name ? [{ id: live.id, expectedName: live.name, expectedSource: "auto" as const, name: summary.name, nameSource: "auto" as const }] : [];
     });
     current.applyNamePatches({ tabs: tabNames, workspaces: workspaceNames });

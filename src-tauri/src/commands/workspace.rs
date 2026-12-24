@@ -37,6 +37,10 @@ fn load_persistent_data_for<T: storage::PersistentDataTarget + ?Sized>(
     if let Some(data) = envelope.data.as_mut() {
         if let Some(registry) = registry {
             hold_loaded_workspaces(registry, data);
+            if let Some(wire) = registry.agent_wire() {
+                wire.open_layout(data.workspaces.iter().flat_map(|workspace| workspace.panes.iter()
+                    .filter_map(|pane| Some((workspace.id.as_str(), pane.pane_id.as_deref()?)))));
+            }
         }
         sanitize_agent_sessions(data);
     }
@@ -75,9 +79,7 @@ pub async fn save_persistent_data(
         let state = app_handle.try_state::<crate::AppState>();
         if let Some(state) = &state {
             canonicalize_live_agent_sessions(&mut data, |session| {
-                state.session_manager.trusted_agent_identity(session)
-                    .map(|identity| (identity.kind, identity.session_id))
-                    .or_else(|| state.session_manager.requested_conversation(session))
+                saved_pane_identity(&state.session_manager, session)
             });
         }
         let result = save_persistent_data_for(
@@ -381,6 +383,15 @@ fn sanitize_pane_agent_sessions(pane: &mut PaneConfig, projects: Option<&ClaudeR
         pane.agent_kind = Some(kind);
         pane.agent_session_id = Some(session_id.to_string());
     }
+}
+
+/// The launch request stands in until its agent has been seen, with no time
+/// limit: a CLI that is slow or fails to start must not cost the conversation.
+/// Once seen, a pane whose agent is gone must not get it back from a save.
+fn saved_pane_identity(manager: &crate::pty::manager::SessionManager, session: &str) -> Option<(String, String)> {
+    manager.trusted_agent_identity(session)
+        .map(|identity| (identity.kind, identity.session_id))
+        .or_else(|| manager.unseen_requested_conversation(session))
 }
 
 /// Current PTY launch/argv/self-hook identity also protects close snapshots and
@@ -775,6 +786,20 @@ mod tests {
                 .map(String::as_str),
             Some("missing-session")
         );
+    }
+
+    #[test]
+    fn a_save_takes_the_launch_request_only_until_its_agent_has_been_seen() {
+        let manager = crate::pty::manager::SessionManager::new();
+        manager.install_fixture_owner("pty-a", 1, std::time::Duration::ZERO, Default::default());
+        manager.remember_requested_conversation("pty-a", "claude", "requested");
+        assert_eq!(saved_pane_identity(&manager, "pty-a"), Some(("claude".into(), "requested".into())));
+        // Past the window in which the request still counts for ownership.
+        manager.age_fixture_request("pty-a", std::time::Duration::from_secs(11));
+        assert_eq!(manager.pending_requested_conversation("pty-a"), None);
+        assert_eq!(saved_pane_identity(&manager, "pty-a"), Some(("claude".into(), "requested".into())));
+        manager.note_agent_seen("pty-a");
+        assert_eq!(saved_pane_identity(&manager, "pty-a"), None);
     }
 
     #[test]

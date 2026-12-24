@@ -279,8 +279,16 @@ impl TranscriptActivityTracker {
         now: std::time::SystemTime,
     ) -> Option<(std::time::SystemTime, std::time::SystemTime)> {
         let path = claude_family_transcript_path(kind, cwd, session_id)?;
-        let metadata = std::fs::metadata(&path).ok()?;
-        Some(self.observe(&path, &metadata, now))
+        self.last_write_at(&path, now)
+    }
+
+    pub(super) fn last_write_at(
+        &mut self,
+        path: &std::path::Path,
+        now: std::time::SystemTime,
+    ) -> Option<(std::time::SystemTime, std::time::SystemTime)> {
+        let metadata = std::fs::metadata(path).ok()?;
+        Some(self.observe(path, &metadata, now))
     }
 
     fn observe(
@@ -354,15 +362,19 @@ pub(super) fn successor_scan_floor(
 
 pub(super) use super::super::path_norm::normalize_cwd_key;
 
-pub(super) fn codex_session_meta(path: &std::path::Path) -> Option<(String, String)> {
+/// The ID and folder of a conversation a pane may show, and whether the CLI
+/// itself wrote it rather than an editor or desktop client.
+pub(super) fn codex_session_meta(path: &std::path::Path) -> Option<(String, String, bool)> {
     let file = match crate::transcript_io::TranscriptFile::open("pty.monitor.transcripts", path) {
         Ok(file) => file,
         Err(_) => return None,
     };
-    let mut lines = std::io::BufReader::new(file).lines();
-    let Some(Ok(line)) = lines.next() else {
+    // Ignore a header still being written, even when the prefix parses as JSON.
+    let mut line = String::new();
+    std::io::BufReader::new(file).read_line(&mut line).ok()?;
+    if !line.ends_with('\n') {
         return None;
-    };
+    }
     let Ok(value) = serde_json::from_str::<serde_json::Value>(&line) else {
         return None;
     };
@@ -384,10 +396,7 @@ pub(super) fn codex_session_meta(path: &std::path::Path) -> Option<(String, Stri
             .get("thread_source")
             .and_then(|source| source.as_str())
             == Some("subagent")
-        || payload
-            .get("originator")
-            .and_then(|originator| originator.as_str())
-            == Some("codex_exec")
+        || matches!(payload.get("originator").and_then(|value| value.as_str()), Some("codex_exec" | "mycmux"))
     {
         return None;
     }
@@ -396,12 +405,17 @@ pub(super) fn codex_session_meta(path: &std::path::Path) -> Option<(String, Stri
     if id.trim().is_empty() {
         return None;
     }
-    Some((id.to_string(), cwd.to_string()))
+    let from_cli = source.and_then(|source| source.as_str()) == Some("cli");
+    Some((id.to_string(), cwd.to_string(), from_cli))
 }
 
-pub(super) fn codex_session_id_for_cwd(path: &std::path::Path, cwd_key: &str) -> Option<String> {
-    let (payload_id, payload_cwd) = codex_session_meta(path)?;
-    if normalize_cwd_key(&payload_cwd) == cwd_key {
+pub(super) fn codex_session_id_for_cwd(
+    path: &std::path::Path,
+    cwd_key: &str,
+    cli_only: bool,
+) -> Option<String> {
+    let (payload_id, payload_cwd, from_cli) = codex_session_meta(path)?;
+    if normalize_cwd_key(&payload_cwd) == cwd_key && (from_cli || !cli_only) {
         Some(payload_id)
     } else {
         None
@@ -412,8 +426,9 @@ pub(super) fn visit_codex_sessions_dir(
     dir: &std::path::Path,
     cwd_key: &str,
     min_created: Option<std::time::SystemTime>,
+    cli_only: bool,
     excluded_session_ids: &HashSet<String>,
-    best: &mut Option<(String, std::time::SystemTime)>,
+    found: &mut HashSet<String>,
 ) {
     if !crate::agent_home_roots::record_path_allowed(dir) { return; }
     let Ok(entries) = std::fs::read_dir(dir) else {
@@ -427,7 +442,14 @@ pub(super) fn visit_codex_sessions_dir(
             if is_codex_date_dir_before_min(&path, min_created) {
                 continue;
             }
-            visit_codex_sessions_dir(&path, cwd_key, min_created, excluded_session_ids, best);
+            visit_codex_sessions_dir(
+                &path,
+                cwd_key,
+                min_created,
+                cli_only,
+                excluded_session_ids,
+                found,
+            );
             continue;
         }
         if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
@@ -439,19 +461,21 @@ pub(super) fn visit_codex_sessions_dir(
         if !created_at_or_after(&metadata, min_created) {
             continue;
         }
-        let Some(session_id) = codex_session_id_for_cwd(&path, cwd_key) else {
+        let Some(session_id) = codex_session_id_for_cwd(&path, cwd_key, cli_only) else {
             continue;
         };
         if excluded_session_ids.contains(&session_id) {
             continue;
         }
-        let Ok(modified) = metadata.modified() else {
-            continue;
-        };
-        if best.is_none() || modified > best.as_ref().unwrap().1 {
-            *best = Some((session_id, modified));
-        }
+        found.insert(session_id);
     }
+}
+
+/// Two conversations of one folder cannot be told apart by age: the newest one
+/// may belong to a Codex outside this pane. Bind only an unambiguous one.
+fn sole_conversation(found: HashSet<String>) -> Option<String> {
+    let mut found = found.into_iter();
+    found.next().filter(|_| found.next().is_none())
 }
 
 pub(super) fn parse_date_component(value: &str, min: u32, max: u32) -> Option<u32> {
@@ -527,15 +551,33 @@ pub(super) fn detect_codex_session_id(
         return None;
     }
     let roots = crate::agent_home_roots::for_session(crate::cli_accounts::CliProvider::Codex, session_id).ok()?;
-    detect_codex_in_roots(&roots, cwd, min_created, excluded_session_ids)
+    detect_codex_in_roots(&roots, cwd, min_created, false, excluded_session_ids)
+}
+
+/// A pane follows /new only to a record its own kind of client writes. Those of
+/// an editor or desktop app name a folder that no process has to be in.
+pub(super) fn detect_codex_successor_id(
+    session_id: &str,
+    cwd: &str,
+    min_created: Option<std::time::SystemTime>,
+    excluded_session_ids: &HashSet<String>,
+) -> Option<String> {
+    if crate::test_profile::is_active() {
+        return None;
+    }
+    let roots = crate::agent_home_roots::for_session(crate::cli_accounts::CliProvider::Codex, session_id).ok()?;
+    detect_codex_in_roots(&roots, cwd, min_created, true, excluded_session_ids)
 }
 
 fn detect_codex_in_roots(roots: &[crate::agent_home_roots::RecordRoot], cwd: &str,
-    min_created: Option<std::time::SystemTime>, excluded_session_ids: &HashSet<String>) -> Option<String> {
+    min_created: Option<std::time::SystemTime>, cli_only: bool,
+    excluded_session_ids: &HashSet<String>) -> Option<String> {
     let cwd_key = normalize_cwd_key(cwd);
-    let mut best = None;
-    for root in roots { visit_codex_sessions_dir(&root.path, &cwd_key, min_created, excluded_session_ids, &mut best); }
-    best.map(|(id, _)| id)
+    let mut found = HashSet::new();
+    for root in roots {
+        visit_codex_sessions_dir(&root.path, &cwd_key, min_created, cli_only, excluded_session_ids, &mut found);
+    }
+    sole_conversation(found)
 }
 
 #[cfg(test)]
@@ -580,13 +622,59 @@ mod codex_identity_tests {
     }
 
     #[test]
+    fn samehome_automatic_codex_binding_skips_the_newer_mycmux_rollout_but_exact_resume_wins() {
+        let dir = tempfile::tempdir().unwrap();
+        let cli = "11111111-1111-4111-8111-111111111111";
+        let wire = "22222222-2222-4222-8222-222222222222";
+        let floor = std::time::SystemTime::now() - Duration::from_secs(30);
+        // macOS moves a file's creation time back to an older modification time.
+        let now = std::time::SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+        let key = normalize_cwd_key("c:/work/");
+        let scan = |excluded| {
+            let mut found = HashSet::new();
+            visit_codex_sessions_dir(dir.path(), &key, Some(floor), false, &excluded, &mut found);
+            sole_conversation(found)
+        };
+        // Same cwd, no mapping yet, both headers within the time window.
+        write_rollout(dir.path(), cli, json!({"thread_source":"user"}), now);
+        write_rollout(dir.path(), wire, json!({"source":"vscode","originator":"mycmux"}), now + 1);
+        assert_eq!(scan(HashSet::new()).as_deref(), Some(cli));
+        assert_eq!(scan(HashSet::from([cli.to_owned()])), None);
+        let exact = session_id_from_args(&["codex".into(), "resume".into(), wire.into()], true);
+        assert_eq!(preferred_known_agent_session_id(exact, &Default::default(), &Default::default(),
+            "pty", sysinfo::Pid::from_u32(42), DetectedAgentKind::Codex, &HashSet::new()).as_deref(), Some(wire));
+    }
+
+    #[test]
+    fn samehome_originator_alone_excludes_a_chat_even_if_its_source_is_cli() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_rollout(dir.path(), "wire", json!({"originator":"mycmux"}), 1_797_926_148);
+        assert_eq!(codex_session_meta(&path), None);
+        let other = write_rollout(dir.path(), "editor", json!({"originator":"editor","source":"vscode"}), 1_797_926_147);
+        assert_eq!(codex_session_meta(&other).unwrap().0, "editor");
+    }
+
+    #[test]
+    fn samehome_an_unfinished_first_line_cannot_claim_a_terminal() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("partial.jsonl");
+        let line = json!({"type":"session_meta","payload":{"id":"local","cwd":"work","source":"cli"}}).to_string();
+        for incomplete in [&line[..line.len()-1], &line[..]] {
+            std::fs::write(&path, incomplete).unwrap();
+            assert_eq!(codex_session_meta(&path), None);
+        }
+        std::fs::write(&path, format!("{line}\r\n")).unwrap();
+        assert_eq!(codex_session_meta(&path).unwrap().0, "local");
+    }
+
+    #[test]
     fn codex_meta_excludes_child_and_exec_rollout_headers() {
         let dir = tempfile::tempdir().unwrap();
         for (index, extra) in child_and_exec_headers().into_iter().enumerate() {
             let path = write_rollout(dir.path(), &format!("child-{index}"), extra, 1_700_000_001);
             assert_eq!(codex_session_meta(&path), None, "{index}");
             assert_eq!(
-                codex_session_id_for_cwd(&path, &normalize_cwd_key(r"C:\work")),
+                codex_session_id_for_cwd(&path, &normalize_cwd_key(r"C:\work"), false),
                 None,
                 "{index}"
             );
@@ -599,7 +687,7 @@ mod codex_identity_tests {
         );
         assert_eq!(
             codex_session_meta(&path),
-            Some(("main".to_string(), r"C:\work".to_string()))
+            Some(("main".to_string(), r"C:\work".to_string(), true))
         );
     }
 
@@ -618,19 +706,20 @@ mod codex_identity_tests {
             );
         }
         let cwd_key = normalize_cwd_key(r"c:/work/");
-        let mut best = None;
-        visit_codex_sessions_dir(dir.path(), &cwd_key, None, &HashSet::new(), &mut best);
-        assert_eq!(best.as_ref().map(|(id, _)| id.as_str()), Some("main"));
+        let mut found = HashSet::new();
+        visit_codex_sessions_dir(dir.path(), &cwd_key, None, false, &HashSet::new(), &mut found);
+        assert_eq!(sole_conversation(found).as_deref(), Some("main"));
 
-        let mut excluded_best = None;
+        let mut excluded = HashSet::new();
         visit_codex_sessions_dir(
             dir.path(),
             &cwd_key,
             None,
+            false,
             &HashSet::from(["main".to_string()]),
-            &mut excluded_best,
+            &mut excluded,
         );
-        assert!(excluded_best.is_none());
+        assert!(excluded.is_empty());
     }
 
     #[test]
@@ -644,15 +733,16 @@ mod codex_identity_tests {
                 1_700_000_010 + index as u64,
             );
         }
-        let mut best = None;
+        let mut found = HashSet::new();
         visit_codex_sessions_dir(
             dir.path(),
             &normalize_cwd_key(r"C:\work"),
             None,
+            false,
             &HashSet::new(),
-            &mut best,
+            &mut found,
         );
-        assert!(best.is_none());
+        assert!(found.is_empty());
     }
 
     #[test]
@@ -672,30 +762,56 @@ mod codex_identity_tests {
             1_700_000_020,
         );
         let cwd_key = normalize_cwd_key(r"C:\work");
-        let mut best = None;
-        visit_codex_sessions_dir(dir.path(), &cwd_key, None, &HashSet::new(), &mut best);
-        assert_eq!(best.as_ref().map(|(id, _)| id.as_str()), Some("newer-main"));
-        let mut excluded_best = None;
-        visit_codex_sessions_dir(
-            dir.path(),
-            &cwd_key,
-            None,
-            &HashSet::from(["newer-main".to_string()]),
-            &mut excluded_best,
+        let scan = |floor, excluded: HashSet<String>| {
+            let mut found = HashSet::new();
+            visit_codex_sessions_dir(dir.path(), &cwd_key, floor, false, &excluded, &mut found);
+            found
+        };
+        assert_eq!(
+            scan(None, HashSet::new()),
+            HashSet::from(["older-main".to_string(), "newer-main".to_string()])
         );
         assert_eq!(
-            excluded_best.as_ref().map(|(id, _)| id.as_str()),
-            Some("older-main")
+            scan(None, HashSet::from(["newer-main".to_string()])),
+            HashSet::from(["older-main".to_string()])
         );
-        let mut after_floor = None;
-        visit_codex_sessions_dir(
-            dir.path(),
-            &cwd_key,
-            Some(std::time::SystemTime::now() + Duration::from_secs(60)),
-            &HashSet::new(),
-            &mut after_floor,
+        let later = std::time::SystemTime::now() + Duration::from_secs(60);
+        assert!(scan(Some(later), HashSet::new()).is_empty());
+    }
+
+    #[test]
+    fn an_editor_record_is_never_a_successor() {
+        let dir = tempfile::tempdir().unwrap();
+        let roots = [crate::agent_home_roots::RecordRoot {
+            origin: crate::agent_home_roots::Origin::Global,
+            path: dir.path().to_path_buf(),
+        }];
+        write_rollout(dir.path(), "editor", json!({"source":"vscode","originator":"editor"}), 1_700_000_000);
+        let scan = |cli_only| detect_codex_in_roots(&roots, r"C:\work", None, cli_only, &HashSet::new());
+        assert_eq!(scan(false).as_deref(), Some("editor"));
+        assert_eq!(scan(true), None);
+        // Nor does it stand in the way of the CLI's own record.
+        write_rollout(dir.path(), "terminal", json!({}), 1_700_000_010);
+        assert_eq!(scan(true).as_deref(), Some("terminal"));
+    }
+
+    #[test]
+    fn two_codex_conversations_of_one_folder_bind_neither() {
+        let dir = tempfile::tempdir().unwrap();
+        let roots = [crate::agent_home_roots::RecordRoot {
+            origin: crate::agent_home_roots::Origin::Global,
+            path: dir.path().to_path_buf(),
+        }];
+        write_rollout(dir.path(), "first", json!({}), 1_700_000_000);
+        let scan = || detect_codex_in_roots(&roots, r"C:\work", None, false, &HashSet::new());
+        assert_eq!(scan().as_deref(), Some("first"));
+        write_rollout(dir.path(), "second", json!({}), 1_700_000_010);
+        assert_eq!(scan(), None);
+        assert_eq!(
+            detect_codex_in_roots(&roots, r"C:\work", None, false,
+                &HashSet::from(["second".to_string()])).as_deref(),
+            Some("first")
         );
-        assert!(after_floor.is_none());
     }
 }
 
@@ -743,12 +859,13 @@ mod account_home_monitor_tests {
         let dir=tempfile::tempdir().unwrap();let global=vec![RecordRoot {origin:Origin::Global,path:dir.path().join("global/sessions")}];
         for (name,id) in [("global","global-id"),("A","home-A-id"),("B","home-B-id")] {
             let root=dir.path().join(name).join("sessions");std::fs::create_dir_all(&root).unwrap();
-            std::fs::write(root.join(format!("rollout-{id}.jsonl")),serde_json::json!({"type":"session_meta","payload":{"id":id,"cwd":"C:/same/cwd","source":"cli"}}).to_string()).unwrap();
+            let header = serde_json::json!({"type":"session_meta","payload":{"id":id,"cwd":"C:/same/cwd","source":"cli"}});
+            std::fs::write(root.join(format!("rollout-{id}.jsonl")), format!("{header}\n")).unwrap();
         }
         let selected=agent_home_roots::select_session_roots(CliProvider::Codex,global.clone(),true,||Ok(Some(account_homes::test_context(CliProvider::Codex,dir.path().join("A"))))).unwrap();
-        assert_eq!(detect_codex_in_roots(&selected,"C:/same/cwd",None,&HashSet::new()).as_deref(),Some("home-A-id"));
-        assert_eq!(detect_codex_in_roots(&global,"C:/same/cwd",None,&HashSet::new()).as_deref(),Some("global-id"));
-        assert!(detect_codex_in_roots(&selected,"C:/same/cwd",None,&HashSet::from(["home-A-id".into()])).is_none());
+        assert_eq!(detect_codex_in_roots(&selected,"C:/same/cwd",None,false,&HashSet::new()).as_deref(),Some("home-A-id"));
+        assert_eq!(detect_codex_in_roots(&global,"C:/same/cwd",None,false,&HashSet::new()).as_deref(),Some("global-id"));
+        assert!(detect_codex_in_roots(&selected,"C:/same/cwd",None,false,&HashSet::from(["home-A-id".into()])).is_none());
     }
 }
 
@@ -759,7 +876,7 @@ mod fix2b1_link_tests {
     #[test]
     fn fix2b1_monitor_cwd_follows_global_root_ancestor_and_nested_directory_links() {
         for mode in MODES {
-            let f=Fixture::new(mode);assert_eq!(detect_codex_in_roots(&[f.root],f.cwd,None,&HashSet::new()).as_deref(),Some(ID),"{mode:?}");
+            let f=Fixture::new(mode);assert_eq!(detect_codex_in_roots(&[f.root],f.cwd,None,false,&HashSet::new()).as_deref(),Some(ID),"{mode:?}");
         }
     }
 }

@@ -123,6 +123,18 @@ fn preserved_agent_metadata_fields(
     )
 }
 
+/// agy has no conversation id to report, so an earlier CLI's kind and id in the
+/// same pane must not pass for its own. Hermes and Oh My Pi keep them for resume.
+fn recordless_agent_metadata_fields(
+    kind: detection::DetectedAgentKind,
+    previous: Option<&PtyMetadata>,
+) -> (Option<String>, Option<String>, Option<String>) {
+    match kind {
+        detection::DetectedAgentKind::Antigravity => (None, None, None),
+        _ => preserved_agent_metadata_fields(previous),
+    }
+}
+
 fn codex_agent_metadata_fields(
     agent_session_id: Option<String>,
     claude_session_id: Option<String>,

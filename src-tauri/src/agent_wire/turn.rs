@@ -5,7 +5,8 @@ use uuid::Uuid;
 use super::protocol::{Activity, Configuration, FinishedTurn, Preferences, SendState};
 
 const MAX_OPERATIONS: usize = 4096;
-const MAX_EARLY_NOTICES: usize = 128;
+/// What may wait for a turn to be named; the order of what waits in `direct.rs` is counted the same way.
+pub(crate) const MAX_EARLY_NOTICES: usize = 128;
 const MAX_EARLY_BYTES: usize = 512 * 1024;
 const MAX_ID_BYTES: usize = 128;
 
@@ -15,15 +16,13 @@ pub(crate) enum Progress {
     Completed(String),
     Delta(String),
     Question(String),
-    Resolved(String),
 }
 
 impl Progress {
     fn payload_bytes(&self) -> usize {
         match self {
             Self::Started => 0,
-            Self::Completed(text) | Self::Delta(text) | Self::Question(text)
-            | Self::Resolved(text) => text.len(),
+            Self::Completed(text) | Self::Delta(text) | Self::Question(text) => text.len(),
         }
     }
 }
@@ -171,6 +170,13 @@ impl Turns {
             None => {
                 let bytes = value.payload_bytes();
                 let started = value == Progress::Started;
+                // The start that names the turn needs no place of its own: with the list full it still ends
+                // the wait, and what is in the list goes out (C3f1 review F1A3-05).
+                if started && matches!(active.phase, WritePhase::Committed(_)) && active.early.is_full(turn, bytes)
+                    && active.early.only_matching(|notice| *notice == Progress::Started).as_deref().is_none_or(|scope| scope == turn)
+                {
+                    return self.confirm(turn);
+                }
                 if let Err(error) = active.early.push(turn.into(), value, bytes) {
                     active.uncertain = true;
                     return Err(error);
@@ -202,6 +208,14 @@ impl Turns {
         Ok(active)
     }
 
+    /// A cancelled turn has not ended in time (ACP, C3a step 5d, D27): this conversation is unknown until the
+    /// turn's own end comes. Codex's turns never come here.
+    pub(crate) fn lost_after_cancel(&mut self, turn: &str) -> bool {
+        let Some(active) = self.active.as_mut().filter(|active| active.turn.as_deref() == Some(turn)) else { return false; };
+        active.uncertain = true;
+        true
+    }
+
     pub(crate) fn lost(&mut self) {
         self.disconnected = true;
         if self.active.is_some() {
@@ -215,6 +229,26 @@ impl Turns {
 
     pub(crate) fn active_turn_id(&self) -> Option<&str> {
         self.active.as_ref()?.turn.as_deref()
+    }
+
+    /// The send that is not over: what waits for its turn waits under this (C3f1 review F1A3-04).
+    pub(crate) fn active_operation(&self) -> Option<Uuid> {
+        self.active.as_ref().map(|active| active.operation)
+    }
+
+    /// The turn a send got, while it runs or after it ended; none while it is not named.
+    pub(crate) fn turn_named(&self, operation: Uuid) -> Option<String> {
+        match &self.active {
+            Some(active) if active.operation == operation => active.turn.clone(),
+            _ => self.finished.get(&operation).cloned(),
+        }
+    }
+
+    /// A request is over: its key leaves the questions the turn waits for, whichever turn the end names (F1A3-08).
+    pub(crate) fn release(&mut self, key: &str) {
+        if let Some(active) = self.active.as_mut() {
+            active.pending.remove(key);
+        }
     }
 
     pub(crate) fn activity(&self) -> Activity {
@@ -266,7 +300,6 @@ impl Turns {
                 }
                 active.pending.insert(key.clone());
             }
-            Progress::Resolved(key) => { active.pending.remove(key); }
             Progress::Completed(status) => match status.as_str() {
                 "completed" | "failed" | "interrupted" => self.finish(status.clone()),
                 _ => {
@@ -311,6 +344,12 @@ impl<T> EarlyNotices<T> {
         self.bytes += bytes + scope.len();
         self.entries.push_back((scope, notice));
         Ok(())
+    }
+
+    /// Whether one more entry of this scope and size would find no place (the list is not already unusable).
+    pub(crate) fn is_full(&self, scope: &str, bytes: usize) -> bool {
+        !self.invalid
+            && (self.entries.len() >= MAX_EARLY_NOTICES || bytes.saturating_add(scope.len()) > MAX_EARLY_BYTES - self.bytes)
     }
 
     fn only_matching(&self, matches: impl Fn(&T) -> bool) -> Option<String> {

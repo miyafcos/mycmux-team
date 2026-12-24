@@ -40,7 +40,7 @@ impl Child {
     pub fn with_capacity(capacity: usize) -> (Self, Arc<Rpc>) {
         let (local, remote) = duplex(capacity);
         let (read, write) = split(local);
-        let transport = Rpc::spawn(Uuid::new_v4(), read, write, Arc::new(Ignore));
+        let transport = Rpc::spawn(Uuid::new_v4(), rpc::Dialect::Codex, read, write, Arc::new(Ignore));
         let (read, write) = split(remote);
         (Self { read: BufReader::new(read), write }, transport)
     }
@@ -71,7 +71,7 @@ impl Child {
             gate: gate.clone(),
             ready: Box::pin(async move { ready.allowed.notified().await }),
         };
-        let transport = Rpc::spawn(Uuid::new_v4(), read, writer, Arc::new(Ignore));
+        let transport = Rpc::spawn(Uuid::new_v4(), rpc::Dialect::Codex, read, writer, Arc::new(Ignore));
         let (read, write) = split(remote);
         (Self { read: BufReader::new(read), write }, transport, gate)
     }

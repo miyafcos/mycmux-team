@@ -1,6 +1,6 @@
 import { expect, it, vi } from 'vitest';
 import { createAgentResumeRecovery, type ResumeRecoveryDependencies } from '../../src/lib/agentResumeRecovery';
-import { buildAgentRecoveryLaunch } from '../../src/components/terminal/terminalLaunchParams';
+import { buildAgentRecoveryLaunch, recoveredSessionMarker } from '../../src/components/terminal/terminalLaunchParams';
 
 const oldId = '11111111-1111-4111-8111-111111111111';
 const newId = '22222222-2222-4222-8222-222222222222';
@@ -68,7 +68,7 @@ it.each(['claude.cmd', 'claude-codex.cmd', 'grok.cmd', 'CLAUDE.EXE'])(
     const kind = command.toLowerCase().startsWith('grok') ? 'grok' : command.startsWith('claude-codex') ? 'claude-codex' : 'claude';
     const result = buildAgentRecoveryLaunch({command, args: ['--resume=' + oldId, '--model', 'fake-model']}, kind, newId, true);
     expect(result.args).toEqual(['--model', 'fake-model', '--session-id', newId]);
-    expect(result.launchEnv?.MYCMUX_SESSION_ID).toBe(newId);
+    expect(result.launchEnv?.MYCMUX_SESSION_ID).toBeUndefined();
     expect(result.launchEnv?.MYCMUX_LAUNCH_TARGET).toBeUndefined();
   },
 );
@@ -87,7 +87,7 @@ it.each(['bash.exe', '/bin/sh', '/bin/zsh', 'pwsh.exe', 'powershell.exe', 'cmd.e
     const result = buildAgentRecoveryLaunch({command, args}, 'claude', newId, true);
     expect(result.args).toEqual(args);
     expect(result.launchEnv?.MYCMUX_LAUNCH_TARGET).toBe('claude');
-    expect(result.launchEnv?.MYCMUX_SESSION_ID).toBe(newId);
+    expect(result.launchEnv?.MYCMUX_SESSION_ID).toBeUndefined();
   },
 );
 it.each(['node.exe', 'bun'])(
@@ -159,4 +159,18 @@ it('F4 puts Grok identity before the terminator and preserves flag-like prompt t
 it('F4 preserves Codex flag-like prompt text after replacing the resume target', () => {
   const result = buildAgentRecoveryLaunch({command: 'codex', args: ['resume', oldId, '--', '--resume']}, 'codex', newId, false);
   expect(result.args).toEqual(['resume', newId, '--', '--resume']);
+});
+
+const identityKeys = ['MYCMUX_RESUME', 'MYCMUX_SESSION_ID', 'MYCMUX_AGENT_KIND'];
+const stale = { MYCMUX_RESUME: 'claude', MYCMUX_SESSION_ID: oldId, MYCMUX_AGENT_KIND: 'claude' };
+it.each(['claude', 'claude-codex', 'codex', 'grok'] as const)('a new %s conversation is never sent as a resume', kind => {
+  const direct = buildAgentRecoveryLaunch({ command: kind, args: [], launchEnv: stale }, kind, newId, true);
+  const launcher = buildAgentRecoveryLaunch({ command: 'powershell.exe', args: ['-File', 'launcher.ps1'], launchEnv: stale }, kind, newId, true);
+  for (const result of [direct, launcher]) for (const key of identityKeys) expect(result.launchEnv).not.toHaveProperty(key);
+  expect(direct.args).toEqual(kind === 'codex' ? [] : ['--session-id', newId]);
+  expect(launcher.launchEnv?.MYCMUX_LAUNCH_TARGET).toBe(kind);
+  // Only an id the CLI was actually given is remembered on the tab.
+  expect(recoveredSessionMarker(direct, kind, newId, true).agentSessionId).toBe(kind === 'codex' ? undefined : newId);
+  expect(recoveredSessionMarker(launcher, kind, newId, true)).toEqual({ agentKind: kind, agentSessionId: undefined, claudeSessionId: undefined });
+  expect(recoveredSessionMarker(launcher, kind, newId, false).agentSessionId).toBe(newId);
 });

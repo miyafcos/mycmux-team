@@ -14,6 +14,7 @@ const mocks = vi.hoisted(() => ({
   show: vi.fn(() => Promise.resolve()),
   setFocus: vi.fn(() => Promise.resolve()),
   homeDir: vi.fn(() => Promise.resolve("C:\\Users\\test")),
+  listGeminiAccounts: vi.fn((): Promise<unknown> => Promise.resolve(null)),
 }));
 
 vi.mock("../../src/lib/ipc", async (importOriginal) => {
@@ -27,6 +28,10 @@ vi.mock("../../src/lib/ipc", async (importOriginal) => {
     switchCliAccount: mocks.switchCliAccount,
   };
 });
+vi.mock("../../src/lib/geminiAccounts", async (importOriginal) => ({
+  ...await importOriginal<typeof import("../../src/lib/geminiAccounts")>(),
+  listGeminiAccounts: mocks.listGeminiAccounts,
+}));
 vi.mock("../../src/lib/appConfirmation", () => ({ cancelAppConfirmations: vi.fn(() => false), confirm: mocks.confirmDialog }));
 vi.mock("@tauri-apps/api/path", () => ({ homeDir: mocks.homeDir }));
 vi.mock("@tauri-apps/api/window", () => ({ getCurrentWindow: () => ({
@@ -56,6 +61,7 @@ import {
   openGeminiLogin,
   useCliLoginStore,
 } from "../../src/stores/cliLoginStore";
+import { useGeminiAccountStore } from "../../src/stores/geminiAccountStore";
 import { useUiStore } from "../../src/stores/uiStore";
 import { useDashboardViewStore } from "../../src/stores/dashboardViewStore";
 import { useWorkspaceLayoutStore } from "../../src/stores/workspaceLayoutStore";
@@ -445,4 +451,80 @@ it("completes a Codex home login while the separate Grok home login and tab stay
   expect(useCliAccountStore.getState().busyByProvider).toMatchObject({ codex: null, grok: "login:grok" });
   expect(liveSessionIds().has(sessions.grok!.sessionId!)).toBe(true);
   expect(mocks.killSession).toHaveBeenCalledExactlyOnceWith(sessions.codex?.sessionId);
+});
+
+describe("Gemini login tab", () => {
+  const accounts = (email: string | null, error: string | null = null) => ({
+    profiles: [],
+    live: { present: email !== null, email, matched_profile_id: email && `gemini-${email}`, error },
+    supported: true,
+  });
+  const announced = () => mocks.pushToast.mock.calls.filter(([message]) => String(message).startsWith("Gemini に"));
+  const poll = () => vi.advanceTimersByTimeAsync(5_000);
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    mocks.listGeminiAccounts.mockReset();
+  });
+  afterEach(() => { vi.useRealTimers(); });
+
+  it("announces the new account once, refreshes usage and offers to close the tab", async () => {
+    mocks.listGeminiAccounts.mockResolvedValue(accounts("a@example.test"));
+    await openGeminiLogin();
+    const sessionId = loginTab()!.sessionId;
+    expect(loginTab()?.label).toBe("Gemini ログイン (一時)");
+    await poll();
+    expect(announced()).toEqual([]);
+
+    mocks.listGeminiAccounts.mockResolvedValue(accounts("b@example.test"));
+    await poll();
+    expect(announced()).toHaveLength(1);
+    expect(announced()[0][0]).toContain("b@example.test");
+    expect(mocks.usageFetch).toHaveBeenCalledWith(true);
+    expect(liveSessionIds().has(sessionId)).toBe(true);
+    const reads = mocks.listGeminiAccounts.mock.calls.length;
+    await poll();
+    expect(mocks.listGeminiAccounts).toHaveBeenCalledTimes(reads);
+
+    (announced()[0][2] as { run: () => void }).run();
+    expect(liveSessionIds().has(sessionId)).toBe(false);
+  });
+
+  it.each([
+    ["signing out first", accounts(null)],
+    ["an unusable saved sign-in", accounts(null, "cli_account.error.gemini_identity_invalid")],
+  ])("announces a sign-in that follows %s", async (_name, before) => {
+    mocks.listGeminiAccounts.mockResolvedValue(before);
+    await openGeminiLogin();
+    await poll();
+    mocks.listGeminiAccounts.mockResolvedValue(accounts("a@example.test"));
+    await poll();
+    expect(announced()).toHaveLength(1);
+  });
+
+  it("does not take a switch made in the settings for a sign-in", async () => {
+    mocks.listGeminiAccounts.mockResolvedValue(accounts("a@example.test"));
+    await openGeminiLogin();
+    await poll();
+    useGeminiAccountStore.setState({ lastSwitch: {} as never });
+    mocks.listGeminiAccounts.mockResolvedValue(accounts("b@example.test"));
+    await poll();
+    await poll();
+    expect(announced()).toEqual([]);
+    mocks.listGeminiAccounts.mockResolvedValue(accounts("c@example.test"));
+    await poll();
+    expect(announced()).toHaveLength(1);
+    useGeminiAccountStore.setState({ lastSwitch: null });
+  });
+
+  it("stops reading once the tab is closed", async () => {
+    mocks.listGeminiAccounts.mockResolvedValue(accounts(null));
+    await openGeminiLogin();
+    await poll();
+    useWorkspaceLayoutStore.getState().removeTabFromPane(workspaceId, paneId, loginTab()!.id);
+    await poll();
+    const reads = mocks.listGeminiAccounts.mock.calls.length;
+    await poll();
+    expect(mocks.listGeminiAccounts).toHaveBeenCalledTimes(reads);
+  });
 });

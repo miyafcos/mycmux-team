@@ -53,6 +53,8 @@ export function KeybindingsPanel({ embedded = false, hosted = false, closing = f
     if (!capturing) return;
 
     const onKeyDown = (e: KeyboardEvent) => {
+      // This capture listener can predate the confirmation above the editor.
+      if (document.querySelector("[data-cmux-app-confirmation]")) return;
       e.preventDefault();
       e.stopPropagation();
 

@@ -1,4 +1,5 @@
-import { ConversationActions, LatestRow } from "./DashboardChatNavigation";
+import { activityAgeMs } from "../../lib/activityAge";
+import { ConversationActions, LatestRow, useDashboardSend } from "./DashboardChatNavigation";
 import { TrialTranscript, type TrialTranscriptProps } from "./TrialTranscript";
 import { memo, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent, type Ref } from "react";
 import { createPortal } from "react-dom";
@@ -7,6 +8,7 @@ import { DashboardStatusLabel, DashboardUiScope } from "./DashboardUi";
 import type { SemanticEventEnvelope, TranscriptDescriptor } from "../../lib/livebrief";
 import type { TranscriptHistoryReader } from "../../stores/transcriptHistoryStore";
 import { ArchiveTranscript, type ArchiveTranscriptProps } from "./ArchiveTranscript";
+import { visibleUserText } from "./archiveUserMessage";
 import { atTranscriptBottom, useTranscriptScrollIntent } from "./useTranscriptScrollIntent";
 import { labelsMatch } from "../terminal/terminalTurnChipState";
 import { useDashboardViewStore } from "../../stores/dashboardViewStore";
@@ -28,6 +30,11 @@ import {
 import type { DashboardAgentKind, DashboardDisplayState } from "./dashboardModel";
 import { dashboardStrings } from "./dashboardStrings";
 import { stateLabels } from "./stateLabels";
+import type { ReplyTiming } from "../../lib/trialWorkLog";
+import { ReplyElapsed } from "./ReplyElapsed";
+import { LocalImages } from "./AttachmentImages";
+import { useComposerStore } from "../../stores/composerStore";
+import { AGENT_DISPLAY_NAMES } from "../../lib/agentDisplayKind";
 
 const MAX_EXPANDED_TOOL_GROUPS = 256;
 
@@ -36,20 +43,26 @@ function clockLabel(at: number): string {
   return `${String(date.getHours()).padStart(2, "0")}:${String(date.getMinutes()).padStart(2, "0")}`;
 }
 
-const ChatBubble = memo(function ChatBubble({ context, highlighted, compact, registerEventElement, ...message }: ChatMessage & {
+const ChatBubble = memo(function ChatBubble({ context, highlighted, compact, agentKind, registerEventElement, images, ...message }: ChatMessage & {
+  /** Files sent with this message, when its record carries no image. */
+  images?: readonly File[];
   context: DashboardLinkContext | null;
   highlighted: boolean;
   compact: boolean;
+  agentKind: DashboardAgentKind;
   registerEventElement: (eventId: string, element: HTMLDivElement | null) => void;
 }) {
   const elementRef = useCallback((element: HTMLDivElement | null) => {
     registerEventElement(message.id, element);
   }, [message.id, registerEventElement]);
+  const plainText = message.role === "user" && (agentKind === "claude" || agentKind === "claude-codex")
+    ? visibleUserText({ text: message.text, bodyRef: null }) : message.text;
   const className = `cmux-dashboard-msg ${message.role === "assistant" ? "is-agent" : message.role === "error" ? "is-error" : "is-user"}${highlighted ? " is-source-highlighted" : ""}`;
-  if (compact && (message.role === "assistant" || message.role === "user")) return <div ref={elementRef} id={`dashboard-event-${message.id}`} data-dashboard-event={message.id} className={className} role="group" aria-label={message.role === "user" ? dashboardStrings.chatRoleUser : dashboardStrings.chatRoleAgent} title={clockLabel(message.at)}>{message.role === "assistant" ? <MarkdownView text={message.text} context={context} /> : <div className="cmux-dashboard-msg-plain"><DashboardLinkedText text={message.text} context={context} /></div>}</div>;
+  const sent = images ? <LocalImages files={images} /> : null;
+  if (compact && (message.role === "assistant" || message.role === "user")) return <div ref={elementRef} id={`dashboard-event-${message.id}`} data-dashboard-event={message.id} className={className} role="group" aria-label={message.role === "user" ? dashboardStrings.chatRoleUser : dashboardStrings.chatRoleAgent} title={clockLabel(message.at)}>{message.role === "assistant" ? <MarkdownView text={message.text} context={context} /> : <div className="cmux-dashboard-msg-plain"><DashboardLinkedText text={plainText} context={context} /></div>}{sent}</div>;
   if (message.role === "assistant") return <div ref={elementRef} id={`dashboard-event-${message.id}`} data-dashboard-event={message.id} className={className}><MessageLabel message={message} /><MarkdownView text={message.text} context={context} /></div>;
   if (message.role === "error") return <div ref={elementRef} id={`dashboard-event-${message.id}`} data-dashboard-event={message.id} className={className}><MessageLabel message={message} /><div className="cmux-dashboard-msg-plain"><DashboardLinkedText text={message.text} context={context} /></div></div>;
-  return <div ref={elementRef} id={`dashboard-event-${message.id}`} data-dashboard-event={message.id} className={className}><MessageLabel message={message} /><div className="cmux-dashboard-msg-plain"><DashboardLinkedText text={message.text} context={context} /></div></div>;
+  return <div ref={elementRef} id={`dashboard-event-${message.id}`} data-dashboard-event={message.id} className={className}><MessageLabel message={message} /><div className="cmux-dashboard-msg-plain"><DashboardLinkedText text={plainText} context={context} /></div>{sent}</div>;
 });
 
 function MessageLabel({ message }: { message: ChatMessage }) {
@@ -137,11 +150,7 @@ const ToolDetails = memo(function ToolDetails({ context, ...tool }: ToolTranscri
 });
 
 function agentLabel(kind: DashboardAgentKind): string {
-  if (kind === "claude") return "Claude Code";
-  if (kind === "codex") return "Codex";
-  if (kind === "claude-codex") return "Claude Code / Codex";
-  if (kind === "grok") return "Grok Build";
-  return "セッション";
+  return kind === "none" ? "セッション" : AGENT_DISPLAY_NAMES[kind];
 }
 
 /** 停止側の経過表示。分未満は丸め、時間単位まで粗くする (秒は刻まない)。 */
@@ -183,7 +192,7 @@ function ChatActivityFooter({ displayState, agentKind, lastOutputAt }: {
     };
   }, [working]);
 
-  const elapsedMs = lastOutputAt ? Math.max(0, now - lastOutputAt) : null;
+  const elapsedMs = activityAgeMs(lastOutputAt, now);
   const timeLabel = elapsedMs === null
     ? "出力待ち"
     : working
@@ -195,7 +204,82 @@ function ChatActivityFooter({ displayState, agentKind, lastOutputAt }: {
   </div>;
 }
 
+// Remember observed waits and mid-turn additions when a column closes and reopens.
+// Only the same session and recorded start can reuse these observations.
+const observedTurns = new Map<string, { pausedMs: number; addedAt?: number }>();
+
+interface DashboardClock {
+  state?: DashboardDisplayState;
+  sent?: number;
+  turn?: number;
+  local?: number;
+  timing?: ReplyTiming;
+}
+
+function dashboardTimestamp(at: number | null | undefined, now: number) {
+  // Livebrief and the composer both use epoch milliseconds, never seconds or microseconds.
+  return at != null && Number.isSafeInteger(at) && at >= 1_000_000_000_000 && at <= now ? at : undefined;
+}
+
+function DashboardThinking({ state, visible, sessionId, turnStartedAt, dashboardSentAt }: {
+  state?: DashboardDisplayState; visible?: boolean; sessionId?: string | null;
+  turnStartedAt?: number | null; dashboardSentAt?: number;
+}) {
+  const now = Date.now();
+  const sent = dashboardTimestamp(dashboardSentAt, now);
+  const recorded = dashboardTimestamp(turnStartedAt, now);
+  const [clock, setClock] = useState<DashboardClock>({});
+  const observed = sessionId && recorded !== undefined ? observedTurns.get(sessionId + ":" + recorded) : undefined;
+  // A send during this same turn adds to it. A send after it ended fences off its stale brief.
+  const turn = recorded !== undefined && (recorded >= (sent ?? 0) || recorded === clock.timing?.start
+    || (sent !== undefined && sent === observed?.addedAt)) ? recorded : undefined;
+
+  // Reconcile before committing: a new prompt can leave the previous active brief in place.
+  if (state !== clock.state || sent !== clock.sent || turn !== clock.turn) {
+    const last = clock.state;
+    const stopped = last === "idle" || last === "done" || last === "stopped" || last === "acknowledged" || last === "error";
+    const newSend = sent !== undefined && sent !== clock.sent && last !== undefined
+      && last !== "running" && last !== "needsHuman";
+    const local = state === "running" && (stopped || newSend) ? now
+      : !newSend && (state === "running" || state === "needsHuman") ? clock.local : undefined;
+    const start = turn ?? (state === "needsHuman" && !newSend ? clock.timing?.start : local);
+    let timing: ReplyTiming | undefined;
+    if (start !== undefined && (state === "running" || state === "needsHuman")) {
+      const prior = clock.timing?.start === start ? clock.timing : undefined;
+      const waited = prior?.pausedMs ?? (turn === start ? observed?.pausedMs : undefined) ?? 0;
+      const resumed = state === "running" && prior?.pausedAt !== undefined ? Math.max(0, now - prior.pausedAt) : 0;
+      timing = { start, pausedMs: waited + resumed,
+        pausedAt: state === "needsHuman" ? prior?.pausedAt ?? now : undefined };
+    }
+    setClock({ state, sent, turn, local, timing });
+  }
+
+  useLayoutEffect(() => {
+    const { start, pausedAt, pausedMs = 0 } = clock.timing ?? {};
+    if (!sessionId || start === undefined) return;
+    const key = sessionId + ":" + start;
+    const addedAt = clock.sent !== undefined && clock.sent > start ? clock.sent : undefined;
+    const remember = (ms: number) => {
+      observedTurns.set(key, { pausedMs: ms, addedAt });
+      if (observedTurns.size > 128) observedTurns.delete(observedTurns.keys().next().value!);
+    };
+    if (addedAt !== undefined) remember(pausedMs);
+    if (pausedAt === undefined) return;
+    return () => {
+      const wait = Date.now() - pausedAt;
+      if (wait > 0) remember(pausedMs + wait);
+    };
+  }, [sessionId, clock]);
+
+  if (state !== "running") return null;
+  return <div className="cmux-dashboard-thinking" role="status">
+    <span aria-hidden="true" /><div>考え中{clock.timing ? <ReplyElapsed timing={clock.timing} visible={visible} /> : "…"}</div>
+  </div>;
+}
+
 export function ChatTranscript(props: { trial: TrialTranscriptProps } | (Parameters<typeof LegacyChatTranscript>[0] & {
+  turnStartedAt?: number | null;
+  dashboardSentAt?: number;
   archiveEnabled?: boolean;
   preparationDeadline?: number | null;
   archiveVisible?: boolean;
@@ -217,13 +301,12 @@ export function ChatTranscript(props: { trial: TrialTranscriptProps } | (Paramet
     compact={props.compact}
     navigationTarget={props.navigationTarget}
   /> : <LegacyChatTranscript {...props}/>;
-  const working = props.compact && !props.navigationTarget && props.telemetryHealth !== "ended"
-    && stateLabels(props.displayState ?? "idle").activity === "working";
+  const dashboard = props.compact && !props.navigationTarget && props.telemetryHealth !== "ended";
   return <DashboardUiScope dashboard={Boolean(props.compact)}>
     {transcript}
-    {working ? <div className="cmux-dashboard-thinking" role="status">
-      <span aria-hidden="true" />考え中…
-    </div> : null}
+    {dashboard ? <DashboardThinking key={JSON.stringify([props.sessionId, props.tabId])}
+      state={props.displayState} visible={props.archiveVisible} sessionId={props.sessionId}
+      turnStartedAt={props.turnStartedAt} dashboardSentAt={props.dashboardSentAt} /> : null}
   </DashboardUiScope>;
 }
 
@@ -243,13 +326,12 @@ function LegacyChatTranscript({
   targetEventRequest = 0,
   syntheticSource = null,
   telemetryHealth,
+  recordUnsupported = false,
   beforeFirstInstruction,
-  emptyHint,
   detailLoaded = false,
 }: {
   events: readonly SemanticEventEnvelope[];
   beforeFirstInstruction?: boolean;
-  emptyHint?: string;
   onFollowingChange?: (following: boolean) => void;
   scrollToBottomRef?: Ref<() => void>;
   compact?: boolean;
@@ -265,6 +347,8 @@ function LegacyChatTranscript({
   syntheticSource?: { eventId: string; text: string; at: number } | null;
   /** livebrief の telemetry_health ("live" / "ended" / "unlinked" / "unavailable")。 */
   telemetryHealth?: string;
+  /** The tab runs a CLI whose conversation record mycmux cannot read. */
+  recordUnsupported?: boolean;
   /** True only after the detail (max 200) event slice has been fetched. */
   detailLoaded?: boolean;
 }) {
@@ -360,7 +444,9 @@ function LegacyChatTranscript({
   }, [findEventElement, userTurns]);
 
   const [pausedAt, setPausedAt] = useState<string | null>(null);
-  const lastEvent = events[events.length - 1]?.eventId ?? "";
+  // Grok's reply is one record that grows under the same ID, so its end tells what arrived.
+  const last = events[events.length - 1];
+  const lastEvent = last ? `${last.eventId}:${last.kind.type === "agentMessage" ? last.sourceByteEnd : ""}` : "";
   const setFollowing = useCallback((following: boolean) => {
     if (followRef.current === following) return;
     followRef.current = following;
@@ -380,6 +466,7 @@ function LegacyChatTranscript({
     refreshUserTurnNav();
   }, [setFollowing, rememberPosition, refreshUserTurnNav]);
   useImperativeHandle(scrollToBottomRef, () => scrollToBottom, [scrollToBottom]);
+  useDashboardSend(dashboard ? sessionId : null, scrollToBottom);
 
   useLayoutEffect(() => {
     const node = scrollRef.current;
@@ -491,13 +578,16 @@ function LegacyChatTranscript({
     scrollToUserTurn(target);
   }, [detailLoaded, scrollToUserTurn, tabId, userTurnRequest, userTurns]);
 
+  const sentImages = useComposerStore((state) => state.dashboardEchoImages);
   const rowElements = useMemo(() => rows.map((row) => {
     if (row.kind === "message") {
       if (row.message.role === "question") return null;
       return <ChatBubble
         key={row.message.id}
         {...row.message}
+        images={row.message.role === "user" ? sentImages[`${sessionId}:${row.message.id}`] : undefined}
         compact={compact}
+        agentKind={agentKind}
         context={linkContext}
         registerEventElement={registerEventElement}
         highlighted={row.message.id === targetMessageId}
@@ -519,27 +609,29 @@ function LegacyChatTranscript({
       <summary>{compact ? <><span className="cmux-dashboard-tool-marker">▸ </span><span className="cmux-dashboard-tool-name">{`ツール実行 ${row.tools.length}件`}</span><span className="cmux-dashboard-tool-target">{row.tools[0]?.target}</span><span className="cmux-dashboard-tool-time">{clockLabel(events.find((event) => event.eventId === row.id)?.occurredAt ?? 0)}</span></> : `▸ ツール実行 ${row.tools.length}件`}</summary>
       {compact ? <div className="cmux-dashboard-tool-content">{tools}</div> : tools}
     </details>;
-  }), [rows, compact, linkContext, targetMessageId, registerEventElement, sessionId, expandedToolGroups, evictedToolGroups, onToolGroupToggle, events]);
+  }), [rows, compact, agentKind, linkContext, targetMessageId, registerEventElement, sessionId, expandedToolGroups, evictedToolGroups, onToolGroupToggle, events, sentImages]);
   const footer = compact ? null : <ChatActivityFooter displayState={displayState} agentKind={agentKind} lastOutputAt={lastOutputAt} />;
-  // 0行の理由は2種類ある。読めていないだけなのに「記録がありません」と言うと
-  // 会話が消えたように読めるので、取得できていない側は別文言+理由を出す。
+  // The shallow list slice is always cut; only the full one says what is out of reach.
+  const olderNotice = detailLoaded && events[0]?.olderOmitted
+    ? <div className="cmux-chat-older-notice">これより前は端末で確認してください</div> : null;
+  // An empty transcript needs no explanation. Keep read errors.
   if (!rows.length && !syntheticSource) {
-    if (dashboard && events.length && stateLabels(displayState).activity === "working") {
+    if (dashboard && !olderNotice && events.length && stateLabels(displayState).activity === "working") {
       return <div className="cmux-dashboard-chat-empty" />;
     }
     if (dashboard && beforeFirstInstruction && !events.length) {
-      return <div className="cmux-dashboard-chat-empty" data-dashboard-chat-empty="empty" role="status">{dashboardStrings.chatBeforeFirstInstruction}</div>;
+      return <div className="cmux-dashboard-chat-empty" data-dashboard-chat-empty="empty" />;
     }
-    const unreadable = telemetryHealth === "unlinked" || telemetryHealth === "unavailable";
+    const unreadable = recordUnsupported || telemetryHealth === "unlinked" || telemetryHealth === "unavailable";
     return <><div className="cmux-dashboard-chat-empty" data-dashboard-chat-empty={unreadable ? "unavailable" : "empty"}>
-      {unreadable
+      {recordUnsupported ? <div>{dashboardStrings.recordUnsupported}</div> : unreadable
         ? <>
           <div>{dashboardStrings.chatUnavailable}</div>
           <div className="cmux-dashboard-chat-empty-reason">
             {telemetryHealth === "unavailable" ? dashboardStrings.telemetryUnavailable : dashboardStrings.telemetryUnlinked}
           </div>
         </>
-        : emptyHint ?? dashboardStrings.chatEmpty}
+        : olderNotice}
     </div>{footer}</>;
   }
   const scrollToFirst = () => {
@@ -566,6 +658,7 @@ function LegacyChatTranscript({
       readScroll(event.currentTarget);
       refreshUserTurnNav();
     }} role="log" aria-label={dashboardStrings.chatAriaLabel} className="cmux-dashboard-chat">
+    {olderNotice}
     {syntheticSource ? <div ref={syntheticSourceElement} id={`dashboard-event-${syntheticSource.eventId}`} data-dashboard-event={syntheticSource.eventId} className={`cmux-dashboard-msg is-agent is-status-source${syntheticSource.eventId === targetEventId ? " is-source-highlighted" : ""}`}>
       <div className="cmux-dashboard-msg-who"><span>状態イベント</span><span>{clockLabel(syntheticSource.at)}</span></div>
       <div className="cmux-dashboard-msg-plain">{syntheticSource.text}</div>

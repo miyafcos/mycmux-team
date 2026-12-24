@@ -7,6 +7,7 @@ export const HANDOFF_LAUNCH_ENV_KEYS = [
   "MYCMUX_HANDOFF_PROMPT_FILE",
   "MYCMUX_HANDOFF_FROM_SESSION",
   "MYCMUX_HANDOFF_LAUNCH_KIND",
+  "MYCMUX_HANDOFF_PROMPT_TEXT",
 ] as const;
 
 export function consumePaneHandoffLaunchEnv(pane: Pane, sessionId: string): Pane {

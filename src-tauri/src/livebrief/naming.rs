@@ -73,6 +73,28 @@ impl NamingState {
         self.users.retain(|entry| entry.event_id != event.event_id);
         self.others.retain(|entry| entry.event_id != event.event_id);
     }
+    /// The event was observed as an acknowledgement and no longer is one.
+    pub fn outgrew_acknowledgement(&self, event: &SemanticEventEnvelope) -> bool {
+        matches!(&event.kind, SemanticEventKind::UserMessage {kind, ..} if *kind != UserMessageKind::Ack)
+            && self.latest_input.as_ref().is_some_and(|mark| mark.event_id == event.event_id && mark.kind == UserMessageKind::Ack)
+    }
+    /// The body of an observed event grew: keep its proof matching the ring.
+    pub fn amend(&mut self, event: &SemanticEventEnvelope) {
+        self.coverage.read_end = self.coverage.read_end.max(event.source_byte_end);
+        let (_, text) = field(event);
+        let (chars, hash) = (text.chars().count(), sha256_hex(text.as_bytes()));
+        for entry in self.users.iter_mut().chain(&mut self.others).chain(&mut self.latest_agent)
+            .filter(|entry| entry.event_id == event.event_id)
+        {
+            entry.source_revision = event.source_revision;
+            entry.source_byte_end = event.source_byte_end;
+            entry.chars = chars;
+            entry.hash.clone_from(&hash);
+        }
+        if let Some(mark) = self.latest_input.as_mut().filter(|mark| mark.event_id == event.event_id) {
+            mark.source_byte_end = event.source_byte_end;
+        }
+    }
     pub fn observe(&mut self, event: &SemanticEventEnvelope, choice: bool) {
         self.order = self.order.saturating_add(1);
         self.coverage.read_end = self.coverage.read_end.max(event.source_byte_end);

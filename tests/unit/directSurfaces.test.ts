@@ -105,6 +105,52 @@ it("keeps the sidebar at its own previous readable floor across reload for every
   }
 });
 
+it.each([
+  ["untouched", { ...READABLE_THEME_BACKGROUND }],
+  ["edited", { ...READABLE_THEME_BACKGROUND, panelOpacity: 1, backgroundCustomized: true }],
+] as const)("saves a 0.91.2-compatible Hanabi memo when starting on an %s readable solid", (_, solid) => {
+  current().hydrateSettings({ themeId: "mayonaka", themeTweaks: { background: solid } });
+  current().setTheme("hanabi");
+  // 0.91.2 drops the restore memo if either policy is unknown or the pair differs.
+  const saved = JSON.parse(JSON.stringify(current().themeTweaks));
+  expect(saved.hanabiBackgroundRestore).toEqual(solid);
+  expect(saved.background).toEqual({ ...solid, mode: "scene" });
+  reload();
+  current().setTheme("mayonaka");
+  expect(current().themeTweaks.background).toEqual(solid);
+  expect(current().themeTweaks.hanabiBackgroundRestore).toBeUndefined();
+
+  current().setThemeBackground({ terminalOpacity: 0 });
+  expect(current().themeTweaks.background).toMatchObject({ surfacePolicy: "direct-v2", terminalOpacity: 0 });
+});
+
+it("keeps a 0.91.2 Hanabi scene and solid restore memo through a font-only save", () => {
+  const solid = { ...READABLE_THEME_BACKGROUND, panelOpacity: 1, backgroundCustomized: true };
+  const automatic = { ...solid, mode: "scene" as const };
+  current().hydrateSettings({
+    themeId: "hanabi", themeTweaks: { background: automatic, hanabiBackgroundRestore: solid },
+  });
+  current().setFontSize(18);
+  // 0.91.2 rejects the entire memo if its policy is unknown or differs from the scene's.
+  const saved = JSON.parse(JSON.stringify(current().themeTweaks));
+  expect(saved.background).toEqual(automatic);
+  expect(saved.hanabiBackgroundRestore).toEqual(solid);
+  reload();
+  current().setTheme("mayonaka");
+  expect(current().themeTweaks.background).toEqual(solid);
+  expect(current().themeTweaks.hanabiBackgroundRestore).toBeUndefined();
+
+  current().setTheme("hanabi");
+  reload();
+  expect(current().themeTweaks.hanabiBackgroundRestore).toEqual(solid);
+  const before = readingPlan(current().theme, automatic).paint;
+  current().setThemeBackground({ panelOpacity: 0 });
+  expect(current().themeTweaks.background).toMatchObject({
+    surfacePolicy: "direct-v2", panelOpacity: 0, terminalOpacity: before.terminalOpacity,
+  });
+  expect(current().themeTweaks.hanabiBackgroundRestore).toBeUndefined();
+});
+
 it("reloads a background round-tripped through a 0.91.2-shaped settings object", () => {
   load({ ...scene, surfacePolicy: "direct-v2", sceneOpacity: 0.47, sceneTone: -0.24,
     terminalOpacity: 0, panelOpacity: 0.15 });

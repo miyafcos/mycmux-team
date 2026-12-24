@@ -1,4 +1,5 @@
 import { LAUNCHABLE_AGENTS } from "./agentCatalog";
+import { AGENT_DISPLAY_NAMES } from "./agentDisplayKind";
 
 export type AgentServiceDetection =
   | { status: "idle" | "detecting" | "waiting-for-path" | "failed"; installed?: Record<string, boolean>; collab?: Record<string, boolean> }
@@ -39,11 +40,7 @@ export function normalizeAgentServiceVisibility(value: unknown): Record<string, 
   return Object.fromEntries(Object.entries(value).filter(([, visible]) => typeof visible === "boolean"));
 }
 
-/** AI-log copy keeps its historical order/names; recorded data is untouched. */
-export function ailogServiceNames(visible: (target: string) => boolean, longNames = false): string[] {
-  return [
-    { target: "claude", short: "Claude", long: "Claude Code" },
-    { target: "codex", short: "Codex", long: "Codex" },
-    { target: "grok", short: "Grok", long: "Grok" },
-  ].filter(({ target }) => visible(target)).map((name) => longNames ? name.long : name.short);
+/** AI-log copy keeps its historical order; recorded data is untouched. */
+export function ailogServiceNames(visible: (target: string) => boolean): string[] {
+  return (["claude", "claude-codex", "codex", "grok"] as const).filter(visible).map((target) => AGENT_DISPLAY_NAMES[target]);
 }

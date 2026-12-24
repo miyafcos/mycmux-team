@@ -22,6 +22,12 @@ const mocks = vi.hoisted(() => ({
   startDragging: vi.fn(async () => {}),
   maximized: false, resize: (() => {}) as () => void,
   regrab: vi.fn(async (_record: unknown, onEnd?: (sample: { moved: boolean }) => void) => { onEnd?.({ moved: false }); }),
+  // C3 R0 review Q-2: the trial close, off unless a test turns it on.
+  trial: false,
+  targetLabels: [] as string[],
+  prepare: vi.fn(async () => ({ operation: "sample-operation" }) as unknown),
+  closePrepared: vi.fn(async (_plan: unknown) => true),
+  cancel: vi.fn(async (_plan: unknown) => {}),
 }));
 vi.mock("@tauri-apps/api/core", () => ({ invoke: mocks.invoke }));
 vi.mock("@tauri-apps/api/window", () => ({ getCurrentWindow: () => ({ startDragging: mocks.startDragging,
@@ -52,12 +58,31 @@ vi.mock("../../src/components/workspace/WorkspaceView", () => ({ default: () => 
   return null;
 } }));
 vi.mock("../../src/components/workspace/PaneDragOverlay", () => ({ default: () => null }));
-vi.mock("../../src/components/layout/SocketListener", () => ({ closeWindowWorkspacesAndDestroy: mocks.close }));
+vi.mock("../../src/components/layout/SocketListener", () => ({ closeWindowWorkspacesAndDestroy: mocks.close,
+  prepareTrialWindowClose: mocks.prepare, closePreparedTrialWindow: mocks.closePrepared }));
+vi.mock("../../src/lib/agentWireProduct", async original => {
+  const real = await original<typeof import("../../src/lib/agentWireProduct")>();
+  // Only the trial close tests stand in for these; the rest see the real ones (C2CR-024 boots a trial).
+  return {
+    ...real,
+    agentWireTrialBoot: () => mocks.trial || real.agentWireTrialBoot(),
+    cancelPreparedTrialClose: (...args: Parameters<typeof real.cancelPreparedTrialClose>) =>
+      mocks.trial ? mocks.cancel(args[0]) : real.cancelPreparedTrialClose(...args),
+    trialClosePresentation: (...args: Parameters<typeof real.trialClosePresentation>) =>
+      mocks.trial ? { panes: mocks.panes, targetLabels: mocks.targetLabels } : real.trialClosePresentation(...args),
+  };
+});
 vi.mock("../../src/lib/tearout/runtime", () => ({ useTearoutStore: vi.fn(), regrabTearoutWindow: mocks.regrab }));
 
 import { useSettingsStore } from "../../src/stores/settingsStore";
+import { useComposerStore } from "../../src/stores/composerStore";
 import { titleBarStrings } from "../../src/components/layout/titleBarStrings";
 import { tearoutStrings } from "../../src/components/layout/tearoutStrings";
+import {
+  CLOSING_NOTICE_QUIT, CLOSING_NOTICE_TAB, CLOSING_NOTICE_WINDOW, CLOSING_STILL_RUNNING, __resetTrialCloseForTests, beginTrialClose,
+  clearClosingNotice, endTrialClose, isTrialCloseRunning, showTabClosingNotice, useClosingNoticeStore,
+} from "../../src/stores/closingNoticeStore";
+import { useToastStore } from "../../src/stores/toastStore";
 import { dashboardStrings } from "../../src/components/dashboard/dashboardStrings";
 import { useDashboardViewStore } from "../../src/stores/dashboardViewStore";
 import { useUiStore } from "../../src/stores/uiStore";
@@ -71,6 +96,7 @@ let container: HTMLDivElement;
 beforeEach(async () => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   vi.clearAllMocks();
+  __resetTrialCloseForTests();
   mocks.childHost = [];
   operation.endTearoutOperation();
   mocks.regrab.mockImplementation(async (_record, onEnd) => { onEnd?.({ moved: false }); });
@@ -97,6 +123,130 @@ afterEach(async () => {
 async function close() {
   await act(async () => Array.from(container.querySelectorAll<HTMLButtonElement>("button")).find(button => button.getAttribute("aria-label") === tearoutStrings.close)!.click());
 }
+
+describe("C3 R0 a torn-out window says it is closing, in its confirmation's words (review Q-2)", () => {
+  async function closeTrial(labels: string[], peers: Array<{ window_label: string }>) {
+    mocks.trial = true;
+    mocks.targetLabels = labels;
+    mocks.fragments.mockResolvedValue(peers);
+    const seen: Array<string | null> = [];
+    mocks.confirm.mockImplementation(async () => { seen.push(useClosingNoticeStore.getState().text); return true; });
+    mocks.closePrepared.mockImplementation(async () => { seen.push(useClosingNoticeStore.getState().text); return true; });
+    try {
+      await close();
+    } finally {
+      mocks.trial = false;
+    }
+    return seen;
+  }
+  afterEach(() => {
+    clearClosingNotice();
+    mocks.closePrepared.mockResolvedValue(true);
+  });
+
+  it.each([
+    // The pane in the fixture holds a tab behind the shown one.
+    [["サンプル会話"], [{ window_label: "main" }], "このタブと裏のタブ 1 個を閉じます", CLOSING_NOTICE_TAB],
+    [["サンプル会話", "サンプル会話 2"], [{ window_label: "main" }], "このウィンドウを閉じます", CLOSING_NOTICE_WINDOW],
+    [["サンプル会話", "サンプル会話 2"], [{ window_label: "mycmux-native" }], "mycmux を終了します", CLOSING_NOTICE_QUIT],
+  ] as const)("stops %j with the other windows %j: asks %s", async (labels, peers, title, words) => {
+    const seen = await closeTrial([...labels], [...peers]);
+    expect(mocks.confirm.mock.calls[0][1].title).toBe(title);
+    expect(seen).toEqual([null, words]);
+    expect(useClosingNoticeStore.getState().text).toBe(words);
+    expect(mocks.cancel).toHaveBeenCalledOnce();
+  });
+
+  it("asks about reply-box input even when there is nothing to stop", async () => {
+    mocks.trial = true;
+    mocks.targetLabels = [];
+    mocks.confirm.mockResolvedValueOnce(false);
+    useComposerStore.getState().setDraft("session-a", "unsent");
+    try {
+      await close();
+      expect(mocks.confirm).toHaveBeenCalledOnce();
+      expect(mocks.closePrepared).not.toHaveBeenCalled();
+    } finally {
+      mocks.trial = false;
+      useComposerStore.getState().setDraft("session-a", "");
+    }
+  });
+
+  it("clears the notice when a newer draft keeps the window open", async () => {
+    mocks.closePrepared.mockResolvedValueOnce(false);
+    expect(await closeTrial(["サンプル会話"], [])).toEqual([null]);
+    expect(mocks.closePrepared).toHaveBeenCalledWith({ operation: "sample-operation" }, new Set());
+    expect(useClosingNoticeStore.getState().text).toBeNull();
+    expect(isTrialCloseRunning()).toBe(false);
+    expect(mocks.cancel).toHaveBeenCalledOnce();
+  });
+
+  it("takes the words down when the window stays open, and shows none when declined", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    mocks.closePrepared.mockRejectedValueOnce(new Error("trial_close_conversation_busy"));
+    mocks.trial = true;
+    mocks.targetLabels = ["サンプル会話"];
+    try {
+      await close();
+      expect(mocks.closePrepared).toHaveBeenCalledOnce();
+      expect(useClosingNoticeStore.getState().text).toBeNull();
+      expect(container.querySelector("[role=alert]")).not.toBeNull();
+      mocks.confirm.mockResolvedValueOnce(false);
+      await close();
+      expect(mocks.closePrepared).toHaveBeenCalledOnce();
+      expect(useClosingNoticeStore.getState().text).toBeNull();
+    } finally {
+      mocks.trial = false;
+      warn.mockRestore();
+    }
+  });
+
+  it("holds the window's close mark while it closes, and turns its × away while a close begun another way runs (review R3-1)", async () => {
+    const said = () => useToastStore.getState().toasts.map(toast => toast.message);
+    useToastStore.setState({ toasts: [] });
+    mocks.trial = true;
+    mocks.targetLabels = ["サンプル会話"];
+    let during: boolean | undefined;
+    mocks.closePrepared.mockImplementation(async () => { during = isTrialCloseRunning(); return true; });
+    try {
+      await close();
+      expect(during).toBe(true);
+      expect(isTrialCloseRunning()).toBe(false);
+      // Alt+F4 or the taskbar began a close; the limit took its words down.
+      clearClosingNotice();
+      const other = beginTrialClose();
+      showTabClosingNotice();
+      useClosingNoticeStore.setState({ text: null });
+      mocks.prepare.mockClear();
+      await close();
+      expect(mocks.prepare).not.toHaveBeenCalled();
+      expect(said()).toEqual([CLOSING_STILL_RUNNING]);
+      endTrialClose(other);
+      await close();
+      expect(mocks.prepare).toHaveBeenCalledOnce();
+    } finally {
+      mocks.trial = false;
+    }
+  });
+
+  it("takes down only its own words when another close's words came after them (review R3-6 no. 1)", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    mocks.trial = true;
+    mocks.targetLabels = ["サンプル会話"];
+    mocks.closePrepared.mockImplementationOnce(async () => {
+      showTabClosingNotice();
+      throw new Error("trial_close_conversation_busy");
+    });
+    try {
+      await close();
+      expect(useClosingNoticeStore.getState().text).toBe(CLOSING_NOTICE_TAB);
+      expect(isTrialCloseRunning()).toBe(false);
+    } finally {
+      mocks.trial = false;
+      warn.mockRestore();
+    }
+  });
+});
 
 describe("native pane window close confirmation", () => {
   it("asks to close this window when other windows remain, excluding itself and duplicate fragments", async () => {

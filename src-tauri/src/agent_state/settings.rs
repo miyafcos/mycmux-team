@@ -40,6 +40,9 @@ pub struct ProviderHookStatus {
     pub enabled: bool,
     #[serde(flatten)]
     pub state: HookInstallState,
+    /// The settings file the user has to fix before anything can be written.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -75,6 +78,17 @@ const HOOK_TIMEOUT_SECONDS: u64 = 5;
 // Codex 0.165.0 clamps SessionEnd hook timeouts to 3 s and, when the configured value
 // is larger, emits a startup warning every time a session opens. Write the cap itself.
 const CODEX_SESSION_END_TIMEOUT_SECONDS: u64 = 3;
+// Grok kills a hook at its timeout, and on a busy Windows machine Python alone can take
+// longer than 5 s to start: the tab then never learns that the turn began or ended.
+const GROK_TURN_TIMEOUT_SECONDS: u64 = 15;
+
+/// The tool events run after every tool call and only clear a wait, so they keep the short limit.
+fn grok_timeout_seconds(event_kind: &str) -> u64 {
+    match event_kind {
+        "post_tool_use" | "session_terminated" => HOOK_TIMEOUT_SECONDS,
+        _ => GROK_TURN_TIMEOUT_SECONDS,
+    }
+}
 
 fn hook_python_command() -> &'static str {
     #[cfg(target_os = "windows")]
@@ -90,6 +104,7 @@ fn hook_python_command() -> &'static str {
 #[derive(Debug, Clone)]
 pub struct HookInstallPaths {
     pub claude_settings: PathBuf,
+    pub claude_codex_settings: PathBuf,
     pub codex_hooks: PathBuf,
     pub codex_config: PathBuf,
     pub grok_config: PathBuf,
@@ -109,6 +124,7 @@ impl HookInstallPaths {
             .unwrap_or_else(|| home.join(".grok"));
         Ok(Self {
             claude_settings: home.join(".claude").join("settings.json"),
+            claude_codex_settings: home.join(".claude-codex").join("config").join("settings.json"),
             codex_hooks: codex_home.join("hooks.json"),
             codex_config: codex_home.join("config.toml"),
             grok_config: grok_home.join("config.toml"),
@@ -279,31 +295,48 @@ fn update_provider(
     enabled: bool,
 ) -> Result<(), String> {
     // Preflight all of the settings, including unrelated events, before any write.
-    read_groups(paths, provider).map_err(|reason| {
-        format!(
-            "{} hooks: {reason:?}; settings were not changed",
-            provider.as_str()
-        )
-    })?;
+    let files = hook_files(paths, provider);
+    for path in &files {
+        read_groups(path, provider).map_err(|reason| {
+            format!(
+                "{} hooks: {reason:?}; settings were not changed",
+                provider.as_str()
+            )
+        })?;
+    }
     if enabled {
         write_if_changed(&paths.helper, HELPER_BYTES, || Ok(()))?;
     }
-    match provider {
-        Provider::Grok => update_grok_config(&paths.grok_config, enabled, &paths.helper, || Ok(())),
-        Provider::Claude | Provider::Codex => update_json_hooks_with_helper(
-            if provider == Provider::Claude {
-                &paths.claude_settings
-            } else {
-                &paths.codex_hooks
-            },
-            &paths.helper,
-            provider,
-            &provider_events(provider),
-            enabled,
-            || Ok(()),
-        ),
+    for path in files {
+        match provider {
+            Provider::Grok => update_grok_config(path, enabled, &paths.helper, || Ok(())),
+            Provider::Claude | Provider::Codex => update_json_hooks_with_helper(
+                path,
+                &paths.helper,
+                provider,
+                &provider_events(provider),
+                enabled,
+                || Ok(()),
+            ),
+        }?;
     }
-    .map(|_| ())
+    Ok(())
+}
+
+/// The files a provider's hooks live in. claude-codex runs Claude Code on its
+/// own config folder, which gets the same hooks once the wrapper has made it.
+fn hook_files(paths: &HookInstallPaths, provider: Provider) -> Vec<&Path> {
+    match provider {
+        Provider::Claude => {
+            let mut files = vec![paths.claude_settings.as_path()];
+            if paths.claude_codex_settings.parent().is_some_and(Path::is_dir) {
+                files.push(&paths.claude_codex_settings);
+            }
+            files
+        }
+        Provider::Codex => vec![&paths.codex_hooks],
+        Provider::Grok => vec![&paths.grok_config],
+    }
 }
 
 #[derive(Debug)]
@@ -312,15 +345,7 @@ enum ReadFailure {
     UnknownShape,
 }
 
-fn read_groups(
-    paths: &HookInstallPaths,
-    provider: Provider,
-) -> Result<Vec<(String, Value)>, ReadFailure> {
-    let path = match provider {
-        Provider::Claude => &paths.claude_settings,
-        Provider::Codex => &paths.codex_hooks,
-        Provider::Grok => &paths.grok_config,
-    };
+fn read_groups(path: &Path, provider: Provider) -> Result<Vec<(String, Value)>, ReadFailure> {
     let bytes = read_optional(path)
         .map_err(|_| ReadFailure::Unavailable)?
         .unwrap_or_default();
@@ -373,6 +398,7 @@ fn status_with_flags(
                 provider,
                 enabled: flags[&provider],
                 state: inspect_provider(paths, provider, flags[&provider]),
+                file: flags[&provider].then(|| unreadable_file(paths, provider)).flatten(),
             })
             .collect(),
     }
@@ -383,12 +409,39 @@ fn inspect_provider(
     provider: Provider,
     enabled: bool,
 ) -> HookInstallState {
+    if !enabled {
+        return HookInstallState::Disabled;
+    }
+    use HookInstallState::Installed;
+    let states: Vec<_> = hook_files(paths, provider)
+        .into_iter()
+        .map(|path| inspect_file(paths, path, provider))
+        .collect();
+    // Every file must be in order. One that cannot be read blocks the repair of
+    // the others, so it is the one to name.
+    states
+        .iter()
+        .find(|state| is_unreadable(state))
+        .or_else(|| states.iter().find(|state| **state != Installed))
+        .cloned()
+        .unwrap_or(Installed)
+}
+
+fn is_unreadable(state: &HookInstallState) -> bool {
+    matches!(state, HookInstallState::Unavailable | HookInstallState::NeedsRepair { reason: RepairReason::UnknownShape })
+}
+
+fn unreadable_file(paths: &HookInstallPaths, provider: Provider) -> Option<String> {
+    hook_files(paths, provider)
+        .into_iter()
+        .find(|path| is_unreadable(&inspect_file(paths, path, provider)))
+        .map(|path| path.display().to_string())
+}
+
+fn inspect_file(paths: &HookInstallPaths, path: &Path, provider: Provider) -> HookInstallState {
     use HookInstallState::*;
     let repair = |reason| NeedsRepair { reason };
-    if !enabled {
-        return Disabled;
-    }
-    let groups = match read_groups(paths, provider) {
+    let groups = match read_groups(path, provider) {
         Ok(groups) => groups,
         Err(ReadFailure::Unavailable) => return Unavailable,
         Err(ReadFailure::UnknownShape) => return repair(RepairReason::UnknownShape),
@@ -464,6 +517,10 @@ fn provider_events(provider: Provider) -> Vec<(&'static str, &'static str)> {
             ("Stop", "turn_ended"),
             ("StopFailure", "failed"),
             ("SessionEnd", "session_terminated"),
+            // An approved tool ends the wait; an interrupt or a denial runs no Stop.
+            ("PostToolUse", "post_tool_use"),
+            ("PostToolUseFailure", "post_tool_use"),
+            ("StopCancelled", "cancelled"),
         ],
     }
 }
@@ -676,8 +733,9 @@ fn append_grok_block(current: &str, helper: &Path) -> String {
     next.push_str(GROK_BLOCK_START);
     next.push('\n');
     for (event, event_kind) in provider_events(Provider::Grok) {
+        let timeout = grok_timeout_seconds(event_kind);
         next.push_str(&format!(
-            "[[hooks.{event}]]\n  [[hooks.{event}.hooks]]\n  type = \"command\"\n  command = '{python} \"{helper}\" --provider grok --event-kind {event_kind}'\n  timeout = {HOOK_TIMEOUT_SECONDS}\n  statusMessage = \"mycmux lifecycle observation\"\n  {OWNERSHIP_MARKER} = true\n\n"
+            "[[hooks.{event}]]\n  [[hooks.{event}.hooks]]\n  type = \"command\"\n  command = '{python} \"{helper}\" --provider grok --event-kind {event_kind}'\n  timeout = {timeout}\n  statusMessage = \"mycmux lifecycle observation\"\n  {OWNERSHIP_MARKER} = true\n\n"
         ));
     }
     next.push_str(GROK_BLOCK_END);
@@ -876,6 +934,7 @@ mod tests {
     fn temp_paths(dir: &Path) -> HookInstallPaths {
         HookInstallPaths {
             claude_settings: dir.join(".claude/settings.json"),
+            claude_codex_settings: dir.join(".claude-codex/config/settings.json"),
             codex_hooks: dir.join(".codex/hooks.json"),
             codex_config: dir.join(".codex/config.toml"),
             grok_config: dir.join(".grok/config.toml"),
@@ -892,6 +951,17 @@ mod tests {
                 &helper.to_string_lossy().replace('\\', "/"),
             )
             .replace("python \"", &format!("{} \"", hook_python_command()))
+    }
+
+    /// The limit each managed Grok handler gets, read from the event its command names.
+    fn with_turn_timeouts(block: &str) -> String {
+        let mut kind = String::new();
+        block.split_inclusive('\n').map(|line| {
+            if let Some((_, rest)) = line.split_once("--event-kind ") {
+                kind = rest.trim_end().trim_end_matches('\'').to_string();
+            }
+            if line == "  timeout = 1\n" { format!("  timeout = {}\n", grok_timeout_seconds(&kind)) } else { line.to_string() }
+        }).collect()
     }
 
     fn repair(reason: RepairReason) -> HookInstallState {
@@ -924,21 +994,18 @@ mod tests {
         set_provider(&paths, Provider::Grok, true).unwrap();
         let cleaned = fs::read_to_string(&paths.grok_config).unwrap();
         assert_eq!(cleaned, append_grok_block(&owner, &paths.helper));
-        let expected =
-            include_str!("../../../tests/fixtures/agent-hooks/grok_config_260925.cleaned.toml")
+        let expected = with_turn_timeouts(
+            &include_str!("../../../tests/fixtures/agent-hooks/grok_config_260925.cleaned.toml")
                 .replace(
                     "C:/Users/example/.mycmux/hooks/v1/mycmux_hook.py",
                     &paths.helper.to_string_lossy().replace('\\', "/"),
                 )
-                .replace("python \"", &format!("{} \"", hook_python_command()))
-                .replace(
-                    "  timeout = 1\n",
-                    &format!("  timeout = {HOOK_TIMEOUT_SECONDS}\n"),
-                );
+                .replace("python \"", &format!("{} \"", hook_python_command())),
+        );
         assert_eq!(cleaned, expected);
         assert_eq!(remove_grok_block(&cleaned).unwrap(), owner);
         let groups = grok_settings::parse(&cleaned).unwrap().groups;
-        assert_eq!(groups.len(), 5);
+        assert_eq!(groups.len(), 8);
         for (event, _) in provider_events(Provider::Grok) {
             assert_eq!(groups.iter().filter(|(name, _)| name == event).count(), 1);
         }
@@ -966,6 +1033,54 @@ mod tests {
         set_provider(&paths, Provider::Grok, false).unwrap();
         assert_eq!(fs::read_to_string(&paths.grok_config).unwrap(), owner);
         assert_eq!(fs::read(&paths.helper).unwrap(), HELPER_BYTES);
+    }
+
+    #[test]
+    fn claude_codex_gets_the_claude_hooks_only_while_its_folder_exists() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = temp_paths(dir.path());
+        let wrapper = &paths.claude_codex_settings;
+        let read = |path: &Path| serde_json::from_slice::<Value>(&fs::read(path).unwrap()).unwrap();
+        set_provider(&paths, Provider::Claude, true).unwrap();
+        assert!(!dir.path().join(".claude-codex").exists());
+
+        let owner: Vec<Value> = ["a.py", "b.py", "c.py"]
+            .iter()
+            .map(|command| json!({"matcher": "Bash", "hooks": [{"type": "command", "command": command}]}))
+            .collect();
+        let original = json!({"model": "keep", "hooks": {"PreToolUse": owner.clone()}});
+        fs::create_dir_all(wrapper.parent().unwrap()).unwrap();
+        fs::write(wrapper, serde_json::to_vec(&original).unwrap()).unwrap();
+        // The folder appeared after Claude was connected.
+        assert_eq!(inspect_provider(&paths, Provider::Claude, true), repair(RepairReason::Missing));
+        set_provider(&paths, Provider::Claude, true).unwrap();
+        assert_eq!(inspect_provider(&paths, Provider::Claude, true), HookInstallState::Installed);
+        let installed = read(wrapper);
+        assert_eq!(installed["model"], "keep");
+        assert_eq!(installed["hooks"]["PreToolUse"].as_array().unwrap()[..3], owner[..]);
+        let own = read(&paths.claude_settings);
+        for (event, _) in provider_events(Provider::Claude) {
+            assert_eq!(installed["hooks"][event].as_array().unwrap().last(), own["hooks"][event].as_array().unwrap().last(), "{event}");
+        }
+
+        // One complete file is not enough.
+        fs::write(wrapper, serde_json::to_vec(&original).unwrap()).unwrap();
+        assert_eq!(inspect_provider(&paths, Provider::Claude, true), repair(RepairReason::Missing));
+        reconcile(&paths, None).unwrap();
+        assert_eq!(inspect_provider(&paths, Provider::Claude, true), HookInstallState::Installed);
+
+        set_provider(&paths, Provider::Claude, false).unwrap();
+        assert_eq!(read(wrapper), original);
+        assert_eq!(read(&paths.claude_settings), json!({"hooks": {}}));
+
+        // An unreadable file leaves both as they were.
+        fs::write(wrapper, b"{ broken").unwrap();
+        let before = fs::read(&paths.claude_settings).unwrap();
+        assert!(set_provider(&paths, Provider::Claude, true).is_err());
+        assert_eq!(fs::read(&paths.claude_settings).unwrap(), before);
+        assert_eq!(fs::read(wrapper).unwrap(), b"{ broken");
+        assert_eq!(inspect_provider(&paths, Provider::Claude, true), repair(RepairReason::UnknownShape));
+        assert_eq!(unreadable_file(&paths, Provider::Claude), Some(wrapper.display().to_string()));
     }
 
     #[test]
@@ -1063,7 +1178,7 @@ mod tests {
                     .unwrap()
                     .groups
                     .len(),
-                if legacy { 0 } else { 5 }
+                if legacy { 0 } else { 8 }
             );
         }
     }
@@ -1219,7 +1334,7 @@ mod tests {
             .replace(GROK_BLOCK_START, "")
             .replace(GROK_BLOCK_END, "")
             .replace("  mycmux_managed = true\n", "");
-        assert_eq!(grok_settings::parse(&installed).unwrap().groups.len(), 5);
+        assert_eq!(grok_settings::parse(&installed).unwrap().groups.len(), 8);
         let remaining = remove_grok_block(&installed).unwrap();
         assert!(remaining.starts_with(owner));
         assert!(remaining[owner.len()..].trim().is_empty());
@@ -1491,6 +1606,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let paths = HookInstallPaths {
             claude_settings: dir.path().join(".claude/settings.json"),
+            claude_codex_settings: dir.path().join(".claude-codex/config/settings.json"),
             codex_hooks: dir.path().join(".codex/hooks.json"),
             codex_config: dir.path().join(".codex/config.toml"),
             grok_config: dir.path().join(".grok/config.toml"),
@@ -1609,6 +1725,7 @@ mod timeout_regression_tests {
     fn temp_paths(dir: &Path) -> HookInstallPaths {
         HookInstallPaths {
             claude_settings: dir.join(".claude/settings.json"),
+            claude_codex_settings: dir.join(".claude-codex/config/settings.json"),
             codex_hooks: dir.join(".codex/hooks.json"),
             codex_config: dir.join(".codex/config.toml"),
             grok_config: dir.join(".grok/config.toml"),
@@ -1695,10 +1812,10 @@ mod timeout_regression_tests {
         let paths = temp_paths(dir.path());
         let owner = "# user settings\nmodel = \"example-model\"\n";
         let installed = append_grok_block(owner, &paths.helper);
-        assert_eq!(
-            installed.matches("  timeout = 5\n").count(),
-            provider_events(Provider::Grok).len()
-        );
+        // Three tool or end events keep 5 s; the five events of a turn get 15 s.
+        assert_eq!(installed.matches("  timeout = 5\n").count(), 3);
+        assert_eq!(installed.matches("  timeout = 15\n").count(), 5);
+        assert_eq!(provider_events(Provider::Grok).len(), 8);
         assert_eq!(remove_grok_block(&installed).unwrap(), owner);
     }
 
@@ -1749,7 +1866,7 @@ mod timeout_regression_tests {
         assert!(codex_hooks_are_trusted(&paths.codex_hooks, &paths.codex_config).unwrap());
         let owner_toml = "# user Grok hooks\n[[hooks.Stop]]\n  [[hooks.Stop.hooks]]\n  type = \"command\"\n  command = 'user.py'\n  timeout = 11\n[[hooks.Stop]]\n  [[hooks.Stop.hooks]]\n  type = \"command\"\n  command = 'python mycmux_hook.py'\n  timeout = 1\n";
         let old_grok = append_grok_block(owner_toml, &paths.helper)
-            .replace("  timeout = 5\n", "  timeout = 1\n");
+            .replace("  timeout = 15\n", "  timeout = 5\n");
         fs::create_dir_all(paths.grok_config.parent().unwrap()).unwrap();
         fs::write(&paths.grok_config, old_grok).unwrap();
         fs::create_dir_all(paths.helper.parent().unwrap()).unwrap();
@@ -1757,7 +1874,7 @@ mod timeout_regression_tests {
 
         let outcome = reconcile(&paths, None).unwrap();
         for provider in PROVIDERS {
-            let groups = read_groups(&paths, provider).unwrap();
+            let groups = read_groups(hook_files(&paths, provider)[0], provider).unwrap();
             for (event, _) in provider_events(provider) {
                 let managed: Vec<_> = groups
                     .iter()
@@ -1781,15 +1898,7 @@ mod timeout_regression_tests {
         }
         let written_grok = fs::read_to_string(&paths.grok_config).unwrap();
         assert_eq!(written_grok, append_grok_block(owner_toml, &paths.helper));
-        assert_eq!(
-            written_grok
-                .split(GROK_BLOCK_START)
-                .nth(1)
-                .unwrap()
-                .matches("  timeout = 5\n")
-                .count(),
-            provider_events(Provider::Grok).len()
-        );
+        assert_eq!(written_grok.split(GROK_BLOCK_START).nth(1).unwrap().matches("  timeout = 15\n").count(), 5);
         assert_eq!(outcome.modes[&Provider::Claude], HookMode::Installed);
         assert_eq!(outcome.modes[&Provider::Grok], HookMode::Installed);
         assert_eq!(outcome.modes[&Provider::Codex], HookMode::Unavailable);

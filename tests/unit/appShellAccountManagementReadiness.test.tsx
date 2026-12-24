@@ -52,7 +52,7 @@ async function mountManagementWindows(label = "mycmux-w2") {
     });
     await act(async () => { await vi.dynamicImportSettled(); });
     await vi.waitFor(() => expect(ipc.startListener).toHaveBeenCalled(), { timeout: 3000 });
-    await act(async () => sourceButton(launcherStrings.specTooltip("Grok Build")).click());
+    await act(async () => sourceButton(launcherStrings.specTooltip("Grok")).click());
   } catch (error) {
     await dispose();
     throw error;
@@ -396,7 +396,7 @@ async function prepareQuitDuringManagementRequest(renderFirst: boolean) {
       <SourceTitleBar onOpenOnlinePanel={() => {}} />
       <SourceLauncher workspaceId="source" paneId="pane" tabId="launch" sessionId="launch" isActive />
     </>));
-    await act(async () => windows.sourceButton(launcherStrings.specTooltip("Grok Build")).click());
+    await act(async () => windows.sourceButton(launcherStrings.specTooltip("Grok")).click());
     ipc.current = "main";
 
     ipc.settingsPending = render.promise;
@@ -433,14 +433,14 @@ async function prepareQuitDuringManagementRequest(renderFirst: boolean) {
 }
 
 it("F4-07 replies to both detached sources when they request the same company", async () => {
-  await selectCompanyForTwoDetachedSources("Grok Build");
+  await selectCompanyForTwoDetachedSources("Grok");
 });
 
 it("F4-07 replies only when each requested company is selected", async () => {
   await selectCompanyForTwoDetachedSources("Codex");
 });
 
-async function selectCompanyForTwoDetachedSources(secondCompany: "Grok Build" | "Codex") {
+async function selectCompanyForTwoDetachedSources(secondCompany: "Grok" | "Codex") {
   const windows = await mountManagementWindows("main");
   const second = document.body.appendChild(document.createElement("div"));
   const secondRoot = createRoot(second);
@@ -697,7 +697,7 @@ it("F3-15 opens the normal child locally while main close awaits the final metad
       <ChildTitleBar onOpenOnlinePanel={() => {}} />
       <ChildLauncher workspaceId="source" paneId="pane" tabId="launch" sessionId="launch" isActive />
     </>));
-    await act(async () => windows.sourceButton(launcherStrings.specTooltip("Grok Build")).click());
+    await act(async () => windows.sourceButton(launcherStrings.specTooltip("Grok")).click());
     await windows.click();
     expect(windows.child.querySelectorAll('[data-account-provider="grok"]')).toHaveLength(0);
     expect(ipc.focus).not.toHaveBeenCalled();

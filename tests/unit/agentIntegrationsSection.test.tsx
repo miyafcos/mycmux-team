@@ -53,6 +53,16 @@ describe("Agent integrations settings", () => {
     expect(container.textContent).toContain("Codex");
     expect(container.textContent).toContain("Grok");
   });
+  it("says that Grok reports nothing until the folder is trusted", async () => {
+    await render();
+    expect(container.textContent).not.toContain("信頼するまで");
+    act(() => root.unmount());
+    root = createRoot(container);
+    const next = status();
+    next.providers[2] = { provider: "grok", enabled: true, state: "installed" };
+    await render(next);
+    expect(container.querySelector('[role="group"][aria-label="Grok"]')!.textContent).toContain("フォルダを信頼するまで状態を知らせません");
+  });
   it.each([
     ["duplicate", "同じ hook が 2 つ以上あります"],
     ["missing", "足りない hook があります"],
@@ -62,6 +72,12 @@ describe("Agent integrations settings", () => {
   ] as [RepairReason, string][])("renders the %s reason", async (reason, message) => {
     await render(status({ state: "needs-repair", reason }));
     expect(row().textContent).toContain(message);
+  });
+  it("names the settings file that has to be fixed", async () => {
+    const value = status({ state: "needs-repair", reason: "unknown-shape" });
+    value.providers[0].file = "sample-home/.claude-codex/config/settings.json";
+    await render(value);
+    expect(row().textContent).toContain("sample-home/.claude-codex/config/settings.json");
   });
   it.each([
     [{ state: "disabled" }, "入れる"],

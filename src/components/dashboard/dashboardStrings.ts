@@ -10,6 +10,15 @@ type AttentionKindLabel = "agentAsked" | "workStopped" | "reportsComplete" | "co
 
 export const dashboardStrings = {
   peerWindow: "別のウィンドウ",
+  listOrder: "一覧の並び",
+  listProjectRole: "案件・役割",
+  listActivity: "作業状態",
+  addedTabs: "追加",
+  childAnswers: (count: number) => "このタブから始めた作業の要回答 " + count + "件",
+  documentTab: "資料",
+  launcherTab: "ランチャー",
+  viewersInPlace: (name: string, documents: boolean, launchers: boolean) =>
+    name + (/[a-z0-9]$/iu.test(name) ? " の" : "の") + (documents && launchers ? "資料とランチャー" : documents ? "資料" : "ランチャー"),
   dashboardTabNotFound: "そのタブを本体のダッシュボードで見つけられませんでした",
   buttonTitle: "ダッシュボード",
   panelAriaLabel: "ダッシュボード — 全タブ一覧",
@@ -94,8 +103,6 @@ export const dashboardStrings = {
   manualDoneBadge: "確認済み",
   totalSummary: (panes: number, ws: number): string => `全${panes}タブ / ${ws}ワークスペース`,
   filteredSummary: (n: number, m: number): string => `絞り込み ${n} / 全 ${m}`,
-  detailEmpty: "セッションを選ぶと詳細が出ます",
-  chatColumnsEmpty: "配置図か一覧から開くと、ここに並びます",
   chatColumnLimitGroupLabel: "同時に開ける会話数",
   chatColumnLimitButtonLabel: (n: number): string => `会話を ${n} 件まで`,
   chatColumnCapLabel: (n: number): string => `${n}列まで`,
@@ -119,6 +126,11 @@ export const dashboardStrings = {
   interventionReason: (code: string): string => {
     if (code === "target_missing") return "質問の対象を特定できませんでした";
     if (code === "transport") return "内部通信に失敗しました";
+    if (code === "agent_identity") return "このタブの会話を確かめられません。端末で答えてください";
+    if (code === "reply_contains_control_character") return "質問への返事は 1 行で送ってください。改行やタブを消すと送れます";
+    if (code === "reply_too_large") return "返事が長すぎます。短くするか、ファイルに保存して場所を伝えてください";
+    if (code === "empty_reply") return "返事が空です";
+    if (code === "foreground_agent_ownership") return "この端末で動いているエージェントを確かめられませんでした。端末で答えてください";
     return code;
   },
   interventionIndeterminate: "どこまで入力できたか端末で確認してください。自動では再送しません",
@@ -153,10 +165,9 @@ export const dashboardStrings = {
     return code;
   },
   // チャット (ChatTranscript)
-  chatEmpty: "まだ会話の記録がありません",
-  chatBeforeFirstInstruction: "まだ会話はありません",
   // 読み込み失敗と「本当に空」を区別する (2026-08-17 FB)。理由の詳細は telemetryUnlinked / telemetryUnavailable を併記
   chatUnavailable: "会話の記録を読み込めていません",
+  recordUnsupported: "このエージェントの会話の記録には対応していません。端末で確認してください",
   chatAriaLabel: "会話ログ (整形表示)",
   // Web ペイン (ChatGPT などのページ) をダッシュボードで読むときの行。
   webTranscriptSource: "ページから読み取り",
@@ -186,6 +197,7 @@ export const dashboardStrings = {
   composerPlaceholder: "ここに指示をタイプ",
   composerSend: "送信 ⏎",
   composerAriaLabel: "選択中のタブに指示を入力",
+  composerTargetUnknown: "送信先を確認できないため、書きかけの文を送れません",
   composerNotStarted: "今は送信できません。元の画面でこのタブを開いてください",
   composerWebPane: "Web ページには送信できません。ページを開いて入力してください",
   composerBlockedByAskQuestion: "質問カードで回答するまで通常の指示は送信できません",
@@ -217,7 +229,8 @@ export const dashboardStrings = {
   dispatchTargetMissing: "対象が消えたか別のセッションに置き換わりました",
   dispatchResultsAriaLabel: "宛先ごとの送信結果",
   dispatchResults: (count: number): string => `${count}件の送信結果`,
-  dispatchRetryFailed: (count: number): string => `失敗した ${count}件だけ再送`,
+  dispatchRetryFailed: (count: number, includesBlocked = false): string =>
+    includesBlocked ? `送れていない ${count}件を送る` : `失敗した ${count}件だけ再送`,
   questionGuardConflict: "質問が更新されたため送信していません。もう一度「その他」を選んでください",
   dispatchMode: (kind: "plain" | "status-request" | "answer-forward" | "continue"): string => {
     if (kind === "status-request") return "定型質問";
@@ -244,8 +257,6 @@ export const dashboardStrings = {
   nextActionLoading: "次の一手を用意中… (会話を読んでいます)",
   nextActionRetry: "作り直す",
   // 案 1 (2026-11-06): 読み込んだあとは 1 行。先頭の提案と「ほか N 件」だけを出し、残りは上に開く面へ。
-  nextActionNotRequested: "提案はまだ表示していません",
-  nextActionWaitSettle: "返答が終わると読めます",
   nextActionMoreCount: (count: number): string => `ほか ${count} 件`,
   nextActionMoreDetail: "詳細",
   nextActionMorePanelLabel: "次の一手の続き",
@@ -260,7 +271,6 @@ export const dashboardStrings = {
   pathActionFailed: (reason: string): string => `開けませんでした: ${reason}`,
   // 「機械信号」「機械」は実装都合の語なので画面には出さない (2026-08-15 FB)。
   previewColumnTitle: "プレビュー",
-  previewColumnEmpty: "ファイルのリンクを開くと、ここに表示します",
   attentionNavHint: "質問や未送信の入力、出力が途切れたタブなどを表示します。数字は一覧で回答待ちかエラーになっているタブの数です",
   attentionRailIcon: "気",
   sessionListCollapse: "◀ 畳む",
@@ -269,7 +279,6 @@ export const dashboardStrings = {
   sessionListExpandTitle: "一覧を開く",
   attentionTitle: "気づき",
   // 事実カード (2026-09-16)。観測できたことと経過だけを書き、どうするかは書かない。
-  attentionEmpty: "今はお知らせがありません",
   attentionFactOpen: "このセッションを開く",
   attentionFactKindLabel: (kind: AttentionFactKindLabel, minutes: number | null): string => {
     if (kind === "pendingQuestion") return "質問";

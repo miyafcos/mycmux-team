@@ -1,3 +1,4 @@
+import { isRecordlessAgentKind } from "./agentDisplayKind";
 import type { LiveReadObservation, LiveSessionBrief } from "./livebrief";
 import type { SessionStatusSignals } from "./sessionStatusSignals";
 import type { SessionAttention } from "../stores/sessionAttentionStore";
@@ -8,6 +9,7 @@ export const SESSION_STATE_LABELS: Record<PresentedSessionState, string> = {
   unknown: "状態確認不能", idle: "待機", stopped: "終了済み",
 };
 const FRESH_MS = 30_000;
+const PROCESS_OBSERVATION_TTL_MS = 120_000;
 const recent = (at: number | null | undefined, now: number): boolean =>
   typeof at === "number" && Number.isFinite(at) && at > 0 && at <= now + 15_000 && now - at <= FRESH_MS;
 
@@ -18,7 +20,7 @@ export function hasActiveTurn(brief: LiveSessionBrief | undefined): boolean {
 }
 
 /** Same decision for the dashboard, workspace header and live list. */
-export function presentSessionState({ attention, signals, brief, observation, identity, dashboardSentAt, ptyAlive, now = Date.now() }: {
+export function presentSessionState({ attention, signals, brief: reportedBrief, observation, identity: savedIdentity, dashboardSentAt, ptyAlive, liveAgentKind, liveAgentObservedAt, now = Date.now() }: {
   attention?: SessionAttention;
   signals?: SessionStatusSignals;
   brief?: LiveSessionBrief;
@@ -26,8 +28,16 @@ export function presentSessionState({ attention, signals, brief, observation, id
   identity?: { sessionId: string; agentKind?: string; agentSessionId?: string };
   dashboardSentAt?: number;
   ptyAlive?: boolean;
+  liveAgentKind?: string | null;
+  liveAgentObservedAt?: number;
   now?: number;
 }): PresentedSessionState | null {
+  // The monitor names the pane's outermost agent. When that is a CLI without a
+  // record, a kind, id or brief still left from the CLI before it is not about
+  // this process.
+  const recordless = isRecordlessAgentKind(liveAgentKind);
+  const identity: typeof savedIdentity = recordless && savedIdentity ? { sessionId: savedIdentity.sessionId } : savedIdentity;
+  const brief = recordless && reportedBrief?.agentKind !== liveAgentKind ? undefined : reportedBrief;
   const kind = identity?.agentKind || brief?.agentKind;
   const agent = kind === "claude" || kind === "claude-codex" || kind === "codex" || kind === "grok";
   const conflicts = (left?: string, right?: string) => !!left && !!right && left !== right;
@@ -38,10 +48,19 @@ export function presentSessionState({ attention, signals, brief, observation, id
     || (attention?.sessionEpoch != null && attention.sessionEpoch !== brief.ptyGeneration))) return "unknown";
   if (brief?.telemetryHealth === "ended") {
     if (brief.telemetryDetail !== "readFailed") return "stopped";
-    // A pending question can outlive many monitor updates. Only the monitor
-    // must still be fresh when the transcript cannot be read.
+    // Only a newer shell observation retires an agent request. A quiet
+    // foreground agent can have an idle UI without its activity changing.
+    if (agent && signals?.activity === "idle" && attention
+      && (signals.lastMonitorAt ?? 0) > attention.stateSince) return "unknown";
+    // Process metadata has a periodic observation time even on a quiet
+    // terminal. Missing timestamps on older clients are not proof of a stall.
+    if (agent && liveAgentObservedAt !== undefined && liveAgentObservedAt > 0
+      && now - Math.max(liveAgentObservedAt, attention?.stateSince ?? 0,
+        signals?.lastMonitorAt ?? 0, signals?.lastEvidenceAt ?? 0) >= PROCESS_OBSERVATION_TTL_MS) return "unknown";
+    // Agent notifications are change events. Silence does not expire a
+    // pending request while the monitor still reports a healthy session.
     if (ptyAlive !== false && signals?.health === "fresh"
-      && (recent(signals.lastMonitorAt, now) || recent(signals.lastEvidenceAt, now))
+      && (agent || recent(signals.lastMonitorAt, now) || recent(signals.lastEvidenceAt, now))
       && attention?.sessionId === brief.ptySessionId && attention.sessionEpoch === brief.ptyGeneration
       && (attention.kind === "input" || attention.kind === "approval")) return "needsHuman";
     return "unknown";
@@ -56,7 +75,11 @@ export function presentSessionState({ attention, signals, brief, observation, id
     && observation.ptyInstanceId === brief.ptyInstanceId;
   if (live && observation && (!sampled || !recent(observation.lastSuccessfulReadAt, now))) return "unknown";
   const readOK = live && (sampled || recent(brief.lastSuccessfulReadAt, now));
-  const fresh = signals?.health === "fresh" && (agent ||
+  // Monitor evidence is sent on changes only. A CLI without a record has no
+  // other clock than the periodic process observation while it stays quiet.
+  const observedCli = !agent && ptyAlive !== false && recordless
+    && liveAgentObservedAt !== undefined && now - liveAgentObservedAt < PROCESS_OBSERVATION_TTL_MS;
+  const fresh = signals?.health === "fresh" && (agent || observedCli ||
     recent(Math.max(signals.lastMonitorAt ?? 0, signals.lastEvidenceAt ?? 0), now));
   const sent = agent && recent(dashboardSentAt, now) ? dashboardSentAt! : 0;
   const hook = signals?.hookTurnActiveAt ?? 0;
@@ -70,6 +93,17 @@ export function presentSessionState({ attention, signals, brief, observation, id
       const work = live && agent ? brief.autonomy : null;
       if (work && (work.openToolCount > 0 || work.armedBackgroundCount > 0)
         && (work.latestWorkStartedAt ?? 0) > attention.stateSince) return "running";
+      // A delivered terminal notice can restart this parent before its next
+      // tool. A read, a child's activity or an ordinary active turn cannot.
+      const resumed = work?.notificationTurnStartedAt;
+      // Consecutive Done hooks share the first completion's identity and stateSince.
+      const completedAt = Math.max(attention.stateSince, signals?.doneObservedAt ?? 0);
+      if (work?.turnState === "active" && resumed != null && resumed === work.turnStartedAt
+        && attention.stateSince > 0 && resumed > completedAt && resumed <= now + 15_000
+        && (kind === "claude" || kind === "claude-codex") && ptyAlive !== false
+        && brief && identity?.sessionId === brief.ptySessionId && identity.agentSessionId
+        && identity.agentSessionId === brief.agentSessionId && attention.sessionId === brief.ptySessionId
+        && attention.sessionEpoch === brief.ptyGeneration) return "running";
       return "done";
     }
     if (!agent) {

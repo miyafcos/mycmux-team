@@ -94,6 +94,17 @@ describe("dashboard artwork", () => {
     expect(transparent()).toEqual([second]);
   });
 
+  it("gives the expanded archive body an opaque surface only over dashboard artwork", () => {
+    const css = readFileSync("src/components/dashboard/DashboardBackground.css", "utf8");
+    const normal = css.split("@media (forced-colors: none)")[1]!.split("@media")[0]!;
+    const body = normal.split("}").find(rule => rule.includes(".cmux-archive-body"));
+    expect(body?.split("{")[0]?.trim()).toBe('.cmux-dashboard-view[data-dashboard-background="true"] .cmux-archive-body');
+    expect(body).toContain("background: var(--cmux-surface-solid)");
+    for (const { id, chrome } of THEMES) {
+      expect(contrastRatio(chrome.text, chrome.surface), id).toBeGreaterThanOrEqual(4.5);
+    }
+  });
+
   it("keeps body and quiet text readable at the home reading minimum on every shipped theme", () => {
     for (const theme of THEMES) {
       const { surface, text } = theme.chrome;

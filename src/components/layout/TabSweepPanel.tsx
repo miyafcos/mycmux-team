@@ -608,7 +608,7 @@ export function TabSweepPanel({ open, visible, closing = false, onClose, autoRev
             </div>
             <div style={{ fontSize: "var(--cmux-font-size-xs)", color: "var(--cmux-text-secondary)" }}>判定ボタンは完了候補にチェックを足し、タブ名を提案するだけです。今のチェックは外さず、タブも閉じません。</div>
             <div style={{ fontSize: "var(--cmux-font-size-xs)", color: "var(--cmux-text-secondary)" }}>
-              閉じたタブの記録は {reopenTabShortcut} で復元できます。会話は再開できます。
+              閉じたタブの記録は {reopenTabShortcut} で復元できます。会話は再開できます。Gemini は新しい会話で始まります。
             </div>
             <div style={{ fontSize: "var(--cmux-font-size-xs)", color: "var(--cmux-text-secondary)" }}>
               {SWEEP_RESTORE_LIMIT_TEXT}

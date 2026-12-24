@@ -37,6 +37,7 @@ import { GEMINI_ADD_ACCOUNT } from "../../lib/geminiAccounts";
 import { usePaneMetadataStore } from "../../stores/paneMetadataStore";
 import { useWorkspaceListStore } from "../../stores/workspaceListStore";
 import { useUsageStore } from "../../stores/usageStore";
+import { useUiStore } from "../../stores/uiStore";
 import { useResetTicketStore } from "../../stores/resetTicketStore";
 import {
   RESET_TICKET_BUSY_LABEL, RESET_TICKET_HEADER_TITLE, resetTicketChipLabel,
@@ -361,7 +362,7 @@ function AccountRow({
     if (result && result.warnings.length === 0) onClose();
   };
 
-  const limitLabel = usageOnly ? null : accountLimitLabel(row);
+  const limitLabel = accountLimitLabel(row);
   const message = rowMessage(row);
   const staleNote = staleWindowsNote(row);
   const windows = displayWindows(row);
@@ -566,10 +567,18 @@ function AccountRow({
         </span>
       )}
     </RowContent>
-      {usageOnly && geminiNeedsLogin(row) && (
-        <div style={{ padding: "0 var(--cmux-space-5) var(--cmux-space-3)" }}>
-          <button type="button" style={panelButtonStyle}
-            onClick={async () => { if (await openGeminiLogin()) onClose(); }}>ログイン</button>
+      {usageOnly && (
+        <div style={{ display: "flex", gap: "var(--cmux-space-2)", padding: "0 var(--cmux-space-5) var(--cmux-space-3)" }}>
+          {geminiNeedsLogin(row) && (
+            <button type="button" style={panelButtonStyle}
+              onClick={async () => { if (await openGeminiLogin()) onClose(); }}>ログイン</button>
+          )}
+          <button type="button" style={panelButtonStyle} onClick={() => {
+            onClose();
+            // Two frames: closing hands focus back to the titlebar first.
+            window.requestAnimationFrame(() => window.requestAnimationFrame(
+              () => useUiStore.getState().requestSettingsTab("usage", "gemini")));
+          }}>設定で切り替え</button>
         </div>
       )}
       {!usageOnly && (

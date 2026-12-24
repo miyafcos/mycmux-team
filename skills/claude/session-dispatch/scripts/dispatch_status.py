@@ -6,6 +6,10 @@ usage: python dispatch_status.py [--all] [--no-pin] [--json]
 「cwd 内の最新 jsonl」での代用は廃止した — 同一 cwd の親・兄弟・無関係セッションの
 活動を子の活動と取り違え、closed 済み dispatch が RUNNING に見える事故の原因だったため。
 
+対象は会話の記録が Claude Code の形の子 (claude と claude-codex) だけ。台帳の target などで
+別の CLI と分かる便は、同じフォルダの Claude の記録を読まずに UNKNOWN を返す。
+claude-codex の記録は専用の場所 (~/.claude-codex/config/projects) にある。
+
 子セッション ID の取得順:
   ① 台帳の `claude_session_id`
   ② spawn 応答の `tab_id` (mycmux の handoff spawn では tab id = claude session id)
@@ -25,9 +29,10 @@ from datetime import datetime
 from pathlib import Path
 
 import dispatch_ledger
-from dispatch_ledger import DEFAULT_LEDGER, Dispatch
+from dispatch_ledger import CLAUDE_CHILD_KINDS, DEFAULT_LEDGER, Dispatch
 
 PROJECTS = Path.home() / ".claude" / "projects"
+CLAUDE_CODEX_PROJECTS = Path.home() / ".claude-codex" / "config" / "projects"
 STALL_MINUTES = 5.0
 #: pin 候補として認める「spawn 直後」の幅
 PIN_WINDOW_BEFORE_SEC = 60.0
@@ -42,11 +47,36 @@ def slugify_cwd(cwd: str) -> str:
     return re.sub(r"[^A-Za-z0-9]", "-", cwd)
 
 
-def project_dir(cwd: str) -> Path | None:
+def project_dir(cwd: str, kind: str | None = None) -> Path | None:
     if not cwd:
         return None
-    directory = PROJECTS / slugify_cwd(cwd)
+    root = CLAUDE_CODEX_PROJECTS if kind == "claude-codex" else PROJECTS
+    directory = root / slugify_cwd(cwd)
     return directory if directory.is_dir() else None
+
+
+def effective_kind(dispatch: Dispatch, tab_kind: str | None = None) -> str | None:
+    """子の CLI の種類 (分からなければ None)。
+
+    台帳に Claude Code 以外の CLI と書いてあればそれを採る。次に席の表示が claude より具体的なら
+    それ (claude-codex の席は claude と出ることがあるので、claude は台帳を上書きしない)。
+    """
+    recorded = dispatch_ledger.child_kind(dispatch)
+    if recorded and recorded not in CLAUDE_CHILD_KINDS:
+        return recorded
+    if tab_kind and tab_kind not in ("shell", "claude"):
+        return tab_kind
+    return recorded or ("claude" if tab_kind == "claude" else None)
+
+
+def _pinned_from_claude_root(cwd: str, session_id: str, kind: str | None) -> bool:
+    """claude-codex の便に、以前の版が別の Claude の記録を pin していたか."""
+    if kind != "claude-codex":
+        return False
+    name = f"{session_id}.jsonl"
+    own, plain = project_dir(cwd, kind), project_dir(cwd)
+    return (plain is not None and (plain / name).is_file()
+            and not (own is not None and (own / name).is_file()))
 
 
 def parse_ts(value: str | None) -> float | None:
@@ -72,9 +102,9 @@ class Activity:
         return self.state
 
 
-def pin_candidates(cwd: str, spawn_ts: str | None) -> list[Path]:
+def pin_candidates(cwd: str, spawn_ts: str | None, kind: str | None = None) -> list[Path]:
     """spawn 直後に初出した子セッションログの候補を返す."""
-    directory = project_dir(cwd)
+    directory = project_dir(cwd, kind)
     spawn_epoch = parse_ts(spawn_ts)
     if directory is None or spawn_epoch is None:
         return []
@@ -89,22 +119,30 @@ def pin_candidates(cwd: str, spawn_ts: str | None) -> list[Path]:
 
 
 def resolve_child_session_id(
-    dispatch: Dispatch, *, pin: bool = True, ledger: Path = DEFAULT_LEDGER
+    dispatch: Dispatch, *, pin: bool = True, ledger: Path = DEFAULT_LEDGER,
+    kind: str | None = None,
 ) -> tuple[str | None, str]:
     """子の Claude セッション UUID を決める。戻り値 = (session_id, 取得根拠)."""
-    existing = dispatch.get("claude_session_id")
-    if isinstance(existing, str) and existing:
-        return existing, "ledger"
+    kind = kind or effective_kind(dispatch)
+    if kind and kind not in CLAUDE_CHILD_KINDS:
+        return None, f"non-claude:{kind}"
 
     cwd = str(dispatch.get("cwd") or "")
-    directory = project_dir(cwd)
+    existing = dispatch.get("claude_session_id")
+    if isinstance(existing, str) and existing:
+        if not _pinned_from_claude_root(cwd, existing, kind):
+            return existing, "ledger"
+        # 未記録として探し直す (_record_pin が新しい番号を書けるように外す)
+        del dispatch.data["claude_session_id"]
+
+    directory = project_dir(cwd, kind)
     tab_id = dispatch.get("tab_id")
     if isinstance(tab_id, str) and tab_id and directory is not None:
         if (directory / f"{tab_id}.jsonl").is_file():
             _record_pin(dispatch, tab_id, "tab_id", pin=pin, ledger=ledger)
             return tab_id, "tab_id"
 
-    candidates = pin_candidates(cwd, dispatch.spawn_ts)
+    candidates = pin_candidates(cwd, dispatch.spawn_ts, kind)
     if len(candidates) == 1:
         session_id = candidates[0].stem
         _record_pin(dispatch, session_id, "pinned", pin=pin, ledger=ledger)
@@ -139,14 +177,18 @@ def _record_pin(
 
 
 def dispatch_activity(
-    dispatch: Dispatch, *, pin: bool = True, ledger: Path = DEFAULT_LEDGER
+    dispatch: Dispatch, *, pin: bool = True, ledger: Path = DEFAULT_LEDGER,
+    kind: str | None = None,
 ) -> Activity:
     """pin 済み子セッションログ 1 本だけで活動状態を判定する."""
+    kind = kind or effective_kind(dispatch)
+    if kind and kind not in CLAUDE_CHILD_KINDS:
+        return Activity(STATE_UNKNOWN, reason=f"non-claude:{kind}")
     cwd = str(dispatch.get("cwd") or "")
-    directory = project_dir(cwd)
+    directory = project_dir(cwd, kind)
     if directory is None:
         return Activity(STATE_UNKNOWN, reason="no-project-dir")
-    session_id, source = resolve_child_session_id(dispatch, pin=pin, ledger=ledger)
+    session_id, source = resolve_child_session_id(dispatch, pin=pin, ledger=ledger, kind=kind)
     if not session_id:
         return Activity(STATE_UNKNOWN, reason=source)
     log_path = directory / f"{session_id}.jsonl"

@@ -200,6 +200,41 @@ def test_list_normalizes_all_tabs_with_canonical_status() -> None:
     }
 
 
+@pytest.mark.parametrize(
+    ("observed", "expected"),
+    [
+        ({"displayKind": "antigravity"}, "agy"),
+        ({"liveAgentKind": "antigravity", "displayKind": None}, "agy"),
+        ({"displayKind": "hermes"}, "hermes"),
+        ({"displayKind": "omp"}, "omp"),
+        ({"displayKind": "cursor"}, "cursor"),
+        ({"liveAgentKind": None, "displayKind": None}, "shell"),
+        ({}, "shell"),
+    ],
+)
+def test_list_names_clis_that_only_the_display_kind_knows(
+    observed: dict[str, Any], expected: str
+) -> None:
+    # An agy tab is stored as a shell-starter tab with no agent kind.
+    class LauncherTransport(ScriptedTransport):
+        def __call__(self, command: str, args: dict[str, Any]) -> Any:
+            if command != "pane.list_all":
+                return super().__call__(command, args)
+            result = pane_list_all()
+            tab = result["panes"][0]["tabs"][0]
+            for key in ("agentKind", "declaredTarget", "lastProcess"):
+                tab.pop(key, None)
+            tab["agentId"] = "shell-starter"
+            tab.update(observed)
+            return result
+
+    bridge = make_bridge(LauncherTransport(states=[{"sessions": [state_entry()]}]))
+
+    assert bridge.list_tabs()["sessions"][0]["agent_kind"] == expected
+    if expected != "shell":
+        assert bridge.resolve_target(session_id=None, target=expected) == SESSION_ID
+
+
 def test_read_requires_exact_pty_session_and_caps_snapshot() -> None:
     lines = [f"line-{index}" for index in range(400)]
     transport = ScriptedTransport(screens=[lines])

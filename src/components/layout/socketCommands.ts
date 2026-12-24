@@ -1,3 +1,4 @@
+import { matchesQuestionConversation } from "../../lib/askQuestionPrompt";
 import { hasDirtyArtifactDrafts, unsavedArtifactDraftError } from "../../stores/artifactDraftStore";
 import { hasClaudeLaunchOptions, socketClaudeLaunchEnv } from "../../lib/claudeLaunchProfile";
 import { applyTabAccountToLaunchEnv } from "../terminal/terminalLaunchParams";
@@ -24,11 +25,11 @@ import { buildTerminalPaneLaunch } from "../../lib/terminalPaneLaunch";
 import { consumeCodexRestoreReason } from "../../lib/codexRestore";
 import { otherWindowWorkspaces, requestPeerTabStart, serializeOtherWindowPanes, type TabStartResult } from "../../lib/socketTabWindows";
 import {
-  listenForPeerSocketCommandEvent, requestPeerSocketCommand, SocketCommandDeadlineError,
+  listenForPeerSocketCommandEvent, PEER_COMMAND_TIMEOUT_MS, requestPeerSocketCommand, SocketCommandDeadlineError,
   type PeerSocketCommandRequest, type SocketArgs,
 } from "../../lib/socketCommandWindows";
 import type { TerminalLaunchRequest } from "../terminal/terminalLaunchParams";
-import { isDeclaredTab, isRestorableTab, type RestorablePaneTab } from "../../lib/tabLifecycle";
+import { isDeclarableTarget, isDeclaredTab, isRestorableTab, type RestorablePaneTab } from "../../lib/tabLifecycle";
 import { paneKindCapabilities, paneTabKind, isPersistentTab, canTransferTab } from "../../lib/paneKindCapabilities";
 import type { PaneMetadata } from "../../stores/paneMetadataStore";
 import { deriveEffectiveStatus } from "../../lib/notificationStatus";
@@ -50,7 +51,7 @@ import { postInboxMessage } from "../../lib/inbox";
 import { usePaneMetadataStore as delegationMetadataStore } from "../../stores/paneMetadataStore";
 import { delegationForCaller } from "../dashboard/delegationModel";
 import { preparePaneMessage, writePaneMessage, verifyPaneMessage, type MessageSendGuard } from "../../lib/livebrief";
-import { resolveComposerAgentLabelKind, resolveComposerTarget } from "../../lib/composerSend";
+import { buildComposerPayload, composerAgentExited, normalizeComposerText, resolveComposerAgentLabelKind, resolveComposerTarget, shiftEnterSequence } from "../../lib/composerSend";
 import { IMAGE_PATH_LINE } from "../../lib/composerMessageMatch";
 import { TERMINAL_IPC_TIMEOUT_MS } from "../../lib/terminalDeadline";
 import type { TerminalScreenSnapshot } from "../terminal/terminalScreenSnapshot";
@@ -418,6 +419,11 @@ function requireTrackedKind(target: SpawnTarget, mode: string): AgentSessionKind
   return kind;
 }
 
+/** agy keeps no session to track, but it can start by reading a handoff note. */
+function requireHandoffTarget(target: SpawnTarget): AgentSessionKind | "agy" {
+  return target === "agy" ? target : requireTrackedKind(target, "handoff");
+}
+
 export function resolveSpawnPlan(args: SocketArgs, handoffPromptPath?: string): SpawnPlan {
   const target = spawnTarget(args);
   const label = socketArgString(args, "label");
@@ -460,7 +466,7 @@ export function resolveSpawnPlan(args: SocketArgs, handoffPromptPath?: string): 
   };
 
   if (handoffFromSessionId) {
-    const kind = requireTrackedKind(target, "handoff");
+    const kind = requireHandoffTarget(target);
     if (!handoffPromptPath) throw new Error("pane.spawn handoff prompt path is unavailable");
     const handoffFromKind = optionalAgentKind(
       args,
@@ -468,7 +474,7 @@ export function resolveSpawnPlan(args: SocketArgs, handoffPromptPath?: string): 
       "handoff_from_kind",
     );
     const launchEnv: Record<string, string> = {
-      MYCMUX_AGENT_KIND: kind,
+      ...(kind === "agy" ? { MYCMUX_LAUNCH_TARGET: kind } : { MYCMUX_AGENT_KIND: kind }),
       MYCMUX_HANDOFF: kind,
       MYCMUX_HANDOFF_PROMPT_FILE: handoffPromptPath,
       MYCMUX_HANDOFF_FROM_SESSION: handoffFromSessionId,
@@ -480,19 +486,20 @@ export function resolveSpawnPlan(args: SocketArgs, handoffPromptPath?: string): 
       target,
       mode: "handoff",
       launchEnv,
-      paneOptions: { ...paneOptions, agentKind: kind, launchEnv },
+      paneOptions: { ...paneOptions, ...(kind === "agy" ? {} : { agentKind: kind }), launchEnv },
     };
   }
 
-  if (promptFile && target === "cursor" && !resumeSessionId) {
-    if (/[&|<>^%"`\r\n]/.test(promptFile)) {
+  // Cursor and agy take a first prompt but keep no session to track.
+  if (promptFile && (target === "cursor" || target === "agy") && !resumeSessionId) {
+    if (target === "cursor" && /[&|<>^%"`\r\n]/.test(promptFile)) {
       throw new Error("pane.spawn Cursor instruction file path contains unsupported shell characters");
     }
-    // The source marks an explicit prompt; it is not a Cursor conversation identity.
+    // The source marks an explicit prompt; it is not a conversation identity.
     const fromSessionId = socketArgString(args, "fromSessionId", "from_session_id") ?? "external";
     const launchEnv = {
-      MYCMUX_LAUNCH_TARGET: "cursor",
-      MYCMUX_HANDOFF: "cursor",
+      MYCMUX_LAUNCH_TARGET: target,
+      MYCMUX_HANDOFF: target,
       MYCMUX_HANDOFF_PROMPT_FILE: promptFile,
       MYCMUX_HANDOFF_FROM_SESSION: fromSessionId,
       MYCMUX_HANDOFF_LAUNCH_KIND: "new",
@@ -1104,9 +1111,9 @@ async function resolveHandoffPrompt(args: SocketArgs) {
   socketClaudeLaunchEnv(args, spawnTarget(args), hasSocketArg(args, "resumeSessionId", "resume_session_id"));
   const { crsmCreateHandoff } = await import("../../lib/ipc");
   // A handoff carries a conversation between agents; a shell has none to carry,
-  // a web tab is not an agent at all, and agy / hermes / omp keep no session file for
-  // the other side to read.
-  const target = requireTrackedKind(spawnTarget(args), "handoff");
+  // a web tab is not an agent at all, and hermes / omp cannot be started with
+  // one. agy keeps no session file, so it only receives.
+  const target = requireHandoffTarget(spawnTarget(args));
   const handoffFromKind = optionalAgentKind(
     args,
     "handoffFromKind",
@@ -1476,7 +1483,7 @@ async function spawnTab(args: SocketArgs) {
 
 type DeclaredLaunchResult = {
   ok: boolean;
-  reason?: "flag-disabled" | "not-found" | "not-declared";
+  reason?: "flag-disabled" | "not-found" | "not-declared" | "unsupported-target";
   tabId?: string;
   sessionId?: string;
   pending?: boolean;
@@ -2008,6 +2015,10 @@ async function declareTab(args: SocketArgs) {
     ? useWorkspaceListStore.getState().workspaces.map((workspace) => ({ workspace, pane: workspace.panes.find((candidate) => candidate.id === paneId) })).find((candidate) => candidate.pane)
     : sessionId ? findPaneBySessionId(useWorkspaceListStore.getState().workspaces, sessionId) : null;
   if (!match?.pane) throw new Error("pane.declare_tab requires paneId or sessionId");
+  const declaredTarget = socketArgString(args, "declaredTarget", "declared_target");
+  if (declaredTarget && !isDeclarableTarget(declaredTarget)) {
+    throw new Error(`unsupported pane.declare_tab target: ${declaredTarget}`);
+  }
   const explicitOriginKind = socketArgString(args, "origin");
   const originKind = explicitOriginKind
     ? resolveExplicitOriginKind(explicitOriginKind)
@@ -2020,7 +2031,7 @@ async function declareTab(args: SocketArgs) {
     label,
     ...delegation,
     declaredPrompt: socketArgString(args, "declaredPrompt", "declared_prompt"),
-    declaredTarget: socketArgString(args, "declaredTarget", "declared_target"),
+    declaredTarget,
     origin: originKind ? { kind: originKind, parentTabId } : undefined,
   });
   if (!tab) throw new Error("pane.declare_tab could not add tab");
@@ -2042,6 +2053,9 @@ async function launchDeclared(args: SocketArgs): Promise<DeclaredLaunchResult> {
     const owner = findTabById(useWorkspaceListStore.getState().workspaces, tabId);
     if (!owner) return { ok: false, reason: "not-found" };
     if (!isDeclaredTab(owner.tab)) return { ok: false, reason: "not-declared" };
+    if (owner.tab.declaredTarget && !isDeclarableTarget(owner.tab.declaredTarget)) {
+      return { ok: false, reason: "unsupported-target" };
+    }
     const backgroundWorkspace = useWorkspaceListStore.getState().activeWorkspaceId !== owner.workspace.id;
     const launched = useWorkspaceLayoutStore.getState().launchDeclaredTab(
       owner.workspace.id,
@@ -2218,6 +2232,7 @@ const SEND_TEXT_SETTLE_TIMEOUT_MS = 2_000;
 const SEND_ENTER_CONFIRM_TIMEOUT_MS = 1_200;
 const SEND_SNAPSHOT_TIMEOUT_MS = 250;
 const SEND_UNVERIFIED_NOTE = "no delivery verification; use --enter or --key to get confirmation";
+const AGY_UNVERIFIABLE_MESSAGE = "agy は会話の記録がないため、届いたかは確かめられません。端末で確認してください。";
 
 const SEND_KEY_BYTES = {
   enter: "\r",
@@ -2248,6 +2263,7 @@ function waitForSendConfirmationPoll(delay = SEND_CONFIRM_POLL_MS): Promise<void
 
 interface PaneSnapshot {
   text: string | null;
+  rows?: string[];
   compact?: string;
   imageIds?: Set<string>;
   targetMounted: boolean;
@@ -2275,7 +2291,7 @@ async function readPaneSnapshot(sessionId: string, preferHeadless = false, image
       timeout = setTimeout(() => reject(new Error("pane snapshot timed out")), budget);
     });
     const rows = await Promise.race([read, deadline]);
-    if (imageDeadline === undefined) return { text: JSON.stringify(rows), targetMounted };
+    if (imageDeadline === undefined) return { text: JSON.stringify(rows), rows, targetMounted };
     if (!rows.length) return { text: null, targetMounted };
     const compact = rows.join("").replace(/\s/g, "");
     const imageIds = new Set(Array.from(compact.matchAll(/\[Image#(\d+)\]/g), match => match[1]));
@@ -2285,6 +2301,473 @@ async function readPaneSnapshot(sessionId: string, preferHeadless = false, image
   } finally {
     if (timeout !== undefined) clearTimeout(timeout);
   }
+}
+
+// On ConPTY, Codex can echo a burst while Enter still means newline. At
+// 20,000 characters the prompt can stay motionless for more than 20 seconds.
+const CODEX_LINE_BREAK = shiftEnterSequence({ command: "codex" });
+const CODEX_LONG_PASTE = 1_000;
+const CODEX_PROMPT_QUIET_MS = 400;
+const CODEX_IMAGE_QUIET_MS = 800;
+const CODEX_PASTE_FALLBACK_MS = 8_000;
+const CODEX_PASTE_MAX_MS = 60_000;
+
+// Twice the slowest loaded ConPTY launch to an editable prompt (34.3808 s), rounded up.
+const CODEX_STARTUP_TIMEOUT_MS = 68_762;
+
+const CODEX_STARTUP_STABLE_MS = 3_000;
+
+function codexStartupChoice(line: string): boolean {
+  return /^(?:[›❯>]\s*)?\d+[.)]\s/.test(line.trim());
+}
+
+/** True when the marked row is a menu's choice, not the start or a quoted line of the message just written. */
+function codexMenuSelected(rows: readonly string[] | undefined, text: string): boolean {
+  if (!rows) return false;
+  let active = rows.length - 1;
+  while (active >= 0 && !/^[›❯>]/.test(rows[active].trimStart())) active--;
+  if (active < 0 || !codexStartupChoice(rows[active])) return false;
+  const message = text.split(CODEX_LINE_BREAK).join("").replace(/\s/g, "");
+  // A message can quote one choice ("1. Yes ..."), so its neighbors must be the message too.
+  const inBlock = (row: string | undefined) => !!row?.trim() && !/^─{3,}$/.test(row.trim());
+  let first = active, last = active;
+  while (inBlock(rows[first - 1])) first--;
+  while (inBlock(rows[last + 1])) last++;
+  return rows.slice(first, last + 1).some((row, index) => codexStartupChoice(row)
+    && !message.includes((first + index === active ? row.trim().slice(1) : row).replace(/\s/g, "")));
+}
+
+function codexWaitingForStartup(line: string): boolean {
+  return /^Waiting for startup\b/i.test(line.trimStart());
+}
+
+function codexLoading(line: string): boolean {
+  const row = line.trim();
+  return codexWaitingForStartup(row) || (!/^[›❯>]/.test(row)
+    && /^[\s\p{P}\p{S}]*loading(?:[\s\p{P}\p{S}]*\d+(?:\.\d+)?\s*(?:s|秒))?[\s\p{P}\p{S}]*$/iu.test(row));
+}
+
+function codexInputReady(rows: readonly string[] = []): boolean {
+  // The launcher, scrollback and choice menus can all precede the editor.
+  // Even the editor placeholder appears while Codex still says "loading".
+  let bottom = rows.length - 1;
+  while (bottom > 0 && !/^─{3,}$/.test(rows[bottom].trim())) bottom--;
+  if (bottom < 1) return false;
+  const line = rows[bottom - 1].trim();
+  return /^›(?:\s|$)/.test(line) && !codexStartupChoice(line)
+    && !rows.slice(Math.max(0, bottom - 5)).some(codexLoading);
+}
+
+let codexStartupWaiters = 0;
+
+async function waitForCodexInput(
+  sessionId: string, preferHeadless: boolean, validateTarget: () => void, expiresAt?: number,
+): Promise<(PaneSnapshot & { waited?: boolean }) | null> {
+  const deadline = Math.min(Date.now() + CODEX_STARTUP_TIMEOUT_MS, expiresAt ?? Infinity);
+  let snapshot = await readPaneSnapshot(sessionId, preferHeadless);
+  if (codexInputReady(snapshot.rows)) return snapshot;
+
+  const { useToastStore } = await import("../../stores/toastStore");
+  const toast = useToastStore.getState();
+  const notice = expiresAt === undefined
+    ? toast.pushToast("Codex の起動を待っています。", "info", undefined, undefined, CODEX_STARTUP_TIMEOUT_MS)
+    : undefined;
+  if (notice) codexStartupWaiters++;
+  let stableSince = Date.now();
+  try {
+    while (true) {
+      validateTarget();
+      await waitForSendConfirmationPoll(Math.min(100, Math.max(0, deadline - Date.now())));
+      if (Date.now() >= (expiresAt ?? Infinity)) return null;
+      const current = await readPaneSnapshot(sessionId, preferHeadless);
+      if (codexInputReady(current.rows)) return { ...current, waited: true };
+
+      const now = Date.now();
+      if (current.text !== snapshot.text) stableSince = now;
+      snapshot = current;
+      if (now >= deadline) {
+        // A newer Codex may change the editor layout. Only fall back at
+        // our own timeout, with a readable screen and the same write guard.
+        const rows = current.rows ?? [];
+        return now - stableSince >= CODEX_STARTUP_STABLE_MS && rows.some(row => row.trim())
+          && !rows.some(row => codexStartupChoice(row) || codexLoading(row)) ? { ...current, waited: true } : null;
+      }
+    }
+  } finally {
+    // Identical actionless notices share a toast across concurrent tabs.
+    if (notice && --codexStartupWaiters === 0) toast.dismissToast(notice);
+  }
+}
+
+function codexEndsInImage(text: string): boolean {
+  return IMAGE_PATH_LINE.test(text.split(CODEX_LINE_BREAK).pop()!);
+}
+
+function codexSubmitDelay(text: string): number {
+  if (text.length < CODEX_LONG_PASTE) {
+    const minimum = codexEndsInImage(text) ? CODEX_IMAGE_QUIET_MS : CODEX_PROMPT_QUIET_MS;
+    return Math.max(minimum, text.length * 3);
+  }
+  // Bound the fallback when a background terminal has no readable prompt.
+  return Math.min(CODEX_PASTE_MAX_MS, Math.max(CODEX_PASTE_FALLBACK_MS, text.length * 3));
+}
+
+function codexPrompt(rows: readonly string[] = [], shell = false): string {
+  // A tall composer can push the leading › out of the last 24 rows.
+  // Read up to the bottom rule, even if the pasted text contains another rule.
+  let end = rows.length;
+  for (let i = rows.length - 1; i >= 0; i--) {
+    const row = rows[i].trim();
+    // In shell mode the ! replaces the prompt marker, but is part of our input.
+    if (row.startsWith("›") || (shell && row.startsWith("! "))) {
+      const first = row.startsWith("›") ? row.slice(1).trimStart() : row;
+      return first + rows.slice(i + 1, end).map(s => s.trim()).join("");
+    }
+    if (end === rows.length && /^─{3,}$/.test(row)) end = i;
+  }
+  return end < rows.length ? rows.slice(0, end).join("") : "";
+}
+
+function codexPromptLength(prompt: string): number {
+  // A single write can turn into several markers separated by literal text.
+  let pasted = 0;
+  const literal = prompt.replace(/\[Pasted\s*Content\s*(\d+)\s*chars\]/g, (_, count) => {
+    pasted += Number(count);
+    return "";
+  });
+  return pasted + Array.from(literal).length;
+}
+
+function codexPromptMatcher(text: string, before: string): (prompt: string) => boolean {
+  const lines = text.split(CODEX_LINE_BREAK);
+  const body = lines.join("\n");
+  const chars = Array.from(body);
+  const compact = body.replace(/\s/g, "");
+  // A repeated final phrase may only become unique at the line number.
+  const tailChars = Array.from(compact).slice(-160);
+  let suffix = tailChars.slice(-40).join("");
+  for (const width of [80, 160]) {
+    if (compact.indexOf(suffix) === compact.length - suffix.length) break;
+    suffix = tailChars.slice(-width).join("");
+  }
+  // An earlier occurrence can be stationary while Codex processes the rest.
+  const unique = suffix.length >= 20 && compact.indexOf(suffix) === compact.length - suffix.length;
+  const literalMarker = /\[PastedContent\d+chars\]/.test(compact);
+  let images = 0;
+  for (let i = lines.length - 1; i >= 0 && IMAGE_PATH_LINE.test(lines[i]); i--) images++;
+  const previous = before.replace(/\s/g, "");
+  return prompt => {
+    const shown = prompt.replace(/\s/g, "");
+    if (/\[PastedContent\d+chars\]/.test(shown)) {
+      if (!literalMarker && codexPromptLength(prompt) === chars.length) return true;
+      // A literal prefix may have lost newlines and indentation in the snapshot.
+      // Count back from the end and require the entire visible prefix to agree.
+      const tail = /(?:\[PastedContent\d+chars\])+$/.exec(shown);
+      if (tail) {
+        const split = chars.length - codexPromptLength(tail[0]);
+        return !literalMarker && split > 0 && tail.index > 0
+          && chars.slice(0, split).join("").replace(/\s/g, "") === shown.slice(0, tail.index);
+      }
+    }
+    if ((compact && shown === compact) || (unique && shown.endsWith(suffix))) return true;
+    if (!images || !/\[Image#\d+\]$/.test(shown)) return false;
+    const fresh = (shown.match(/\[Image#\d+\]/g) ?? []).filter(tag => !previous.includes(tag) && !compact.includes(tag));
+    return new Set(fresh).size >= images;
+  };
+}
+
+async function waitForCodexSubmit(
+  sessionId: string, text: string, submitAfter: number, before: string,
+  preferHeadless: boolean, expiresAt?: number,
+): Promise<void> {
+  const long = text.length >= CODEX_LONG_PASTE;
+  // Under load even a short group of paths can outlast the minimum delay.
+  const watchImage = !long && !!before && codexEndsInImage(text);
+  const writtenAt = submitAfter - codexSubmitDelay(text);
+  const hardLimit = writtenAt + CODEX_PASTE_MAX_MS;
+  let limit = watchImage ? writtenAt + CODEX_PASTE_FALLBACK_MS : submitAfter;
+  const matches = long || watchImage ? codexPromptMatcher(text, before) : undefined;
+  const body = long && !codexEndsInImage(text) ? text.split(CODEX_LINE_BREAK).join("").replace(/\s/g, "") : "";
+  let last = before;
+  let changedAt = performance.now();
+  while (true) {
+    const remaining = Math.min(limit - performance.now(), (expiresAt ?? Infinity) - Date.now());
+    if (remaining <= 0) return;
+    await waitForSendConfirmationPoll(Math.ceil(matches ? Math.min(100, remaining) : remaining));
+    if (!matches || performance.now() >= hardLimit || Date.now() >= (expiresAt ?? Infinity)) return;
+    const current = codexPrompt((await readPaneSnapshot(sessionId, preferHeadless)).rows);
+    if (current !== last) {
+      last = current;
+      changedAt = performance.now();
+      // A busy ConPTY can still be drawing earlier lines at the size estimate.
+      // Give a progressing paste time to settle without moving a peer deadline.
+      if (current && current !== before) {
+        const shown = current.replace(/\s/g, "");
+        limit = shown && body.startsWith(shown) ? hardLimit
+          : Math.min(hardLimit, Math.max(limit, changedAt + SEND_TEXT_SETTLE_TIMEOUT_MS));
+      }
+    } else if (current && current !== before) {
+      const quiet = performance.now() - changedAt;
+      if (quiet >= CODEX_PROMPT_QUIET_MS && (long || performance.now() >= submitAfter) && matches(current)) return;
+      // A message that ends in a repeated passage has no unique ending to match. A scrolled
+      // editor that rests on that ending after the estimated paste time has all of it.
+      const shown = current.replace(/\s/g, "");
+      if (quiet >= SEND_TEXT_SETTLE_TIMEOUT_MS && performance.now() >= submitAfter && shown.length >= 20
+        && !body.startsWith(shown) && body.endsWith(shown.slice(-40))) return;
+    }
+  }
+}
+
+const CODEX_REMAINING_MESSAGE = "文が Codex の入力欄に残っていて、まだ送られていません。端末を開き、文を確かめてから Enter を押してください。";
+const SEND_UNCONFIRMED_MESSAGE = "送った文が届いたか確認できませんでした。端末の入力欄を見てください。";
+const SEND_QUEUED_MESSAGE = "順番待ちに入りました。今の返事が終わると送られます。";
+const CODEX_REMAINING_AFTER_MS = 3_000;
+const SEND_FOLLOW_UP_MS = 30_000;
+
+interface DeliveryCheck {
+  tabId?: string;
+  guard: MessageSendGuard;
+  text: string;
+  submittedAt: number;
+  codex?: { before: string; sawText: boolean; preferHeadless: boolean };
+  // The last successful read found the text waiting in the agent's queue.
+  queued?: boolean;
+}
+
+function codexEcho(text: string, before: string) {
+  const matches = codexPromptMatcher(text, before);
+  const body = text.split(CODEX_LINE_BREAK).join("").replace(/\s/g, "");
+  const shell = text.startsWith("!");
+  return (rows?: string[]) => {
+    const prompt = codexPrompt(rows, shell);
+    const shown = prompt.replace(/\s/g, "");
+    // The clipped fallback in codexPrompt is useful for timing a paste,
+    // but a transcript line above a rule does not establish a visible input.
+    if (!rows?.some(row => row.trimStart().startsWith("›") || (shell && row.trimStart().startsWith("! ")))) return "unavailable";
+    if (prompt !== before && body && (shown === body || matches(prompt))) return "present";
+    if (/^\d+[.)]\s/.test(prompt) || (shown && prompt !== before
+      && (body.startsWith(shown) || (body && shown.includes(body))))) return "unavailable";
+    return "clear";
+  };
+}
+
+// A PTY write can finish well before Codex consumes the burst. Only time a
+// quiet interval on the editor itself, including across a change of view.
+async function codexEchoBeforeEnter(
+  sessionId: string, text: string, before: string, preferHeadless: boolean, submitAfter: number,
+  watchPrompt: boolean, expiresAt?: number,
+): Promise<boolean> {
+  const echo = codexEcho(text, before);
+  const body = text.split(CODEX_LINE_BREAK).join("").replace(/\s/g, "");
+  const chars = Array.from(body);
+  const writtenAt = submitAfter - codexSubmitDelay(text);
+  const hardLimit = writtenAt + CODEX_PASTE_MAX_MS;
+  let limit = writtenAt + CODEX_PASTE_FALLBACK_MS;
+  let previous: string | undefined;
+  let changedAt = 0;
+  let completeAt: number | undefined;
+  const matches = codexPromptMatcher(text, before);
+  while (true) {
+    const { rows } = await readPaneSnapshot(sessionId, preferHeadless);
+    const prompt = codexPrompt(rows, text.startsWith("!"));
+    const marker = rows?.some(row => row.trimStart().startsWith("›"));
+    // A tall editor can push the leading marker out of the snapshot. Its
+    // unique end can time Enter, but cannot prove delivery afterwards.
+    const present = echo(rows) === "present" || (!!prompt && prompt !== before
+      && rows?.length === SEND_CONFIRM_LINES && !marker && matches(prompt));
+    if (text.length >= CODEX_LONG_PASTE || codexEndsInImage(text)) return present;
+    if (!watchPrompt && !marker && !present) return false;
+    watchPrompt = true;
+    const now = performance.now();
+    const changed = prompt !== previous;
+    if (changed) {
+      previous = prompt;
+      changedAt = now;
+      completeAt = undefined;
+    }
+    if (present) {
+      completeAt ??= now;
+      if (now >= submitAfter && now - completeAt >= CODEX_PROMPT_QUIET_MS) return true;
+      limit = Math.min(hardLimit, Math.max(limit, completeAt + CODEX_PROMPT_QUIET_MS));
+    } else {
+      completeAt = undefined;
+      const shown = prompt.replace(/\s/g, "");
+      // A visible prefix rules out the unreadable-screen fallback. On a
+      // loaded ConPTY even a single glyph can take more than two seconds.
+      if (shown && changed && prompt !== before && body.startsWith(shown)) limit = hardLimit;
+      // A joined emoji can lose glyphs in ConPTY. Require both ends and a
+      // quiet prompt. This approximation is never evidence of delivery.
+      if (marker && shown && chars.length && prompt !== before && !body.startsWith(shown)
+        && now - Math.max(changedAt, submitAfter) >= CODEX_PROMPT_QUIET_MS
+        && shown.startsWith(chars[0]) && shown.endsWith(chars[chars.length - 1])
+        && Array.from(shown).length >= chars.length * 0.8) return false;
+    }
+    const remaining = Math.min(limit - now, (expiresAt ?? Infinity) - Date.now());
+    if (remaining <= 0) return present;
+    await waitForSendConfirmationPoll(Math.min(SEND_CONFIRM_POLL_MS, Math.ceil(remaining)));
+  }
+}
+
+// Keep notification suppression separate from delivery evidence. A later
+// receipt only retires earlier UI checks, never an in-flight send or a draft.
+type DeliveryReceipt = Pick<MessageSendGuard,
+  "sessionId" | "sessionEpoch" | "inputRevision" | typeof MESSAGE_IDENTITY[number]> & { tabId: string };
+const pendingDeliveryChecks = new Set<(receipt: DeliveryReceipt) => void>();
+
+// A peer can confirm on the terminal's window while the initiating window
+// is still waiting. Only send the ordering and identity fields, not the text or source.
+function openDeliveryChannel(): BroadcastChannel | undefined {
+  if (typeof window === "undefined" || !("__TAURI_INTERNALS__" in window)) return;
+  try { return new BroadcastChannel("mycmux-pane-delivery"); }
+  catch { return; }
+}
+
+// Neither a stalled verification IPC nor an unreadable terminal may hold
+// the next write past the synchronous deadline. Keep just one read of each kind in flight.
+function checkDelivery(
+  check: DeliveryCheck, deadline: number, validateTarget?: () => void,
+): Promise<string | null | undefined> {
+  const { guard, text, codex } = check;
+  // Claude, claude-codex and Grok have no reliable prompt reader. Only use their transcript.
+  const echo = codex && codexEcho(text, codex.before);
+  const background = !validateTarget;
+  return new Promise(resolve => {
+    let finished = false;
+    let reading = false;
+    let verifying: Promise<void> | undefined;
+    let warnAt = check.submittedAt + CODEX_REMAINING_AFTER_MS;
+    let retried = false;
+    let extraEnters = 0;
+    let timer: ReturnType<typeof setTimeout>;
+    const onReceipt = (later: DeliveryReceipt) => {
+      if (later?.tabId === check.tabId && later.sessionId === guard.sessionId
+        && later.sessionEpoch === guard.sessionEpoch && Number.isSafeInteger(later.inputRevision)
+        && later.inputRevision >= guard.inputRevision + 2
+        && MESSAGE_IDENTITY.every(key => guard[key] == null || guard[key] === later[key])) finish(undefined);
+    };
+    const channel = check.tabId && background ? openDeliveryChannel() : undefined;
+    if (background && check.tabId) {
+      pendingDeliveryChecks.add(onReceipt);
+      if (channel) channel.onmessage = event => onReceipt(event.data);
+    }
+    // null is a receipt for this message. undefined just stops its reminder.
+    const finish = (message: string | null | undefined) => {
+      if (finished) return;
+      finished = true;
+      clearTimeout(timer);
+      clearTimeout(timeout);
+      pendingDeliveryChecks.delete(onReceipt);
+      if (message === null && check.tabId) {
+        const { sessionId, sessionEpoch, inputRevision, agentKind, agentSessionId, agentPid, agentStartedAt } = guard;
+        const receipt = { tabId: check.tabId, sessionId, sessionEpoch, inputRevision,
+          agentKind, agentSessionId, agentPid, agentStartedAt };
+        for (const notify of pendingDeliveryChecks) notify(receipt);
+        const sender = channel ?? openDeliveryChannel();
+        try { sender?.postMessage(receipt); } catch { /* Local checks have already received it. */ }
+        sender?.close();
+      } else channel?.close();
+      resolve(message);
+    };
+    const valid = () => {
+      if (finished) return false;
+      try { validateTarget?.(); return true; }
+      catch { finish(SEND_UNCONFIRMED_MESSAGE); return false; }
+    };
+    const readRows = async () => {
+      // The tab can leave the screen after the send, and its terminal then
+      // stops following the output. Choose the reader again for every read.
+      const { useWorkspaceListStore } = await import("../../stores/workspaceStore");
+      const { workspaces, activeWorkspaceId } = useWorkspaceListStore.getState();
+      return readPaneSnapshot(guard.sessionId, !!codex?.preferHeadless
+        || (background && peerPaneNeedsHeadlessRead(guard.sessionId, workspaces, activeWorkspaceId)));
+    };
+    // A loaded Codex can drop the Enter that follows a burst and keep the whole
+    // message in its editor. The guard still proves that nothing else was typed
+    // and no question is open. On an editor that did empty, Enter does nothing.
+    const pressEnterAgain = (current: MessageSendGuard) => serializePaneSend(guard.sessionId, async () => {
+      const { rows } = await readRows();
+      if (!valid() || !echo || echo(rows) !== "present" || codexMenuSelected(rows, text)) return false;
+      const result = await writePaneMessage({ ...current, inputRevision: guard.inputRevision + 1 }, "\r", true);
+      return result.sent;
+    });
+    const sample = codex && echo && (async () => {
+      // Only a fresh snapshot taken at least three seconds after Enter can establish retention.
+      const canWarn = Date.now() >= warnAt;
+      const { rows } = await readRows();
+      if (!valid()) return;
+      // Codex has accepted Enter and will submit by itself. Its footer
+      // briefly disappears during redraws, before the queued text clears.
+      if (rows?.some(codexWaitingForStartup)) {
+        // It took this Enter. A text that stays was canceled, not dropped.
+        retried = true;
+        warnAt = Date.now() + CODEX_REMAINING_AFTER_MS;
+        if (background) deadline = Math.min(check.submittedAt + 90_000, Math.max(deadline, warnAt + 500));
+        return;
+      }
+      const state = echo(rows);
+      if (state === "unavailable" || (state === "clear" ? !codex.sawText : !canWarn)) return;
+      let current: Awaited<ReturnType<typeof preparePaneMessage>> | undefined;
+      if (background) {
+        // Later reads can belong to another input, even on the same terminal.
+        current = await preparePaneMessage(guard.sessionId, true);
+        // Give the concurrent receipt a chance to disprove a stale echo.
+        if (state === "present" && verifying && !finished) {
+          await Promise.race([verifying, waitForSendConfirmationPoll(SEND_SNAPSHOT_TIMEOUT_MS)]);
+        }
+        if (!valid() || !current.guard || !sameMessageTarget(guard, current.guard)
+          || current.guard.inputRevision !== guard.inputRevision + 2 + extraEnters) return;
+      }
+      if (state === "clear") return finish(null);
+      if (current?.guard && !retried) {
+        retried = true;
+        if (await pressEnterAgain(current.guard).catch(() => false)) {
+          extraEnters = 1;
+          warnAt = Date.now() + CODEX_REMAINING_AFTER_MS;
+          deadline = Math.max(deadline, warnAt + 500);
+        }
+        return;
+      }
+      finish(CODEX_REMAINING_MESSAGE);
+    });
+    const schedule = () => {
+      // Observe the transition to an empty prompt, then slow down after the retention check.
+      const untilWarning = warnAt - Date.now();
+      const delay = codex && untilWarning > 0 ? Math.min(200, untilWarning) : 500;
+      timer = setTimeout(poll, background ? delay : SEND_CONFIRM_POLL_MS);
+    };
+    const poll = () => {
+      if (Date.now() >= deadline || !valid()) return;
+      schedule();
+      if (!verifying) {
+        verifying = verifyPaneMessage(guard, text).then(evidence => {
+          check.queued = !!evidence?.queued;
+          if (evidence?.confirmed && valid()) finish(null);
+        }).catch(() => {}).finally(() => { verifying = undefined; });
+      }
+      if (sample && !reading) {
+        reading = true;
+        void sample().catch(() => {}).finally(() => { reading = false; });
+      }
+    };
+    schedule();
+    const expire = () => {
+      if (finished) return;
+      if (Date.now() < deadline) timeout = setTimeout(expire, deadline - Date.now());
+      else finish(check.queued ? SEND_QUEUED_MESSAGE : SEND_UNCONFIRMED_MESSAGE);
+    };
+    let timeout = setTimeout(expire, Math.max(0, deadline - Date.now()));
+  });
+}
+
+// Keep the guard inside the app. A peer transports plain data back to the
+// initiating window. Only a composer starts the delayed check, outside the send queue.
+function withDeliveryCheck(result: unknown): unknown {
+  if (!result || typeof result !== "object" || !("deliveryCheck" in result)) return result;
+  const { deliveryCheck, ...reply } = result;
+  const check = deliveryCheck as DeliveryCheck;
+  return Object.defineProperty(reply, "checkDelivery", {
+    value: () => checkDelivery(check, check.submittedAt + SEND_FOLLOW_UP_MS),
+  });
 }
 
 async function waitForTypedTextToSettle(
@@ -2370,7 +2853,23 @@ function unavailableSendReason(targetMounted: boolean): "target_unmounted" | "ve
 const paneSendTails = new Map<string, Promise<unknown>>();
 // A text-only API call can be followed by Enter in another call. Retain its
 // native fence, never treat that submit as proof from a changing screen.
-const paneMessageDrafts = new Map<string, { guard: MessageSendGuard; text: string; tabId?: string }>();
+const paneMessageDrafts = new Map<string, {
+  guard: MessageSendGuard; text: string; tabId?: string; submitAfter: number; continuations: number; kind?: string;
+}>();
+const MAX_MESSAGE_CONTINUATIONS = 5;
+const MESSAGE_IDENTITY = ["agentKind", "agentSessionId", "agentPid", "agentStartedAt"] as const;
+
+function sameMessageTarget(original: MessageSendGuard, current: MessageSendGuard, fillingIdentity = false): boolean {
+  if (original.sessionId !== current.sessionId || original.sessionEpoch !== current.sessionEpoch) return false;
+  let filled = false;
+  for (const key of MESSAGE_IDENTITY) {
+    if (original[key] === current[key]) continue;
+    if (!fillingIdentity || original[key] !== null || current[key] == null) return false;
+    filled = true;
+  }
+  // A target_changed refusal with no new identity can also mean the source changed.
+  return !fillingIdentity || filled;
+}
 
 async function serializePaneSend<T>(sessionId: string, operation: () => Promise<T>): Promise<T> {
   const previous = paneSendTails.get(sessionId) ?? Promise.resolve();
@@ -2523,6 +3022,14 @@ async function writePaneBytes(
   ) {
     return { sent: false, reason: "incomplete_expectations" };
   }
+  // A numbered answer or navigation key bypasses ordinary message preparation.
+  // Recheck the tab binding for every key after waiting in the write queue.
+  if (args?.expectedAgentSessionId !== undefined || args?.expectedAgentKind !== undefined) {
+    if (!await matchesQuestionConversation(sessionId, args.expectedAgentKind, args.expectedAgentSessionId)) {
+      return { sent: false, reason: "target_changed" };
+    }
+    validateTarget();
+  }
   const result = await writeToSessionGuarded(
     sessionId,
     data,
@@ -2534,7 +3041,7 @@ async function writePaneBytes(
   return result.sent ? null : { sent: false, reason: result.reason ?? "ambiguous" };
 }
 
-async function sendPaneText(args: SocketArgs, expiresAt?: number, peerRequest = false) {
+async function sendPaneText(args: SocketArgs, expiresAt?: number, peerRequest = false, receivedAt = Date.now()) {
   const { useWorkspaceListStore } = await import("../../stores/workspaceStore");
   const { recordRecentInputText } = await import("../../stores/recentInputStore");
   const { clearTurnDraft, noteTurnSubmit } = await import("../terminal/terminalTurnMarkers");
@@ -2542,7 +3049,7 @@ async function sendPaneText(args: SocketArgs, expiresAt?: number, peerRequest = 
   const { useSessionAttentionStore } = await import("../../stores/sessionAttentionStore");
   const sessionId = socketArgString(args, "sessionId", "session_id");
   if (!sessionId) throw new Error("pane.send_text requires sessionId");
-  const textValue = args?.text;
+  const rawText = args?.text;
   const enterValue = args?.enter;
   const key = socketSendKey(args?.key);
   if (enterValue !== undefined && typeof enterValue !== "boolean") {
@@ -2552,9 +3059,10 @@ async function sendPaneText(args: SocketArgs, expiresAt?: number, peerRequest = 
   if (key !== null && enter) {
     throw new Error("pane.send_text key cannot be combined with enter");
   }
-  if (typeof textValue !== "string" || (!textValue && !enter && key === null)) {
+  if (typeof rawText !== "string" || (!rawText && !enter && key === null)) {
     throw new Error("pane.send_text requires text, unless enter or key is set");
   }
+  let textValue: string = rawText;
   const workspaces = useWorkspaceListStore.getState().workspaces;
   const target = findTabBySessionId(workspaces, sessionId);
   if (target && isDeclaredTab(target.tab)) {
@@ -2564,8 +3072,30 @@ async function sendPaneText(args: SocketArgs, expiresAt?: number, peerRequest = 
   if (!isKnownPaneSession(workspaces, sessionId)) {
     throw new Error("pane.send_text session is not a known pane");
   }
+  // The local composer has no transport deadline. When a caller is waiting
+  // for a combined write, reply even if a native write has not returned.
+  const replyBy = expiresAt !== undefined && textValue && (enter || key === "enter") ? expiresAt - 500 : undefined;
+  // Charge routing and hydration to elapsed time, not to the message length.
+  const requestedAt = peerRequest && expiresAt !== undefined
+    ? Math.max(receivedAt, expiresAt - PEER_COMMAND_TIMEOUT_MS) : receivedAt;
+  let textWritten = false;
+  let writing = false;
+  let enterWritten = false;
+  let expired = false;
+  const startupTimeout = () => ({
+    sent: false as const, reason: "codex_startup_timeout", confirmed: false, textWritten: false, enterWritten: false,
+    message: "Codex の起動を確認できなかったため、文は書き込んでいません。",
+  });
+  const deadlineResult = () => writing || enterWritten
+    ? { sessionId, ok: false, confirmed: false, attempts: 1, outcome: "unknown",
+      reason: enterWritten ? "submit_unconfirmed" : "write_unconfirmed", writeMayHaveOccurred: true,
+      textWritten, enterWritten: enterWritten || null,
+      message: "書き込みを確認できません。再送せず、端末を確かめてください。" }
+    : { sent: false as const, reason: "send_deadline", confirmed: false, textWritten, enterWritten: false,
+      message: textWritten ? "本文は書き込みましたが、時間切れで Enter を送っていません。端末を確認してください。"
+        : "時間切れのため、文は書き込んでいません。" };
   const validateTarget = () => {
-    if (expiresAt !== undefined && Date.now() >= expiresAt) throw new Error("pane.send_text owner request expired");
+    if (expired || (expiresAt !== undefined && Date.now() >= expiresAt)) throw new Error("pane.send_text owner request expired");
     const live = useWorkspaceListStore.getState().workspaces;
     const current = findTabBySessionId(live, sessionId);
     if (!isKnownPaneSession(live, sessionId) || (target && current?.tab.id !== target.tab.id)) {
@@ -2574,7 +3104,7 @@ async function sendPaneText(args: SocketArgs, expiresAt?: number, peerRequest = 
     if (current && isDeclaredTab(current.tab)) throw new Error("pane.send_text cannot target a declared tab");
     if (current && !paneKindCapabilities(current.tab).sendable) throw new Error("pane.send_text requires a terminal tab");
   };
-  return serializePaneSend(sessionId, async () => {
+  const operation = serializePaneSend(sessionId, async () => {
     validateTarget();
     const {
       expectedAttentionId,
@@ -2601,6 +3131,20 @@ async function sendPaneText(args: SocketArgs, expiresAt?: number, peerRequest = 
       && (currentAttention?.kind === "input" || currentAttention?.kind === "approval");
     const editingKeys = !enter && key === null && /^[\b\x7f]+$/.test(textValue);
     const ordinaryMessage = textValue.length > 0 && (key === null || key === "enter") && !dedicatedAnswer && !editingKeys;
+    const { metadata, volatileMetadata } = delegationMetadataStore.getState();
+    const meta = metadata[sessionId];
+    const live = volatileMetadata[sessionId];
+    const launch = { command: target?.tab.commandArgv?.[0] ?? meta?.processTitle ?? "",
+      agentKind: target?.tab.agentKind ?? meta?.agentKind, agentId: target?.tab.agentId,
+      launchEnv: target?.tab.launchEnv, processTitle: live?.processTitle, live };
+    // The native guard can keep the name of a CLI that has since exited.
+    const exited = composerAgentExited(launch) && resolveComposerTarget(launch) === "shell";
+    const shownAgent = resolveComposerAgentLabelKind(launch);
+    const antigravity = shownAgent === "antigravity";
+    // agy takes several lines as one paste; the CLI and API callers send them bare.
+    if (antigravity && ordinaryMessage && !textValue.includes("\x1b") && normalizeComposerText(textValue).includes("\n")) {
+      textValue = buildComposerPayload({ text: textValue, target: "claude" }).body;
+    }
     // Echo/output may advance the session revision after staging. Keep the
     // original epoch, attention, identity/source fences and input revision.
     let messageGuard: MessageSendGuard | undefined = staged ? { ...staged.guard, strictRevision: false } : undefined;
@@ -2608,24 +3152,39 @@ async function sendPaneText(args: SocketArgs, expiresAt?: number, peerRequest = 
     const messageRejected = (reason: string, textWritten = false) => ({
       sent: false as const, reason, confirmed: false, enterWritten: false, textWritten,
       message: reason === "pending_prompt"
-        ? "質問・承認への回答待ちです。対象のターミナルか、ダッシュボードの質問カードから回答してください。"
+        // Grok's and agy's questions make no card.
+        ? antigravity || shownAgent === "grok"
+          ? "質問・承認への回答待ちです。対象のターミナルで回答してください。"
+          : "質問・承認への回答待ちです。対象のターミナルか、ダッシュボードの質問カードから回答してください。"
         : "対象の状態が変わったため送信を止めました。再送せず、対象を確認してください。",
     });
     const imageNames: string[] = [];
+    let kind = staged?.kind;
+    let submitDelay = 0;
+    let submitAfter = staged?.submitAfter ?? 0;
     if (ordinaryMessage) {
       paneMessageDrafts.delete(sessionId);
-      const meta = delegationMetadataStore.getState().metadata[sessionId];
-      const launch = { command: target?.tab.commandArgv?.[0] ?? meta?.processTitle ?? "",
-        agentKind: target?.tab.agentKind ?? meta?.agentKind, agentId: target?.tab.agentId,
-        launchEnv: target?.tab.launchEnv };
-      const agentTarget = resolveComposerTarget(launch) !== "shell";
+      // agy has no transcript to verify against, so the native guard only fences it.
+      const agentTarget = !antigravity && resolveComposerTarget(launch) !== "shell";
       validateTarget();
       const preparation = await preparePaneMessage(sessionId, agentTarget, guarded);
       if (!preparation?.guard) return messageRejected(preparation?.reason ?? "unknown_session");
       messageGuard = preparation.guard;
-      if ((enter || key === "enter") && textValue.startsWith("\x1b[200~") && textValue.endsWith("\x1b[201~")) {
+      // The tab may still be showing a previous conversation on the same PTY.
+      // Check its binding after the send queue, before writing the first byte.
+      // Explicit null pins an unbound retry to a plain shell. An agent with
+      // no observable conversation ID cannot prove it is still the recipient.
+      if ((args?.expectedAgentSessionId === null && messageGuard.agentMessage && !exited)
+        || (args?.expectedAgentSessionId !== undefined && args.expectedAgentSessionId !== messageGuard.agentSessionId)
+        || (args?.expectedAgentKind !== undefined && args.expectedAgentKind !== messageGuard.agentKind)) {
+        return messageRejected("target_changed");
+      }
+      // What runs now outranks the native metadata, which lags behind a switch of CLIs.
+      kind = exited || antigravity || live?.liveAgentKind ? shownAgent : messageGuard.agentKind ?? shownAgent;
+      const bracketed = textValue.startsWith("\x1b[200~") && textValue.endsWith("\x1b[201~");
+      if (kind === "codex" && messageGuard.agentMessage && !bracketed) submitDelay = codexSubmitDelay(textValue);
+      if ((enter || key === "enter") && bracketed) {
         // Grok and other TUIs accept the same paste bytes, but not Claude's image markers.
-        const kind = messageGuard.agentKind ?? resolveComposerAgentLabelKind(launch);
         if (kind === "claude" || kind === "claude-codex") {
           const lines = textValue.slice(6, -6).split(/\r?\n/);
           for (let i = lines.length - 1; i >= 0 && IMAGE_PATH_LINE.test(lines[i]); i--) {
@@ -2639,22 +3198,77 @@ async function sendPaneText(args: SocketArgs, expiresAt?: number, peerRequest = 
         || messageGuard.inputRevision !== expectedInputRevision)) return messageRejected("stale_expectations");
     }
     if (staged && staged.tabId !== target?.tab.id) return messageRejected("target_changed");
-    let textWritten = false;
+    // Keep enough time for the normal echo budget, the Enter IPC and its
+    // confirmation. A progressing paste can still run longer than estimated.
+    const bodyBy = submitDelay && replyBy !== undefined
+      ? replyBy - Math.max(CODEX_PASTE_FALLBACK_MS, submitDelay) - 2_000 : undefined;
+    if (bodyBy !== undefined && requestedAt >= bodyBy) {
+      return { sent: false as const, reason: "text_too_long", confirmed: false, textWritten: false, enterWritten: false,
+        message: "文が長いため、時間内に送り切れません。文は書き込んでいません。短く分けるか、ファイルに保存して場所を伝えてください。" };
+    }
+    if (bodyBy !== undefined && Date.now() >= bodyBy) return deadlineResult();
+    let waitedForStartup = false;
+    let continuations = staged?.continuations ?? 0;
     const writeBytes = async (data: string, revision?: number) => {
-      if (messageGuard) {
-        try { validateTarget(); } catch {
+      let rejected: Awaited<ReturnType<typeof writePaneBytes>>;
+      while (true) {
+        if (messageGuard) {
+          try {
+            validateTarget();
+            if (submitAfter && revision === messageGuard.inputRevision + 1) {
+              // Even a timed-out paste must not select an item. Check again
+              // after a native refusal, since refreshing the guard can block.
+              const { rows } = await readPaneSnapshot(sessionId, preferHeadless);
+              if (codexMenuSelected(rows, submittedText)) return messageRejected("pending_prompt", true);
+              validateTarget();
+            }
+          } catch {
+            return messageRejected("target_changed", textWritten);
+          }
+        }
+        if (bodyBy !== undefined && !textWritten && Date.now() >= bodyBy) {
+          return waitedForStartup ? startupTimeout() : deadlineResult();
+        }
+        if (replyBy !== undefined && Date.now() >= replyBy) return deadlineResult();
+        try {
+          writing = true;
+          rejected = await writePaneBytes(sessionId, data, args, revision, validateTarget, messageGuard);
+          writing = false;
+          if (!rejected && messageGuard && revision === messageGuard.inputRevision + 1) enterWritten = true;
+        } catch (error) {
+          if (!messageGuard) throw error;
+          return { sessionId, ok: false, confirmed: false, attempts: 1, outcome: "unknown", reason: "write_unconfirmed",
+            textWritten, enterWritten: null, writeMayHaveOccurred: true,
+            message: "入力を書き込んだ可能性があります。再送せず、対象の状態を確認してください。" };
+        }
+        // Both refusals precede queue admission. Staged Enter relaxes
+        // strictRevision, so also check the original caller's expectations.
+        if (!rejected || (rejected.reason !== "attention_id" && rejected.reason !== "target_changed")
+          || !messageGuard?.agentMessage || guarded || staged?.guard.strictRevision
+          || continuations >= MAX_MESSAGE_CONTINUATIONS) break;
+        continuations++;
+        try { validateTarget(); } catch { return messageRejected("target_changed", textWritten); }
+        const fresh = await preparePaneMessage(sessionId, true).catch(() => null);
+        if (!fresh?.guard) return messageRejected(fresh?.reason ?? rejected.reason, textWritten);
+        if (!sameMessageTarget(messageGuard, fresh.guard, rejected.reason === "target_changed")) {
           return messageRejected("target_changed", textWritten);
         }
+        if (fresh.guard.inputRevision !== revision) {
+          return messageRejected(staged ? "stale_staged_draft" : "input_revision", textWritten);
+        }
+        // Keep the original source offset and base input revision for both Enter and verification.
+        // A conversation first identified now has neither; Enter is still unwritten,
+        // so the fresh send time cannot admit an earlier input.
+        messageGuard = { ...messageGuard, attentionId: fresh.guard.attentionId,
+          agentKind: fresh.guard.agentKind, agentSessionId: fresh.guard.agentSessionId,
+          agentPid: fresh.guard.agentPid, agentStartedAt: fresh.guard.agentStartedAt,
+          firstRecordAfter: messageGuard.source ? messageGuard.firstRecordAfter
+            : messageGuard.firstRecordAfter ?? fresh.guard.firstRecordAfter };
       }
-      let rejected: Awaited<ReturnType<typeof writePaneBytes>>;
-      try { rejected = await writePaneBytes(sessionId, data, args, revision, validateTarget, messageGuard); }
-      catch (error) {
-        if (!messageGuard) throw error;
-        return { sessionId, ok: false, confirmed: false, attempts: 1, outcome: "unknown", reason: "write_unconfirmed",
-          textWritten, enterWritten: null, writeMayHaveOccurred: true,
-          message: "入力を書き込んだ可能性があります。再送せず、対象の状態を確認してください。" };
+      if (!rejected && messageGuard && revision === messageGuard.inputRevision) {
+        textWritten = true;
+        if (submitDelay) submitAfter = performance.now() + submitDelay;
       }
-      if (!rejected && messageGuard && revision === messageGuard.inputRevision) textWritten = true;
       if (rejected && messageGuard) {
         const reason = staged && (rejected.reason === "input_revision"
           || rejected.reason.startsWith("PTY_INPUT_REVISION_CONFLICT:")) ? "stale_staged_draft" : rejected.reason;
@@ -2664,12 +3278,57 @@ async function sendPaneText(args: SocketArgs, expiresAt?: number, peerRequest = 
     };
     const keyBytes = key === null ? "\r" : SEND_KEY_BYTES[key];
     const bytes = textValue.length + (enter || key !== null ? keyBytes.length : 0);
+    // A retained background xterm can be mounted and parsed but stop consuming
+    // live output. Choose the owner's backend before the first snapshot and keep
+    // that source for echo and Enter, so switching readers cannot confirm a send.
+    const verificationState = useWorkspaceListStore.getState();
+    const preferHeadless = peerRequest && peerPaneNeedsHeadlessRead(
+      sessionId, verificationState.workspaces, verificationState.activeWorkspaceId,
+    );
+    // The PTY accepts writes while PowerShell is still launching Codex. A
+    // terminal query can advance inputRevision before the first conversation.
+    // After waiting, renew the input revision only on the same empty editor.
+    let ready: PaneSnapshot | undefined;
+    if (submitDelay && messageGuard && (!messageGuard.inputRevision || messageGuard.agentSessionId === null)) {
+      try {
+        const snapshot = await waitForCodexInput(sessionId, preferHeadless, validateTarget, bodyBy ?? expiresAt);
+        if (!snapshot) return startupTimeout();
+        ready = snapshot;
+        if (snapshot.waited) {
+          waitedForStartup = true;
+          validateTarget();
+          const fresh = await preparePaneMessage(sessionId, true, guarded);
+          if (!fresh?.guard) return messageRejected(fresh?.reason ?? "unknown_session");
+          const next = fresh.guard;
+          if (!next.agentMessage || (next.agentKind != null && next.agentKind !== "codex")
+            || (!sameMessageTarget(messageGuard, next) && !sameMessageTarget(messageGuard, next, true))) {
+            return messageRejected("target_changed");
+          }
+          if (guarded && (next.attentionId !== expectedAttentionId || next.sessionRevision !== expectedSessionRevision
+            || next.inputRevision !== expectedInputRevision)) return messageRejected("stale_expectations");
+          ready = await readPaneSnapshot(sessionId, preferHeadless);
+          validateTarget();
+          // An unknown future layout permits the stable-screen fallback, but
+          // cannot prove a changed input revision was just a terminal reply.
+          if (!codexInputReady(ready.rows) && (codexInputReady(snapshot.rows) || ready.text !== snapshot.text
+            || next.inputRevision !== messageGuard.inputRevision)) return messageRejected("input_revision");
+          messageGuard = next;
+        }
+        // Nothing was typed into this terminal yet: what the editor shows is Codex's own hint.
+        if (messageGuard.inputRevision && ready.rows?.some(row => row.trimStart().startsWith("›"))
+          && !/^(?:Ask Codex(?: to do anything)?)?$/.test(codexPrompt(ready.rows))) {
+          return { ...messageRejected("input_revision"), message: "Codex の入力欄に文があります。端末を確認してください。" };
+        }
+      } catch {
+        return messageRejected("target_changed");
+      }
+    }
     if (!enter && key === null) {
       const rejected = await writeBytes(textValue, messageGuard?.inputRevision ?? expectedInputRevision);
       if (rejected) return rejected;
       if (messageGuard?.agentMessage) {
         if (paneMessageDrafts.size >= 128) paneMessageDrafts.delete(paneMessageDrafts.keys().next().value!);
-        paneMessageDrafts.set(sessionId, { guard: messageGuard, text: textValue, tabId: target?.tab.id });
+        paneMessageDrafts.set(sessionId, { guard: messageGuard, text: textValue, tabId: target?.tab.id, submitAfter, continuations, kind });
       }
       return {
         sessionId,
@@ -2679,16 +3338,9 @@ async function sendPaneText(args: SocketArgs, expiresAt?: number, peerRequest = 
       };
     }
 
-    // A retained background xterm can be mounted and parsed but stop consuming
-    // live output. Choose the owner's backend before the first snapshot and keep
-    // that source for echo and Enter, so switching readers cannot confirm a send.
-    const verificationState = useWorkspaceListStore.getState();
-    const preferHeadless = peerRequest && peerPaneNeedsHeadlessRead(
-      sessionId, verificationState.workspaces, verificationState.activeWorkspaceId,
-    );
     const imageDeadline = imageNames.length ? Math.min(Date.now() + IMAGE_PASTE_TIMEOUT_MS,
       (expiresAt ?? Infinity) - IMAGE_PASTE_PEER_RESERVE_MS) : undefined;
-    let beforeText = await readPaneSnapshot(sessionId, preferHeadless, imageDeadline);
+    let beforeText = ready ?? await readPaneSnapshot(sessionId, preferHeadless, imageDeadline);
     if (imageDeadline !== undefined) {
       for (let retry = 0; retry < 2 && beforeText.text === null; retry++) {
         if (Date.now() + SEND_CONFIRM_POLL_MS >= imageDeadline) break;
@@ -2700,9 +3352,18 @@ async function sendPaneText(args: SocketArgs, expiresAt?: number, peerRequest = 
     let beforeEnter = beforeText.text;
     let canConfirm = beforeEnter !== null;
     let targetMounted = beforeText.targetMounted;
+    // A bound Codex session can lose even the prompt marker during a
+    // view switch. Keep observing until the editor is readable again.
+    const watchPrompt = !!submitDelay && !codexEndsInImage(textValue)
+      && (ready ? codexInputReady(ready.rows)
+        : !!messageGuard?.agentSessionId || !!beforeText.rows?.some(row => row.trimStart().startsWith("›")));
     if (textValue) {
       const rejected = await writeBytes(textValue, messageGuard?.inputRevision ?? expectedInputRevision);
       if (rejected) return rejected;
+    }
+    // Streaming output can move indefinitely or briefly freeze during a
+    // redraw. A readable Codex editor has its own completion signal.
+    if (textValue && !watchPrompt) {
       const settled = await waitForTypedTextToSettle(sessionId, beforeText, preferHeadless, imageNames, imageDeadline);
       if (settled.imageTimeout) imageNotice = {
         reason: "image_load_unconfirmed",
@@ -2716,13 +3377,33 @@ async function sendPaneText(args: SocketArgs, expiresAt?: number, peerRequest = 
     let inputRevision = messageGuard?.inputRevision ?? expectedInputRevision;
     if ((guarded || messageGuard) && (textValue || staged)) inputRevision = inputRevision === undefined ? undefined : inputRevision + 1;
 
-    if (messageGuard?.agentMessage) {
+    if (messageGuard?.agentMessage && !exited && !antigravity) {
+      // Count echo polling and time between staged writes towards the same delay.
+      const before = staged ? "" : codexPrompt(beforeText.rows);
+      if (submitAfter && (!watchPrompt || submittedText.length >= CODEX_LONG_PASTE)) {
+        await waitForCodexSubmit(sessionId, submittedText, submitAfter, before, preferHeadless, expiresAt);
+      }
+      const sawText = !!submitAfter && await codexEchoBeforeEnter(
+        sessionId, submittedText, before, preferHeadless, submitAfter, watchPrompt, expiresAt,
+      );
       const rejected = await writeBytes(keyBytes, inputRevision);
       if (rejected) return rejected;
+      const submittedAt = Date.now();
       paneMessageDrafts.delete(sessionId);
       recordRecentInputText(sessionId, submittedText);
       noteTurnSubmit(sessionId, turnLabelFrom(submittedText));
       clearTurnDraft(sessionId);
+      const submittedKind = kind ?? messageGuard.agentKind;
+      if (submitAfter || submittedKind === "claude" || submittedKind === "claude-codex" || submittedKind === "grok") {
+        const deliveryCheck: DeliveryCheck = { tabId: target?.tab.id, guard: messageGuard, text: submittedText, submittedAt,
+          codex: submitAfter ? { before, sawText, preferHeadless } : undefined };
+        const message = await checkDelivery(deliveryCheck,
+          Math.min(submittedAt + SEND_ENTER_CONFIRM_TIMEOUT_MS, expiresAt ?? Infinity), validateTarget);
+        if (message === null) return { sessionId, bytes, ok: true, confirmed: true, attempts: 1 };
+        return { sessionId, bytes, ok: false, confirmed: false, attempts: 1,
+          enterWritten: true, outcome: "unknown",
+          ...(imageNotice ?? { reason: "submit_unconfirmed", deliveryCheck }) };
+      }
       const polls = Math.ceil(SEND_ENTER_CONFIRM_TIMEOUT_MS / SEND_CONFIRM_POLL_MS);
       for (let poll = 0; poll < polls; poll += 1) {
         await waitForSendConfirmationPoll();
@@ -2734,6 +3415,9 @@ async function sendPaneText(args: SocketArgs, expiresAt?: number, peerRequest = 
         enterWritten: true, outcome: "unknown", reason: "submit_unconfirmed", ...imageNotice };
     }
 
+    // A moving screen says nothing about whether agy took the message.
+    const unverifiable = antigravity && (enter || key === "enter")
+      ? { reason: "delivery_unverifiable", message: AGY_UNVERIFIABLE_MESSAGE } : undefined;
     if (!canConfirm || beforeEnter === null) {
       const rejected = await writeBytes(keyBytes, inputRevision);
       if (rejected) return rejected;
@@ -2752,6 +3436,7 @@ async function sendPaneText(args: SocketArgs, expiresAt?: number, peerRequest = 
         outcome: "unknown",
         reason: unavailableSendReason(targetMounted),
         ...imageNotice,
+        ...unverifiable,
       };
     }
 
@@ -2764,7 +3449,7 @@ async function sendPaneText(args: SocketArgs, expiresAt?: number, peerRequest = 
     }
     const advance = await waitForPaneToAdvance(sessionId, beforeEnter, targetMounted, preferHeadless);
     targetMounted = advance.targetMounted;
-    if (advance.outcome === "advanced") {
+    if (advance.outcome === "advanced" && !unverifiable) {
       return { sessionId, bytes, ok: true, confirmed: true, attempts: 1 };
     }
 
@@ -2779,8 +3464,22 @@ async function sendPaneText(args: SocketArgs, expiresAt?: number, peerRequest = 
       reason: advance.outcome === "unavailable"
         ? unavailableSendReason(targetMounted)
         : "submit_unconfirmed",
+      // An unchanged screen still means the Enter was probably not taken.
+      ...(advance.outcome === "advanced" ? unverifiable : undefined),
     };
   });
+  if (replyBy === undefined) return operation;
+  // Retain the queue slot until the real operation settles. A late completion
+  // cannot resume submission, even if it was waiting on another tab or an IPC.
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<ReturnType<typeof deadlineResult>>(resolve => {
+    timer = setTimeout(() => {
+      expired = true;
+      resolve(deadlineResult());
+    }, Math.max(0, replyBy - Date.now()));
+  });
+  try { return await Promise.race([operation, timeout]); }
+  finally { clearTimeout(timer); }
 }
 
 async function readPane(args: SocketArgs, peerRequest = false) {
@@ -3111,12 +3810,14 @@ async function runSocketLayoutOperation<T>(dispatch: () => Promise<T>): Promise<
 export async function handleSocketCommand(
   cmd: string, args: SocketArgs,
   execution?: Pick<PeerSocketCommandRequest, "context" | "expiresAt" | "preflightOnly">,
+  socketDeadline?: number,
 ): Promise<unknown> {
   const dispatch = async (): Promise<unknown> => {
     const context = execution
       ? { ...execution.context, deadline: Math.min(execution.context.deadline, execution.expiresAt) }
       : webPaneCommandContext(cmd);
     if (!execution) {
+      if (socketDeadline !== undefined) context.deadline = Math.min(context.deadline, socketDeadline);
       const routed = await routeSocketCommand(cmd, args, context);
       if (routed) return routed.result;
     }
@@ -3303,7 +4004,8 @@ export async function handleSocketCommand(
       case "pane.rename_tab":
         return renameTab(args);
       case "pane.send_text":
-        return sendPaneText(args, execution?.expiresAt, execution !== undefined);
+        return sendPaneText(args, execution || socketDeadline !== undefined ? context.deadline : undefined,
+          !!execution, context.receivedAt);
       case "pane.read":
         return readPane(args, execution !== undefined);
       case "pane.screen":
@@ -3342,6 +4044,7 @@ export async function handleSocketCommand(
         throw new Error(`Unknown socket command: ${cmd}`);
     }
   };
+  if (!execution && cmd === "pane.send_text") return withDeliveryCheck(await dispatch());
   return isSocketLayoutMutation(cmd)
     ? runSocketLayoutOperation(dispatch)
     : dispatch();

@@ -1,5 +1,5 @@
 import { buildMentionCandidates, type MentionMenuCandidate } from "../../lib/mentionModel";
-import { resolveDisplayState, type DashboardCardModel, type DashboardDisplayState } from "./dashboardModel";
+import { isAgentCard, resolveDisplayState, type DashboardCardModel, type DashboardDisplayState } from "./dashboardModel";
 import { stateLabels } from "./stateLabels";
 
 export function unavailableMentionReason(target: DashboardCardModel): string | null {
@@ -23,7 +23,7 @@ export function buildDashboardMentionCandidates(targets: readonly DashboardCardM
       sessionId: target.tab.sessionId,
       label: target.label,
       workspaceName: target.workspace.name,
-      statusLabel: stateLabels(displayState, target.agentKind !== "none").tooltip,
+      statusLabel: stateLabels(displayState, isAgentCard(target)).tooltip,
       isWorking: stateLabels(displayState).activity === "working",
     };
   });

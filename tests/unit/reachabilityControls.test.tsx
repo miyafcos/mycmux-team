@@ -16,6 +16,7 @@ import { TERMINAL_SEARCH_EVENT } from "../../src/components/terminal/XTermWrappe
 import { useSessionAttentionStore } from "../../src/stores/sessionAttentionStore";
 import ToastHost from "../../src/components/common/ToastHost";
 import CrsmPalette from "../../src/components/CommandPalette/CrsmPalette";
+import { cancelAppConfirmations, confirm } from "../../src/lib/appConfirmation";
 import { paneToolbarStrings, terminalPaneStrings, toastStrings, resumeStrings } from "../../src/components/workspace/terminalPaneStrings";
 import { useWorkspaceListStore, useWorkspaceLayoutStore, usePaneMetadataStore, useUiStore } from "../../src/stores/workspaceStore";
 import { useSettingsStore } from "../../src/stores/settingsStore";
@@ -155,6 +156,40 @@ describe("reachability controls", () => {
     await click(button(terminalPaneStrings.paneActions));
     await act(async () => { document.body.dispatchEvent(new MouseEvent("mousedown", { bubbles: true })); });
     expect(host.querySelector("[role='menu']")).toBeNull();
+  });
+
+  it.each(["", "first"])("leaves Escape to a confirmation above the palette with query %j", async query => {
+    const close = vi.fn();
+    await act(async () => root.render(<CrsmPalette open onClose={close} />));
+    const input = host.querySelector("input")!;
+    if (query) {
+      await act(async () => {
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, query);
+        input.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+    }
+    expect(input.value).toBe(query);
+    const answer = confirm("Test confirmation");
+    try {
+      const cancel = host.querySelector("[data-cmux-app-confirmation] button")!;
+      expect(document.activeElement).toBe(cancel);
+      cancel.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", isComposing: true, bubbles: true }));
+      expect(document.activeElement).toBe(cancel);
+      await key("Escape");
+      await expect(answer).resolves.toBe(false);
+      expect(close).not.toHaveBeenCalled();
+      expect(input.value).toBe(query);
+      expect(document.activeElement).toBe(input);
+      if (query) {
+        await key("Escape");
+        expect(input.value).toBe("");
+        expect(close).not.toHaveBeenCalled();
+      }
+      await key("Escape");
+      expect(close).toHaveBeenCalledOnce();
+    } finally {
+      cancelAppConfirmations();
+    }
   });
 
   it("reachability #3 Tab reaches kind radios, arrows select kinds, Shift+Tab returns to search", async () => {

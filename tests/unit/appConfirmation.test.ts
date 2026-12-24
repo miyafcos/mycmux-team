@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 const native = vi.hoisted(() => ({
-  show: vi.fn(async () => {}), setFocus: vi.fn(async () => {}),
+  show: vi.fn(async () => {}), setFocus: vi.fn(async () => {}), unminimize: vi.fn(async () => {}),
   close: null as null | ((event: { preventDefault: () => void }) => void),
   destroyed: null as null | (() => void), unlisten: vi.fn(),
   listen: vi.fn(), once: vi.fn(),
@@ -71,6 +71,13 @@ describe("app confirmation state", () => {
     expect(preventDefault).not.toHaveBeenCalled();
     await Promise.resolve();
     expect(native.unlisten).toHaveBeenCalledTimes(2);
+  });
+  it.each([[true, 1], [undefined, 0]])("brings a minimized window back only for a question about closing it (%s)", async (restoreWindow, times) => {
+    vi.stubGlobal("__TAURI_INTERNALS__", {});
+    const answer = confirm("Question", { restoreWindow });
+    expect(native.unminimize).toHaveBeenCalledTimes(times);
+    buttons()[0].click();
+    await expect(answer).resolves.toBe(false);
   });
   it("does not wait for a hung show API before displaying or cancelling", async () => {
     vi.stubGlobal("__TAURI_INTERNALS__", {});

@@ -466,6 +466,16 @@ try {
     Enable-UpdaterArtifacts
     Write-Host "updater 成果物の有効化: PASS"
 
+    # The phone server and its private Python are bundled into the installer.
+    # Fails (and stops the release) while the Python SHA-256 is not pinned in
+    # scripts/fetch_pocket_bundle.py -- see that file before the first release
+    # that carries it.
+    Write-Stage "ポケットのサーバーと Python を取得"
+    # Clear what an earlier run (for example a Mac build in this folder) left, so only this target ships.
+    Invoke-NativeVisible -FilePath "python" -Arguments @("scripts/fetch_pocket_bundle.py", "--clean") -Label "python scripts/fetch_pocket_bundle.py --clean"
+    Invoke-NativeVisible -FilePath "python" -Arguments @("scripts/fetch_pocket_bundle.py", "--target", "windows-x64") -Label "python scripts/fetch_pocket_bundle.py --target windows-x64"
+    Write-Host "ポケットの同梱物の取得: PASS"
+
     Initialize-MsvcEnvironment
     Write-Stage "mycmux をビルド・署名"
     $previousPrivateKey = $env:TAURI_SIGNING_PRIVATE_KEY

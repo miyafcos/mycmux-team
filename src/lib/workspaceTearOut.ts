@@ -66,7 +66,7 @@ export async function tearOutWorkspaceToNewWindow(
 
 /** Transport used only by the common move executor. */
 export async function performWorkspaceWindowMove(
-  request: PaneMoveRequest<WindowMoveDestination>, execution: PaneMoveExecution, options: PaneMoveOptions,
+  request: PaneMoveRequest<WindowMoveDestination>, execution: PaneMoveExecution, options: PaneMoveOptions & { splitFrom?: DetachedPaneOrigin },
 ): Promise<PaneMoveResult> {
   if (request.source.kind !== "workspace") return execution.result("refused", "invalid_destination");
   const workspaceId = request.source.workspaceId;
@@ -78,7 +78,7 @@ export async function performWorkspaceWindowMove(
   const serialized = toTransferConfig(workspace);
   const config = placement.detachedFrom
     ? detachedWorkspaceConfig(serialized, placement.detachedFrom)
-    : serialized;
+    : options.splitFrom ? { ...serialized, detached: false, detached_from: options.splitFrom } : serialized;
   if (!config || config.panes.length === 0) return execution.result("refused", "not_transferable");
 
 

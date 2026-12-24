@@ -14,6 +14,9 @@ export const APPROVAL_PATTERNS: readonly RegExp[] = [
   /^\s*(?:[\u276F\u203A\u25B6>]\s*)?\d+\.\s*(?:yes|no)\b/i, // Explicit yes/no choice.
   /\(y\/n\)\s*[?:]?\s*$/i, // Trailing interactive y/n prompt.
   /\[y\/N\]\s*$/, // Shell-style default-no prompt.
+  // Folder trust. Grok: "Do you trust the contents of this directory?"; agy: the
+  // same about "this project", or "Trust this folder?"; Codex 0.177.4: the latter.
+  /^\s*(?:\u2502\s*)?(?:do you trust the contents of this (?:directory|project)|trust this folder)\?/i,
 ] as const;
 
 // Scan lines for an approval pattern. Returns a 1-based pattern index or 0.

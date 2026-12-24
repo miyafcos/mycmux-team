@@ -944,8 +944,10 @@ async fn handle_connection(
                         if cmd == "agent.capabilities" {
                             let adapters = app.state::<crate::codex_app_server::CodexAppServerState>();
                             let dsh = app.state::<crate::dsh_acp::DshAcpState>();
+                            let conversation = app.try_state::<crate::agent_wire::Trial>()
+                                .map(|trial| crate::agent_wire::conversation_declaration(&trial)).unwrap_or_default();
                             let response = SocketResponse {
-                                id, result: Some(agent_capabilities_payload(crate::agent_adapters::snapshot(&adapters, &dsh).await)), error: None,
+                                id, result: Some(agent_capabilities_payload(crate::agent_adapters::snapshot(&adapters, &dsh, conversation).await)), error: None,
                             };
                             let _ = write_json_line(&mut writer, &response).await;
                             continue;
@@ -1100,7 +1102,7 @@ async fn issue_hook_capability(app: &AppHandle, id: usize, args: &Value) -> Sock
     }
 }
 
-fn pane_id_from_terminal_session(session_id: &str) -> Option<String> {
+pub(crate) fn pane_id_from_terminal_session(session_id: &str) -> Option<String> {
     let value = session_id.strip_prefix("pty-")?;
     if value.len() != 36 * 3 + 2 {
         return None;

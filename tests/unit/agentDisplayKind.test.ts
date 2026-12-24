@@ -96,7 +96,7 @@ describe("resolveDisplayAgentKind", () => {
 
 describe("LAUNCH_TARGET_DISPLAY_KINDS", () => {
   it("declares the launcher targets that carry no session kind", () => {
-    expect(LAUNCH_TARGET_DISPLAY_KINDS).toEqual({ agy: "antigravity", hermes: "hermes", omp: "omp", cursor: "cursor" });
+    expect(LAUNCH_TARGET_DISPLAY_KINDS).toEqual({ agy: "antigravity", "agy-resume": "antigravity", hermes: "hermes", omp: "omp", cursor: "cursor" });
   });
 });
 

@@ -2,6 +2,8 @@ import { useEffect, useState } from "react";
 import { getVersion } from "@tauri-apps/api/app";
 import { invoke } from "@tauri-apps/api/core";
 import bundledFontLicense from "../../../assets/fonts/OFL.txt?raw";
+// C3f1 step 10 (DESIGN-C3 §8.3): bundled into the page, and so into the exe, like the font licence.
+import thirdPartyNotices from "../../../../THIRD_PARTY_NOTICES.md?raw";
 import { trialUpdateFixture } from "../../../lib/agentWireProduct";
 import { runUpdateCheck, type UpdatePhase } from "../../../lib/forcedAutoUpdater";
 import { hasWindowRole, useWindowRole } from "../../../lib/windowContext";
@@ -146,6 +148,33 @@ export function AppInfoTab() {
             }}
           >
             {bundledFontLicense}
+          </pre>
+        </details>
+      </section>
+
+      <section style={{ marginTop: 20 }}>
+        <div style={sectionHeadingStyle}>{appInfoSettingsStrings.thirdPartyHeading}</div>
+        <details style={{ fontSize: 12, color: "var(--cmux-text)" }}>
+          <summary style={{ cursor: "pointer" }}>
+            {appInfoSettingsStrings.thirdPartySummary}
+          </summary>
+          <pre
+            style={{
+              maxHeight: 240,
+              overflow: "auto",
+              marginTop: 12,
+              padding: 12,
+              border: "1px solid var(--cmux-border)",
+              borderRadius: 6,
+              background: "var(--cmux-bg)",
+              fontFamily: "var(--cmux-font-mono)",
+              fontSize: 11,
+              lineHeight: 1.5,
+              whiteSpace: "pre-wrap",
+              overflowWrap: "anywhere",
+            }}
+          >
+            {thirdPartyNotices}
           </pre>
         </details>
       </section>

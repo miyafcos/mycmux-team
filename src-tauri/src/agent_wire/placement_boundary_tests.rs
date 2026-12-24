@@ -78,8 +78,23 @@ fn delayed_publication_in_same_document_cannot_commit_or_reach_superseded_recipi
     let document = registry.issue_wire_document("main").unwrap();
     publish(&registry, "First", document, 1);
     let old_subscription = current(&registry, document);
-    publish(&registry, "Third", document, 3);
+    let mut third = fragment("Third");
+    third.workspaces[0]["panes"][0]["tabs"].as_array_mut().unwrap()
+        .push(json!({"tab_id":"test-tab-2", "session_id":"test-pty-2", "type":"terminal"}));
+    registry.publish_wire_document_fragment(third.clone(), third, None, document, 3).unwrap();
     assert_eq!(stale_attempt(&registry, document, 2, old_subscription), (0, 0));
     assert_ne!(current(&registry, document), old_subscription);
+    assert_eq!(registry.fragment("main").unwrap().workspaces[0]["name"], "Third");
+}
+
+#[test]
+fn a_renamed_workspace_keeps_its_recipient_but_not_a_delayed_publication() {
+    let (_runtime, registry) = registry();
+    let document = registry.issue_wire_document("main").unwrap();
+    publish(&registry, "First", document, 1);
+    let subscription = current(&registry, document);
+    publish(&registry, "Third", document, 3);
+    assert_eq!(stale_attempt(&registry, document, 2, subscription), (0, 1));
+    assert_eq!(current(&registry, document), subscription);
     assert_eq!(registry.fragment("main").unwrap().workspaces[0]["name"], "Third");
 }

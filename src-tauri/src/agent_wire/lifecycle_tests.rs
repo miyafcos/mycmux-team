@@ -1,3 +1,4 @@
+use super::slots::{AgentKind, SessionId};
 use super::{store, Coordinator, Lifecycle, Trial};
 
 const STOP_UNCONFIRMED: &str = "trial_conversation_stop_unconfirmed";
@@ -13,13 +14,13 @@ pub(super) fn boot() -> (tempfile::TempDir, Coordinator) {
 #[test]
 fn c2bf_close_account_switch_preserves_generation_on_pre_apply_refusal() {
     let (_runtime, coordinator) = boot();
-    let account = || coordinator.lock().store.as_ref().unwrap().view().unwrap().account;
+    let account = || coordinator.lock().store.as_ref().unwrap().view().unwrap().accounts.codex.account;
     let original = account();
     let changes = std::cell::Cell::new(0);
     let run = |result| {
-        let mut lease = Lifecycle::acquire(&coordinator).unwrap();
+        let mut lease = Lifecycle::acquire_for(&coordinator, Some(AgentKind::Codex)).unwrap();
         lease.record_switch_intent().unwrap();
-        lease.finish_switch(result, || changes.set(changes.get() + 1))
+        lease.finish_switch(result, |_| changes.set(changes.get() + 1))
     };
     for code in [
         crate::cli_accounts::ERR_PROFILE_NOT_FOUND,
@@ -36,13 +37,13 @@ fn c2bf_close_account_switch_preserves_generation_on_pre_apply_refusal() {
     }
     assert_eq!(run(Ok("synthetic success")), Ok("synthetic success"));
     assert_ne!(account(), original);
-    assert!(!coordinator.lock().store.as_ref().unwrap().view().unwrap().account_switch_uncertain);
+    assert!(!coordinator.lock().store.as_ref().unwrap().view().unwrap().accounts.codex.switch_uncertain);
     let switched = account();
     let uncertain = crate::cli_accounts::ERR_RESTORE_FAILED;
     assert_eq!(run(Err(uncertain.into())), Err(uncertain.into()));
     assert_ne!(account(), switched);
     assert_eq!(changes.get(), 2);
-    assert!(coordinator.lock().store.as_ref().unwrap().view().unwrap().account_switch_uncertain);
+    assert!(coordinator.lock().store.as_ref().unwrap().view().unwrap().accounts.codex.switch_uncertain);
 }
 
 #[test]
@@ -56,13 +57,13 @@ fn c2b_acceptance_recorded_child_blocks_without_changing_its_ledger() {
             let mut state = coordinator.lock();
             let ledger = state.store.as_mut().unwrap();
             ledger.edit(|data| {
-                data.child = Some(store::ChildIntent {
+                data.set_codex_child(Some(store::ChildIntent {
                     operation: uuid::Uuid::new_v4(),
                     generation: uuid::Uuid::new_v4(),
                     phase,
                     targets,
                     boot_session: None,
-                });
+                }));
                 Ok(())
             }).unwrap();
             ledger.directory().join("ledger.json")
@@ -119,13 +120,13 @@ fn c2b_acceptance_implicit_exit_obeys_the_child_hold() {
     {
         let mut state = on.lock();
         state.store.as_mut().unwrap().edit(|data| {
-            data.child = Some(store::ChildIntent {
+            data.set_codex_child(Some(store::ChildIntent {
                 operation: uuid::Uuid::new_v4(),
                 generation: uuid::Uuid::new_v4(),
                 phase: store::Phase::Spawning,
                 targets: Vec::new(),
                 boot_session: None,
-            });
+            }));
             Ok(())
         }).unwrap();
     }
@@ -140,7 +141,7 @@ fn c2b_acceptance_implicit_exit_obeys_the_child_hold() {
     let rejected = super::lifecycle::reserve_for_implicit_exit(None, || Lifecycle::acquire(&on).map(Some));
     assert_eq!(rejected.err().as_deref(), Some(STOP_UNCONFIRMED));
     assert_eq!(super::lifecycle::blocked_message(STOP_UNCONFIRMED),
-        "試用中の Codex の停止を確認できないため、操作を保留しました。");
+        "Codex の会話が止まったことを確認できないため、先に進めません。少し待ってから、もう一度お試しください。直らない時は、PC を再起動してください。");
 }
 
 #[path = "durable.rs"]
@@ -190,7 +191,7 @@ fn seed_waiting(coordinator: &Coordinator, identity: ProcessIdentity) -> (Uuid, 
     let mut conversations = Vec::new();
     {
         let mut state = coordinator.lock();
-        let account = state.store.as_ref().unwrap().view().unwrap().account;
+        let account = state.store.as_ref().unwrap().view().unwrap().accounts.codex.account;
         for (window, workspace) in [("main", "fixture-a"), ("mycmux-w1", "fixture-b")] {
             let place = Place { workspace_id: workspace.into(), pane_id: "fixture-pane".into() };
             let layout = WindowFragment {
@@ -206,16 +207,17 @@ fn seed_waiting(coordinator: &Coordinator, identity: ProcessIdentity) -> (Uuid, 
             let (tab, thread) = (Uuid::new_v4(), Uuid::new_v4());
             bindings.push((tab, thread, window.into(), revision));
             conversations.push(store::Conversation {
-                tab, thread: Some(thread), allocation: Uuid::new_v4(), account, place,
+                codex_home: None,
+                tab, agent: AgentKind::Codex, session: Some(SessionId::Codex(thread)), allocation: Uuid::new_v4(), account, place,
                 cwd: "fixture-cwd".into(), preferences: Default::default(), draft: String::new(), archived: false,
             });
         }
         state.store.as_mut().unwrap().edit(|data| {
-            data.child = Some(store::ChildIntent {
+            data.set_codex_child(Some(store::ChildIntent {
                 operation: Uuid::new_v4(), generation, boot_session: None,
                 phase: store::Phase::Observed { pid: identity.pid, birth: identity.birth },
                 targets: bindings.iter().map(|(tab, _, _, _)| *tab).collect(),
-            });
+            }));
             data.conversations.extend(conversations.into_iter().map(|record| (record.tab, record)));
             Ok(())
         }).unwrap();
@@ -315,7 +317,7 @@ async fn c2b_acceptance_shared_stop_releases_only_after_confirmation_and_group_p
         let state = coordinator.lock();
         assert!(state.lifecycle.is_some());
         let data = state.store.as_ref().unwrap().view().unwrap();
-        assert!(data.child.is_none());
+        assert!(data.codex_child().is_none());
         assert_eq!(data.conversations.len(), 2);
         calls.push(call);
         lease
@@ -362,7 +364,7 @@ async fn c2b_acceptance_shared_stop_checks_cancel_move_activity_and_deadline_bef
         };
         assert_eq!(source.calls, ["confirm"], "{what}");
         assert_eq!(result.err().as_deref(), Some(expected), "{what}");
-        assert!(coordinator.lock().store.as_ref().unwrap().view().unwrap().child.is_some());
+        assert!(coordinator.lock().store.as_ref().unwrap().view().unwrap().codex_child().is_some());
     }
 }
 
@@ -389,4 +391,35 @@ async fn c2b_acceptance_shared_stop_keeps_the_record_for_incomplete_or_foreign_p
         assert_eq!(std::fs::read(path).unwrap(), before);
         assert!(coordinator.lock().lifecycle.is_none());
     }
+}
+
+#[tokio::test]
+async fn c3g_review_r2_a_turn_under_way_holds_with_a_code_that_waiting_ends() {
+    // Review SA2-07: this boot's own Codex child with a turn under way holds with a code the automatic
+    // switch waits on. Back to Ready, the same reservation goes on to the confirmation. A connection that
+    // lost its frames is not waited for.
+    const WAITING: &str = "trial_conversation_stop_waiting_codex";
+    let (runtime, coordinator) = boot();
+    let (tab, _transport) = seed_waiting(&coordinator, ProcessIdentity { pid: 123, birth: 456 });
+    let operation = coordinator.begin_fixture_turn(tab);
+    let mut source = IsolatedSource {
+        confirm: |_: &Scope| false,
+        child: None, observer: Recovery::open(&runtime.path().join("observed-group.json")).unwrap(),
+        reply: GroupReply::Sealed, calls: Vec::new(),
+    };
+    let held = Lifecycle::acquire_with(&coordinator, Some(&mut source), CONFIRM_WINDOW);
+    assert_eq!(held.err().as_deref(), Some(WAITING));
+    assert!(source.calls.is_empty(), "{:?}", source.calls);
+    assert!(coordinator.lock().lifecycle.is_none());
+    assert_eq!(super::lifecycle::blocked_message(WAITING),
+        "Codex の会話が応答中・返答待ち・準備中のどれかのため、中止しました。終わってから、もう一度お試しください。");
+    coordinator.end_fixture_turn(tab, operation);
+    let result = Lifecycle::acquire_with(&coordinator, Some(&mut source), CONFIRM_WINDOW);
+    assert_eq!(source.calls, ["confirm"], "past the hold, to the confirmation");
+    assert_eq!(result.err().as_deref(), Some("trial_lifecycle_cancelled"));
+
+    coordinator.begin_fixture_turn(tab);
+    coordinator.mark_fixture_uncertain();
+    let held = Lifecycle::acquire_with(&coordinator, Some(&mut source), CONFIRM_WINDOW);
+    assert_eq!(held.err().as_deref(), Some(STOP_UNCONFIRMED));
 }

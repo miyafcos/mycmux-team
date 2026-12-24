@@ -155,6 +155,136 @@ pub fn parse_chunk(text: &str, fallback_session: &str) -> ChunkData {
     data
 }
 
+/// What a summary prompt quotes from one Grok session.
+#[derive(Debug, Default)]
+pub struct GrokMaterial {
+    pub user: Vec<String>,
+    pub errors: Vec<String>,
+    pub assistant_last: Option<String>,
+}
+
+/// A message still being streamed.
+struct OpenMessage {
+    by_user: bool,
+    prompt: Option<String>,
+    text: String,
+}
+
+/// Quote the instructions, failed tools and last reply of `session_id`. A line
+/// still being written does not parse and is left out, as for the other CLIs.
+pub fn extract_material(text: &str, session_id: &str) -> GrokMaterial {
+    let mut material = GrokMaterial::default();
+    let mut open: Option<OpenMessage> = None;
+    let mut call_names: HashMap<String, String> = HashMap::new();
+    let mut finished: HashSet<String> = HashSet::new();
+    let mut seen_errors: HashSet<String> = HashSet::new();
+
+    for line in text.lines() {
+        let Ok(value) = serde_json::from_str::<Value>(line.trim()) else {
+            continue;
+        };
+        let params = value.get("params").unwrap_or(&Value::Null);
+        if params
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .is_some_and(|id| id != session_id)
+        {
+            continue;
+        }
+        let update = params.get("update").unwrap_or(&Value::Null);
+        let update_type = update
+            .get("sessionUpdate")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        match update_type {
+            "user_message_chunk" | "agent_message_chunk" => {
+                let by_user = update_type == "user_message_chunk";
+                let Some(chunk) = update.pointer("/content/text").and_then(Value::as_str) else {
+                    continue;
+                };
+                let update_meta = update.get("_meta").unwrap_or(&Value::Null);
+                let outer_meta = params.get("_meta").unwrap_or(&Value::Null);
+                // The same identity the live view folds chunks by.
+                let prompt = by_user
+                    .then(|| prompt_index_key(update_meta))
+                    .flatten()
+                    .or_else(|| prompt_id(update, update_meta, outer_meta));
+                match &mut open {
+                    // Two instructions with no prompt identity are not proven to be one.
+                    Some(message)
+                        if message.by_user == by_user
+                            && message.prompt == prompt
+                            && (prompt.is_some() || !by_user) =>
+                    {
+                        message.text.push_str(chunk);
+                    }
+                    _ => {
+                        let next = OpenMessage {
+                            by_user,
+                            prompt,
+                            text: chunk.to_string(),
+                        };
+                        close_message(&mut material, open.replace(next));
+                    }
+                }
+            }
+            "tool_call" => {
+                // A tool between two chunks ends the message they would fold into.
+                close_message(&mut material, open.take());
+                if let Some(call_id) = update.get("toolCallId").and_then(Value::as_str) {
+                    let raw_input = update.get("rawInput").unwrap_or(&Value::Null);
+                    call_names
+                        .entry(call_id.to_string())
+                        .or_insert_with(|| tool_name(update, raw_input));
+                }
+            }
+            "tool_call_update" => {
+                let Some(call_id) = update.get("toolCallId").and_then(Value::as_str) else {
+                    continue;
+                };
+                let raw_output = update.get("rawOutput").unwrap_or(&Value::Null);
+                if let Some(name) = output_tool_name(raw_output) {
+                    call_names.insert(call_id.to_string(), name.to_string());
+                }
+                let status = update.get("status").and_then(Value::as_str).unwrap_or("");
+                if !is_terminal_status(status) {
+                    continue;
+                }
+                close_message(&mut material, open.take());
+                if !finished.insert(call_id.to_string()) || !tool_failed(status, raw_output) {
+                    continue;
+                }
+                let name = call_names.get(call_id).map_or("unknown", String::as_str);
+                let error = match failure_text(update) {
+                    Some(detail) => format!("{name}: {detail}"),
+                    None => name.to_string(),
+                };
+                if seen_errors.insert(error.clone()) {
+                    material.errors.push(error);
+                }
+            }
+            _ => {}
+        }
+    }
+    close_message(&mut material, open);
+    material
+}
+
+fn close_message(material: &mut GrokMaterial, message: Option<OpenMessage>) {
+    let Some(message) = message else {
+        return;
+    };
+    let text = message.text.trim();
+    if text.is_empty() {
+        return;
+    }
+    if !message.by_user {
+        material.assistant_last = Some(text.to_string());
+    } else if !is_internal_marker(text) {
+        material.user.push(text.to_string());
+    }
+}
+
 fn handle_turn_completed(
     session: &mut SessionChunk,
     update: &Value,
@@ -249,12 +379,8 @@ fn handle_tool_update(
         return;
     };
     let raw_output = update.get("rawOutput").unwrap_or(&Value::Null);
-    if let Some(name) = raw_output
-        .get("name")
-        .and_then(Value::as_str)
-        .filter(|name| !name.trim().is_empty())
-    {
-        let name = name.trim().to_string();
+    if let Some(name) = output_tool_name(raw_output) {
+        let name = name.to_string();
         call_names.insert(call_id.to_string(), name.clone());
         if let Some(tool) = session
             .tools
@@ -270,24 +396,74 @@ fn handle_tool_update(
     }
 
     let status = update.get("status").and_then(Value::as_str).unwrap_or("");
-    let terminal = matches!(status, "completed" | "failed" | "error" | "cancelled");
-    if !terminal || !seen_tool_results.insert(call_id.to_string()) {
+    if !is_terminal_status(status) || !seen_tool_results.insert(call_id.to_string()) {
         return;
     }
-    let is_error = matches!(status, "failed" | "error" | "cancelled")
-        || raw_output
-            .get("is_error")
-            .and_then(Value::as_bool)
-            .unwrap_or(false)
-        || raw_output.get("error").is_some();
     session.results.push(ResultRow {
         call_id: call_id.to_string(),
         ts,
-        is_error,
+        is_error: tool_failed(status, raw_output),
         chars: value_chars(raw_output),
         name: call_names.get(call_id).cloned(),
     });
     session.ends_on_tool = false;
+}
+
+fn output_tool_name(raw_output: &Value) -> Option<&str> {
+    raw_output
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+}
+
+fn is_terminal_status(status: &str) -> bool {
+    matches!(status, "completed" | "failed" | "error" | "cancelled")
+}
+
+fn tool_failed(status: &str, raw_output: &Value) -> bool {
+    matches!(status, "failed" | "error" | "cancelled")
+        || raw_output
+            .get("is_error")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        || raw_output.get("error").is_some()
+}
+
+fn failure_text(update: &Value) -> Option<String> {
+    let raw_output = update.get("rawOutput");
+    raw_output
+        .and_then(|output| output.get("error"))
+        .and_then(readable_text)
+        .or_else(|| raw_output.and_then(readable_text))
+        .or_else(|| update.get("content").and_then(readable_text))
+}
+
+/// The readable part of a tool's output, in whichever of Grok's shapes it has.
+fn readable_text(value: &Value) -> Option<String> {
+    let text = match value {
+        Value::String(text) => text.trim().to_string(),
+        Value::Array(items) => items
+            .iter()
+            .filter_map(readable_text)
+            .collect::<Vec<_>>()
+            .join("\n"),
+        Value::Object(map) => {
+            return [
+                "text",
+                "content_concise",
+                "content",
+                "output",
+                "message",
+                "FileContent",
+                "raw_output",
+            ]
+            .iter()
+            .find_map(|key| map.get(*key).and_then(readable_text));
+        }
+        _ => return None,
+    };
+    (!text.is_empty()).then_some(text)
 }
 
 fn record_tool_side_effects(

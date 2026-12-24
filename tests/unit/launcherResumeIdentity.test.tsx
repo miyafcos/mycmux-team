@@ -184,6 +184,24 @@ describe("K5: 履歴の行は種類と ID の組で引く", () => {
   });
 });
 
+describe("Codex の連携が働いていないときの再開", () => {
+  it.each([["disabled", 1], ["needs-repair", 1], ["installed", 0]] as const)("状態が %s のときの知らせは %i 件", async (state, notices) => {
+    const base = mocks.invoke.getMockImplementation()!;
+    mocks.invoke.mockImplementation(async (command: string) => command === "agent_hooks_status"
+      ? { version: 2, providers: [{ provider: "codex", enabled: state !== "disabled", state }] }
+      : base(command));
+    sessionsForList = [session("codex", SHARED_ID, "CODEX-WITH-MESSAGES", true)];
+    const addSpy = vi.spyOn(useWorkspaceLayoutStore.getState(), "addTabToPaneWithOptions").mockImplementation(() => {});
+    await render(<LauncherPane workspaceId="ws-1" paneId="pane-1" tabId="tab-1" sessionId="s-1" isActive={false} />);
+    await vi.waitFor(() => expect(host.textContent).toContain("CODEX-WITH-MESSAGES"));
+    await act(async () => { rowWith("CODEX-WITH-MESSAGES").click(); });
+
+    expect(addSpy).toHaveBeenCalledTimes(1);
+    await vi.waitFor(() => expect(mocks.invoke.mock.calls.some(([command]) => command === "agent_hooks_status")).toBe(true));
+    expect(toast.useToastStore.getState().toasts.filter(({ message }) => message.includes("見分けられません"))).toHaveLength(notices);
+  });
+});
+
 describe("K8: 保存された設定を読めないときの再開", () => {
   const BROKEN_SETTINGS = '{"version":7,"state":{"agentServiceVisibility":{"claude":tr';
 

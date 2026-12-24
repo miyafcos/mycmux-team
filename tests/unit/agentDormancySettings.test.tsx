@@ -13,7 +13,8 @@ vi.mock("../../src/lib/autonomyBridge", () => ({
 }));
 import { AutomationTab } from "../../src/components/settings/tabs/AutomationTab";
 import { AgentDormancyCandidates } from "../../src/components/layout/AgentDormancyCandidates";
-import { DEFAULT_DORMANCY_PRESSURE_SETTINGS } from "../../src/lib/agentDormancy";
+import { DEFAULT_DORMANCY_PRESSURE_SETTINGS, resolveDormantResumeIdentity } from "../../src/lib/agentDormancy";
+import type { PaneTab } from "../../src/types";
 import { useSettingsStore } from "../../src/stores/settingsStore";
 import { AGENT_DORMANCY_REVIEW_EVENT, useAgentDormancyStore } from "../../src/stores/agentDormancyStore";
 
@@ -50,6 +51,13 @@ it.each([7, 10])("shows the saved check interval for a custom watch setting", as
 });
 
 describe("pressure dormancy settings and review", () => {
+  it("says that claude-codex, Grok and Gemini sessions are not stopped", async () => {
+    await act(async () => root.render(<AutomationTab />));
+    expect(host.textContent).toContain("claude-codex・Grok・Gemini などほかの種類のセッションは休止しません。");
+    for (const agentKind of ["claude-codex", "grok", "antigravity"] as const) {
+      expect(resolveDormantResumeIdentity({ id: "tab", sessionId: "pty", agentKind, agentSessionId: "saved" } as PaneTab)).toBeNull();
+    }
+  });
   it("shows the time-only fallback when memory cannot be measured", async () => {
     await act(async () => root.render(<AutomationTab />));
     expect(host.textContent).toContain("空きメモリを確認できないため、休止するかどうかは通常の待機時間で判断します。");

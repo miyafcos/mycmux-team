@@ -9,6 +9,7 @@ vi.mock("@tauri-apps/api/core", async (importOriginal) => ({
 import { AccountingNote } from "../../src/components/ailog/AccountingNote";
 import { SessionTable } from "../../src/components/ailog/SessionTable";
 import { __resetAilogStoreForTests, useAilogStore } from "../../src/stores/ailogStore";
+import { useSettingsStore } from "../../src/stores/settingsStore";
 import { type AccountingTotals, type Overview, type SessionRow, type SessionsReport } from "../../src/lib/ailog";
 
 const accounting: AccountingTotals = { costUsd: 0.009, canonicalUsd: 0.006, legacyUsd: 0.003, unresolvedUsd: 0.002, suspectedDuplicateRows: 2, suspectedDuplicateUsd: 0.006, confirmedDuplicateRows: 1, confirmedDuplicateUsd: 0.003, turns: 2 };
@@ -37,6 +38,17 @@ describe("親子の会計表示", () => {
     const detail = renderToStaticMarkup(<AccountingNote accounting={accounting} sessionOnly />);
     expect(detail).toContain("選んだ会話だけの使用量");
     expect(detail).not.toContain("合計には親と子の会話の使用量が含まれます");
+  });
+
+  it("対象の CLI と対象外の Gemini を示し、隠したサービスの名前は出さない", () => {
+    const note = (sessionOnly = false) => renderToStaticMarkup(<AccountingNote accounting={accounting} sessionOnly={sessionOnly} />);
+    useSettingsStore.setState({ agentServiceVisibility: {} });
+    expect(note()).toContain("<div>集計と要約の対象は Claude Code・claude-codex・Codex・Grok の記録です。Gemini (agy) は集計と要約の対象外です。</div>");
+    expect(note(true)).not.toContain("対象外");
+    useSettingsStore.setState({ agentServiceVisibility: { codex: false, agy: false } });
+    expect(note()).toContain("<div>集計と要約の対象は Claude Code・claude-codex・Grok の記録です。</div>");
+    expect(note()).not.toContain("Gemini");
+    useSettingsStore.setState({ agentServiceVisibility: {} });
   });
 
   it("親子行を表示してもページ件数は1組のまま", () => {

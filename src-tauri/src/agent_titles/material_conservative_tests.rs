@@ -275,6 +275,55 @@ fn save_core_audit(variable: &str, rows: &[Value]) {
 }
 
 #[test]
+fn fix5_world_state_native_naming_keeps_initial_and_current_instructions() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("task.jsonl");
+    let task = "{\"type\":\"event_msg\",\"payload\":{\"type\":\"user_message\",\"message\":\"動画を編集する\"}}\n";
+    let state = format!("{{\"type\":\"world_state\",\"payload\":{{\"data\":\"{}\"}}}}\n", "x".repeat(1_300_000));
+    let mut samples = Vec::new();
+    for n in [1, 2] {
+        let prefix = state.repeat(n);
+        std::fs::write(&path, prefix.clone() + task).unwrap();
+        let until = Instant::now() + Duration::from_secs(10);
+        let mut request = naming_request("codex-large");
+        request.title.agent_kind = "codex".into();
+        let material = material_from_selection(request, read_current(&path, "codex", until));
+        samples.push((prefix.len() as u64, material, read_initial(&path, "codex", until)));
+    }
+    let rows = samples.iter().map(|(_, m, _)| serde_json::to_value(m).unwrap()).collect::<Vec<_>>();
+    save_core_audit("FIX5_WORLD_STATE_MATERIAL", &rows);
+    for (offset, material, initial) in samples {
+        assert!(material.instruction_history_complete);
+        assert_eq!(material.latest_instruction.as_deref(), Some("動画を編集する"));
+        assert_eq!(material.latest_instruction_byte_start, Some(offset));
+        let (initial, source) = initial.unwrap();
+        assert_eq!(initial, "動画を編集する");
+        assert_eq!(source.source_byte_start, offset);
+    }
+}
+
+#[test]
+fn fix5_world_state_native_naming_still_rejects_unverified_lines() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("task.jsonl");
+    let task = "{\"type\":\"event_msg\",\"payload\":{\"type\":\"user_message\",\"message\":\"動画を編集する\"}}\n";
+    let large = "x".repeat(1_300_000);
+    for prefix in [
+        format!("{{\"type\":\"other\",\"payload\":{{\"type\":\"world_state\",\"s\":\"{large}\"}}}}\n"),
+        format!("{{\"payload\":{{\"type\":\"world_state\",\"s\":\"{large}\"}}}}\n"),
+        format!("{{\"type\":\"event_msg\",\"payload\":{{\"type\":\"user_message\",\"message\":\"{large}\"}}}}\n"),
+        format!("{{\"type\":\"world_state\",\"s\":\"{large}\"\n"),
+        "junk\n".to_owned(),
+    ] {
+        std::fs::write(&path, prefix + task).unwrap();
+        let until = Instant::now() + Duration::from_secs(10);
+        let plan = read_current(&path, "codex", until).plan.unwrap();
+        assert!(plan.coverage.source_unknown);
+        assert!(read_initial(&path, "codex", until).is_none());
+    }
+}
+
+#[test]
 fn core_source_holes_do_not_claim_a_complete_instruction() {
     let dir = tempfile::tempdir().unwrap(); let path = dir.path().join("source.jsonl");
     let good = format!("{}\n", user_record(1000, "解説スライドを作る"));

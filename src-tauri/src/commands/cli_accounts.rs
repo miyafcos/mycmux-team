@@ -252,12 +252,12 @@ async fn switch_cli_account_inner(app: AppHandle, provider: CliProvider, profile
         #[cfg(feature = "e2e")]
         if let Some(fixture) = e2e_fixture::active() {
             if provider == CliProvider::Codex && profile_id == e2e_fixture::ACCOUNT_ID {
-                let trial_switch = crate::agent_wire::reserve_codex_switch(&app, provider).await?
+                let trial_switch = crate::agent_wire::reserve_account_switch(&app, provider).await?
                     .ok_or("CLI account switching is disabled while a test profile is active")?;
                 eprintln!("C2C_E2E account_reserved");
                 let result = fixture.switch().map_err(String::from);
-                return trial_switch.finish_switch(result, || {
-                    let _ = app.emit("mycmux://agent-wire-notice", serde_json::json!({ "accountChanged": true }));
+                return trial_switch.finish_switch(result, |agent, uncertain| {
+                    let _ = app.emit("mycmux://agent-wire-notice", serde_json::json!({ "accountChanged": { "agent": agent, "uncertain": uncertain } }));
                 });
             }
         }
@@ -273,7 +273,7 @@ async fn switch_cli_account_inner(app: AppHandle, provider: CliProvider, profile
             prewarm_claude_token(&app, &token).await;
         }
     }
-    let trial_switch = crate::agent_wire::reserve_codex_switch(&app, provider).await?;
+    let trial_switch = crate::agent_wire::reserve_account_switch(&app, provider).await?;
     let switch = move || {
         if api_request {
             cli_accounts::api::switch_resolved(&base, provider, &profile_id)
@@ -292,8 +292,8 @@ async fn switch_cli_account_inner(app: AppHandle, provider: CliProvider, profile
         }
     }
     if let Some(trial_switch) = trial_switch {
-        return trial_switch.finish_switch(result, || {
-            let _ = app.emit("mycmux://agent-wire-notice", serde_json::json!({ "accountChanged": true }));
+        return trial_switch.finish_switch(result, |agent, uncertain| {
+            let _ = app.emit("mycmux://agent-wire-notice", serde_json::json!({ "accountChanged": { "agent": agent, "uncertain": uncertain } }));
         });
     }
     result
@@ -351,12 +351,20 @@ pub async fn switch_gemini_account(
     gemini_refused_in_test_profile()?;
     let base = app_data_dir(&app)?;
     let store = gemini_store().ok_or_else(|| cli_accounts::gemini::ERR_GEMINI_UNSUPPORTED.to_string())?;
+    // The conversation view's Gemini conversations wait for the switch (DESIGN-C3 §3.1).
+    let trial_switch = crate::agent_wire::reserve_gemini_switch(&app).await?;
     let result = run_blocking("gemini account switch", move || {
         cli_accounts::gemini::switch(&base, store.as_ref(), &profile_id)
     }).await;
     match &result {
         Ok(_) => crate::diag::log("[cli_accounts] gemini switch ok"),
         Err(error) => crate::diag::log(&format!("[cli_accounts] gemini switch failed error={error}")),
+    }
+    if let Some(trial_switch) = trial_switch {
+        let outcome = crate::agent_wire::SwitchOutcome::of_gemini(&result);
+        return trial_switch.finish_switch_as(result, outcome, |agent, uncertain| {
+            let _ = app.emit("mycmux://agent-wire-notice", serde_json::json!({ "accountChanged": { "agent": agent, "uncertain": uncertain } }));
+        });
     }
     result
 }

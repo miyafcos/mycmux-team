@@ -39,7 +39,7 @@ function checkPreserved(input: AccountUsageReport): void {
 describe("portable account usage v1 contract", () => {
   it("has a versioned fixed fixture with explicit expected reports", () => {
     expect(fixture.schema_version).toBe(1);
-    expect(fixture.cases).toHaveLength(9);
+    expect(fixture.cases).toHaveLength(10);
   });
 
   it.each(fixture.cases)("matches the explicit fixture and PC projection: $id", ({ input, expected }) => {
@@ -63,10 +63,71 @@ describe("portable account usage v1 contract", () => {
     expect(presentAccountUsage(input)).toMatchObject({ future_report: { value: null } });
   });
 
+  const geminiCall = ["get_account_usage", { apiCommand: "account.usage", geminiOnly: true, afterSwitch: true }] as const;
+
   it.each(["account.usage", "usage"])("dispatches %s through the same projection without new provider requests", async (command) => {
     vi.mocked(invoke).mockReset().mockResolvedValue(fixture.cases[0].input);
     expect(await handleSocketCommand(command, {})).toEqual(fixture.cases[0].expected);
-    expect(invoke).toHaveBeenCalledExactlyOnceWith("get_account_usage", { apiCommand: "account.usage" });
+    // The second call only reads what the Gemini fetcher already has.
+    expect(vi.mocked(invoke).mock.calls).toEqual([["get_account_usage", { apiCommand: "account.usage" }], [...geminiCall]]);
+  });
+
+  it("adds the cached Gemini row to the full list, and nothing when there is none", async () => {
+    const claude = { ...fixture.cases[0].input.accounts[0], fetched_at: "2026-12-09T01:00:00Z" };
+    const gemini = { ...claude, provider: "gemini" as const, profile_id: "live:gemini", five_hour: null, seven_day: null,
+      model_windows: [{ key: "Gemini 7d", window: { pct: 10, resets_at: "" } }] };
+    const report = (accounts: (typeof claude)[]) => ({ generated_at: "2026-12-09T01:02:00Z", accounts });
+    const answer = (cached: () => Promise<unknown>) => vi.mocked(invoke).mockReset().mockImplementation(async (_command, args) =>
+      (args as { geminiOnly?: boolean }).geminiOnly ? cached() : report([claude]));
+    const providers = async () => (await handleSocketCommand("account.usage", { brief: true }) as { lines: string[] })
+      .lines.map((line) => line.split(" ")[0]);
+
+    answer(async () => report([gemini]));
+    expect(await providers()).toEqual(["claude", "gemini"]);
+    answer(async () => report([]));
+    expect(await providers()).toEqual(["claude"]);
+    answer(async () => { throw new Error("unavailable"); });
+    expect(await providers()).toEqual(["claude"]);
+  });
+
+  it("never offers the signed-in Gemini login as a switch candidate", async () => {
+    const claude = { ...fixture.cases[0].input.accounts[0], is_active: false,
+      five_hour: { pct: 10, resets_at: null }, seven_day: null };
+    const gemini = { ...claude, provider: "gemini" as const, profile_id: "live:gemini", five_hour: null, seven_day: null,
+      model_windows: [{ key: "Gemini 7d", window: { pct: 10, resets_at: "" } }] };
+    vi.mocked(invoke).mockReset().mockImplementation(async (_command, args) => ({
+      generated_at: "2026-12-09T01:02:00Z",
+      accounts: [(args as { geminiOnly?: boolean }).geminiOnly ? gemini : claude],
+    }));
+    const reply = await handleSocketCommand("account.usage", {}) as ReturnType<typeof presentAccountUsage>;
+    expect(reply.availability_groups.map((group) => [group.id, group.profile_ids])).toEqual([
+      ["active", ["live:gemini"]],
+      ["available", [claude.profile_id]],
+    ]);
+  });
+
+  it("names agy's four limits in brief output and numbers any other window", async () => {
+    const window = { pct: 5, resets_at: "" };
+    const report = { generated_at: "2026-12-09T01:00:00Z", accounts: [{
+      ...fixture.cases[0].input.accounts[0], provider: "gemini", fetched_at: "2026-12-09T01:00:00Z",
+      model_windows: ["Gemini 7d", "Gemini 5h", "Claude 7d", "Claude 5h", "private descriptor"].map((key) => ({ key, window })),
+    }] };
+    vi.mocked(invoke).mockReset().mockResolvedValue(report);
+    expect(await handleSocketCommand("account.usage", { provider: "gemini", brief: true })).toEqual({
+      lines: ["gemini #1 gemini-7d=5%/? gemini-5h=5%/? claude-7d=5%/? claude-5h=5%/? w5=5%/? age=0m"],
+    });
+  });
+
+  it("reports Grok's weekly total in brief output, not a product's share", async () => {
+    const report = { generated_at: "2026-12-09T01:00:00Z", accounts: [{
+      ...fixture.cases[0].input.accounts[0], provider: "grok", fetched_at: "2026-12-09T01:00:00Z",
+      five_hour: null, seven_day: { pct: 64, resets_at: null },
+      model_windows: [{ key: "GrokBuild", window: { pct: 58, resets_at: "" } }],
+    }] };
+    vi.mocked(invoke).mockReset().mockResolvedValue(report);
+    expect(await handleSocketCommand("account.usage", { provider: "grok", brief: true })).toEqual({
+      lines: ["grok #1 7d=64%/? age=0m"],
+    });
   });
 
   it("uses the cached Gemini route and keeps private fields out of brief output", async () => {

@@ -46,6 +46,7 @@ import { usesNativePaneShell } from "./lib/tearout/feature";
 import { detachedWorkspaceForWindow } from "./lib/detachedPane";
 import ErrorBoundary, { AppFontScope } from "./components/common/ErrorBoundary";
 import ToastHost from "./components/common/ToastHost";
+import ClosingNotice from "./components/common/ClosingNotice";
 import { initDefaultShell } from "./lib/agents";
 import { isSavepointTransferPath, receiveSavepointTransfer } from "./lib/savepointTransfer";
 import { useToastStore } from "./stores/toastStore";
@@ -522,6 +523,7 @@ function App() {
                 <AppShell uiVariant={uiVariant} />
               </Suspense>}
           <ToastHost />
+          <ClosingNotice />
           <TearoutSourceGap />
         </ErrorBoundary>
         {startupMaskVisible && (

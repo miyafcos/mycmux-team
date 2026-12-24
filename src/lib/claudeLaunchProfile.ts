@@ -36,7 +36,8 @@ export function collabEfforts(cli: string, models: readonly string[] = [], local
   if (cli === "codex" && localCodexModels?.length
     && models.some(model => !localCodexModels.some(({ value }) => value === model))) return [];
   const entry = getCatalogEntry(cli);
-  return getLaunchEfforts(entry).filter((effort) => models.every((model) => getLaunchEfforts(entry, model, cli === "codex" ? localCodexModels : undefined).includes(effort)));
+  // An agy collaborator takes its effort as an instruction, not as a launch flag beside the id.
+  return getLaunchEfforts(entry).filter((effort) => models.every((model) => getLaunchEfforts(entry, cli === "agy" ? undefined : model, cli === "codex" ? localCodexModels : undefined).includes(effort)));
 }
 
 function unknownModel(models: string[] | undefined, catalog: ModelChoices): boolean {

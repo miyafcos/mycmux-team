@@ -1,4 +1,4 @@
-use super::{chunk, message_text, records, valid_session, Evidence, TitleRequest};
+use super::{message_text, records, valid_session, Evidence, TitleRequest};
 use std::path::{Path, PathBuf};
 fn find(root: &Path, suffix: &str, depth: usize) -> Option<PathBuf> {
     if !crate::agent_home_roots::record_path_allowed(root) { return None; }
@@ -38,7 +38,9 @@ pub(super) fn locate_in_roots(roots: &[crate::agent_home_roots::RecordRoot], ses
 }
 pub(super) fn locate(request: &TitleRequest) -> Option<PathBuf> { locate_result(request).ok().flatten() }
 pub(super) fn read(path: &Path) -> Evidence {
-    let head = chunk(path, 4 * 1024 * 1024, false).unwrap_or_default();
+    let head = std::fs::metadata(path).ok().and_then(|meta|
+        crate::livebrief::world_state::Window::codex(path, "agent_titles", meta.len(), 4 * 1024 * 1024, false).ok()
+    ).map(|window| window.bytes).unwrap_or_default();
     let prompt = records(&head)
         .filter(|r| r["type"] == "response_item" && r["payload"]["role"] == "user")
         .filter_map(|r| message_text(&r["payload"]))

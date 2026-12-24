@@ -127,6 +127,23 @@ def test_claude_cmd_restores_msys_environment(
     assert rest == ["HOOK_OK", "SHELL_ALIVE"]
 
 
+@pytest.mark.skipif(os.name != "nt", reason="Git Bash and cmd.exe")
+@pytest.mark.parametrize("name", ["MSYS2_ARG_CONV_EXCL", "MSYS2_ENV_CONV_EXCL"])
+@pytest.mark.parametrize("value", ["private-marker\r", "private-marker\nsecond"])
+def test_claude_cmd_explains_multiline_msys_exclusion(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str, value: str,
+) -> None:
+    monkeypatch.delenv("MSYS2_ARG_CONV_EXCL", raising=False)
+    monkeypatch.delenv("MSYS2_ENV_CONV_EXCL", raising=False)
+    monkeypatch.setenv(name, value)
+    command = 'cmd.exe() { echo CMD_RAN; }; __mycmux_run_claude_cmd mock.cmd --model test; echo "STATUS=$?"'
+    result = run_launcher(tmp_path, "bash", command)
+    assert result.stdout.splitlines() == ["STATUS=2", "SHELL_ALIVE"]
+    assert name in result.stderr
+    assert "1 行にしてください" in result.stderr
+    assert "private-marker" not in result.stderr
+
+
 def test_command_resolves_the_integrated_claude_function(tmp_path: Path, engine: str) -> None:
     if engine == "bash":
         command = (

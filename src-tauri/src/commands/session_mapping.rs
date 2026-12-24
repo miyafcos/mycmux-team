@@ -482,7 +482,7 @@ mod mapping_read_worker {
     pub fn read_agent_session_mappings(session_ids: Vec<String>, manager: &crate::pty::manager::SessionManager) -> HashMap<String, AgentSessionMapping> {
         session_ids.into_iter().filter_map(|pane| {
             let identity = manager.trusted_agent_identity(&pane).map(|identity| (identity.kind, identity.session_id))
-                .or_else(|| manager.requested_conversation(&pane));
+                .or_else(|| manager.current_requested_conversation(&pane));
             identity.map(|(kind, id)| (pane, AgentSessionMapping { agent_kind: Some(kind), session_id: id, hook_confirmed: false }))
         }).collect()
     }
@@ -505,6 +505,20 @@ mod tests {
         #[cfg(unix)]
         let file = std::fs::File::open(dir).unwrap();
         file.set_modified(modified).unwrap();
+    }
+
+    #[test]
+    fn a_left_launch_conversation_is_no_longer_the_tabs_history() {
+        let manager = crate::pty::manager::SessionManager::new();
+        manager.install_fixture_owner("pty", 0, std::time::Duration::ZERO, crate::pty::monitor::new_metadata_store());
+        manager.remember_requested_conversation("pty", "claude-codex", "old");
+        let read = || super::mapping_read_worker::read_agent_session_mappings(vec!["pty".to_string()], &manager);
+        manager.leave_requested_conversation("pty", "another");
+        assert_eq!(read().get("pty").map(|mapping| mapping.session_id.as_str()), Some("old"));
+        manager.leave_requested_conversation("pty", "old");
+        manager.remember_requested_conversation("pty", "claude-codex", "old");
+        assert!(read().is_empty());
+        assert!(manager.requested_conversation("pty").is_some(), "the launch is still known");
     }
 
     #[test]

@@ -188,6 +188,12 @@ impl Evidence {
     }
 }
 
+/// Names one aborted Codex turn, for the rollout reader that sees the abort and
+/// for the hook worker that raised the same turn's approval request.
+pub(crate) fn codex_abort_id(conversation_id: &str, turn_id: &str) -> String {
+    format!("codex:{conversation_id}:{turn_id}:aborted")
+}
+
 pub fn unix_epoch_millis() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)

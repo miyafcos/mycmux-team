@@ -6,8 +6,9 @@ import { useLauncherDirsStore } from "../stores/launcherDirsStore";
 import type { Pane, PaneTab, Workspace } from "../types";
 import type { GroupingScan } from "../components/layout/tabGrouping";
 import { paneRegistry } from "./paneEvidence";
-import { readAutoNameScan, liveNamingBinding, liveNamingMaterialSignature, namingScanStillCurrent } from "./autoNameEvidence";
-import { createAutoNamePolicy, isAutomaticNameTarget } from "./autoNamePolicy";
+import { readAutoNameScan, isRecordlessTab, liveNamingBinding, liveNamingMaterialSignature, namingScanStillCurrent } from "./autoNameEvidence";
+import { createAutoNamePolicy, isAutomaticNameTarget, UNKNOWN_AUTO_NAME } from "./autoNamePolicy";
+import { isRecordlessAgentKind } from "./agentDisplayKind";
 import { useLiveBriefStore } from "../stores/liveBriefStore";
 import { aggregateWorkspaceName, createAutoWorkspaceNamePolicy, type WorkspaceNameSummary } from "./autoWorkspaceNaming";
 import { useAutoNameRuntimeStore, isPaneNameHeld, isWorkspaceNameHeld, pruneNamingRuntime } from "../stores/autoNameRuntimeStore";
@@ -88,7 +89,7 @@ function defaultDependencies(): AutoPaneNamingDependencies {
       workspacePolicy.prune(workspaceIds);
       pruneNamingRuntime(workspaceIds, new Set(current.workspaces.flatMap(w => w.panes.flatMap(p => p.tabs.map(t => t.id)))));
       for (const workspace of current.workspaces) {
-        const summary = aggregateWorkspaceName(workspace, meanings, liveNamingBinding);
+        const summary = aggregateWorkspaceName(workspace, meanings, liveNamingBinding, isRecordlessTab);
         descriptions.set(workspace.id, summary.description); summaries.set(workspace.id, summary);
         if (!useSettingsStore.getState().autoWorkspaceNamingEnabled || isWorkspaceNameHeld(workspace.id, summary.key)) continue;
         const name = workspacePolicy.candidate(workspace, summary);
@@ -98,7 +99,7 @@ function defaultDependencies(): AutoPaneNamingDependencies {
         const summary = summaries.get(workspace.id), runtime = useAutoNameRuntimeStore.getState();
         return !!summary && useSettingsStore.getState().autoWorkspaceNamingEnabled && workspace.status !== "stopped"
           && (runtime.invalidatedWorkspaces.get(workspace.id) ?? 0) <= revision
-          && summary.key === aggregateWorkspaceName(workspace, currentMeanings([workspace]), liveNamingBinding).key
+          && summary.key === aggregateWorkspaceName(workspace, currentMeanings([workspace]), liveNamingBinding, isRecordlessTab).key
           && !isWorkspaceNameHeld(workspace.id, summary.key);
       });
       for (const id of applied) workspacePolicy.committed(id, summaries.get(id)!);
@@ -188,9 +189,17 @@ export function createAutoPaneNamingScheduler(deps: AutoPaneNamingDependencies =
         const evidence = scanned.get(tab.id); const identity = identities.tabs.get(tab.id);
         if (!deps.enabled() || !evidence || !identity || evidence.sessionId !== tab.sessionId || evidence.label !== (tab.label ?? "")
           || evidence.labelSource !== tab.labelSource || !isAutomaticNameTarget(tab)
-          || (deps.bindingMatches && !deps.bindingMatches(evidence, tab, pane))
-          || ((scan as Partial<AutoNameScan>).naming && !namingScanStillCurrent(scan as AutoNameScan, evidence))
           || evidence.workspaceId !== workspace.id || evidence.paneId !== pane.id) continue;
+        // A placeholder given to the shell before such a CLI started would stay for good:
+        // the live overlay has no kind for it, so the binding below never matches again.
+        const recordless = isRecordlessAgentKind(evidence.agentKind);
+        if (recordless && tab.displayNameSource === "auto" && tab.displayName?.startsWith(UNKNOWN_AUTO_NAME)) {
+          deps.setDisplayName(workspace.id, pane.id, tab.id, undefined);
+          continue;
+        }
+        if ((deps.bindingMatches && !deps.bindingMatches(evidence, tab, pane))
+          || ((scan as Partial<AutoNameScan>).naming && !namingScanStillCurrent(scan as AutoNameScan, evidence))
+          || (recordless && identity.displayName?.startsWith(UNKNOWN_AUTO_NAME))) continue;
         // No material means leave the visible name unchanged.
         if (identity.displayName !== null && tab.displayName !== identity.displayName)
           deps.setDisplayName(workspace.id, pane.id, tab.id, identity.displayName);

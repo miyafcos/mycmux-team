@@ -56,7 +56,7 @@ metadata:
    `python <resolved-mycmux-agent-cli> spawn --target claude --prompt-file <spec> --label <slug> --cwd <作業フォルダ> --no-activate`
    — 既定は裏ペイン。この CLI は親の協働の指定を子へ渡さない (mycmux の対応待ち) ので、spec の頭の「協働の指定」に親の指定 (`MYCMUX_COLLAB` の値をそのまま。無ければ「指定なし」) と、利用者の名指しがあれば原文と日時を写す。子はそれを自分の指定として扱う (利用者が「子では使わない」と言った便は「指定なし」・2026-12-11 `model-routing-current.md` の頭の節)。`--split` は利用者の指定 or AskUserQuestion 承認後のみ足す。spawn / spawn-tab はどちらも `--no-activate` を付け、`--activate` は付けない (前面を奪うと戻せない)。`~/.codex/hooks.json` が、作業に進んだ最後の Codex の席より新しいときは、量の席の前に 1 席で hook の信頼を通す (references/dispatch-guide.md「Codex の hook の信頼の画面」)。
    応答 JSON を台帳に記録
-3. **台帳記録**: `scripts/dispatch_ledger.py append --slug <YYMMDD-名前> --status open --json '<spawn応答+dir/cwd>'`
+3. **台帳記録**: `scripts/dispatch_ledger.py append --slug <YYMMDD-名前> --status open --json '<spawn応答+dir/cwd/target>'` (target は起動した CLI: spawn の `--target`、ペインを手で立てたときは `codex` などの CLI 名。子の会話の記録を取り違えないために要る)
    (手書き `>>` 追記は禁止 — パス中の `\` で行が壊れる。slug は日付必須・キーは snake)
 3a. **ゴールと会話 ID の記録**: この skill のコマンド例の `python3` は、macOS/Linux ではそのまま実行する。Windows PowerShell で `python3` が使えないときは `py -3` に読み替える (`"$HOME/..."` の引用と `-X utf8` はそのまま使える)。spawn の台帳記録直後、ゴールが分かっていれば `python3 -X utf8 "$HOME/.claude/skills/session-dispatch/scripts/dispatch_ledger.py" bind --slug <slug> --tab-session-id <tab_session_id> --goal-id <ゴールの ID>` を1回実行する。
    3b の watcher を起動してから、子の起動を画面か `status` で確かめ、spawn から60秒以上たってから `python3 -X utf8 "$HOME/.claude/skills/session-dispatch/scripts/dispatch_ledger.py" bind --slug <slug> --tab-session-id <tab_session_id> --find-session` を実行する。

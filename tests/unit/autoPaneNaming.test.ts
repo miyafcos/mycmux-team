@@ -3,6 +3,7 @@ import { createAutoPaneNamingScheduler, AUTO_PANE_NAMING_INTERVAL_MS, buildAutoP
 import { identitiesForScan } from "../../src/lib/paneEvidence";
 import { buildLocalGroupingScan } from "../../src/components/layout/groupingLocalPlan";
 import type { Workspace } from "../../src/types";
+import { UNKNOWN_AUTO_NAME } from "../../src/lib/autoNamePolicy";
 import { useAiSettingsStore } from "../../src/stores/aiSettingsStore";
 import { useSettingsStore } from "../../src/stores/settingsStore";
 const schedulers: ReturnType<typeof createAutoPaneNamingScheduler>[] = [];
@@ -142,4 +143,15 @@ it("keeps an explicit recovered name while both automatic flags remain off", asy
   h.notify(); await h.scheduler.runNow();
   expect(h.workspaces[0].panes[0].tabs[0].displayName).toBe("方程式の解説スライド制作");
   expect(h.deps.scan).not.toHaveBeenCalled();
+});
+it("clears a shell's placeholder once agy runs in that tab", async () => {
+  const h = await setup();
+  const tab = h.workspaces[0].panes[0].tabs[0];
+  tab.displayName = UNKNOWN_AUTO_NAME; tab.displayNameSource = "auto";
+  h.scan.tabs[0].agentKind = "antigravity";
+  // The live overlay has no agy kind, so the binding check rejects the tab.
+  Object.assign(h.deps, { bindingMatches: (evidence: { agentKind: string }) => evidence.agentKind !== "antigravity" });
+  await h.scheduler.runNow(); await h.scheduler.runNow();
+  expect(tab.displayName).toBeUndefined();
+  expect(h.workspaces[1].panes[0].tabs[0].displayName).toBe("Task two");
 });

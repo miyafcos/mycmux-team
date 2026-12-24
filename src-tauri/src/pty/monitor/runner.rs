@@ -30,6 +30,7 @@ pub fn start_monitor(
         // `confirm_agent_session_switch`.
         let mut pending_agent_session_switches: HashMap<String, PendingSessionSwitch> =
             HashMap::new();
+        let mut successor_watches: HashMap<String, SuccessorWatch> = HashMap::new();
         let mut last_output_evidence_at: HashMap<String, u64> = HashMap::new();
         let mut session_epochs: HashMap<String, u64> = HashMap::new();
         let mut codex_rollout_detector = CodexRolloutDetector::new();
@@ -191,6 +192,7 @@ pub fn start_monitor(
                         last_metadata.remove(&session_id); missing_live_agent_ticks.remove(&session_id);
                         detected_agent_sessions.remove(&session_id); failed_detected_agent_sessions.remove(&session_id);
                         pending_agent_session_switches.remove(&session_id); last_output_evidence_at.remove(&session_id);
+                        successor_watches.remove(&session_id);
                         git_branch_cwd.remove(&session_id); codex_rollout_detector.remove(&session_id);
                     }
                     if let Some(output_at) = last_output_at {
@@ -220,6 +222,9 @@ pub fn start_monitor(
                     let process_name = get_foreground_process_name(&sys, fg_pid);
                     let foreground_agent = find_agent_descendant(&sys, &child_index, shell_pid);
                     pass.detection += detection_started.elapsed();
+                    if let Some((_, agent_pid)) = foreground_agent {
+                        conversation_history.observe_process(&session_id, agent_pid);
+                    }
                     let agent_active = foreground_agent.is_some();
                     if agent_active { owner.publish(|| manager.note_agent_seen(&session_id)); }
                     if let Some((DetectedAgentKind::Codex, agent_pid)) = foreground_agent {
@@ -231,8 +236,28 @@ pub fn start_monitor(
                                 started_at: agent_started_at,
                                 session_epoch,
                             };
-                            let exact_rollout_id =
-                                session_id_from_agent_args(&sys, agent_pid, true);
+                            // A new conversation is not in the arguments at all, and
+                            // its file appears too late for the start time to
+                            // identify it.
+                            let hook_rollout_id = sys.process(agent_pid).and_then(|process| {
+                                identity_snapshot
+                                    .hook_for_process(
+                                        DetectedAgentKind::Codex.display_kind(),
+                                        agent_pid.as_u32(),
+                                        process.start_time(),
+                                    )
+                                    .map(|hook| hook.session_id)
+                            });
+                            let exact_rollout_id = current_codex_conversation(
+                                hook_rollout_id,
+                                last_metadata
+                                    .get(&session_id)
+                                    .filter(|meta| meta.agent_kind.as_deref() == Some("codex"))
+                                    .and_then(|meta| meta.agent_session_id.clone()),
+                                session_id_from_agent_args(&sys, agent_pid, true),
+                                &conversation_history,
+                                &session_id,
+                            );
                             let started = Instant::now();
                             let folder_before = FOLDER_LISTING.get();
                             let evidence = codex_rollout_detector.poll(
@@ -309,6 +334,7 @@ pub fn start_monitor(
                             detected_agent_sessions.remove(&session_id);
                             failed_detected_agent_sessions.remove(&session_id);
                             pending_agent_session_switches.remove(&session_id);
+                            successor_watches.remove(&session_id);
                         }
                     }
                     let detection_started = Instant::now();
@@ -457,6 +483,7 @@ pub fn start_monitor(
                                 ) {
                                     conversation_history.abandon(&session_id, from);
                                     conversation_history.remember(&to.session_id, &session_id);
+                                    manager.leave_requested_conversation(&session_id, from);
                                     let diagnostic = format!(
                                         "[mycmux-diag monitor] agent session rollover pane={session_id} from={from} to={}",
                                         to.session_id
@@ -497,7 +524,8 @@ pub fn start_monitor(
                                 (agent_kind, agent_session_id, claude_session_id)
                             }
                             DetectedAgentKind::Codex => {
-                                let exact = session_id_from_agent_args(&sys, agent_pid, true);
+                                let exact = session_id_from_agent_args(&sys, agent_pid, true)
+                                    .filter(|id| !conversation_history.abandoned(&session_id, id));
                                 let detected = preferred_known_agent_session_id(
                                     exact,
                                     &agent_mappings,
@@ -539,7 +567,55 @@ pub fn start_monitor(
                                     .filter(|candidate| {
                                         !excluded_agent_session_ids.contains(candidate)
                                     });
-                                let agent_session_id = detected.or(previous_same_kind_session);
+                                let mut agent_session_id = detected.or(previous_same_kind_session);
+                                let hooked = sys.process(agent_pid).is_some_and(|process| {
+                                    identity_snapshot
+                                        .hook_for_process(kind.display_kind(), agent_pid.as_u32(), process.start_time())
+                                        .is_some()
+                                });
+                                if let Some(current) = agent_session_id.clone().filter(|_| !hooked) {
+                                    let now = std::time::SystemTime::now();
+                                    let write = codex_rollout_detector
+                                        .rollout_path(&session_id, &current)
+                                        .and_then(|path| transcript_activity.last_write_at(&path, now));
+                                    let mut others = excluded_agent_session_ids.clone();
+                                    others.insert(current.clone());
+                                    let selection = follow_codex_successor(
+                                        &mut pending_agent_session_switches,
+                                        successor_watches.entry(session_id.clone()).or_default(),
+                                        &session_id,
+                                        agent_pid,
+                                        current,
+                                        write,
+                                        agent_min_created,
+                                        now,
+                                        another_codex_in_folder(&sys, shell_pid, &cwd),
+                                        |floor| measure_folder_listing(|| {
+                                            detect_codex_successor_id(&session_id, &cwd, floor, &others)
+                                        }),
+                                    );
+                                    if let (Some(from), Some(to)) =
+                                        (selection.switched_from, selection.attribution)
+                                    {
+                                        conversation_history.abandon(&session_id, &from);
+                                        conversation_history.remember(&to.session_id, &session_id);
+                                        manager.leave_requested_conversation(&session_id, &from);
+                                        let diagnostic = format!(
+                                            "[mycmux-diag monitor] agent session rollover pane={session_id} from={from} to={}",
+                                            to.session_id
+                                        );
+                                        eprintln!("{diagnostic}");
+                                        crate::diag::log(&diagnostic);
+                                        agent_session_id = Some(to.session_id);
+                                        remember_detected_agent_session_id(
+                                            &mut detected_agent_sessions,
+                                            &session_id,
+                                            agent_pid,
+                                            kind,
+                                            &agent_session_id,
+                                        );
+                                    }
+                                }
                                 if let Some(candidate) = agent_session_id.as_ref() {
                                     claimed_agent_session_ids.insert(candidate.clone());
                                 }
@@ -551,7 +627,7 @@ pub fn start_monitor(
                             DetectedAgentKind::Antigravity
                             | DetectedAgentKind::Hermes
                             | DetectedAgentKind::Omp => {
-                                preserved_agent_metadata_fields(previous_metadata)
+                                recordless_agent_metadata_fields(kind, previous_metadata)
                             }
                             DetectedAgentKind::Grok => {
                                 // Grok always launches with an explicit --session-id, so the
@@ -728,13 +804,16 @@ pub fn start_monitor(
                     let canonical_identity = foreground_agent.and_then(|(kind, pid)| {
                         let process = sys.process(pid)?;
                         let hook = identity_snapshot.hook_for_process(kind.display_kind(), pid.as_u32(), process.start_time());
-                        if hook.is_some() { return hook; }
-                        let requested = manager.requested_conversation(&session_id).filter(|(value, _)|
-                            value == kind.display_kind() || (value == "claude-codex" && kind == DetectedAgentKind::Claude));
-                        let id = session_id_from_agent_args(&sys, pid, kind == DetectedAgentKind::Codex)
-                            .or_else(|| requested.as_ref().map(|(_, id)| id.clone()))?;
+                        if let Some(hook) = hook { return Some(hooked_identity(&manager, &session_id, hook)); }
+                        let (saved_kind, id) = launched_conversation(
+                            &manager,
+                            &session_id,
+                            kind,
+                            session_id_from_agent_args(&sys, pid, kind == DetectedAgentKind::Codex),
+                            |id| conversation_history.abandoned(&session_id, id),
+                        )?;
                         Some(crate::pty::manager::TrustedAgentIdentity {
-                            kind: requested.map(|(kind, _)| kind).unwrap_or_else(|| kind.display_kind().to_string()),
+                            kind: saved_kind,
                             session_epoch, session_id: id, agent_pid: pid.as_u32(), agent_started_at: process.start_time(), from_hook: false,
                         })
                     });
@@ -880,6 +959,22 @@ fn monitor_refresh_interval(frontend_visible: bool) -> Duration {
 #[cfg(test)]
 mod tests {
     use super::{monitor_cwd, monitor_refresh_interval, observe_live_agent_kind};
+
+    #[test]
+    fn agy_after_claude_reports_no_claude_conversation() {
+        let mut previous = PtyMetadata::unobserved("pane".into());
+        previous.agent_kind = Some("claude".into());
+        previous.agent_session_id = Some("claude-conversation".into());
+        previous.claude_session_id = Some("claude-conversation".into());
+        assert_eq!(
+            super::super::recordless_agent_metadata_fields(DetectedAgentKind::Antigravity, Some(&previous)),
+            (None, None, None)
+        );
+        assert_eq!(
+            super::super::recordless_agent_metadata_fields(DetectedAgentKind::Hermes, Some(&previous)).1,
+            previous.agent_session_id
+        );
+    }
     use crate::pty::monitor::{detection::DetectedAgentKind, PtyMetadata};
     use std::time::Duration;
 

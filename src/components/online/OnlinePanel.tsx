@@ -43,7 +43,8 @@ import {
 } from "./onlineSavepoints";
 import { PublishProgress } from "./PublishProgress";
 import { useSavepointDragSource } from "../../hooks/useSavepointDragSource";
-import { buildSavepointHandoffLaunchEnv } from "../../lib/savepointHandoff";
+import { buildSavepointHandoffLaunchEnv, type SavepointTargetKind } from "../../lib/savepointHandoff";
+import { useAgentServiceVisibility } from "../../hooks/useAgentServiceVisibility";
 import { beginLayoutOperation } from "../../lib/layoutQuit";
 import {
   chooseAndReceiveSavepointTransfer,
@@ -132,6 +133,7 @@ export default function OnlinePanel({ workspaceId, paneId }: OnlinePanelProps) {
   const [localSessionsCollapsed, setLocalSessionsCollapsed] = useState<boolean>(readLocalSessionsCollapsed);
   const loadGenerationRef = useRef(0);
   const { beginPointerDrag, shouldSuppressClick } = useSavepointDragSource();
+  const serviceVisible = useAgentServiceVisibility();
   const addPaneToWorkspaceWithOptions = useWorkspaceLayoutStore(
     (state) => state.addPaneToWorkspaceWithOptions,
   );
@@ -308,7 +310,7 @@ export default function OnlinePanel({ workspaceId, paneId }: OnlinePanelProps) {
 
   const handoffSummary = useCallback(async (
     entry: OnlineSavepointEntry,
-    targetKind: "claude" | "codex",
+    targetKind: SavepointTargetKind,
   ) => {
     const finish = beginLayoutOperation();
     if (!finish) return;
@@ -806,6 +808,36 @@ export default function OnlinePanel({ workspaceId, paneId }: OnlinePanelProps) {
                       >
                         {onlineStrings.joinCodex}
                       </button>
+                      {serviceVisible("claude-codex") && (
+                        <button
+                          type="button"
+                          className="online-action-button online-action-button--secondary"
+                          style={styles.secondaryButton}
+                          onClick={() => void handoffSummary(entry, "claude-codex")}
+                        >
+                          {onlineStrings.joinClaudeCodex}
+                        </button>
+                      )}
+                      {serviceVisible("grok") && (
+                        <button
+                          type="button"
+                          className="online-action-button online-action-button--secondary"
+                          style={styles.secondaryButton}
+                          onClick={() => void handoffSummary(entry, "grok")}
+                        >
+                          {onlineStrings.joinGrok}
+                        </button>
+                      )}
+                      {serviceVisible("agy") && (
+                        <button
+                          type="button"
+                          className="online-action-button online-action-button--secondary"
+                          style={styles.secondaryButton}
+                          onClick={() => void handoffSummary(entry, "antigravity")}
+                        >
+                          {onlineStrings.joinAgy}
+                        </button>
+                      )}
                       <button
                         type="button"
                         className="online-action-button online-action-button--secondary"
@@ -873,6 +905,7 @@ export default function OnlinePanel({ workspaceId, paneId }: OnlinePanelProps) {
         {!localSessionsCollapsed && (
           <div style={styles.localFooterBody}>
             <span style={styles.localSessionsHint}>{onlineStrings.panelLocalSessionsHint}</span>
+            <span style={styles.localSessionsHint}>{onlineStrings.panelLocalSessionsKinds}</span>
             {openAgentSessions.length === 0 ? (
               <div style={styles.localSessionsEmpty}>{onlineStrings.panelLocalSessionsEmpty}</div>
             ) : (

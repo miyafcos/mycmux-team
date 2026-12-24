@@ -1,10 +1,12 @@
 import { handleSocketCommand, readPaneTail } from "../layout/socketCommands";
+import type { TranscriptDescriptor } from "../../lib/livebrief";
 import { getSessionInputRevision } from "../../lib/ipc";
 import { scanAskQuestion, type AskOption, type AskScreen } from "../../lib/askQuestionScan";
 import {
   askPromptId,
   hookLaunchId,
   isCurrentPromptLaunch,
+  matchesQuestionConversation,
   tryAnswerPrompt,
 } from "../../lib/askQuestionPrompt";
 import { useSessionAttentionStore, type SessionAttention } from "../../stores/sessionAttentionStore";
@@ -35,6 +37,7 @@ export interface AskSubmitResult {
 }
 
 export interface AskQuestionDeps {
+  displayed?: TranscriptDescriptor;
   readTail: (sessionId: string, lines: number) => Promise<string[]>;
   readInputRevision: (sessionId: string) => Promise<number>;
   send: (args: Record<string, unknown>) => Promise<unknown>;
@@ -335,6 +338,10 @@ async function sendOnce(
   try {
     const result = await deps.send({
       ...lockArgs(sessionId, lock),
+      ...(deps.displayed ? {
+        expectedAgentKind: deps.displayed.expectedAgentKind,
+        expectedAgentSessionId: deps.displayed.expectedAgentSessionId,
+      } : {}),
       ...(key.kind === "text" ? { text: key.text } : { text: "", key: key.key }),
     });
     if (sendRejected(result)) {
@@ -408,6 +415,12 @@ async function beginSubmit(
   deps: AskQuestionDeps,
 ): Promise<AskSubmitResult | null> {
   const store = useAskQuestionStore.getState();
+  const { displayed } = deps;
+  if (displayed && (sessionId !== displayed.ptySessionId
+    || !await matchesQuestionConversation(sessionId, displayed.expectedAgentKind, displayed.expectedAgentSessionId))) {
+    store.setStopReason(sessionId, "stale_question");
+    return emptyResult("stale_question");
+  }
   let claimed = false;
   try {
     claimed = await deps.claimPrompt(sessionId, promptId);

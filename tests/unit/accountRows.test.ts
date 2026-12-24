@@ -451,6 +451,19 @@ describe("row messaging", () => {
     expect(rowNeedsAttention(waiting)).toBe(true);
   });
 
+  it("presses a Gemini row by its named windows", () => {
+    const gemini = (pct: number) => row({ provider: "gemini", model_windows: [{ key: "Gemini 5h", window: stat(pct) }] });
+    expect(rowIsPressed(gemini(10))).toBe(false);
+    expect(rowIsPressed(gemini(95))).toBe(true);
+  });
+
+  it("tells how to read an unused Grok account whose saved login has expired", () => {
+    const expired = row({ provider: "grok", state: "wait_for_cli", error_code: "usage.error.token_expired_active" });
+    expect(rowMessage(expired)).toBe("切り替えると残量が表示されます。");
+    expect(rowMessage({ ...expired, is_active: true })).toContain("CLI 側でトークンが更新されると表示されます。");
+    expect(rowMessage({ ...expired, provider: "claude" })).toContain("CLI 側でトークンが更新されると表示されます。");
+  });
+
   it("captions stale numbers with their age and the resume time", () => {
     const paused = row({
       state: "cooldown",

@@ -283,7 +283,11 @@ def test_managed_hook_timeout_matches_rust_json_toml_and_helper_budget() -> None
     assert int(codex_end.group(1)) == 3 < MANAGED_HOOK_TIMEOUT_SECONDS
     assert '"timeout": timeout,' in source
     assert "provider == Provider::Codex && event_kind == \"session_terminated\"" in source
-    assert r"  timeout = {HOOK_TIMEOUT_SECONDS}\n" in source
+    # Grok's turn hooks wait longer: Python alone can take over 5 s to start on a busy machine.
+    grok_turn = re.search(r"const GROK_TURN_TIMEOUT_SECONDS: u64 = (\d+);", source)
+    assert grok_turn is not None and int(grok_turn.group(1)) == 15 > MANAGED_HOOK_TIMEOUT_SECONDS
+    assert '"post_tool_use" | "session_terminated" => HOOK_TIMEOUT_SECONDS,' in source
+    assert r"  timeout = {timeout}\n" in source
     helper = ast.parse((REPO_ROOT / "src-tauri/hooks/mycmux_hook.py").read_text(encoding="utf-8"))
     deadline = next(
         ast.literal_eval(node.value)

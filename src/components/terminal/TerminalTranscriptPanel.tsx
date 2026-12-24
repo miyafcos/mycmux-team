@@ -1,5 +1,5 @@
 import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type RefObject } from "react";
-import { ArrowDownToLine, Search, X } from "lucide-react";
+import { ArrowDownToLine, LoaderCircle, Search, X } from "lucide-react";
 import { ArchiveTranscript } from "../dashboard/ArchiveTranscript";
 import type { DashboardCardModel } from "../dashboard/dashboardModel";
 const AgentTabConversationControls = lazy(() => import("./AgentTabConversationControls").then(module => ({ default: module.AgentTabConversationControls })));
@@ -171,6 +171,14 @@ export function TerminalTranscriptPanel({
   const displayFallback = holdingPrevious ? null : fullTab && !ordinaryArchive && archiveEnabled
     ? !fallback || keepWhileLoading ? null : conversationFallback({ agentKind, brief, events, archiveEnabled: false, descriptor, history: readerState })
     : keepWhileLoading ? null : fallback;
+  // While reading back, the archive can stay on A after this PTY moves to B.
+  // The mapping and the live brief arrive independently.
+  const displayed = fullTab && archiveEnabled ? readerState?.descriptor : undefined;
+  const switchPending = !!displayed && (readerState?.error === "bindingChanged"
+    || !descriptor || descriptorKey(displayed) !== descriptorKey(descriptor)
+    || !!brief?.agentKind && brief.agentKind !== displayed.expectedAgentKind
+    || !!brief?.agentSessionId && brief.agentSessionId !== displayed.expectedAgentSessionId
+    || !!fullTab?.card?.metadata?.agentSessionId && fullTab.card.metadata.agentSessionId !== displayed.expectedAgentSessionId);
   const covered = Boolean(fullTab && !displayFallback && live);
   useLayoutEffect(() => {
     fullTab?.onVisible(covered, lastConversationFocus.current);
@@ -234,13 +242,16 @@ export function TerminalTranscriptPanel({
     legacyBottom.current = following;
     if (following) setLegacyNewTail(false);
   }, []);
-  const previousLegacy = useRef<{ sessionId: string; lastId: string | null } | null>(null);
+  const previousLegacy = useRef<{ sessionId: string; lastId: string | null; end: number } | null>(null);
   useEffect(() => {
     const previous = previousLegacy.current;
-    previousLegacy.current = { sessionId, lastId: events[events.length - 1]?.eventId ?? null };
+    const last = events[events.length - 1];
+    previousLegacy.current = { sessionId, lastId: last?.eventId ?? null, end: last?.sourceByteEnd ?? 0 };
     if (!fullTab || archiveEnabled || !live || previous?.sessionId !== sessionId || !previous.lastId) return;
     const from = events.findIndex(event => event.eventId === previous.lastId);
-    const arrived = from >= 0 ? events.slice(from + 1).filter(event => ["agentMessage", "toolStart", "toolEnd"].includes(event.kind.type)) : [];
+    // Grok's reply is one record that grows under the same ID.
+    const grown = from >= 0 && events[from].kind.type === "agentMessage" && events[from].sourceByteEnd > previous.end;
+    const arrived = from >= 0 ? events.slice(grown ? from : from + 1).filter(event => ["agentMessage", "toolStart", "toolEnd"].includes(event.kind.type)) : [];
     if (!arrived.length) return;
     if (!legacyBottom.current) { setLegacyNewTail(true); return; }
     const motion = window.matchMedia?.("(prefers-reduced-motion: reduce)");
@@ -272,9 +283,15 @@ export function TerminalTranscriptPanel({
     snapshotEnd: searchState.snapshotEnd, sourceGeneration: searchState.sourceGeneration,
   } : undefined;
   if (fullTab && !live) return null;
-  if (fullTab && displayFallback) return <div ref={fallbackRef} className="agent-tab-conversation-fallback" data-agent-tab-fallback={displayFallback} role="status" style={{ top: fullTab.top ?? 0 }}>
-    {agentTabStrings.fallback[displayFallback]}
-  </div>;
+  if (fullTab && displayFallback) {
+    if (displayFallback === "empty") return <span hidden data-agent-tab-fallback="empty" />;
+    return <div ref={fallbackRef} className="agent-tab-conversation-fallback" data-agent-tab-fallback={displayFallback} role="status"
+      aria-label={displayFallback === "loading" ? "会話を読み込み中" : undefined} aria-busy={displayFallback === "loading" || undefined} style={{ top: fullTab.top ?? 0 }}>
+      {displayFallback === "loading"
+        ? <span className="cmux-dashboard-chat-preparing"><LoaderCircle aria-hidden="true" /></span>
+        : agentTabStrings.fallback[displayFallback]}
+    </div>;
+  }
 
   return (
     <div ref={panelRef} className={`terminal-transcript-panel${fullTab ? " terminal-transcript-panel--tab" : ""}`}
@@ -302,7 +319,7 @@ export function TerminalTranscriptPanel({
         if (!editing && !event.ctrlKey && !event.altKey && !event.metaKey && event.key.length === 1
           && !target.closest("button,a,[role=menu]")) {
           const input = fullTab.inputRef.current;
-          if (!input || input.disabled) return;
+          if (!input || input.disabled || input.readOnly) return;
           event.preventDefault(); event.stopPropagation(); input.focus();
           const draft = useComposerStore.getState().draftBySession[sessionId] ?? "";
           const start = input.selectionStart ?? draft.length, end = input.selectionEnd ?? start;
@@ -381,10 +398,11 @@ export function TerminalTranscriptPanel({
           transcriptSearch={transcriptSearch}
           onSearchNavigation={search.setNavigationState}
         />}
-        {fullTab ? <Suspense fallback={null}><AgentTabOptimisticMessages sessionId={sessionId} events={events} archiveEnabled={archiveEnabled} /></Suspense> : null}
+        {fullTab ? <Suspense fallback={null}><AgentTabOptimisticMessages sessionId={sessionId} events={events} archiveEnabled={archiveEnabled} switchPending={switchPending} /></Suspense> : null}
       </div>
       {fullTab && !archiveEnabled && legacyNewTail ? <button type="button" className="agent-tab-new-records" onClick={() => scrollToLegacyBottom.current?.()}><ArrowDownToLine aria-hidden="true" />{agentTabStrings.newRecords}</button> : null}
-      {fullTab ? <Suspense fallback={null}><AgentTabConversationControls sessionId={sessionId} tabId={tabId} agentKind={agentKind} live={live} brief={brief} events={events} attention={attention}
+      {fullTab ? <Suspense fallback={null}><AgentTabConversationControls sessionId={sessionId} tabId={tabId} agentKind={agentKind} live={live}
+        displayed={displayed} switchPending={switchPending} brief={brief} events={events} attention={attention}
         card={fullTab.card} cards={fullTab.cards} inputRef={fullTab.inputRef} active={fullTab.active} onTerminal={onClose} /></Suspense> : null}
     </div>
   );

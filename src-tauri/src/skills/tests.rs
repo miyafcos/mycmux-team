@@ -86,6 +86,32 @@ fn catalogue_layers_aliases_kinds_and_usage() {
     assert_eq!(row["curation"], "skill");
 }
 #[test]
+fn grok_is_offered_the_skills_it_reads() {
+    let (_temp, home) = fixture();
+    let own = home.join(".grok/skills/grok-note");
+    fs::create_dir_all(&own).unwrap();
+    fs::write(own.join("SKILL.md"), "---\nname: grok-note\ndescription: Synthetic.\n---\n# Note\n").unwrap();
+    let spaced = home.join(".claude/skills/two_part name");
+    fs::create_dir_all(&spaced).unwrap();
+    fs::write(spaced.join("SKILL.md"), "---\ndescription: Synthetic.\n---\n# Spaced\n").unwrap();
+    fs::write(home.join(".claude/commands/file-stem.md"), "---\nname: given-name\n---\n# Named\n").unwrap();
+    let shelf = collect(&home);
+    let row = |id: &str| shelf["skills"].as_array().unwrap().iter()
+        .find(|r| r["id"] == id).unwrap_or_else(|| panic!("missing {id}")).clone();
+    assert_eq!(row("grok-note")["agents"], json!(["grok"]));
+    assert_eq!(row("grok-note")["calls"], json!({"grok":"/grok-note"}));
+    assert!(row("grok-note")["docPath"].is_string());
+    assert_eq!(row("sample-review")["calls"]["grok"], "/sample-review");
+    assert_eq!(row("sample-report")["calls"]["grok"], "/sample-report");
+    assert_eq!(row("two_part name")["calls"], json!({"claude":"/two_part name","grok":"/two-part-name"}));
+    assert_eq!(row("file-stem")["calls"]["grok"], "/given-name");
+    for id in ["synthetic-home", "sample-system", "folder-command", "sample:plugin-review", "demo-tool"] {
+        assert_eq!(row(id)["calls"]["grok"], Value::Null, "{id}");
+    }
+    assert_eq!(detail::locations(&home, "grok-note")["items"].as_array().unwrap().len(), 1);
+}
+
+#[test]
 fn python_catalogue_and_share_plan_match() {
     let (_temp, home) = fixture();
     let actual = collect(&home);
@@ -130,7 +156,14 @@ fn python_catalogue_and_share_plan_match() {
                 })
                 .collect::<Vec<_>>()
         };
-        assert_eq!(normalize(&actual), normalize(&expected["catalog"]));
+        // Pocket does not offer Grok calls yet.
+        let mut shared = normalize(&actual);
+        for row in &mut shared {
+            if let Some(calls) = row["calls"].as_object_mut() {
+                calls.remove("grok");
+            }
+        }
+        assert_eq!(shared, normalize(&expected["catalog"]));
         assert_eq!(actual["categories"], expected["catalog"]["categories"]);
         let rows: Vec<_> = plan["files"]
             .as_array()

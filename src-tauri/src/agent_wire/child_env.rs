@@ -40,6 +40,6 @@ pub(crate) fn prepare(
     Ok(())
 }
 
-fn removed(name: &OsStr) -> bool {
+pub(super) fn removed(name: &OsStr) -> bool {
     name.to_str().is_some_and(|name| REMOVED.iter().any(|key| name.eq_ignore_ascii_case(key)))
 }

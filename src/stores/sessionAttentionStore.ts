@@ -240,6 +240,7 @@ function applyPayload(
     && previous.uiState === next.uiState
     && previous.stateSince === next.stateSince
     && previousSignals?.hookTurnActiveAt === signals.hookTurnActiveAt
+    && previousSignals?.doneObservedAt === signals.doneObservedAt
     && previousSignals?.activity === signals.activity
     && previousSignals?.health === signals.health
     && previousSignals?.lastOutputAt === signals.lastOutputAt

@@ -58,8 +58,11 @@ export function TabAccountPanel({ tab, provider, onClose }: { tab: PaneTab; prov
   };
   const displayedNotice = notice ?? (failed ? accountRecheckNotice({ error: undefined }) : null);
   const confirmation = evidence ? accountEvidenceText(evidence, name, profile?.email) : "未取得";
-  const usage = row?.five_hour && row?.seven_day
-    ? `5 時間 ${formatPct(row.five_hour.pct)}・週 ${formatPct(row.seven_day.pct)}` : "未取得";
+  // Grok, and some Codex plans, report a weekly window only.
+  const usage = [
+    row?.five_hour && `5 時間 ${formatPct(row.five_hour.pct)}`,
+    row?.seven_day && `週 ${formatPct(row.seven_day.pct)}`,
+  ].filter(Boolean).join("・") || "未取得";
   const fields = [
     ["指定したアカウント", profile?.email ? `${name} (${profile.email})` : name],
     ["このタブのログイン方法", provider === "claude" ? "登録した長期トークン (このタブだけに渡しています)" : "このアカウント専用のログイン (このタブだけが使います)"],

@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 
+import { readAgentSessionMappings } from "./ipc";
 import type { AskScreen } from "./askQuestionScan";
 
 const HOOK_ATTENTION_PREFIX = "agent-hook:";
@@ -25,6 +26,16 @@ export function askPromptId(
     activeTab,
     screen.question,
   ]);
+}
+
+/** An input lock identifies the PTY prompt, not the archive being read. */
+export async function matchesQuestionConversation(sessionId: string, kind: unknown, id: unknown): Promise<boolean> {
+  try {
+    const current = (await readAgentSessionMappings([sessionId]))[sessionId];
+    return !!current?.session_id && current.agent_kind === kind && current.session_id === id;
+  } catch {
+    return false;
+  }
 }
 
 export function tryAnswerPrompt(ptySessionId: string, promptId: string): Promise<boolean> {

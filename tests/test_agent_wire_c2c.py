@@ -48,5 +48,7 @@ class AgentWireC2CEntrances(unittest.TestCase):
         switch = native.split("async fn switch_cli_account_inner", 1)[1].split("pub async fn remove_cli_account", 1)[0]
         self.assertIn("e2e_fixture::active()", switch)
         self.assertLess(switch.index("e2e_fixture::active()"), switch.index("app_data_dir(&app)?"))
-        self.assertIn("reserve_codex_switch", switch)
+        # C3g: the reservation covers every agent's switch (was reserve_codex_switch, Codex only).
+        self.assertIn("reserve_account_switch(&app, provider)", switch)
+        self.assertLess(switch.index("e2e_fixture::active()"), switch.index("reserve_account_switch(&app, provider)"))
         self.assertIn("switchTo(profile.provider, profile.id)", source("src/components/settings/CliAccountsPanel.tsx"))

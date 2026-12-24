@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use crate::agent_transcript::{
-    copy_claude_transcript, import_codex_transcript, locate_claude_transcript_exact,
+    clone_claude_transcript, import_codex_transcript, locate_claude_transcript_exact,
     locate_codex_transcript,
 };
 use crate::pty::path_norm::claude_project_key;
@@ -42,8 +42,8 @@ fn duplicate_agent_session_in_roots(kind: &str, session_id: &str, resolved_cwd: 
                 let runtime = crate::test_profile::runtime_dir_from(home.to_path_buf());
                 let profile = crate::claude_launch::read_session(&runtime, session_id)?;
                 crate::claude_launch::publish_transcript(&target, &runtime, &new_session_id, profile.as_ref(),
-                    |staged| copy_claude_transcript(&source, staged))?;
-            } else { copy_claude_transcript(&source, &target)?; }
+                    |staged| clone_claude_transcript(&source, staged, &new_session_id))?;
+            } else { clone_claude_transcript(&source, &target, &new_session_id)?; }
             new_session_id
         }
         "codex" => {
@@ -128,6 +128,21 @@ mod tests {
         assert_eq!(fs::read_dir(&destination).unwrap().count(), 1);
         assert!(destination.join(format!("{child}.jsonl")).is_file());
         assert_eq!(fs::read_dir(source.parent().unwrap()).unwrap().count(), 1);
+    }
+    // The session list takes the id from the records, so a copy that kept the
+    // source id would hide one of the two conversations.
+    #[test]
+    fn claude_clone_records_carry_the_new_session_id() {
+        let temp = tempfile::tempdir().unwrap(); let id = uuid::Uuid::new_v4().to_string(); let cwd = r"C:\work\identity";
+        let record = |id: &str| format!("{{\"type\":\"user\",\"sessionId\":\"{id}\",\"message\":{{\"content\":\"keep me\"}}}}\n");
+        for (kind, root) in [("claude", ".claude/projects"), ("claude-codex", ".claude-codex/config/projects")] {
+            let source = temp.path().join(root).join(claude_project_key(cwd)).join(format!("{id}.jsonl"));
+            fs::create_dir_all(source.parent().unwrap()).unwrap();
+            fs::write(&source, record(&id)).unwrap();
+            let child = duplicate_agent_session_in_home(kind, &id, cwd, temp.path()).unwrap().new_session_id;
+            assert_eq!(fs::read_to_string(source.with_file_name(format!("{child}.jsonl"))).unwrap(), record(&child));
+            assert_eq!(fs::read_to_string(&source).unwrap(), record(&id));
+        }
     }
     #[test]
     fn claude_clone_leaves_source_unchanged() {

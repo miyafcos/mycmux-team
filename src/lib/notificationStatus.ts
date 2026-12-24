@@ -52,6 +52,7 @@ const dispatchStateLabels: Record<DispatchEntry["liveState"], string> = {
   RUNNING: "実行中",
   RATE_LIMITED: "レート制限で待機中",
   STALL: "停止",
+  UNKNOWN: "不明",
 };
 
 export function dispatchStateLabel(state: DispatchEntry["liveState"]): string {

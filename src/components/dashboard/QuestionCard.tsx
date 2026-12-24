@@ -3,7 +3,7 @@ import { Info, MessageSquareReply } from "lucide-react";
 import { DashboardGlyph, DashboardIconButton, DashboardStatusMark } from "./DashboardUi";
 import type { MouseEvent } from "react";
 
-import { targetKey, type LiveSessionBrief, type SemanticEventEnvelope } from "../../lib/livebrief";
+import { targetKey, type LiveSessionBrief, type SemanticEventEnvelope, type TranscriptDescriptor } from "../../lib/livebrief";
 import type { AskOption, AskScreen } from "../../lib/askQuestionScan";
 import type { SessionAttention } from "../../stores/sessionAttentionStore";
 import {
@@ -46,12 +46,14 @@ function optionAriaName(option: AskOption): string {
 }
 
 function AskScreenCard({
+  displayed,
   sessionId,
   screen,
   targetLabel,
   compact,
   onChooseOption,
 }: {
+  displayed?: TranscriptDescriptor;
   sessionId: string;
   screen: AskScreen;
   targetLabel: string;
@@ -73,18 +75,19 @@ function AskScreenCard({
     ? screen.options.find((option) => option.index === 1 && option.role === "submit")
     : undefined;
 
+  const binding: [] | [{ displayed: TranscriptDescriptor }] = displayed ? [{ displayed }] : [];
   const runChoice = (index: number) => {
     if (isAskQuestionBusy(sessionId)) return;
     if (onChooseOption) { onChooseOption(index); return; }
     if (screen.kind === "review") {
-      if (index === 1 && reviewSubmit) void submitAskQuestionReview(sessionId);
+      if (index === 1 && reviewSubmit) void submitAskQuestionReview(sessionId, ...binding);
       return;
     }
     if (screen.multiSelect) {
       toggleAskQuestionDraft(sessionId, index);
       return;
     }
-    void submitAskQuestionChoice(sessionId, index);
+    void submitAskQuestionChoice(sessionId, index, ...binding);
   };
 
   return <section
@@ -161,7 +164,7 @@ function AskScreenCard({
           stop(event);
           event.currentTarget.blur();
           if (isAskQuestionBusy(sessionId)) return;
-          void submitAskQuestionMultiSelect(sessionId);
+          void submitAskQuestionMultiSelect(sessionId, ...binding);
         }}
       >{dashboardStrings.askQuestionSubmit}</button> : null}
       {screen.kind !== "review" && !screen.multiSelect && numberedOptions.length && numberedOptions.length <= NUMBER_KEY_LIMIT
@@ -183,6 +186,7 @@ function AskScreenCard({
  * Claude の画面由来質問があればそちらを優先し、無ければ livebrief に落とす。
  */
 export function QuestionCard({
+  displayed,
   brief,
   events,
   targetLabel,
@@ -194,6 +198,7 @@ export function QuestionCard({
   preparingConversation = false,
   terminalActionShown = false,
 }: {
+  displayed?: TranscriptDescriptor;
   brief: LiveSessionBrief | undefined;
   events: readonly SemanticEventEnvelope[] | undefined;
   targetLabel: string;
@@ -225,6 +230,7 @@ export function QuestionCard({
 
   if (resolvedSessionId && screen && screenIsCanonical) {
     return <AskScreenCard
+      displayed={displayed}
       sessionId={resolvedSessionId}
       screen={screen}
       targetLabel={targetLabel}

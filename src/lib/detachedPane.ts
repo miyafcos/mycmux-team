@@ -149,8 +149,8 @@ export type DetachedWorkspace = Workspace & Pick<WorkspaceConfig, "detached" | "
 
 export function detachedMetadata(source: object | undefined): Pick<WorkspaceConfig, "detached" | "detached_from"> {
   const workspace = source as DetachedWorkspace | undefined;
-  return workspace?.detached === true
-    ? { detached: true, detached_from: workspace.detached_from }
+  return workspace?.detached || workspace?.detached_from
+    ? { detached: !!workspace.detached, detached_from: workspace.detached_from }
     : {};
 }
 

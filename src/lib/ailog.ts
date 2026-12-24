@@ -14,6 +14,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { aiSettingsStrings } from "../components/settings/settingsStrings";
+import { AGENT_DISPLAY_NAMES } from "./agentDisplayKind";
 
 // ---------------------------------------------------------------------------
 // Query inputs
@@ -1186,9 +1187,10 @@ export function workTagHint(tag: string): string {
 export const SYNTHETIC_MODEL = "<synthetic>";
 
 export const KIND_LABELS: Record<string, string> = {
-  claude: "Claude",
-  codex: "Codex",
-  grok: "Grok",
+  claude: AGENT_DISPLAY_NAMES.claude,
+  "claude-codex": AGENT_DISPLAY_NAMES["claude-codex"],
+  codex: AGENT_DISPLAY_NAMES.codex,
+  grok: AGENT_DISPLAY_NAMES.grok,
 };
 
 export function kindLabel(kind: string): string {

@@ -53,6 +53,13 @@ function Invoke-MycmuxTerminalShell {
 $global:MycmuxGrokExecutable = Get-Command grok -CommandType Application,ExternalScript -ErrorAction SilentlyContinue |
   Select-Object -First 1 -ExpandProperty Source
 
+# agy's installer does not always reach PATH; mycmux's usage readout already looks here.
+if ($env:LOCALAPPDATA -and -not (Get-Command agy -CommandType Application,ExternalScript -ErrorAction SilentlyContinue)) {
+  $agyDirectory = Join-Path $env:LOCALAPPDATA "agy\bin"
+  if (Test-Path -LiteralPath (Join-Path $agyDirectory "agy.exe")) { $env:PATH = "$env:PATH;$agyDirectory" }
+}
+
+# BEGIN CODEX RESTORE HOOKS
 function global:Get-MycmuxHookCapability {
   param([Parameter(Mandatory = $true)][string]$Provider)
   if ([string]::IsNullOrWhiteSpace($env:MYCMUX_PANE_SESSION_ID)) {
@@ -93,6 +100,7 @@ function global:Get-MycmuxHookCapability {
     return $null
   }
 }
+# END CODEX RESTORE HOOKS
 
 # cmd expands the variable once. Its contents are never parsed as percent
 # substitutions, and the temporary command line is cleared before the shim runs.
@@ -117,6 +125,7 @@ function global:Invoke-MycmuxClaudeBatch {
   } finally { $process.Dispose() }
 }
 
+# BEGIN CODEX RESTORE HOOKS
 function global:Invoke-MycmuxAgentWithHook {
   param(
     [Parameter(Mandatory = $true)][string]$Provider,
@@ -143,6 +152,7 @@ function global:Invoke-MycmuxAgentWithHook {
     [Environment]::SetEnvironmentVariable("MYCMUX_LAUNCH_KIND", $previousLaunchKind, "Process")
   }
 }
+# END CODEX RESTORE HOOKS
 
 function Undo-MycmuxRecordedLaunch {
   $id = $script:MycmuxRecordedId
@@ -253,17 +263,27 @@ function Write-MycmuxClaudeLaunchRecord {
   }
 }
 
+# True when the wrapper gives this launch its own --session-id. No log tracker
+# may guess one for such a launch.
+function global:Test-MycmuxClaudeCodexRegistersId {
+  param([object[]]$AgentArgs)
+  if ([string]::IsNullOrWhiteSpace($env:MYCMUX_PANE_SESSION_ID) -or $env:MYCMUX_TAB_ID -notmatch '^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$') {
+    return $false
+  }
+  foreach ($argument in @($AgentArgs)) {
+    if ([string]$argument -match '^(--session-id|--resume|--continue|--fork-session|--print|--no-session-persistence|--help|--version)(=|$)|^-[prc]|^-[hv]$|^(agents|attach|auth|auto-mode|doctor|gateway|import|install|logs|mcp|plugin|plugins|purge|respawn|rm|setup-token|stop|kill|ultrareview|update|upgrade)$') {
+      return $false
+    }
+  }
+  return $true
+}
+
 function global:Get-MycmuxClaudeCodexLaunchArgs {
   param([object[]]$AgentArgs)
   $launchArgs = @($AgentArgs)
   $tabId = $env:MYCMUX_TAB_ID
-  if ([string]::IsNullOrWhiteSpace($env:MYCMUX_PANE_SESSION_ID) -or $tabId -notmatch '^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$') {
+  if (-not (Test-MycmuxClaudeCodexRegistersId $launchArgs)) {
     return $launchArgs
-  }
-  foreach ($argument in $launchArgs) {
-    if ([string]$argument -match '^(--session-id|--resume|--continue|--fork-session|--print|--no-session-persistence|--help|--version)(=|$)|^-[prc]|^-[hv]$|^(agents|attach|auth|auto-mode|doctor|gateway|import|install|logs|mcp|plugin|plugins|purge|respawn|rm|setup-token|stop|kill|ultrareview|update|upgrade)$') {
-      return $launchArgs
-    }
   }
   $sessionId = [guid]::NewGuid().ToString()
   $runtimeDir = if ($env:MYCMUX_RUNTIME_DIR) { $env:MYCMUX_RUNTIME_DIR } else { Join-Path $HOME ".mycmux" }
@@ -275,6 +295,20 @@ function global:Get-MycmuxClaudeCodexLaunchArgs {
     Write-Warning "Claude Codex tab identity could not be registered: $($_.Exception.Message)"
     return $launchArgs
   }
+  # A resume has no --backend of its own, and the wrapper's default may send the
+  # conversation to another provider. Remember which one it started on.
+  for ($i = 0; $i -lt $launchArgs.Count; $i++) {
+    $backend = $null
+    if ([string]$launchArgs[$i] -ceq '--backend') { $backend = [string]$launchArgs[$i + 1] }
+    elseif ([string]$launchArgs[$i] -cmatch '^--backend=(.*)$') { $backend = $Matches[1] }
+    if ($backend -cmatch '^(gpt|claude|gemini|fugu|fcc)$') {
+      try {
+        $backendDir = Join-Path $runtimeDir "claude-codex-backend"
+        [IO.Directory]::CreateDirectory($backendDir) | Out-Null
+        [IO.File]::WriteAllText((Join-Path $backendDir $sessionId), "$backend`n", [Text.UTF8Encoding]::new($false))
+      } catch { }
+    }
+  }
   return @("--session-id", $sessionId) + $launchArgs
 }
 
@@ -285,6 +319,10 @@ function global:claude-codex {
 
 function global:codex {
   $agentArgs = @("-c", "check_for_update_on_startup=false") + @($args)
+  if (-not [string]::IsNullOrWhiteSpace($env:MYCMUX_TAB_ID)) {
+    $quotedTabId = ConvertTo-Json -InputObject $env:MYCMUX_TAB_ID -Compress
+    $agentArgs = @("-c", "shell_environment_policy.set.MYCMUX_TAB_ID=$quotedTabId") + $agentArgs
+  }
   if (-not [string]::IsNullOrWhiteSpace($env:MYCMUX_PANE_SESSION_ID)) {
     $quotedPaneId = ConvertTo-Json -InputObject $env:MYCMUX_PANE_SESSION_ID -Compress
     $agentArgs = @("-c", "shell_environment_policy.set.MYCMUX_PANE_SESSION_ID=$quotedPaneId") + $agentArgs
@@ -295,14 +333,84 @@ function global:codex {
   Invoke-MycmuxAgentWithHook "codex" (Join-Path $env:APPDATA "npm\codex.cmd") $agentArgs
 }
 
+# Grok stores one directory per conversation under a percent-encoded cwd bucket:
+# ~/.grok/sessions/C%3A%5CUsers%5C.../<session-id>/. Handing it an id that already
+# has a directory makes it exit at once with "Session ID is already in use", so
+# every candidate is checked against all buckets first. An account tab keeps its
+# conversations under GROK_HOME instead.
+function global:Test-MycmuxGrokSessionIdTaken {
+  param([Parameter(Mandatory = $true)][string]$SessionId)
+  if ([string]::IsNullOrWhiteSpace($SessionId)) {
+    return $true
+  }
+  $roots = @(Join-Path $HOME ".grok\sessions")
+  if ($env:GROK_HOME) { $roots += Join-Path $env:GROK_HOME "sessions" }
+  foreach ($root in $roots) {
+    if (-not (Test-Path -LiteralPath $root)) { continue }
+    foreach ($bucket in Get-ChildItem -LiteralPath $root -Directory -ErrorAction SilentlyContinue) {
+      if (Test-Path -LiteralPath (Join-Path $bucket.FullName $SessionId)) {
+        return $true
+      }
+    }
+  }
+  return $false
+}
+
+# MYCMUX_TAB_ID stays the same for the life of a tab, so a second grok launch in
+# that tab would collide with the first one. Fall back to fresh UUIDs then.
+function global:Get-MycmuxGrokSessionId {
+  if ($env:MYCMUX_TAB_ID -and -not (Test-MycmuxGrokSessionIdTaken $env:MYCMUX_TAB_ID)) {
+    return $env:MYCMUX_TAB_ID
+  }
+  while ($true) {
+    $candidate = ([guid]::NewGuid()).ToString().ToLowerInvariant()
+    if (-not (Test-MycmuxGrokSessionIdTaken $candidate)) {
+      return $candidate
+    }
+  }
+}
+
+# A hand-typed grok has no conversation id unless one is given. New interactive
+# conversations get one, so the tab can be resumed.
+function global:Get-MycmuxGrokLaunchArgs {
+  param([object[]]$AgentArgs)
+  $launchArgs = @($AgentArgs)
+  $tabId = $env:MYCMUX_TAB_ID
+  if ([string]::IsNullOrWhiteSpace($env:MYCMUX_PANE_SESSION_ID) -or $tabId -notmatch '^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$') {
+    return $launchArgs
+  }
+  foreach ($argument in $launchArgs) {
+    if ([string]$argument -cmatch '^(--resume|--continue|--session-id|--single|--prompt-file|--prompt-json|--fork|--fork-session|--help|--version)(=|$)|^-[rcsp]|^-[hv]$|^(agent|clone|completions|dashboard|doctor|du|export|help|inspect|leader|login|logout|mcp|memory|models|plugin|sessions|setup|trace|update|usage|v|version|disk-usage|worker|worktree|wrap)$') {
+      return $launchArgs
+    }
+  }
+  $sessionId = Get-MycmuxGrokSessionId
+  $runtimeDir = if ($env:MYCMUX_RUNTIME_DIR) { $env:MYCMUX_RUNTIME_DIR } else { Join-Path $HOME ".mycmux" }
+  $mappingDir = Join-Path $runtimeDir "pane-sessions"
+  try {
+    [IO.Directory]::CreateDirectory($mappingDir) | Out-Null
+    [IO.File]::WriteAllText((Join-Path $mappingDir "$tabId.txt"), "grok:$sessionId`n", [Text.UTF8Encoding]::new($false))
+  } catch {
+    Write-Warning "Grok tab identity could not be registered: $($_.Exception.Message)"
+    return $launchArgs
+  }
+  return @("--session-id", $sessionId) + $launchArgs
+}
+
 function global:grok {
   if ([string]::IsNullOrWhiteSpace($global:MycmuxGrokExecutable)) {
     Write-Error "grok was not found on PATH."
     return
   }
-  $agentArgs = @($args)
+  $agentArgs = @(Get-MycmuxGrokLaunchArgs -AgentArgs @($args))
   if ($env:MYCMUX_ACCOUNT_HOME_KIND -eq "grok") { $agentArgs = @("--no-leader") + $agentArgs }
   Invoke-MycmuxAgentWithHook "grok" $global:MycmuxGrokExecutable $agentArgs
+}
+
+# Grok Build ships gork.exe beside grok.exe as another name for it; give it the same hooks.
+if ($global:MycmuxGrokExecutable -and
+    (Test-Path -LiteralPath (Join-Path (Split-Path -Parent $global:MycmuxGrokExecutable) "gork.exe"))) {
+  function global:gork { grok @args }
 }
 
 if ($env:MYCMUX_HOOK_WRAPPERS_ONLY -eq "1") {
@@ -310,7 +418,7 @@ if ($env:MYCMUX_HOOK_WRAPPERS_ONLY -eq "1") {
 }
 
 if ($env:MYCMUX_LAUNCH_TARGET -eq 'shell') {
-  foreach ($key in @('MYCMUX_RESUME', 'MYCMUX_SESSION_ID', 'MYCMUX_AGENT_KIND', 'MYCMUX_RESUME_FORK', 'MYCMUX_LAUNCH_MODEL', 'MYCMUX_LAUNCH_EFFORT', 'MYCMUX_LAUNCH_KIND')) {
+  foreach ($key in @('MYCMUX_RESUME', 'MYCMUX_SESSION_ID', 'MYCMUX_AGENT_KIND', 'MYCMUX_RESUME_FORK', 'MYCMUX_LAUNCH_MODEL', 'MYCMUX_LAUNCH_EFFORT', 'MYCMUX_LAUNCH_SKILL', 'MYCMUX_LAUNCH_KIND')) {
     [Environment]::SetEnvironmentVariable($key, $null, 'Process')
   }
   . Invoke-MycmuxTerminalShell
@@ -419,11 +527,11 @@ function Get-MycmuxClaudeProjectKey {
 }
 
 function Find-MycmuxClaudeSessionFile {
-  param([Parameter(Mandatory = $true)][string]$SessionId)
+  param([Parameter(Mandatory = $true)][string]$SessionId, [string]$Root)
   if ($SessionId -notmatch "^[0-9a-fA-F-]{36}$") {
     return $null
   }
-  $root = Join-Path $HOME ".claude\projects"
+  if (-not $Root) { $Root = Join-Path $HOME ".claude\projects" }
   if (-not (Test-Path -LiteralPath $root)) {
     return $null
   }
@@ -462,8 +570,12 @@ function Get-MycmuxClaudeSessionCwd {
 }
 
 function Set-MycmuxClaudeResumeLocation {
-  param([Parameter(Mandatory = $true)][string]$SessionId)
-  $sessionFile = Find-MycmuxClaudeSessionFile $SessionId
+  param([Parameter(Mandatory = $true)][string]$SessionId, [switch]$ClaudeCodex)
+  $sessionFile = if ($ClaudeCodex) {
+    Find-MycmuxClaudeSessionFile $SessionId (Join-Path $HOME ".claude-codex\config\projects")
+  } else {
+    Find-MycmuxClaudeSessionFile $SessionId
+  }
   if ([string]::IsNullOrWhiteSpace($sessionFile)) {
     return $false
   }
@@ -472,13 +584,25 @@ function Set-MycmuxClaudeResumeLocation {
     return $false
   }
   Set-Location -LiteralPath $sessionCwd
-  $currentProjectDir = Get-MycmuxClaudeProjectDir
+  $currentProjectDir = if ($ClaudeCodex) { Get-MycmuxClaudeCodexProjectDir } else { Get-MycmuxClaudeProjectDir }
   return Test-Path -LiteralPath (Join-Path $currentProjectDir "$SessionId.jsonl")
 }
 
 function Get-MycmuxClaudeCodexProjectDir {
   $mangled = Get-MycmuxClaudeProjectKey (Get-Location).Path
   return Join-Path (Join-Path $HOME ".claude-codex\config\projects") $mangled
+}
+
+# The --backend a claude-codex conversation was started with, if it was recorded.
+function Get-MycmuxClaudeCodexBackendArgs {
+  param([string]$SessionId)
+  if ($SessionId -notmatch "^[0-9a-fA-F-]{36}$") { return @() }
+  $runtime = if ($env:MYCMUX_RUNTIME_DIR) { $env:MYCMUX_RUNTIME_DIR } else { Join-Path $HOME '.mycmux' }
+  $record = Join-Path (Join-Path $runtime 'claude-codex-backend') $SessionId
+  if (-not (Test-Path -LiteralPath $record -PathType Leaf)) { return @() }
+  $backend = ([IO.File]::ReadAllText($record)).Trim()
+  if ($backend -cnotmatch '^(gpt|claude|gemini|fugu|fcc)$') { return @() }
+  return @("--backend", $backend)
 }
 
 function Get-MycmuxStableSessionId {
@@ -525,6 +649,11 @@ function Start-MycmuxSessionTracking {
   # a wrong mapping is worse than leaving attribution to the monitor.
   $startedAt = (Get-Date).ToUniversalTime()
   $launchCwd = (Get-Location).Path
+  if ($Kind -eq "codex") {
+    # An account tab keeps its sessions under CODEX_HOME.
+    $codexHome = if ($env:CODEX_HOME) { $env:CODEX_HOME } else { Join-Path $homeDir ".codex" }
+    $ProjectDir = Join-Path $codexHome "sessions"
+  }
   $runtimeDir = if ($env:MYCMUX_RUNTIME_DIR) { $env:MYCMUX_RUNTIME_DIR } else { Join-Path $homeDir ".mycmux" }
   Start-Job -ArgumentList $PaneId, $Kind, $ProjectDir, $homeDir, $startedAt, $launchCwd, $runtimeDir -ScriptBlock {
     param($PaneId, $Kind, $ProjectDir, $HomeDir, $StartedAt, $LaunchCwd, $RuntimeDir)
@@ -546,8 +675,23 @@ function Start-MycmuxSessionTracking {
       param($File, [string]$CandidateKind, [string]$ExpectedCwd)
       $candidateCwd = $null
       if ($CandidateKind -eq "codex") {
-        $firstLine = [System.IO.File]::ReadLines($File.FullName, [System.Text.Encoding]::UTF8) | Select-Object -First 1
-        try { $candidateCwd = [string](($firstLine | ConvertFrom-Json -ErrorAction Stop).payload.cwd) } catch { return $null }
+        # A still-growing header is not a candidate, even if it already parses as JSON.
+        $reader = $null
+        try {
+          $reader = [System.IO.File]::OpenText($File.FullName)
+          $header = [System.Text.StringBuilder]::new()
+          $chunk = [char[]]::new(4096)
+          do {
+            $count = $reader.ReadBlock($chunk, 0, $chunk.Length)
+            if ($count -eq 0) { return $null }
+            $end = [Array]::IndexOf($chunk, [char]10, 0, $count)
+            if ($end -ge 0) { $count = $end }
+            [void]$header.Append($chunk, 0, $count)
+          } while ($end -lt 0)
+          $payload = ($header.ToString() | ConvertFrom-Json -ErrorAction Stop).payload
+        } catch { return $null } finally { if ($reader) { $reader.Dispose() } }
+        if ([string]::Equals($payload.originator, "mycmux", [StringComparison]::Ordinal)) { return $null }
+        $candidateCwd = [string]$payload.cwd
       } else {
         $lineCount = 0
         foreach ($line in [System.IO.File]::ReadLines($File.FullName, [System.Text.Encoding]::UTF8)) {
@@ -572,7 +716,7 @@ function Start-MycmuxSessionTracking {
     $normalizedLaunchCwd = Normalize-MycmuxTrackingCwd $LaunchCwd
     if ([string]::IsNullOrWhiteSpace($normalizedLaunchCwd)) { return }
     if ($Kind -eq "codex") {
-      $searchDir = Join-Path $HomeDir ".codex\sessions"
+      $searchDir = if ($ProjectDir) { $ProjectDir } else { Join-Path $HomeDir ".codex\sessions" }
       if (-not (Test-Path -LiteralPath $searchDir)) { return }
       $files = Get-ChildItem -LiteralPath $searchDir -Recurse -Filter "rollout-*.jsonl" -File -ErrorAction SilentlyContinue
     } else {
@@ -613,16 +757,21 @@ function Start-MycmuxCommandSessionTracking {
   if ([string]::IsNullOrWhiteSpace($PaneId)) {
     return
   }
-  if ($CommandText -like "*claude-codex*") {
-    Start-MycmuxSessionTracking $PaneId "claude-codex" (Get-MycmuxClaudeCodexProjectDir)
-  } elseif ($CommandText -eq "claude" -or $CommandText.StartsWith("claude ")) {
-    if ($CommandText -notmatch "(^|\s)--session-id(=|\s)") {
+  # Only the executable says which CLI this is: a model name such as
+  # claude-opus-5-5 (agy) or openai-codex/gpt (omp) must not start a tracker.
+  # Grok receives an explicit id before launch and is not tracked here.
+  $words = @($CommandText.Trim() -split '\s+')
+  $leaf = Get-MycmuxCommandLeaf $words[0]
+  $ownsId = $CommandText -match "(^|\s)--session-id(=|\s)"
+  if ($leaf -eq "claude-codex") {
+    if (-not $ownsId -and -not (Test-MycmuxClaudeCodexRegistersId @($words | Select-Object -Skip 1))) {
+      Start-MycmuxSessionTracking $PaneId "claude-codex" (Get-MycmuxClaudeCodexProjectDir)
+    }
+  } elseif ($leaf -eq "claude") {
+    if (-not $ownsId) {
       Start-MycmuxSessionTracking $PaneId "claude" (Get-MycmuxClaudeProjectDir)
     }
-  } elseif ($CommandText -eq "grok" -or $CommandText.StartsWith("grok ")) {
-    # Grok receives an explicit id before launch; its log format is not tracked here.
-    return
-  } elseif ($CommandText -like "*codex*") {
+  } elseif ($leaf -eq "codex") {
     Start-MycmuxSessionTracking $PaneId "codex" $null
   }
 }
@@ -671,41 +820,6 @@ function Add-MycmuxClaudeSessionIdToCommandArray {
     return @("claude", "--session-id", $sid) + $Command[1..($Command.Count - 1)]
   }
   return @("claude", "--session-id", $sid)
-}
-
-# Grok stores one directory per conversation under a percent-encoded cwd bucket:
-# ~/.grok/sessions/C%3A%5CUsers%5C.../<session-id>/. Handing it an id that already
-# has a directory makes it exit at once with "Session ID is already in use", so
-# every candidate is checked against all buckets first.
-function Test-MycmuxGrokSessionIdTaken {
-  param([Parameter(Mandatory = $true)][string]$SessionId)
-  if ([string]::IsNullOrWhiteSpace($SessionId)) {
-    return $true
-  }
-  $root = Join-Path $HOME ".grok\sessions"
-  if (-not (Test-Path -LiteralPath $root)) {
-    return $false
-  }
-  foreach ($bucket in Get-ChildItem -LiteralPath $root -Directory -ErrorAction SilentlyContinue) {
-    if (Test-Path -LiteralPath (Join-Path $bucket.FullName $SessionId)) {
-      return $true
-    }
-  }
-  return $false
-}
-
-# MYCMUX_TAB_ID stays the same for the life of a tab, so a second grok launch in
-# that tab would collide with the first one. Fall back to fresh UUIDs then.
-function Get-MycmuxGrokSessionId {
-  if ($env:MYCMUX_TAB_ID -and -not (Test-MycmuxGrokSessionIdTaken $env:MYCMUX_TAB_ID)) {
-    return $env:MYCMUX_TAB_ID
-  }
-  while ($true) {
-    $candidate = ([guid]::NewGuid()).ToString().ToLowerInvariant()
-    if (-not (Test-MycmuxGrokSessionIdTaken $candidate)) {
-      return $candidate
-    }
-  }
 }
 
 function Test-MycmuxGrokNeedsNewSessionId {
@@ -844,6 +958,10 @@ function Read-MycmuxLaunchSpecFromEnv {
   $script:MycmuxLaunchEffort = Get-MycmuxLaunchSpecValue $env:MYCMUX_LAUNCH_EFFORT
   Remove-Item Env:\MYCMUX_LAUNCH_MODEL -ErrorAction SilentlyContinue
   Remove-Item Env:\MYCMUX_LAUNCH_EFFORT -ErrorAction SilentlyContinue
+  # A skill call reaches the CLI as its first prompt, through cmd.exe for a
+  # .cmd shim, so only name characters pass.
+  $script:MycmuxLaunchSkill = if ($env:MYCMUX_LAUNCH_SKILL -cmatch '^/[\p{L}\p{M}\p{N}_:.-]{1,127}\z') { $env:MYCMUX_LAUNCH_SKILL } else { "" }
+  Remove-Item Env:\MYCMUX_LAUNCH_SKILL -ErrorAction SilentlyContinue
 }
 
 function Add-MycmuxLaunchSpecToCommandArray {
@@ -937,17 +1055,32 @@ function Invoke-MycmuxHandoffFromEnv {
   $handoffFrom = $env:MYCMUX_HANDOFF_FROM
   $handoffFromSession = $env:MYCMUX_HANDOFF_FROM_SESSION
   $handoffLaunchKind = $env:MYCMUX_HANDOFF_LAUNCH_KIND
+  $handoffPromptText = $env:MYCMUX_HANDOFF_PROMPT_TEXT
   # Env: is case-insensitive on Windows. Consume even incomplete launch state.
   Remove-Item Env:\MYCMUX_HANDOFF -ErrorAction SilentlyContinue
   Remove-Item Env:\MYCMUX_HANDOFF_PROMPT_FILE -ErrorAction SilentlyContinue
   Remove-Item Env:\MYCMUX_HANDOFF_FROM -ErrorAction SilentlyContinue
   Remove-Item Env:\MYCMUX_HANDOFF_FROM_SESSION -ErrorAction SilentlyContinue
   Remove-Item Env:\MYCMUX_HANDOFF_LAUNCH_KIND -ErrorAction SilentlyContinue
+  Remove-Item Env:\MYCMUX_HANDOFF_PROMPT_TEXT -ErrorAction SilentlyContinue
   if (-not $handoffKind) {
     return $false
   }
+  if ($handoffPromptText -and -not $handoffFile) {
+    # A declared tab carries its prompt as text; every CLI here reads it from a file.
+    $runtimeDir = if ($env:MYCMUX_RUNTIME_DIR) { $env:MYCMUX_RUNTIME_DIR } else { Join-Path $HOME '.mycmux' }
+    $promptDir = Join-Path $runtimeDir 'agent-prompts'
+    [IO.Directory]::CreateDirectory($promptDir) | Out-Null
+    $handoffFile = Join-Path $promptDir "declared-$([guid]::NewGuid().ToString('N')).md"
+    [IO.File]::WriteAllText($handoffFile, $handoffPromptText, [Text.UTF8Encoding]::new($false))
+  }
   $script:MycmuxPendingLaunchKind = if ($handoffLaunchKind -eq "new") { "new" } else { "handoff" }
-  $bootstrap = "Handoff from previous session. Read `"$handoffFile`" and continue from where it left off."
+  # No double quotes: PowerShell 5.1 splits such an argument at a space in the path.
+  $bootstrap = if ($handoffLaunchKind -eq "new") {
+    "Read '$handoffFile' and follow the instructions in it."
+  } else {
+    "Handoff from previous session. Read '$handoffFile' and continue from where it left off."
+  }
   # A handoff pane starts a brand new agent session, so it must get its own id
   # the same way the normal launch path does. Writing the *source* pane id here
   # (the old "<kind>-handoff:<pane>" mapping) left the pane with no real session
@@ -994,8 +1127,21 @@ function Invoke-MycmuxHandoffFromEnv {
       return $true
     }
     "claude-codex" {
-      Start-MycmuxSessionTracking $env:MYCMUX_PANE_SESSION_ID "claude-codex" (Get-MycmuxClaudeCodexProjectDir)
+      if (-not (Test-MycmuxClaudeCodexRegistersId @())) {
+        Start-MycmuxSessionTracking $env:MYCMUX_PANE_SESSION_ID "claude-codex" (Get-MycmuxClaudeCodexProjectDir)
+      }
       Invoke-MycmuxCommandArray -Command (Add-MycmuxLaunchSpecToCommandArray @("claude-codex", $bootstrap))
+      return $true
+    }
+    "agy" {
+      # agy keeps no conversation id, so there is nothing to map. It has no hook
+      # wrapper to consume the launch kind either.
+      $command = Add-MycmuxLaunchSpecToCommandArray @("agy", "-i", $bootstrap)
+      try {
+        Invoke-MycmuxWithNoColorGuard -Leaf "agy" -Action { Invoke-MycmuxCommandArray -Command $command }
+      } finally {
+        $script:MycmuxPendingLaunchKind = $null
+      }
       return $true
     }
   }
@@ -1139,10 +1285,15 @@ function Invoke-MycmuxResumeFromEnv {
     "claude-codex*" {
       if ($env:MYCMUX_SESSION_ID) {
         Write-MycmuxSessionMapping $env:MYCMUX_PANE_SESSION_ID "claude-codex" $env:MYCMUX_SESSION_ID
-        Invoke-MycmuxCommandArray -Command (Add-MycmuxLaunchSpecToCommandArray @("claude-codex", "--resume", $env:MYCMUX_SESSION_ID))
+        # Like claude, resume from the folder the conversation started in.
+        [void](Set-MycmuxClaudeResumeLocation $env:MYCMUX_SESSION_ID -ClaudeCodex)
+        $resume = @("claude-codex") + @(Get-MycmuxClaudeCodexBackendArgs $env:MYCMUX_SESSION_ID) + @("--resume", $env:MYCMUX_SESSION_ID)
+        Invoke-MycmuxCommandArray -Command (Add-MycmuxLaunchSpecToCommandArray $resume)
       } else {
         $script:MycmuxPendingLaunchKind = "new"
-        Start-MycmuxSessionTracking $env:MYCMUX_PANE_SESSION_ID "claude-codex" (Get-MycmuxClaudeCodexProjectDir)
+        if (-not (Test-MycmuxClaudeCodexRegistersId @())) {
+          Start-MycmuxSessionTracking $env:MYCMUX_PANE_SESSION_ID "claude-codex" (Get-MycmuxClaudeCodexProjectDir)
+        }
         Write-Host "  Previous conversation could not be restored; starting a new session."
         Invoke-MycmuxCommandArray -Command (Add-MycmuxLaunchSpecToCommandArray @("claude-codex"))
       }
@@ -1169,9 +1320,9 @@ function Invoke-MycmuxResumeFromEnv {
     "grok*" {
       if ($env:MYCMUX_SESSION_ID) {
         Write-MycmuxSessionMapping $env:MYCMUX_PANE_SESSION_ID "grok" $env:MYCMUX_SESSION_ID
-        Invoke-MycmuxCommandArray -Command @("grok", "--no-alt-screen", "--resume", $env:MYCMUX_SESSION_ID)
+        Invoke-MycmuxCommandArray -Command (Add-MycmuxLaunchSpecToCommandArray @("grok", "--no-alt-screen", "--resume", $env:MYCMUX_SESSION_ID))
       } else {
-        Invoke-MycmuxCommandArray -Command @("grok", "--no-alt-screen", "--continue")
+        Invoke-MycmuxCommandArray -Command (Add-MycmuxLaunchSpecToCommandArray @("grok", "--no-alt-screen", "--continue"))
       }
       return $true
     }
@@ -1184,10 +1335,10 @@ $Options = @(
   New-MycmuxOption "Claude Code" @("claude", "--allow-dangerously-skip-permissions", "--permission-mode", "auto") "claude" "claude"
   New-MycmuxOption "Codex" @("codex", "--no-alt-screen") "codex" "codex"
   New-MycmuxOption "claude-codex" @("claude-codex", "--backend", "gpt") "claude-codex" "claude-codex"
-  New-MycmuxOption "Grok Build" @("grok", "--no-alt-screen", "--permission-mode", "auto") "grok" "grok"
+  New-MycmuxOption "Grok" @("grok", "--no-alt-screen", "--permission-mode", "auto") "grok" "grok"
   New-MycmuxOption "claude-codex (Open Models)" @("claude-codex", "--backend", "fcc") "claude-codex" "claude-codex-open"
   # Gemini CLI was sunset for individual accounts on 2026-06-18; agy (Antigravity CLI) replaces it
-  New-MycmuxOption "Antigravity (agy)" @("agy") $null "agy"
+  New-MycmuxOption "agy" @("agy") $null "agy"
   New-MycmuxOption "Hermes" @("$env:LOCALAPPDATA\hermes\bin\hermes.exe") $null "hermes"
   New-MycmuxOption "Oh My Pi" @("$env:LOCALAPPDATA\omp\omp.exe", "--allow-home") $null "omp"
   # Not processes: these open a web tab through the socket, handled before exec.
@@ -1200,12 +1351,13 @@ $Options = @(
   New-MycmuxOption "Claude Code (resume)" @("claude", "--allow-dangerously-skip-permissions", "--permission-mode", "auto", "--resume") "claude"
   New-MycmuxOption "Codex (resume)" @("codex", "resume", "--no-alt-screen") "codex"
   New-MycmuxOption "claude-codex (resume)" @("claude-codex", "--resume") "claude-codex"
-  New-MycmuxOption "Grok Build (resume)" @("grok", "--no-alt-screen", "--resume") "grok"
+  New-MycmuxOption "Grok (resume)" @("grok", "--no-alt-screen", "--resume") "grok"
   New-MycmuxOption "Custom..." @("__custom__") $null
   # Append so every existing agent/resume shortcut keeps its index.
   New-MycmuxOption "ChatGPT dots (Web)" @("__web_dots__") $null
   New-MycmuxOption "Grok Bot (アプリ)" @("__app_grokbot__") $null
   New-MycmuxOption "Cursor" @("cursor-agent") $null "cursor"
+  New-MycmuxOption "agy (resume)" @("agy", "--continue") $null
 )
 
 function New-MycmuxModelChoice {
@@ -1238,7 +1390,7 @@ $CodexModels = @(
   New-MycmuxModelChoice "Terra (5.6)" "gpt-5.6-terra"
   New-MycmuxModelChoice "Luna (5.6)" "gpt-5.6-luna"
 )
-# agy 1.5.27: agy models, verified 2026-12-09.
+# agy 1.6.3: agy models, verified 2026-12-23.
 $AgyModels = @(
   New-MycmuxModelChoice "Gemini 4 Neon (High)" "gemini-4-neon-high"
   New-MycmuxModelChoice "Gemini 4 Neon (XHigh)" "gemini-4-neon-xhigh"
@@ -1247,13 +1399,16 @@ $AgyModels = @(
   New-MycmuxModelChoice "Gemini 4 Carbon (Medium)" "gemini-4-carbon-medium"
   New-MycmuxModelChoice "Gemini 4 Carbon (High)" "gemini-4-carbon-high"
   New-MycmuxModelChoice "Gemini 4 Carbon (Low)" "gemini-4-carbon-low"
+  New-MycmuxModelChoice "Gemini Helium (High)" "gemini-helium-high"
+  New-MycmuxModelChoice "Gemini Helium (XHigh)" "gemini-helium-xhigh"
+  New-MycmuxModelChoice "Gemini Helium (Medium)" "gemini-helium-medium"
+  New-MycmuxModelChoice "Gemini Helium (Low)" "gemini-helium-low"
   New-MycmuxModelChoice "Gemini 4 Hydrogen (High)" "gemini-4-hydrogen-high"
   New-MycmuxModelChoice "Gemini 4 Hydrogen (XHigh)" "gemini-4-hydrogen-xhigh"
   New-MycmuxModelChoice "Gemini 4 Hydrogen (Medium)" "gemini-4-hydrogen-medium"
   New-MycmuxModelChoice "Gemini 4 Hydrogen (Low)" "gemini-4-hydrogen-low"
   New-MycmuxModelChoice "Orchestrator (Neon)" "gemini-pro-orchestrator-neon"
   New-MycmuxModelChoice "Orchestrator (Carbon)" "gemini-pro-orchestrator"
-  New-MycmuxModelChoice "Orchestrator (Argon)" "gemini-pro-orchestrator-argon"
   New-MycmuxModelChoice "Claude Opus 5.5 (Low)" "claude-opus-5-5-low"
   New-MycmuxModelChoice "Claude Opus 5.5 (Medium)" "claude-opus-5-5-medium"
   New-MycmuxModelChoice "Claude Opus 5.5 (High)" "claude-opus-5-5-high"
@@ -1333,8 +1488,8 @@ $LaunchSpecCatalog = @{
 # claude-codex's model menu is its installed model table, not a list kept here:
 # the rules match claude_codex_models.rs (src-tauri/src/commands) and
 # tests/fixtures/claude_codex_models pins both to the same expected lists. The
-# gpt, claude and fugu profiles plus the fcc profile's cloud open_router/ ids
-# are what the proxy publishes to Claude Code's /model picker; an id with a
+# gpt, claude, fugu and OpenCode Go profiles plus the fcc profile's cloud
+# open_router/ ids are what the proxy publishes to Claude Code's /model picker; an id with a
 # slash only passes --model in the gateway spelling. Empty when the table
 # cannot be read, and $CodexModels stays the menu then.
 #
@@ -1382,7 +1537,7 @@ function Get-MycmuxClaudeCodexModelChoices {
   if ($backends -isnot [System.Management.Automation.PSCustomObject]) { return @() }
   $seen = New-Object "System.Collections.Generic.HashSet[string]"
   $choices = @()
-  foreach ($route in @(@("gpt", "codex"), @("claude", "claude"), @("fugu", "fugu"), @("fcc", "fcc"))) {
+  foreach ($route in @(@("gpt", "codex"), @("claude", "claude"), @("fugu", "fugu"), @("fcc", "fcc"), @("opencodego", "opencode-go"))) {
     $backend = Get-MycmuxJsonField $backends $route[0]
     $ids = Get-MycmuxJsonField $backend "availableModels"
     if ($ids -isnot [array]) { continue }
@@ -1393,6 +1548,11 @@ function Get-MycmuxClaudeCodexModelChoices {
       $id = $raw.Trim()
       if ($route[0] -eq "fcc" -and -not $id.StartsWith("open_router/", [StringComparison]::Ordinal)) { continue }
       $value = if ($id.Contains("/")) { "anthropic/gateway/{0}/{1}" -f $route[1], $id } else { $id }
+      if ($route[0] -eq "opencodego") {
+        # Its ids already start with the family, and no other spelling is published.
+        if (-not $id.StartsWith("opencode-go/", [StringComparison]::Ordinal) -or $id.Length -le 12) { continue }
+        $value = "anthropic/gateway/$id"
+      }
       if (-not $value -or (Get-MycmuxLaunchSpecValue $value) -cne $value) { continue }
       if (-not $seen.Add($value)) { continue }
       $label = ""
@@ -1450,6 +1610,7 @@ $LaunchTargets = @{
   "web-dots" = $Options[19]
   "app-grokbot" = $Options[20]
   "cursor" = $Options[21]
+  "agy-resume" = $Options[22]
 }
 
 function Invoke-MycmuxCustomCommand {
@@ -1613,7 +1774,9 @@ function Invoke-MycmuxOption {
   $command = Add-MycmuxClaudeSessionIdToCommandArray $Option.Command
   if (-not $command) { return }
   $command = Add-MycmuxGrokSessionIdToCommandArray $command
-  $command = Add-MycmuxLaunchSpecToCommandArray $command
+  # @() keeps a one-word command (agy, hermes) from unrolling into a string,
+  # whose [0] is its first letter.
+  $command = @(Add-MycmuxLaunchSpecToCommandArray $command)
   $exe = $command[0]
   $optionArgs = @()
   if ($command.Count -gt 1) {
@@ -1622,6 +1785,11 @@ function Invoke-MycmuxOption {
   Start-MycmuxCommandSessionTracking ($command -join " ") $env:MYCMUX_PANE_SESSION_ID
   if ((Get-MycmuxCommandLeaf $exe) -in @("claude", "claude-codex", "codex", "grok")) {
     $script:MycmuxPendingLaunchKind = "new"
+  }
+  # Appended after the tracking above, which classifies a launch by its command text.
+  if ($script:MycmuxLaunchSkill -and (Get-MycmuxCommandLeaf $exe) -in @("claude-codex", "grok")) {
+    $optionArgs = @($optionArgs) + $script:MycmuxLaunchSkill
+    $script:MycmuxLaunchSkill = ""
   }
   Invoke-MycmuxWithNoColorGuard -Leaf $exe -Action { & $exe @optionArgs }
 }
@@ -1762,6 +1930,8 @@ function Invoke-MycmuxLaunchSpecMenu {
   $note = if ($model) { "model: $model" } else { "model: (default)" }
   $effortChoices = @()
   foreach ($effort in $spec.Efforts) {
+    # An agy id that ends in its effort leaves nothing to choose.
+    if ($Option.Target -eq "agy" -and $model -cmatch '-(low|medium|high|xhigh|max)$') { break }
     if ($Option.Target -eq "codex" -and $model -cin @("gpt-6-luna", "gpt-5.6-luna") -and $effort -eq "ultra") { continue }
     if ($Option.Target -eq "grok" -and $model -ceq "grok-4.5" -and $effort -eq "xhigh") { continue }
     $effortChoices += [pscustomobject]@{ Label = $effort; Value = $effort }

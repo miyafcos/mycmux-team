@@ -4,7 +4,9 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { PaneComposer } from "../../src/components/composer/PaneComposer";
+import { routeReplyImageDrop } from "../../src/components/dashboard/replyImages";
 import { observeSessionInput, resetSessionDraft } from "../../src/lib/inputLineDraft";
+import { logicalSessionId } from "../../src/lib/logicalSessionId";
 import { useComposerStore } from "../../src/stores/composerStore";
 import { useLiveBriefStore } from "../../src/stores/liveBriefStore";
 import type { LiveSessionBrief } from "../../src/lib/livebrief";
@@ -15,6 +17,15 @@ const mocks = vi.hoisted(() => ({
   chunkedWrite: vi.fn(),
   pushToast: vi.fn(),
   focusSessionSoon: vi.fn(),
+  invoke: vi.fn(),
+  isDirectory: vi.fn(),
+}));
+
+vi.mock("@tauri-apps/api/core", async original => ({
+  ...await original<typeof import("@tauri-apps/api/core")>(), invoke: mocks.invoke,
+}));
+vi.mock("../../src/lib/ipc", async original => ({
+  ...await original<typeof import("../../src/lib/ipc")>(), isDirectory: mocks.isDirectory,
 }));
 
 vi.mock("../../src/components/layout/socketCommands", () => ({
@@ -60,6 +71,16 @@ function type(text: string) {
   });
 }
 
+function pressSendButton(): boolean {
+  const button = container.querySelector<HTMLButtonElement>('button[aria-label="送信"]')!;
+  const down = new MouseEvent("mousedown", { bubbles: true, cancelable: true });
+  act(() => {
+    button.dispatchEvent(down);
+    button.click();
+  });
+  return down.defaultPrevented;
+}
+
 function pressEnter() {
   act(() => {
     textarea().dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
@@ -85,6 +106,35 @@ afterEach(() => {
 });
 
 describe("pane composer send", () => {
+  it("keeps the caret in the editor when the send button is pressed", () => {
+    render();
+    type("hello");
+    textarea().focus();
+    // A default mousedown would move the focus to a button that send() disables,
+    // and the terminal would report a focus change between the body and Enter.
+    expect(pressSendButton()).toBe(true);
+    expect(document.activeElement).toBe(textarea());
+    expect(mocks.handleSocketCommand).toHaveBeenCalledExactlyOnceWith("pane.send_text", expect.objectContaining({ enter: true }));
+  });
+
+  it("cannot adopt, edit or send the terminal draft during tab termination", () => {
+    render(SHELL_TARGET);
+    type("before close");
+    observeSessionInput(SESSION, "pending");
+    act(() => useComposerStore.setState({ closingSessions: new Set([SESSION]) }));
+    try {
+      expect(textarea().readOnly).toBe(true);
+      act(() => textarea().focus());
+      pressEnter();
+      expect(mocks.handleSocketCommand).not.toHaveBeenCalled();
+      expect(textarea().value).toBe("before close");
+      expect(container.querySelector<HTMLButtonElement>(".cmux-composer-send")!.disabled).toBe(true);
+    } finally {
+      act(() => useComposerStore.setState({ closingSessions: new Set() }));
+    }
+    expect(textarea().readOnly).toBe(false);
+  });
+
   describe("empty answer protection", () => {
     const question = { ptySessionId: SESSION, agentKind: "claude", agentSessionId: "A",
       operationalState: "needsHuman", promptEventId: "q", ptyInputRevision: 1 } as LiveSessionBrief;
@@ -167,6 +217,46 @@ describe("pane composer send", () => {
     }
   });
 
+  it.each([
+    { action: "Enter", token: { kind: "session", sessionId: "other", logicalSessionId: logicalSessionId("tab-c"), labelSnapshot: "C" } },
+    { action: "button", token: { kind: "working-all", labelSnapshot: "作業中の全員" } },
+  ] as const)("keeps an addressed shared draft out of the local terminal on $action", async ({ action, token }) => {
+    const store = useComposerStore.getState();
+    act(() => store.addMentionToken(SESSION, token));
+    type("宛先の確認をお願いします");
+    try {
+      if (action === "Enter") pressEnter();
+      else act(() => container.querySelector<HTMLButtonElement>(".cmux-composer-send")!.click());
+      expect(mocks.handleSocketCommand).not.toHaveBeenCalled();
+      expect(mocks.enqueueSessionWrite).not.toHaveBeenCalled();
+      expect(mocks.chunkedWrite).not.toHaveBeenCalled();
+      expect(textarea().value).toBe("宛先の確認をお願いします");
+      expect(useComposerStore.getState().mentionTokensBySession[SESSION]).toEqual([token]);
+      expect(mocks.pushToast).toHaveBeenCalledWith(expect.stringMatching(/列.*タブの会話.*宛先.*送信/), "warning");
+    } finally {
+      act(() => store.removeMentionToken(SESSION, token));
+    }
+    await act(async () => pressEnter());
+    expect(mocks.handleSocketCommand).toHaveBeenCalledExactlyOnceWith("pane.send_text", expect.objectContaining({
+      sessionId: SESSION, text: expect.stringContaining("宛先の確認をお願いします"), enter: true,
+    }));
+  });
+
+  it("leaves IME confirmation and Shift+Enter alone and sends a literal @ as text", async () => {
+    type("連絡は @C まで");
+    for (const key of [{ isComposing: true }, { keyCode: 229 }, { shiftKey: true }]) {
+      const event = new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true, ...key });
+      act(() => { textarea().dispatchEvent(event); });
+      expect(event.defaultPrevented).toBe(false);
+    }
+    expect(mocks.handleSocketCommand).not.toHaveBeenCalled();
+    expect(mocks.pushToast).not.toHaveBeenCalled();
+    await act(async () => pressEnter());
+    expect(mocks.handleSocketCommand).toHaveBeenCalledExactlyOnceWith("pane.send_text", expect.objectContaining({
+      sessionId: SESSION, text: expect.stringContaining("連絡は @C まで"), enter: true,
+    }));
+  });
+
   it("keeps the shared draft in the pane when a column has an unsent image", async () => {
     const image = new File(["image"], "sample.png");
     type("見本の文");
@@ -215,6 +305,20 @@ describe("pane composer send", () => {
     expect(mocks.handleSocketCommand).toHaveBeenCalledWith("pane.send_text", expect.objectContaining({
       text: "\x1b[200~one\ntwo\x1b[201~", enter: true,
     }));
+  });
+
+  it("leaves agy's input line alone and does not warn that its sends cannot be checked", async () => {
+    act(() => observeSessionInput(SESSION, "pending"));
+    mocks.handleSocketCommand.mockResolvedValue({ confirmed: false, reason: "delivery_unverifiable", message: "確かめられません" });
+    render({ command: "powershell.exe", launchEnv: { MYCMUX_LAUNCH_TARGET: "agy" } });
+    act(() => textarea().focus());
+    expect(mocks.handleSocketCommand).not.toHaveBeenCalled();
+    type("one\ntwo");
+    await act(async () => pressEnter());
+    expect(mocks.handleSocketCommand).toHaveBeenCalledExactlyOnceWith("pane.send_text", expect.objectContaining({
+      text: "\x1b[200~one\ntwo\x1b[201~", enter: true,
+    }));
+    expect(mocks.pushToast).not.toHaveBeenCalled();
   });
 
   it("moves a shell's pending input line through the same route as the send", async () => {
@@ -322,6 +426,25 @@ describe("pane composer send", () => {
     expect(useComposerStore.getState().draftBySession[SESSION]).toBe("ls -lax");
   });
 
+  it.each(["retained", "confirmed later", "superseded", "unknown"])("reports an agent send once (%s)", async mode => {
+    const retained = "文が Codex の入力欄に残っていて、まだ送られていません。端末を開き、文を確かめてから Enter を押してください。";
+    const unknown = "送った文が届いたか確認できませんでした。端末の入力欄を見てください。";
+    let finish!: (message: string | null | undefined) => void;
+    const delayed = new Promise<string | null | undefined>(resolve => { finish = resolve; });
+    mocks.handleSocketCommand.mockResolvedValue({ ok: false, confirmed: false, reason: "submit_unconfirmed",
+      checkDelivery: () => delayed });
+    type("前の文");
+    pressEnter();
+    await act(async () => { await Promise.resolve(); });
+    expect(mocks.pushToast).not.toHaveBeenCalled();
+    type("次の文");
+    const warning = mode === "retained" ? retained : mode === "unknown" ? unknown : null;
+    await act(async () => finish(mode === "superseded" ? undefined : warning));
+    expect(mocks.pushToast.mock.calls).toEqual(warning ? [[warning, "warning"]] : []);
+    expect(useComposerStore.getState().draftBySession[SESSION]).toBe("次の文");
+    expect(mocks.handleSocketCommand).toHaveBeenCalledOnce();
+  });
+
   it("says so when the pane could not confirm the submit", async () => {
     // pane.send_text resolves ok:false for an unmounted or unreadable pane.
     // Treating that as success is the silence this change exists to remove.
@@ -344,6 +467,21 @@ describe("pane composer send", () => {
 
     expect(useComposerStore.getState().draftBySession[SESSION]).toBeUndefined();
     expect(textarea().value).toBe("");
+  });
+
+  it("restores the unwritten pane draft and warns once on Codex startup timeout", async () => {
+    render({ command: "codex", agentKind: "codex" });
+    const message = "Codex の起動を確認できなかったため、文は書き込んでいません。";
+    mocks.handleSocketCommand.mockResolvedValueOnce({ sent: false, reason: "codex_startup_timeout",
+      textWritten: false, enterWritten: false, confirmed: false, message });
+    const text = "最初の文\n続きの行";
+    type(text);
+    act(() => container.querySelector<HTMLButtonElement>(".cmux-composer-send")!.click());
+    expect(textarea().value).toBe("");
+    await act(async () => { await Promise.resolve(); });
+    expect(textarea().value).toBe(text);
+    expect(mocks.pushToast.mock.calls).toEqual([[message, "warning"]]);
+    expect(mocks.handleSocketCommand).toHaveBeenCalledOnce();
   });
 
   it("puts the text back when the send never reached the pane", async () => {
@@ -380,5 +518,208 @@ describe("pane composer send", () => {
     expect(mocks.handleSocketCommand).not.toHaveBeenCalled();
     expect(mocks.chunkedWrite).not.toHaveBeenCalled();
     expect(mocks.enqueueSessionWrite).not.toHaveBeenCalled();
+  });
+});
+
+describe("pane composer image attachments", () => {
+  const SAVED = "C:/Users/sample/.mycmux/attachments/20261223/a.png";
+  const png = () => new File(["image"], "shot.png", { type: "image/png" });
+
+  beforeEach(() => {
+    mocks.invoke.mockImplementation(async (command: string) => command === "save_dashboard_attachment" ? SAVED : null);
+    mocks.isDirectory.mockResolvedValue(false);
+    vi.stubGlobal("FileReader", class {
+      result = "data:image/png;base64,aW1hZ2U=";
+      onload?: () => void;
+      readAsDataURL() { queueMicrotask(() => this.onload?.()); }
+    });
+  });
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    useComposerStore.setState({ pendingBySession: {} });
+  });
+
+  async function paste(files: File[], text = "") {
+    const event = new Event("paste", { bubbles: true, cancelable: true });
+    Object.defineProperty(event, "clipboardData", { value: { files, getData: () => text } });
+    await act(async () => { textarea().dispatchEvent(event); });
+    return event.defaultPrevented;
+  }
+  async function drop(paths: string[]) {
+    let routed = false;
+    await act(async () => { routed = routeReplyImageDrop(paths, textarea()); });
+    return routed;
+  }
+  const draft = () => useComposerStore.getState().draftBySession[SESSION];
+
+  it("saves a pasted image and sends its path on a line of its own", async () => {
+    type("これを見て");
+    expect(await paste([png()])).toBe(true);
+    expect(mocks.invoke).toHaveBeenCalledWith("save_dashboard_attachment", { mime: "image/png", data: "aW1hZ2U=" });
+    expect(draft()).toBe(`これを見て\n${SAVED}\n`);
+    expect(mocks.handleSocketCommand).not.toHaveBeenCalled();
+    await act(async () => pressEnter());
+    expect(mocks.handleSocketCommand).toHaveBeenCalledExactlyOnceWith("pane.send_text", expect.objectContaining({
+      text: `\x1b[200~これを見て\n${SAVED}\x1b[201~`, enter: true,
+    }));
+  });
+
+  it("leaves a paste that carries text to the textarea", async () => {
+    expect(await paste([png()], "cell text")).toBe(false);
+    expect(await paste([], "plain")).toBe(false);
+    expect(mocks.invoke).not.toHaveBeenCalledWith("save_dashboard_attachment", expect.anything());
+  });
+
+  it("says why a file that is not an image was not attached", async () => {
+    await paste([new File(["a"], "a.txt", { type: "text/plain" })]);
+    expect(draft()).toBeUndefined();
+    expect(mocks.pushToast).toHaveBeenCalledWith(expect.stringContaining("PNG"), "warning");
+  });
+
+  it("holds the send until the image is saved", async () => {
+    let finish!: (path: string) => void;
+    mocks.invoke.mockImplementation((command: string) => command === "save_dashboard_attachment"
+      ? new Promise<string>(resolve => { finish = resolve; }) : Promise.resolve(null));
+    type("先に文");
+    await paste([png()]);
+    expect(container.querySelector('[role="status"]')?.textContent).toContain("読み込んでいます");
+    expect(container.querySelector<HTMLButtonElement>(".cmux-composer-send")!.disabled).toBe(true);
+    await act(async () => pressEnter());
+    expect(mocks.handleSocketCommand).not.toHaveBeenCalled();
+    await act(async () => finish(SAVED));
+    expect(draft()).toBe(`先に文\n${SAVED}\n`);
+    expect(container.querySelector<HTMLButtonElement>(".cmux-composer-send")!.disabled).toBe(false);
+  });
+
+  it("keeps a late image in the draft of the tab it was pasted into", async () => {
+    let finish!: (path: string) => void;
+    mocks.invoke.mockImplementation((command: string) => command === "save_dashboard_attachment"
+      ? new Promise<string>(resolve => { finish = resolve; }) : Promise.resolve(null));
+    await paste([png()]);
+    act(() => root.render(<PaneComposer sessionId="session-2" target={CLAUDE_TARGET} />));
+    expect(textarea().disabled).toBe(false);
+    await act(async () => finish(SAVED));
+    expect(draft()).toBe(`${SAVED}\n`);
+    expect(useComposerStore.getState().draftBySession["session-2"]).toBeUndefined();
+  });
+
+  // What the keyboard does: insert at the caret of the focused editor.
+  function insertAtCaret(text: string) {
+    const field = textarea();
+    const { value, selectionStart, selectionEnd } = field;
+    act(() => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!
+        .call(field, value.slice(0, selectionStart) + text + value.slice(selectionEnd));
+      field.setSelectionRange(selectionStart + text.length, selectionStart + text.length);
+      field.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+  }
+  function holdSave() {
+    const held = { finish: (_path: string): void => {} };
+    mocks.invoke.mockImplementation((command: string) => command === "save_dashboard_attachment"
+      ? new Promise<string>(resolve => { held.finish = resolve; }) : Promise.resolve(null));
+    return held;
+  }
+  const composition = (type: string) => act(async () => {
+    textarea().dispatchEvent(new CompositionEvent(type, { bubbles: true }));
+  });
+  const sentBody = () => mocks.handleSocketCommand.mock.calls[0][1].text;
+
+  it("sends an image pasted before the text after that text", async () => {
+    textarea().focus();
+    await paste([png()]);
+    insertAtCaret("これを見て");
+    expect(draft()).toBe(`${SAVED}\nこれを見て`);
+    await act(async () => pressEnter());
+    expect(sentBody()).toBe(`\x1b[200~これを見て\n${SAVED}\x1b[201~`);
+  });
+
+  it("moves dropped image paths behind later text and leaves typed paths in place", async () => {
+    await drop(["D:\\shots\\a.png", "D:\\shots\\b.png"]);
+    insertAtCaret("C:/typed/c.png\nと比べて");
+    await act(async () => pressEnter());
+    expect(sentBody()).toBe("\x1b[200~C:/typed/c.png\nと比べて\nD:/shots/a.png\nD:/shots/b.png\x1b[201~");
+  });
+
+  it("keeps the caret where the user moved it while an image was saving", async () => {
+    const held = holdSave();
+    type("前後");
+    textarea().focus();
+    await paste([png()]);
+    act(() => textarea().setSelectionRange(1, 1));
+    await act(async () => held.finish(SAVED));
+    expect(draft()).toBe(`前後\n${SAVED}\n`);
+    expect([textarea().selectionStart, textarea().selectionEnd]).toEqual([1, 1]);
+  });
+
+  it("does not leave the caret in front of a path added to an empty last line", async () => {
+    const held = holdSave();
+    textarea().focus();
+    await paste([png()]);
+    insertAtCaret("見て\n");
+    await act(async () => held.finish(SAVED));
+    expect(textarea().selectionStart).toBe(draft()!.length);
+  });
+
+  it("writes a saved image only after the IME conversion ends", async () => {
+    const held = holdSave();
+    textarea().focus();
+    await paste([png()]);
+    await composition("compositionstart");
+    insertAtCaret("にほん");
+    await act(async () => held.finish(SAVED));
+    expect(draft()).toBe("にほん");
+    expect(textarea().value).toBe("にほん");
+    expect(container.querySelector<HTMLButtonElement>(".cmux-composer-send")!.disabled).toBe(true);
+    await composition("compositionend");
+    expect(draft()).toBe(`にほん\n${SAVED}\n`);
+    expect(textarea().selectionStart).toBe("にほん".length);
+    expect(container.querySelector<HTMLButtonElement>(".cmux-composer-send")!.disabled).toBe(false);
+  });
+
+  it("puts quoted image paths on one line for a shell", async () => {
+    render(SHELL_TARGET);
+    await drop(["D:\\shots\\b c.jpg", "D:\\shots\\a.png"]);
+    mocks.invoke.mockImplementation(async (command: string) => command === "save_dashboard_attachment"
+      ? "C:\\Users\\sample user\\.mycmux\\attachments\\20261223\\a.png" : null);
+    await paste([png()]);
+    const line = '"D:/shots/b c.jpg" "D:/shots/a.png" "C:/Users/sample user/.mycmux/attachments/20261223/a.png" ';
+    expect(draft()).toBe(line);
+    await act(async () => pressEnter());
+    expect(sentBody()).toBe(line.trimEnd());
+  });
+
+  it("attaches the paths of dropped image files", async () => {
+    expect(await drop(["D:\\shots\\a.png", "D:\\shots\\b c.jpg"])).toBe(true);
+    expect(draft()).toBe("D:/shots/a.png\nD:/shots/b c.jpg\n");
+    expect(mocks.enqueueSessionWrite).not.toHaveBeenCalled();
+    expect(mocks.handleSocketCommand).not.toHaveBeenCalled();
+  });
+
+  it("puts a dropped file or folder path in the draft instead of the terminal line", async () => {
+    type("見て");
+    await drop(["D:\\memo.txt", "D:\\a.png"]);
+    mocks.isDirectory.mockResolvedValue(true);
+    await drop(["D:\\folder.png"]);
+    expect(draft()).toBe('見て "D:/memo.txt" "D:/a.png" "D:/folder.png" ');
+    expect(mocks.handleSocketCommand).not.toHaveBeenCalled();
+  });
+
+  it("does not change a draft that is waiting for a batch confirmation", async () => {
+    type("keep");
+    act(() => { useComposerStore.getState().setPendingSend(SESSION, Symbol(), true); });
+    await drop(["D:/memo.txt"]);
+    expect(draft()).toBe("keep");
+    expect(mocks.pushToast).toHaveBeenCalledWith(expect.stringContaining("送信の確認中"), "warning");
+  });
+
+  it("reads the clipboard image on Alt+V", async () => {
+    const read = vi.fn().mockResolvedValue([{ types: ["image/png"], getType: async () => new Blob(["image"], { type: "image/png" }) }]);
+    vi.stubGlobal("navigator", { platform: "Win32", userAgent: "Windows", clipboard: { read } });
+    await act(async () => {
+      textarea().dispatchEvent(new KeyboardEvent("keydown", { key: "v", code: "KeyV", altKey: true, bubbles: true, cancelable: true }));
+    });
+    expect(read).toHaveBeenCalledOnce();
+    expect(draft()).toBe(`${SAVED}\n`);
   });
 });

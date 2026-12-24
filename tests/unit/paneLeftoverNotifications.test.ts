@@ -159,4 +159,13 @@ describe("closed-pane leftover notifications", () => {
     expect(mocks.invoke).toHaveBeenCalledTimes(2);
     expect(useToastStore.getState().toasts[0].message).toContain("監視 b");
   });
+
+  it("says nothing when only a shared program outlived the tab", async () => {
+    mocks.invoke.mockResolvedValue([{ ...process("a"), shared: true }, { ...process("a", 102), parentPid: 101, shared: true }]);
+    const a = tab("a");
+    pushClosedTab(pane([a]), a);
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(mocks.invoke).toHaveBeenCalledExactlyOnceWith("list_pane_leftover_processes");
+    expect(useToastStore.getState().toasts).toHaveLength(0);
+  });
 });

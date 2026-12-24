@@ -12,7 +12,7 @@
  * badged "Codex".
  */
 import type { PaneTab } from "../types/workspace";
-import { normalizeDisplayAgentKind, resolveDisplayAgentKind, type DisplayAgentKind } from "./agentDisplayKind";
+import { AGENT_DISPLAY_NAMES, normalizeDisplayAgentKind, resolveDisplayAgentKind, type DisplayAgentKind } from "./agentDisplayKind";
 import { agentKindColor, type AgentKindColor } from "./agentKindColors";
 
 /** Everything `AgentKindIcon` can draw: the agent kinds plus the Web-only vendors. */
@@ -73,18 +73,6 @@ const ARTIFACT_MARK_LABELS: Record<ArtifactMarkKind, string> = {
   word: "Word", excel: "Excel", powerpoint: "PowerPoint", office: "Office",
 };
 
-/** The badge text for an agent mark. Web tabs use their preset label instead. */
-const AGENT_MARK_LABELS: Record<DisplayAgentKind, string> = {
-  "claude": "Claude",
-  "codex": "Codex",
-  "claude-codex": "Hybrid",
-  "grok": "Grok",
-  "antigravity": "Antigravity",
-  "hermes": "Hermes",
-  "omp": "Oh My Pi",
-  "cursor": "Cursor",
-};
-
 export function tabMarkColor(kind: TabMarkKind): AgentKindColor {
   return agentKindColor(kind)
     ?? WEB_MARK_COLORS[kind as keyof typeof WEB_MARK_COLORS]
@@ -93,7 +81,7 @@ export function tabMarkColor(kind: TabMarkKind): AgentKindColor {
 
 export type TabMarkInput = Pick<
   PaneTab,
-  "type" | "presetId" | "agentKind" | "commandArgv" | "launchEnv" | "sourceKind" | "sourcePath"
+  "type" | "presetId" | "agentKind" | "commandArgv" | "launchEnv" | "sourceKind" | "sourcePath" | "lastProcess"
 >;
 
 export function tabMarkSource(tab: TabMarkInput, ptyAlive: boolean): MarkSource {
@@ -131,13 +119,14 @@ export function resolveTabMark(
     }
     return { kind, label: ARTIFACT_MARK_LABELS[kind], color: tabMarkColor(kind), source: "preset", dormant: false };
   }
+  // A stopped agy tab has no saved conversation and no launch target left, only its mark.
   const kind = ptyAlive ? normalizeDisplayAgentKind(liveAgentKind) : resolveDisplayAgentKind(
     tab.agentKind,
     tab.commandArgv,
     tab.launchEnv?.MYCMUX_LAUNCH_TARGET,
-  );
+  ) ?? (tab.lastProcess === "agy" ? "antigravity" : null);
   if (!kind) return null;
-  return { kind, label: AGENT_MARK_LABELS[kind], color: tabMarkColor(kind),
+  return { kind, label: AGENT_DISPLAY_NAMES[kind], color: tabMarkColor(kind),
     source: tabMarkSource(tab, ptyAlive), dormant: !ptyAlive };
 
 }

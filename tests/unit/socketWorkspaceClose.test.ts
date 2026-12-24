@@ -84,6 +84,28 @@ describe("workspace.close", () => {
     });
   });
 
+  it("releases only the closed workspace's images including Web and declared tabs", async () => {
+    const { useComposerStore } = await import("../../src/stores/composerStore");
+    const background = workspace("background");
+    background.panes[0].tabs.push(
+      { id: "web", sessionId: "web-id", agentId: "shell", type: "web" },
+      { id: "new", sessionId: "declared-id", agentId: "shell", type: "terminal", lifecycle: "declared" },
+    );
+    useWorkspaceListStore.setState({ workspaces: [workspace("foreground"), background] });
+    const images = [new File(["data"], "draft.png", { type: "image/png" })];
+    const keep = { "foreground-session": images };
+    const before = useComposerStore.getState().dashboardImagesBySession;
+    try {
+      useComposerStore.setState({ dashboardImagesBySession: {
+        ...keep, "background-session": images, "web-id": images, "declared-id": images,
+      } });
+      expect(await close()).toMatchObject({ closedTabs: 3 });
+      expect(useComposerStore.getState().dashboardImagesBySession).toEqual(keep);
+    } finally {
+      useComposerStore.setState({ dashboardImagesBySession: before });
+    }
+  });
+
   it("removes the workspace before awaiting scrollback cleanup", async () => {
     let finishCleanup!: () => void;
     ipc.removeWorkspaceScrollback.mockImplementationOnce(() => new Promise<void>((resolve) => {

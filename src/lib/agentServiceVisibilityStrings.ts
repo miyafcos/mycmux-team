@@ -21,9 +21,14 @@ export const agentServiceVisibilityStrings = {
   // エージェント設計で、表示できるサービスが 1 つも無いとき
   agentDesignNone: "表示するサービスがありません。設定の「ランチャーと再開」でオンにしてください。",
 
-  // ふりかえり (AI ログ) の空の状態の文。names は表示中のサービスの短い名前 (例: ["Claude", "Codex"])
+  // ふりかえり (AI ログ) の空の状態の文。names は表示中のサービス名 (例: ["Claude Code", "Codex"])
   ailogEmptyBody: (names: readonly string[]) =>
     `${names.length > 0 ? names.join("、") : "エージェント"} の記録を取り込むと、ここに集計が出ます。初回は数十秒かかります。`,
   // ふりかえりの「CLI」で分けるときの説明。names は表示中のサービス名 (例: ["Claude Code", "Codex"])
   ailogKindHint: (names: readonly string[]) => (names.length > 0 ? names.join(" / ") : "エージェントの種類"),
+  // ふりかえりの集計の注記。names は表示中の対象サービス名、agy は agy を表示しているか
+  ailogCoverage: (names: readonly string[], agy: boolean) => [
+    names.length > 0 ? `集計と要約の対象は ${names.join("・")} の記録です。` : "",
+    agy ? "Gemini (agy) は集計と要約の対象外です。" : "",
+  ].join(""),
 } as const;

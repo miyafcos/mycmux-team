@@ -228,14 +228,14 @@ fn c2i_r3_003_a_waiting_gemini_switch_leaves_other_account_changes_free() {
     let (worker_store, id) = (store.clone(), a.clone());
     let worker = std::thread::spawn(move || switch(&base, worker_store.as_ref(), &id).map(|result| result.profile.id));
     std::thread::sleep(std::time::Duration::from_millis(300));
-    // A Claude, Codex or Grok switch takes the shared guard. Other tests can
-    // hold it briefly, so keep trying for a second before calling it held.
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
-    let shared_free = loop {
-        if super::super::try_mutation_guard().is_some() { break true; }
-        if std::time::Instant::now() >= deadline { break false; }
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    };
+    // A Claude, Codex or Grok switch takes the shared guard, waiting for it as here. Other tests
+    // take it too: the launch-token tests hold it through each disk write, back to back, and a
+    // second of polling `try_lock` lost to them (C3g, 12/5: failed twice in the full suite, passed
+    // 5 of 5 alone). If the Gemini switch held it while waiting for agy, it would stay held until
+    // `held` is dropped below, so the wait still fails then.
+    let (taken, shared) = std::sync::mpsc::channel();
+    std::thread::spawn(move || { let _ = taken.send(super::super::mutation_guard().is_ok()); });
+    let shared_free = shared.recv_timeout(std::time::Duration::from_secs(10)).unwrap_or(false);
     assert!(store.writes.lock().unwrap().is_empty(), "nothing is written while agy may be refreshing");
     drop(held);
     assert_eq!(worker.join().unwrap().unwrap(), a);

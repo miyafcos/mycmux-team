@@ -170,6 +170,15 @@ fn grok_joins_user_chunks_and_preserves_reported_usage() {
 }
 
 #[test]
+fn grok_material_reads_the_records_the_index_reads() {
+    let material = parse_grok::extract_material(&GROK_UPDATES.join("\n"), "G1");
+
+    assert_eq!(material.user, vec!["hello world"]);
+    assert_eq!(material.assistant_last.as_deref(), Some("I will read it."));
+    assert!(material.errors.is_empty());
+}
+
+#[test]
 fn codex_exit_code_drives_the_error_flag() {
     assert!(!parse_codex::output_is_error(
         "Script completed\nExit code: 0\nOutput:\nfine"

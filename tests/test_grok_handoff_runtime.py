@@ -22,7 +22,7 @@ def environment(tmp_path, with_id):
     prompt.write_text("Synthetic handoff only\n", encoding="utf-8")
     argv = tmp_path / "argv.json"
     env = {key: os.environ[key] for key in ("PATH", "SystemRoot", "WINDIR", "TEMP", "TMP", "PATHEXT") if key in os.environ}
-    env.update(PATH=str(bin_dir) + os.pathsep + env.get("PATH", ""), HOME=str(home), USERPROFILE=str(home),
+    env.update(PATH=str(bin_dir) + os.pathsep + env.get("PATH", ""), HOME=str(home), USERPROFILE=str(home), LOCALAPPDATA=str(home),
                MYCMUX_HANDOFF="grok", MYCMUX_HANDOFF_PROMPT_FILE=str(prompt),
                MYCMUX_PANE_SESSION_ID="", MYCMUX_TAB_ID=SESSION if with_id else "",
                MYCMUX_RUNTIME_DIR=str(home / "runtime"), TEST_ARGV=str(argv),
@@ -39,7 +39,7 @@ def assert_handoff(args, prompt, with_id):
     assert ("--session-id" in args) == with_id
     if with_id:
         assert args[args.index("--session-id") + 1] == SESSION
-    assert args[-1] == f'Handoff from previous session. Read "{prompt}" and continue from where it left off.'
+    assert args[-1] == f"Handoff from previous session. Read '{prompt}' and continue from where it left off."
     assert args[args.index("--model") + 1] == "grok-4"
     assert args[args.index("--reasoning-effort") + 1] == "high"
 

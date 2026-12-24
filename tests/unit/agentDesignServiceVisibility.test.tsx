@@ -61,6 +61,10 @@ describe("agent-design choices (T7)", () => {
     await act(async () => skills.click());
     expect(host.querySelectorAll('.skills-explorer [role="option"]')).toHaveLength(2);
   });
+  it("says which services this screen reads", async () => {
+    await render(<AgentDesignView api={api} initialCatalog={catalog} onClose={vi.fn()} skillApi={skillsApi} />);
+    expect(host.querySelector(".ad-rail")?.textContent).toContain("この画面の対象は Claude・Codex・Hermes です。");
+  });
   it("preserves the original 29/29/17 comparison column widths with all services visible", async () => {
     await render(<ComparisonView catalog={catalog} api={api} query="" selectedRow={0} setSelectedRow={vi.fn()} opened={false} setOpened={vi.fn()} onSkill={vi.fn()} onOpen={vi.fn()} />);
     expect([...host.querySelectorAll<HTMLTableColElement>(".ad-compare-table col")].map(col => col.style.width)).toEqual(["14%", "29%", "29%", "17%", "11%"]);

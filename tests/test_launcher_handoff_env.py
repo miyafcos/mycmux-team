@@ -20,7 +20,7 @@ HANDOFF_KEYS = (
 )
 PARENT_PATH = "C:/parent/with space/sentinel.md"
 CHILD_PATH = "C:/child/with space/spec.md"
-KINDS = ("claude", "codex", "claude-codex", "grok", "invalid", "")
+KINDS = ("claude", "codex", "claude-codex", "grok", "agy", "invalid", "")
 
 OBSERVER = r"""
 import json, os, sys
@@ -35,6 +35,7 @@ print(json.dumps({
     "keep": os.environ.get("KEEP_SETTING"),
     "error": os.environ.get("HANDOFF_TEST_ERROR"),
     "launch_kind": os.environ.get("HANDOFF_TEST_LAUNCH_KIND"),
+    "no_color": os.environ.get("NO_COLOR"),
 }))
 """
 
@@ -49,6 +50,7 @@ def fixture_env(tmp_path: Path, kind: str, fail: bool, mixed_case: bool = False,
     env.update({
         "PYTHONUTF8": "1",
         "PYTHONDONTWRITEBYTECODE": "1",
+        "LOCALAPPDATA": str(tmp_path),
         "HANDOFF_TEST_PYTHON": Path(sys.executable).as_posix(),
         "HANDOFF_TEST_OBSERVER": observer.as_posix(),
         "HANDOFF_TEST_KEYS": json.dumps(HANDOFF_KEYS),
@@ -75,12 +77,19 @@ def assert_observations(output: str, kind: str, fail: bool, launch_spec: bool = 
     parent = [record for record in records if record["stage"] == "parent"]
     child = [record for record in records if record["stage"] == "child"]
     after = [record for record in records if record["stage"] == "after"]
-    assert len(parent) == (1 if kind in KINDS[:4] else 0), records
+    assert len(parent) == (1 if kind in KINDS[:5] else 0), records
     assert len(child) == 1 and len(after) == 1, records
     if parent:
         assert parent[0]["launch_kind"] == ("new" if launch_mode == "prompt" else "handoff")
         assert parent[0]["args"][0] == kind
-        assert parent[0]["args"][-1] == f'Handoff from previous session. Read "{PARENT_PATH}" and continue from where it left off.'
+        assert parent[0]["args"][-1] == (
+            f"Read '{PARENT_PATH}' and follow the instructions in it." if launch_mode == "prompt"
+            else f"Handoff from previous session. Read '{PARENT_PATH}' and continue from where it left off."
+        )
+        if kind == "agy":
+            # agy takes the first prompt after -i and needs NO_COLOR for that one run.
+            assert parent[0]["args"][-2] == "-i"
+        assert parent[0]["no_color"] == ("1" if kind == "agy" else None)
         if launch_spec:
             expected_effort = ("-c", "model_reasoning_effort=high") if kind == "codex" else (
                 ("--reasoning-effort", "high") if kind == "grok" else ("--effort", "high")
@@ -88,10 +97,11 @@ def assert_observations(output: str, kind: str, fail: bool, launch_spec: bool = 
             assert parent[0]["args"][1:5] == ["--model", "model-x", *expected_effort]
     assert child[0]["args"] == [
         "codex", "--no-alt-screen",
-        f'Handoff from previous session. Read "{CHILD_PATH}" and continue from where it left off.',
+        f"Read '{CHILD_PATH}' and follow the instructions in it.",
     ]
     assert child[0]["launch_kind"] == "new"
     assert after[0]["launch_kind"] is None
+    assert child[0]["no_color"] is None and after[0]["no_color"] is None
     for record in records:
         assert record["handoff"] == {}, record
         assert record["pane"] == "pane-preserved", record
@@ -103,7 +113,7 @@ def assert_observations(output: str, kind: str, fail: bool, launch_spec: bool = 
 
 
 @pytest.mark.parametrize(("kind", "launch_spec"),
-                         [(kind, False) for kind in KINDS] + [(kind, True) for kind in KINDS[:4]])
+                         [(kind, False) for kind in KINDS] + [(kind, True) for kind in KINDS[:5]])
 @pytest.mark.parametrize("fail", [False, True])
 @pytest.mark.parametrize("launch_mode", ["handoff", "prompt"])
 def test_bash_handoff_is_consumed_before_cli_and_retry(tmp_path: Path, kind: str, fail: bool,
@@ -145,6 +155,7 @@ claude() { agent_stub claude "$@"; }
 codex() { agent_stub codex "$@"; }
 claude-codex() { agent_stub claude-codex "$@"; }
 grok() { agent_stub grok "$@"; }
+agy() { agent_stub agy "$@"; }
 run_handoff() {
 """ + branch + r"""
 }
@@ -173,7 +184,7 @@ $src = Get-Content -LiteralPath $env:HANDOFF_TEST_LAUNCHER -Raw -Encoding UTF8
 $parseErrors = $null
 $ast = [System.Management.Automation.Language.Parser]::ParseInput($src, [ref]$null, [ref]$parseErrors)
 if ($parseErrors.Count) { throw "launcher parse failed: $parseErrors" }
-$want = @("Invoke-MycmuxHandoffFromEnv", "Invoke-MycmuxCommandArray", "Add-MycmuxLaunchSpecToCommandArray", "Get-MycmuxCommandLeaf", "Write-MycmuxClaudeLaunchRecord")
+$want = @("Invoke-MycmuxHandoffFromEnv", "Invoke-MycmuxCommandArray", "Add-MycmuxLaunchSpecToCommandArray", "Get-MycmuxCommandLeaf", "Write-MycmuxClaudeLaunchRecord", "Invoke-MycmuxWithNoColorGuard", "Test-MycmuxColorSensitiveAgentLeaf", "global:Test-MycmuxClaudeCodexRegistersId")
 $fns = $ast.FindAll({
   param($node)
   $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $want -contains $node.Name
@@ -203,6 +214,7 @@ function claude { Invoke-TestAgent "claude" @args }
 function codex { Invoke-TestAgent "codex" @args }
 function claude-codex { Invoke-TestAgent "claude-codex" @args }
 function grok { Invoke-TestAgent "grok" @args }
+function agy { Invoke-TestAgent "agy" @args }
 try { Invoke-MycmuxHandoffFromEnv | Where-Object { $_ -isnot [bool] } } catch { $env:HANDOFF_TEST_ERROR = $_.Exception.Message }
 $script:MycmuxLaunchModel = ""
 $script:MycmuxLaunchEffort = ""
@@ -218,7 +230,7 @@ Observe-TestAgent
 
 
 @pytest.mark.parametrize(("kind", "launch_spec"),
-                         [(kind, False) for kind in KINDS] + [(kind, True) for kind in KINDS[:4]])
+                         [(kind, False) for kind in KINDS] + [(kind, True) for kind in KINDS[:5]])
 @pytest.mark.parametrize("fail", [False, True])
 @pytest.mark.parametrize("mixed_case", [False, True])
 @pytest.mark.parametrize("launch_mode", ["handoff", "prompt"])

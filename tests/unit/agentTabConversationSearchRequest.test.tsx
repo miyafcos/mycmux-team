@@ -589,6 +589,11 @@ describe("C1a conversation focus and search regressions", () => {
       return { x: 0, y: 0, top: 0, left: 0, right: 720, bottom: height, width: 720, height, toJSON: () => ({}) };
     });
     await render("grok", true);
+    expect(host.querySelector(".agent-tab-conversation-fallback")).toBeNull();
+    await act(async () => useLiveBriefStore.setState(state => ({ briefsBySession: {
+      ...state.briefsBySession,
+      [sessionId]: { ...state.briefsBySession[sessionId], telemetryHealth: "unavailable", telemetryDetail: "readError" },
+    } })));
     await vi.waitFor(() => expect(mocks.fitHeights).toContain(776));
     const terminal = host.querySelector<HTMLTextAreaElement>(".xterm-helper-textarea")!;
     expect(terminal.parentElement!.parentElement!.style.top).toBe("24px");
@@ -669,6 +674,14 @@ describe("C1a visible header and history menu", () => {
           await act(async () => useSettingsStore.setState({ conversationHistoryMode: "manual" }));
         }
         await vi.waitFor(() => expect(host.querySelector(`[data-agent-tab-fallback="${reason}"]`)).not.toBeNull());
+        if (reason === "loading") {
+          const status = host.querySelector('[data-agent-tab-fallback="loading"]')!;
+          expect.soft(status.textContent).toBe("");
+          expect.soft(status.querySelector("svg")).not.toBeNull();
+          expect.soft(status.querySelector("[title]")).toBeNull();
+        } else if (reason === "unreadable") {
+          expect(host.querySelector('[data-agent-tab-fallback="unreadable"]')?.textContent).toBe(agentTabStrings.fallback.unreadable);
+        }
         const button = host.querySelector<HTMLButtonElement>(".pane-agent-content-switch")!;
         const menu = await openMenu();
         const action = menu.querySelector<HTMLButtonElement>('[data-pane-action="agent-tab-content"]')!;

@@ -33,8 +33,24 @@ pub fn ledger_path() -> Option<PathBuf> {
         .or_else(|| dirs::home_dir().map(|home| home.join(".claude").join("dispatch").join("ledger.jsonl")))
 }
 
-fn projects_root() -> Option<PathBuf> {
-    dirs::home_dir().map(|home| home.join(".claude").join("projects"))
+/// Conversation folders of the children this scan can read. Codex, Grok and
+/// agy keep theirs in other layouts, so their activity stays unknown.
+pub struct ProjectRoots {
+    pub claude: Option<PathBuf>,
+    pub claude_codex: Option<PathBuf>,
+}
+
+impl ProjectRoots {
+    fn for_target(&self, target: Option<&str>) -> Option<&Path> {
+        // The ledger writer may follow the CLI name with a model and effort.
+        let kind = target.unwrap_or("").split_whitespace().next().unwrap_or("").to_ascii_lowercase();
+        match kind.as_str() {
+            // Rows written before the target was recorded are Claude children.
+            "" | "claude" | "claude-resume" => self.claude.as_deref(),
+            "claude-codex" | "claude-codex-resume" | "claude-codex-open" | "fcc" | "fcc-claude" => self.claude_codex.as_deref(),
+            _ => None,
+        }
+    }
 }
 
 fn optional_string(record: &Map<String, Value>, key: &str) -> Option<String> {
@@ -91,7 +107,7 @@ pub fn session_activity(projects: &Path, cwd: Option<&str>, now: SystemTime) -> 
     (Some(name), age)
 }
 
-fn live_state(status: Option<&str>, has_done: bool, has_ask: bool, rate_limited: bool, log_age: f64) -> String {
+fn live_state(status: Option<&str>, has_done: bool, has_ask: bool, rate_limited: bool, log_unknown: bool, log_age: f64) -> String {
     if status == Some("closed") {
         "CLOSED".to_owned()
     } else if has_done {
@@ -100,6 +116,8 @@ fn live_state(status: Option<&str>, has_done: bool, has_ask: bool, rate_limited:
         "ASK".to_owned()
     } else if rate_limited {
         "RATE_LIMITED".to_owned()
+    } else if log_unknown {
+        "UNKNOWN".to_owned()
     } else if log_age < 0.0 {
         "NO_LOG".to_owned()
     } else if log_age <= STALL_MINUTES {
@@ -109,7 +127,7 @@ fn live_state(status: Option<&str>, has_done: bool, has_ask: bool, rate_limited:
     }
 }
 
-fn entry_from_record(record: Map<String, Value>, projects: &Path, rate_limited_sessions: &HashSet<String>, now: SystemTime) -> DispatchEntry {
+fn entry_from_record(record: Map<String, Value>, roots: &ProjectRoots, rate_limited_sessions: &HashSet<String>, now: SystemTime) -> DispatchEntry {
     let slug = optional_string(&record, "slug").unwrap_or_default();
     let dir = optional_string(&record, "dir");
     let cwd = optional_string(&record, "cwd");
@@ -117,37 +135,46 @@ fn entry_from_record(record: Map<String, Value>, projects: &Path, rate_limited_s
     let (has_done, done_mtime_ms) = has_file(dir.as_deref(), "DONE.md");
     let (has_ask, ask_mtime_ms) = has_file(dir.as_deref(), "ASK.md");
     let (has_verdict, verdict_mtime_ms) = has_file(dir.as_deref(), "VERDICT.md");
-    let (session_log_name, session_log_age_minutes) = session_activity(projects, cwd.as_deref(), now);
+    let target = optional_string(&record, "target");
+    let projects = roots.for_target(target.as_deref());
+    let session_log_unknown = projects.is_none();
+    let (session_log_name, session_log_age_minutes) = match projects {
+        Some(projects) => session_activity(projects, cwd.as_deref(), now),
+        None => (None, -1.0),
+    };
     let tab_session_id = optional_string(&record, "tab_session_id");
     let rate_limited = tab_session_id.as_ref().is_some_and(|session_id| rate_limited_sessions.contains(session_id));
     DispatchEntry {
         slug,
         label: optional_string(&record, "label"), dir: dir.clone(), cwd,
         tab_session_id, tab_id: optional_string(&record, "tab_id"),
-        target: optional_string(&record, "target"), status: status.clone(), verify: optional_string(&record, "verify"),
+        target, status: status.clone(), verify: optional_string(&record, "verify"),
         workstream: optional_string(&record, "workstream"), stage: optional_string(&record, "stage"), ts: optional_string(&record, "ts"),
         has_done, has_ask, has_verdict, done_mtime_ms, ask_mtime_ms, verdict_mtime_ms,
         dir_mtime_ms: dir.as_deref().and_then(|value| mtime_ms(Path::new(value))),
-        session_log_name, session_log_age_minutes,
-        live_state: live_state(status.as_deref(), has_done, has_ask, rate_limited, session_log_age_minutes),
+        session_log_name, session_log_age_minutes, session_log_unknown,
+        live_state: live_state(status.as_deref(), has_done, has_ask, rate_limited, session_log_unknown, session_log_age_minutes),
     }
 }
 
-pub fn scan_with_rate_limited_sessions(path: &Path, projects: &Path, rate_limited_sessions: &HashSet<String>) -> io::Result<Vec<DispatchEntry>> {
+pub fn scan_with_rate_limited_sessions(path: &Path, roots: &ProjectRoots, rate_limited_sessions: &HashSet<String>) -> io::Result<Vec<DispatchEntry>> {
     let now = SystemTime::now();
-    let mut entries: Vec<_> = load_entries(path)?.into_values().map(|record| entry_from_record(record, projects, rate_limited_sessions, now)).collect();
+    let mut entries: Vec<_> = load_entries(path)?.into_values().map(|record| entry_from_record(record, roots, rate_limited_sessions, now)).collect();
     entries.sort_by(|left, right| left.ts.cmp(&right.ts));
     Ok(entries)
 }
 
-pub fn scan(path: &Path, projects: &Path) -> io::Result<Vec<DispatchEntry>> {
-    scan_with_rate_limited_sessions(path, projects, &HashSet::new())
+pub fn scan(path: &Path, roots: &ProjectRoots) -> io::Result<Vec<DispatchEntry>> {
+    scan_with_rate_limited_sessions(path, roots, &HashSet::new())
 }
 
 pub fn scan_default_with_rate_limited_sessions(rate_limited_sessions: &HashSet<String>) -> io::Result<Vec<DispatchEntry>> {
     let Some(path) = ledger_path() else { return Ok(Vec::new()); };
-    let Some(projects) = projects_root() else { return Ok(Vec::new()); };
-    scan_with_rate_limited_sessions(&path, &projects, rate_limited_sessions)
+    let roots = ProjectRoots {
+        claude: crate::test_profile::agent_projects_dir("claude"),
+        claude_codex: crate::test_profile::agent_projects_dir("claude-codex"),
+    };
+    scan_with_rate_limited_sessions(&path, &roots, rate_limited_sessions)
 }
 
 #[cfg(test)]
@@ -178,14 +205,16 @@ mod tests {
 
     #[test]
     fn live_state_covers_all_branches() {
-        assert_eq!(live_state(Some("closed"), false, false, true, 0.0), "CLOSED");
-        assert_eq!(live_state(Some("open"), true, false, true, 0.0), "DONE_NEEDS_REVIEW");
-        assert_eq!(live_state(Some("done"), true, false, true, 0.0), "DONE");
-        assert_eq!(live_state(Some("open"), false, true, true, 0.0), "ASK");
-        assert_eq!(live_state(Some("open"), false, false, false, -1.0), "NO_LOG");
-        assert_eq!(live_state(Some("open"), false, false, false, 5.0), "RUNNING");
-        assert_eq!(live_state(Some("open"), false, false, true, 5.1), "RATE_LIMITED");
-        assert_eq!(live_state(Some("open"), false, false, false, 5.1), "STALL");
+        assert_eq!(live_state(Some("closed"), false, false, true, false, 0.0), "CLOSED");
+        assert_eq!(live_state(Some("open"), true, false, true, false, 0.0), "DONE_NEEDS_REVIEW");
+        assert_eq!(live_state(Some("done"), true, false, true, false, 0.0), "DONE");
+        assert_eq!(live_state(Some("open"), false, true, true, false, 0.0), "ASK");
+        assert_eq!(live_state(Some("open"), false, false, false, false, -1.0), "NO_LOG");
+        assert_eq!(live_state(Some("open"), false, false, false, false, 5.0), "RUNNING");
+        assert_eq!(live_state(Some("open"), false, false, true, false, 5.1), "RATE_LIMITED");
+        assert_eq!(live_state(Some("open"), false, false, false, false, 5.1), "STALL");
+        assert_eq!(live_state(Some("open"), false, false, false, true, -1.0), "UNKNOWN");
+        assert_eq!(live_state(Some("open"), false, true, false, true, -1.0), "ASK");
     }
 
     #[test]
@@ -202,10 +231,44 @@ mod tests {
     #[test]
     fn scan_missing_ledger_is_empty_and_file_flags_are_read() {
         let temp = tempdir().unwrap(); let projects = temp.path().join("projects"); let ledger = temp.path().join("missing.jsonl");
-        assert!(scan(&ledger, &projects).unwrap().is_empty());
+        let roots = ProjectRoots { claude: Some(projects), claude_codex: None };
+        assert!(scan(&ledger, &roots).unwrap().is_empty());
         let dispatch = temp.path().join("dispatch"); fs::create_dir(&dispatch).unwrap(); write(&dispatch.join("DONE.md"), b"done"); write(&dispatch.join("ASK.md"), b"ask");
         write(&ledger, format!("{{\"slug\":\"one\",\"status\":\"open\",\"dir\":{}}}", serde_json::to_string(&dispatch.to_string_lossy()).unwrap()).as_bytes());
-        let entry = scan(&ledger, &projects).unwrap().pop().unwrap();
+        let entry = scan(&ledger, &roots).unwrap().pop().unwrap();
         assert!(entry.has_done && entry.has_ask && !entry.has_verdict && entry.done_mtime_ms.is_some());
+    }
+
+    #[test]
+    fn activity_is_read_from_the_childs_own_conversation_folder() {
+        let temp = tempdir().unwrap();
+        let claude = temp.path().join("claude");
+        let claude_codex = temp.path().join("claude-codex");
+        for (root, name) in [(&claude, "claude.jsonl"), (&claude_codex, "hybrid.jsonl")] {
+            let project = root.join(slugify_cwd("/work"));
+            fs::create_dir_all(&project).unwrap();
+            write(&project.join(name), b"{}");
+        }
+        let ledger = temp.path().join("ledger.jsonl");
+        let rows: String = [("a", Some("claude")), ("b", Some("claude-codex")), ("c", Some("codex")), ("d", Some("grok")), ("e", None),
+            ("f", Some("Claude opus max")), ("g", Some("claude-codex model-a max")), ("h", Some("Codex model-b max"))]
+            .into_iter()
+            .map(|(slug, target)| format!("{}\n", serde_json::json!({"slug": slug, "cwd": "/work", "status": "open", "target": target, "ts": slug})))
+            .collect();
+        write(&ledger, rows.as_bytes());
+        let roots = ProjectRoots { claude: Some(claude), claude_codex: Some(claude_codex) };
+        let seen: BTreeMap<_, _> = scan(&ledger, &roots).unwrap().into_iter()
+            .map(|entry| (entry.slug, (entry.session_log_name, entry.session_log_unknown, entry.live_state)))
+            .collect();
+        let read = |name: &str| (Some(name.to_owned()), false, "RUNNING".to_owned());
+        let unknown = (None, true, "UNKNOWN".to_owned());
+        assert_eq!(seen["a"], read("claude.jsonl"));
+        assert_eq!(seen["b"], read("hybrid.jsonl"));
+        assert_eq!(seen["c"], unknown);
+        assert_eq!(seen["d"], unknown);
+        assert_eq!(seen["e"], read("claude.jsonl"));
+        assert_eq!(seen["f"], read("claude.jsonl"));
+        assert_eq!(seen["g"], read("hybrid.jsonl"));
+        assert_eq!(seen["h"], unknown);
     }
 }

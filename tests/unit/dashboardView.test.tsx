@@ -126,6 +126,9 @@ import { useSessionAttentionStore, type SessionAttention } from "../../src/store
 import { ingestAskQuestionLines, useAskQuestionStore } from "../../src/stores/askQuestionStore";
 import { classifyStallCandidate, useStallStore } from "../../src/stores/stallStore";
 import { useWorkspaceListStore } from "../../src/stores/workspaceListStore";
+import { useWorkspaceLayoutStore } from "../../src/stores/workspaceLayoutStore";
+import { useLauncherDirsStore } from "../../src/stores/launcherDirsStore";
+import { useGroupingRuntimeStore } from "../../src/stores/groupingRuntimeStore";
 import type { PaneTab, Workspace } from "../../src/types";
 import { usePeerWindowTabsStore } from "../../src/components/dashboard/peerWindowTabsStore";
 import { peerIndex } from "./fixtures/peerWindowTabs";
@@ -315,7 +318,7 @@ beforeEach(() => {
   usePeerWindowTabsStore.setState({ index: [], completedReads: 0, pollers: 0, reading: false, requestSequence: 0, handledRequestSequence: 0 });
   useSettingsStore.setState({conversationHistoryMode:"agent-wheel"});
   mocks.mappings.mockImplementation(async(ids:string[])=>Object.fromEntries(ids.map(id=>[id,{agent_kind:"codex",session_id:`exact-${id}`}])));
-  mocks.invoke.mockImplementation(async(cmd:string,args:any)=>{
+  mocks.invoke.mockClear().mockImplementation(async(cmd:string,args:any)=>{
     if(cmd!=="open_transcript_history")return null;
     const b=useLiveBriefStore.getState().briefsBySession[args.request.ptySessionId];if(b?.telemetryHealth==="unavailable")throw "permissionDenied";
     return {readerId:args.request.ptySessionId,sourceGeneration:"g",snapshotEnd:"0",items:[],olderCursor:null,newerCursor:"tail",latestCursor:"latest",scanContinuation:null,reachedStart:true,reachedFence:true,diagnostics:[]};
@@ -372,6 +375,605 @@ async function renderDashboard(onClose = vi.fn()): Promise<void> {
   });
 }
 
+describe("dashboard project and activity switch", () => {
+  const first = tab("list-first", "s-list-first", "First");
+  const second = tab("list-second", "s-list-second", "Second");
+  const third = tab("list-third", "s-list-third", "Third");
+  const row = (id: string) => container.querySelector<HTMLElement>('[data-dashboard-row="' + id + '"]')!;
+  const rowButton = (id: string) => row(id).querySelector<HTMLButtonElement>(".cmux-dash-row-title")!;
+  const mode = (name: "activity" | "project") => container.querySelector<HTMLButtonElement>('[data-list-mode="' + name + '"]')!;
+  const toggle = (name: "activity" | "project" = "activity") => act(async () => { mode(name).click(); });
+  const order = () => [...container.querySelectorAll<HTMLElement>("[data-dashboard-row]")].map(el => el.dataset.dashboardRow);
+  const headings = () => [...container.querySelectorAll(".cmux-dash-list-section")].map(el => el.getAttribute("aria-label"));
+  const list = () => container.querySelector<HTMLElement>(".cmux-dash-list")!;
+  const region = () => container.querySelector<HTMLElement>(".cmux-dashboard-view")!;
+  function ask(...tabs: PaneTab[]) {
+    useSessionAttentionStore.setState({
+      attentionBySession: Object.fromEntries(tabs.map((t, i) => [t.sessionId, inputAttention(t.sessionId, i + 1)])),
+      statusSignalsBySession: Object.fromEntries(tabs.map(t => [t.sessionId,
+        { activity: "idle", health: "fresh", lastMonitorAt: NOW, lastEvidenceAt: NOW, lastOutputAt: NOW, processStartedAt: NOW - 1000 }])),
+    });
+  }
+  function withRegistry() {
+    const view = { doc: { entries: [{ section: "books", label: "白樺", path: "D:/shirakaba" }] } };
+    useLauncherDirsStore.setState({ view: view as NonNullable<ReturnType<typeof useLauncherDirsStore.getState>["view"]> });
+  }
+  afterEach(() => { useLauncherDirsStore.setState({ view: null }); });
+
+  it.each(["region", "search"])("releases the activity list and live polling order after a mouse click from %s", async start => {
+    seedDashboard({ workspace: workspace([first, second, third]), selectedTabId: first.id });
+    await renderDashboard();
+    await toggle();
+    const button = rowButton(second.id);
+    await act(async () => {
+      if (start === "search") list().querySelector("input")!.focus();
+      button.dispatchEvent(new MouseEvent("pointerover", { bubbles: true }));
+      button.dispatchEvent(pointer("pointerdown", 71, 5, 5));
+      // jsdom does not perform the browser's focus default action on mousedown.
+      if (button.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, cancelable: true }))) button.focus();
+      button.dispatchEvent(pointer("pointerup", 71, 5, 5));
+      button.click();
+    });
+    expect(useDashboardViewStore.getState().selectedTabId).toBe(second.id);
+    await act(async () => ask(third));
+    expect(order()).toEqual([first.id, second.id, third.id]);
+    await act(async () => { button.dispatchEvent(new MouseEvent("pointerout", { bubbles: true, relatedTarget: region() })); });
+    await act(async () => ask(first, third));
+    const polling = mocks.syncDashboardEvents.mock.calls.at(-1)![0].visibleIds;
+    expect.soft(polling.slice(0, 2)).toEqual([first.sessionId, third.sessionId]);
+    expect.soft(headings()[0]).toBe("要回答");
+    expect.soft(order()).toEqual([first.id, third.id, second.id]);
+    await act(async () => {
+      useWorkspaceListStore.setState({ workspaces: [workspace([first, second, third, tab("new", "s-new", "New")])] });
+    });
+    expect(headings()).not.toContain("追加");
+  });
+
+  it.each(["Tab", "Escape", "/", "Enter"])("runs the %s shortcut from the selected row after keyboard navigation", async key => {
+    const close = vi.fn();
+    seedDashboard({ workspace: workspace([first, second, third]), selectedTabId: first.id });
+    ask(third);
+    await renderDashboard(close);
+    await act(async () => rowButton(first.id).focus());
+    await act(async () => { rowButton(first.id).dispatchEvent(new KeyboardEvent("keydown", { key: "j", bubbles: true })); });
+    expect(document.activeElement).toBe(rowButton(second.id));
+    const event = new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true });
+    await act(async () => { rowButton(second.id).dispatchEvent(event); });
+    if (key === "Tab") {
+      expect(useDashboardViewStore.getState().selectedTabId).toBe(third.id);
+      expect(document.activeElement).toBe(rowButton(third.id));
+    } else if (key === "/") {
+      expect(document.activeElement).toBe(list().querySelector("input"));
+    } else {
+      expect(close).toHaveBeenCalledOnce();
+      const active = useWorkspaceListStore.getState().workspaces[0].panes[0].activeTabId;
+      expect(active).toBe(key === "Enter" ? second.id : first.id);
+    }
+    expect(event.defaultPrevented).toBe(true);
+  });
+
+  it("keeps selection and focus together when every conversation column is pinned", async () => {
+    seedDashboard({ workspace: workspace([first, second]), selectedTabId: first.id });
+    useDashboardViewStore.setState({ pinnedChatColumnTabIds: [first.id], chatColumnLimit: 1 });
+    await renderDashboard();
+    await act(async () => rowButton(first.id).focus());
+    await act(async () => { rowButton(first.id).dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true })); });
+    expect(useDashboardViewStore.getState().selectedTabId).toBe(first.id);
+    expect(document.activeElement).toBe(rowButton(first.id));
+  });
+
+  it("keeps native activation for an unselected row and Tab when no urgent seat exists", async () => {
+    const close = vi.fn();
+    seedDashboard({ workspace: workspace([first, second]), selectedTabId: first.id });
+    await renderDashboard(close);
+    await act(async () => rowButton(second.id).focus());
+    for (const key of ["Enter", "Tab", " "]) {
+      const event = new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true });
+      await act(async () => { rowButton(second.id).dispatchEvent(event); });
+      expect(event.defaultPrevented).toBe(false);
+    }
+    expect(close).not.toHaveBeenCalled();
+  });
+
+  it("leaves the selected row's work count in control of mouse focus, Enter and Tab with an urgent row", async () => {
+    const worker = { ...tab("tab-ask", "s-ask", "Worker"), agentSessionId: "agent-ask" };
+    seedDashboard({
+      workspace: workspace([worker, second]), selectedTabId: worker.id,
+      briefs: [brief({
+        pendingInputKind: null, pendingPrompt: null, pendingOptions: [], operationalState: "running",
+        autonomy: {
+          turnState: "active", openToolCount: 0, armedBackgroundCount: 1, backgroundState: "known",
+          runningBackground: { command: 1, agent: 0, monitor: 0 },
+        },
+      })],
+    });
+    ask(second);
+    const close = vi.fn();
+    await renderDashboard(close);
+    expect(row(second.id).dataset.dashboardState).toBe("needsHuman");
+    const count = row(worker.id).querySelector<HTMLButtonElement>("[data-dashboard-background-work]")!;
+    const down = new MouseEvent("mousedown", { bubbles: true, cancelable: true });
+    await act(async () => { if (count.dispatchEvent(down)) count.focus(); });
+    expect(document.activeElement).toBe(count);
+    for (const key of ["Enter", "j", "ArrowDown", "Tab"]) {
+      const event = new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true });
+      await act(async () => { count.dispatchEvent(event); });
+      expect(event.defaultPrevented).toBe(false);
+      expect(useDashboardViewStore.getState().selectedTabId).toBe(worker.id);
+    }
+    expect(close).not.toHaveBeenCalled();
+  });
+
+  it("keeps both launcher IDs together during a frozen asynchronous close without jumping to Added", async () => {
+    const launcher: PaneTab = { id: "s3-launch", sessionId: "s-launch", type: "launcher", agentId: "shell-starter", cwd: "D:/working" };
+    const other = { ...launcher, id: "s3-other", sessionId: "s-other" };
+    seedDashboard({ workspace: workspace([first, launcher, other], launcher.id), selectedTabId: launcher.id });
+    const operations = await import("../../src/lib/paneCloseOperation");
+    const close = operations.closePaneOperation;
+    let finish!: () => void;
+    const gate = new Promise<void>(resolve => { finish = resolve; });
+    const delayed = vi.spyOn(operations, "closePaneOperation").mockImplementationOnce(async (...args) => {
+      await gate;
+      return close(...args);
+    });
+    try {
+      await renderDashboard();
+      await act(async () => rowButton(first.id).focus());
+      await act(async () => container.querySelector<HTMLButtonElement>('[data-dashboard-launcher] button[title="端末"]')!.click());
+      const id = useDashboardViewStore.getState().selectedTabId!;
+      expect(delayed).toHaveBeenCalledOnce();
+      expect(id).not.toBe(launcher.id);
+      expect.soft(headings()).toEqual(["Workspace A"]);
+      expect.soft(order()).toEqual([first.id, launcher.id, id, other.id]);
+      expect.soft(row(id).closest("section")).toBe(row(launcher.id).closest("section"));
+      expect.soft(vi.mocked(Element.prototype.scrollIntoView).mock.contexts).not.toContain(row(id));
+      await act(async () => { finish(); await gate; });
+      expect(order()).toEqual([first.id, id, other.id]);
+      expect(row(id).dataset.dashboardActive).toBe("true");
+    } finally {
+      finish();
+      delayed.mockRestore();
+    }
+  });
+
+  it("keeps a promoted project's only evidence across a dashboard reopen and drops it for a different session", async () => {
+    const elder = tab("s3-elder", "s-elder", "Elder");
+    const parent = { ...tab("s3-parent", "s-parent", "青葉出版｜担当"), labelSource: "user" as const, delegatedByTabId: elder.id };
+    const child = { ...tab("s3-child", "s-child", "Child"), delegatedByTabId: parent.id };
+    const invoke = mocks.invoke.getMockImplementation()!;
+    mocks.invoke.mockImplementation(async (name, args) => {
+      if (name !== "read_grouping_spawn_parents") return invoke(name, args);
+      return args.tabIds.includes(parent.id) ? { [parent.id]: elder.id, [child.id]: parent.id } : { [child.id]: elder.id };
+    });
+    seedDashboard({ workspace: workspace([elder, parent, child]), selectedTabId: elder.id });
+    await renderDashboard();
+    expect(headings()).toEqual(["青葉出版"]);
+    await act(async () => { useWorkspaceListStore.setState({ workspaces: [workspace([elder, child])] }); });
+    expect(row(child.id).dataset.listDepth).toBe("1");
+    expect(headings()).toEqual(["青葉出版"]);
+    await act(async () => root.render(null));
+    await renderDashboard();
+    expect.soft(headings()).toEqual(["青葉出版"]);
+    expect(row(child.id).dataset.listDepth).toBe("1");
+    await act(async () => root.render(null));
+    seedDashboard({ workspace: workspace([{ ...elder, sessionId: "new-elder" }, { ...child, sessionId: "new-child" }]), selectedTabId: elder.id });
+    await renderDashboard();
+    expect(headings()).toEqual(["Workspace A"]);
+  });
+
+  it.each(["online", "web"] as const)("omits the composer on a %s document", async type => {
+    const doc = { ...second, type, presetId: type === "web" ? "browser" : undefined };
+    seedDashboard({ workspace: workspace([first, doc], doc.id), selectedTabId: doc.id });
+    await renderDashboard();
+    const column = container.querySelector('[data-dashboard-chat-column="list-second"]')!;
+    expect(column).not.toBeNull();
+    expect(row(doc.id).textContent).toContain("資料");
+    expect(column.querySelector(".cmux-dashboard-composer")).toBeNull();
+  });
+
+  it("offers only two orders, returns by either button and reopens in project mode", async () => {
+    seedDashboard({ workspace: workspace([first, second]), selectedTabId: first.id });
+    ask(second);
+    const close = vi.fn();
+    await renderDashboard(close);
+    expect([...container.querySelectorAll("[data-list-mode]")].map(b => b.textContent)).toEqual(["案件・役割", "作業状態"]);
+    expect(mode("project").getAttribute("aria-pressed")).toBe("true");
+    expect(order()).toEqual([first.id, second.id]);
+    for (const back of ["activity", "project"] as const) {
+      await toggle();
+      expect(mode("activity").getAttribute("aria-pressed")).toBe("true");
+      expect(headings()[0]).toBe("要回答");
+      expect(order()).toEqual([second.id, first.id]);
+      await toggle(back);
+      expect(order()).toEqual([first.id, second.id]);
+    }
+    await toggle();
+    await act(async () => { region().dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })); });
+    expect(close).toHaveBeenCalledOnce();
+    await act(async () => root.render(null));
+    await renderDashboard();
+    expect(mode("project").getAttribute("aria-pressed")).toBe("true");
+  });
+
+  it("leaves layout, undo, pins, drafts, active columns and observation requests unchanged", async () => {
+    const ws = workspace([first, second, third], second.id);
+    ws.panes[0].pinnedTabId = first.id;
+    ws.columnWidths = [1];
+    ws.rowHeightsPerCol = [[1]];
+    seedDashboard({ workspace: ws, selectedTabId: second.id, chatColumnTabIds: [first.id, second.id], activeChatColumn: 1 });
+    useDashboardViewStore.setState({ pinnedChatColumnTabIds: [first.id], query: "Workspace A" });
+    useComposerStore.getState().setDraft(second.sessionId, "確認中の下書き");
+    await renderDashboard();
+    const actual = structuredClone(useWorkspaceListStore.getState().workspaces);
+    const grouping = useGroupingRuntimeStore.getState();
+    const active = useDashboardViewStore.getState();
+    const reads = mocks.syncDashboardEvents.mock.calls.length;
+    const column = container.querySelector('[data-dashboard-chat-column="list-second"]');
+    const before = order();
+    await toggle();
+    await toggle();
+    expect(order()).toEqual(before);
+    expect(useWorkspaceListStore.getState().workspaces).toEqual(actual);
+    expect(useGroupingRuntimeStore.getState()).toBe(grouping);
+    expect(useDashboardViewStore.getState()).toBe(active);
+    expect(mocks.syncDashboardEvents.mock.calls).toHaveLength(reads);
+    expect(container.querySelector('[data-dashboard-chat-column="list-second"]')).toBe(column);
+    expect(column?.querySelector("textarea")?.value).toBe("確認中の下書き");
+  });
+
+  it("matches a control run after the same manual reorder with and without the activity detour", async () => {
+    async function scenario(detour: boolean) {
+      const ws = workspace([first, second, third], second.id);
+      ws.panes[0].pinnedTabId = first.id;
+      ws.panes.push({ ...ws.panes[0], id: "pane-b", sessionId: "side-s", activeTabId: "side", pinnedTabId: undefined,
+        tabs: [tab("side", "side-s", "Side")] });
+      ws.splitColumns = [["pane-a"], ["pane-b"]];
+      ws.columnWidths = [0.4, 0.6];
+      ws.rowHeightsPerCol = [[1], [1]];
+      seedDashboard({ workspace: ws, selectedTabId: second.id, chatColumnTabIds: [first.id, second.id], activeChatColumn: 1 });
+      useDashboardViewStore.setState({ pinnedChatColumnTabIds: [first.id] });
+      useComposerStore.getState().setDraft(second.sessionId, "原稿の続き");
+      ask(third);
+      await renderDashboard();
+      if (detour) await toggle();
+      await act(async () => { useWorkspaceLayoutStore.getState().reorderPaneTab(ws.id, "pane-a", third.id, 0); });
+      if (detour) await toggle();
+      const { selectedTabId, chatColumnTabIds, pinnedChatColumnTabIds, activeChatColumn } = useDashboardViewStore.getState();
+      const result = structuredClone({ layout: useWorkspaceListStore.getState().workspaces, selectedTabId,
+        chatColumnTabIds, pinnedChatColumnTabIds, activeChatColumn, rows: order(),
+        draft: useComposerStore.getState().draftBySession[second.sessionId] });
+      await act(async () => root.render(null));
+      return result;
+    }
+    const control = await scenario(false);
+    expect(control.rows).toEqual([first.id, third.id, second.id, "side"]);
+    expect(control.draft).toBe("原稿の続き");
+    expect(await scenario(true)).toEqual(control);
+  });
+
+  it("moves keyboard focus through the displayed activity rows and keeps the heading frozen", async () => {
+    seedDashboard({ workspace: workspace([first, second, third]), selectedTabId: first.id });
+    ask(third);
+    await renderDashboard();
+    await toggle();
+    expect(order()).toEqual([third.id, first.id, second.id]);
+    await act(async () => rowButton(first.id).focus());
+    await act(async () => ask(second));
+    expect(order()).toEqual([third.id, first.id, second.id]);
+    await act(async () => { rowButton(first.id).dispatchEvent(new KeyboardEvent("keydown", { key: "k", bubbles: true })); });
+    expect(useDashboardViewStore.getState().selectedTabId).toBe(third.id);
+    expect(document.activeElement).toBe(rowButton(third.id));
+    await act(async () => { rowButton(third.id).dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowUp", bubbles: true })); });
+    expect(useDashboardViewStore.getState().selectedTabId).toBe(second.id);
+    expect(document.activeElement).toBe(rowButton(second.id));
+    await act(async () => region().focus());
+    expect(order()[0]).toBe(second.id);
+  });
+
+  it("restores the top row by ID and offset after a manual insertion, or follows the newly selected seat", async () => {
+    seedDashboard({ workspace: workspace([first, second]), selectedTabId: first.id });
+    await renderDashboard();
+    const scroll = container.querySelector<HTMLElement>(".cmux-dash-list-scroll")!;
+    scroll.scrollTop = 90;
+    const geometry = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+      const id = this.dataset.dashboardRow;
+      const y = id ? order().indexOf(id) * 70 - scroll.scrollTop : 0;
+      return { top: y, bottom: y + 70, left: 0, right: 100, width: 100, height: 70 } as DOMRect;
+    });
+    try {
+      await toggle();
+      expect(scroll.scrollTop).toBe(0);
+      await act(async () => { useWorkspaceListStore.setState({ workspaces: [workspace([third, first, second])] }); });
+      await toggle();
+      expect(scroll.scrollTop).toBe(160);
+      await toggle();
+      await act(async () => row(third.id).click());
+      await toggle();
+      expect(row(third.id).dataset.dashboardActive).toBe("true");
+      expect(vi.mocked(Element.prototype.scrollIntoView).mock.contexts.at(-1)).toBe(row(third.id));
+    } finally { geometry.mockRestore(); }
+  });
+
+  it.each(["pointer", "row focus", "search focus", "row drag"])("holds sections during %s while the answer mark updates", async gesture => {
+    seedDashboard({ workspace: workspace([first, second]), selectedTabId: first.id });
+    await renderDashboard();
+    await toggle();
+    const previous = headings();
+    const node = row(second.id);
+    await act(async () => {
+      if (gesture === "pointer") list().dispatchEvent(new Event("pointerover", { bubbles: true }));
+      if (gesture === "row focus") rowButton(second.id).focus();
+      if (gesture === "search focus") list().querySelector("input")!.focus();
+      if (gesture === "row drag") {
+        stubElementFromPoint(null);
+        node.dispatchEvent(pointer("pointerdown", 77, 10, 10));
+        window.dispatchEvent(pointer("pointermove", 77, 140, 10));
+      }
+    });
+    await act(async () => ask(second));
+    expect(row(second.id)).toBe(node);
+    expect(node.dataset.dashboardState).toBe("needsHuman");
+    expect(order()).toEqual([first.id, second.id]);
+    expect(headings()).toEqual(previous);
+    await act(async () => {
+      if (gesture === "pointer") list().dispatchEvent(new MouseEvent("pointerout", { bubbles: true }));
+      if (gesture === "row drag") window.dispatchEvent(pointer("pointercancel", 77, 140, 10));
+      region().focus();
+    });
+    expect(headings()[0]).toBe("要回答");
+    expect(order()).toEqual([second.id, first.id]);
+  });
+
+  it("drops a closed tab, appends newcomers and uses exactly those rows for arrow navigation", async () => {
+    seedDashboard({ workspace: workspace([first, second]), selectedTabId: first.id });
+    await renderDashboard();
+    await act(async () => { list().dispatchEvent(new Event("pointerover", { bubbles: true })); });
+    await act(async () => { useWorkspaceListStore.setState({ workspaces: [workspace([third, first])] }); });
+    expect(order()).toEqual([first.id, third.id]);
+    expect(headings()).toEqual(["Workspace A", "追加"]);
+    await act(async () => { region().dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true })); });
+    expect(useDashboardViewStore.getState().selectedTabId).toBe(third.id);
+    await act(async () => { list().dispatchEvent(new MouseEvent("pointerout", { bubbles: true })); });
+    expect(order()).toEqual([third.id, first.id]);
+    expect(headings()).toEqual(["Workspace A"]);
+  });
+
+  it("keeps the full family for a filtered child and counts only unanswered children on the parent", async () => {
+    const parent = { ...first, labelSource: "user" as const, label: "業務基盤｜親の席" };
+    const child = { ...second, labelSource: "user" as const, label: "見直し担当", delegatedByTabId: first.id };
+    seedDashboard({ workspace: workspace([third, parent, child]), selectedTabId: first.id });
+    ask(second, third);
+    await renderDashboard();
+    expect(order()).toEqual([first.id, second.id, third.id]);
+    expect(row(first.id).querySelector(".cmux-dash-child-answers")?.textContent).toBe("要回答 1");
+    expect(row(second.id).dataset.listDepth).toBe("1");
+    await act(async () => { list().querySelector("input")!.focus(); });
+    await act(async () => useDashboardViewStore.getState().setQuery("見直し担当"));
+    expect(order()).toEqual([second.id]);
+    expect(headings()).toEqual(["業務基盤"]);
+    expect(row(second.id).textContent).toContain("依頼元: 業務基盤｜親の席");
+    await toggle();
+    expect(headings()).toEqual(["要回答"]);
+    expect(useDashboardViewStore.getState().query).toBe("見直し担当");
+    await toggle();
+    await act(async () => useDashboardViewStore.getState().setQuery(""));
+    expect(order()).toEqual([first.id, second.id, third.id]);
+  });
+
+  it("limits indentation to three levels and names the deeper parent", async () => {
+    const family = [1, 2, 3, 4, 5].map(n => ({ ...tab("t" + n, "deep" + n, "担当" + n),
+      labelSource: "user" as const, delegatedByTabId: n > 1 ? "t" + (n - 1) : undefined }));
+    seedDashboard({ workspace: workspace(family), selectedTabId: "t1" });
+    await renderDashboard();
+    expect(order().map(id => row(id!).dataset.listDepth)).toEqual(["0", "1", "2", "3", "3"]);
+    expect(row("t5").textContent).toContain("依頼元: 担当4");
+  });
+
+  it("loads the registry once, defers late cwd regrouping during interaction and never rereads the log on output", async () => {
+    seedDashboard({ workspace: workspace([first, second]), selectedTabId: first.id });
+    const load = vi.spyOn(useLauncherDirsStore.getState(), "load");
+    mocks.invoke.mockClear();
+    const reads = () => mocks.invoke.mock.calls.filter(([name]) => name === "read_grouping_spawn_parents");
+    try {
+      await renderDashboard();
+      expect(load).toHaveBeenCalledOnce();
+      expect(reads()).toHaveLength(1);
+      await act(async () => { rowButton(first.id).focus(); });
+      await act(async () => {
+        withRegistry();
+        usePaneMetadataStore.getState().setMetadata(second.sessionId, { cwd: "D:/shirakaba/files" });
+      });
+      expect(headings()).toEqual(["Workspace A"]);
+      expect(order()).toEqual([first.id, second.id]);
+      await act(async () => { region().focus(); });
+      expect(headings()).toEqual(["白樺", "Workspace A"]);
+      expect(order()).toEqual([second.id, first.id]);
+      await act(async () => { usePaneMetadataStore.setState({ lastLog: { [first.sessionId]: "working" } }); });
+      await toggle();
+      await toggle();
+      expect(reads()).toHaveLength(1);
+      expect(load).toHaveBeenCalledOnce();
+    } finally { load.mockRestore(); }
+  });
+
+  it("discards a late parent response for the previous ID set and preserves all rows after a read failure", async () => {
+    seedDashboard({ workspace: workspace([first, second]), selectedTabId: first.id });
+    let finish!: (links: Record<string, string>) => void;
+    const delayed = new Promise<Record<string, string>>(resolve => { finish = resolve; });
+    const invoke = mocks.invoke.getMockImplementation()!;
+    let count = 0;
+    mocks.invoke.mockImplementation(async (name, args) => {
+      if (name !== "read_grouping_spawn_parents") return invoke(name, args);
+      if (++count === 1) return delayed;
+      if (count === 2) return { [third.id]: second.id };
+      throw new Error("missing log");
+    });
+    await renderDashboard();
+    await act(async () => { useWorkspaceListStore.setState({ workspaces: [workspace([first, second, third])] }); });
+    expect(order()).toEqual([second.id, third.id, first.id]);
+    await act(async () => { finish({ [second.id]: first.id }); });
+    expect(order()).toEqual([second.id, third.id, first.id]);
+    expect(row(third.id).dataset.listDepth).toBe("1");
+    await act(async () => { useWorkspaceListStore.setState({ workspaces: [workspace([first, third])] }); });
+    expect(order()).toEqual([first.id, third.id]);
+    expect(row(third.id).dataset.listDepth).toBe("0");
+  });
+
+  it.each(["project", "activity"] as const)("hands the launcher slot to the new tab in %s mode", async name => {
+    const doc = { ...second, type: "browser" as const, htmlPath: "D:/doc.html" };
+    const launcher: PaneTab = { id: "launch", sessionId: "s-launch", type: "launcher", agentId: "shell-starter", cwd: "D:/working" };
+    seedDashboard({ workspace: workspace([first, doc, launcher], launcher.id), selectedTabId: launcher.id });
+    await renderDashboard();
+    if (name === "activity") await toggle();
+    const original = order();
+    const titles = headings();
+    const before = row(launcher.id).closest("section")!.getAttribute("aria-label");
+    await act(async () => container.querySelector<HTMLButtonElement>('[data-dashboard-launcher] button[title="端末"]')!.click());
+    const id = useDashboardViewStore.getState().selectedTabId!;
+    expect(id).not.toBe(launcher.id);
+    expect(headings()).toEqual(titles);
+    expect(order()).toEqual(original.map(old => old === launcher.id ? id : old));
+    expect(row(id).closest("section")!.getAttribute("aria-label")).toBe(before);
+    expect(row(id).dataset.dashboardActive).toBe("true");
+    await toggle();
+    await toggle();
+    expect(order()).toEqual(original.map(old => old === launcher.id ? id : old));
+    expect(headings()).toEqual(titles);
+    await act(async () => ask(useWorkspaceListStore.getState().workspaces[0].panes[0].tabs.find(t => t.id === id)!));
+    if (name === "project") await toggle();
+    expect(headings()[0]).toBe("要回答");
+    expect(order()[0]).toBe(id);
+  });
+
+  it("keeps the launch position across a frozen removal, then applies a confirmed project", async () => {
+    const doc = { ...second, type: "browser" as const, htmlPath: "D:/doc.html" };
+    const launcher: PaneTab = { id: "launch", sessionId: "s-launch", type: "launcher", agentId: "shell-starter", cwd: "D:/working" };
+    const other = { ...launcher, id: "other", sessionId: "s-other" };
+    seedDashboard({ workspace: workspace([first, doc, launcher, other], launcher.id), selectedTabId: launcher.id });
+    await renderDashboard();
+    await act(async () => container.querySelector<HTMLButtonElement>('[data-dashboard-launcher] button[title="端末"]')!.click());
+    const id = useDashboardViewStore.getState().selectedTabId!;
+    expect(order()).toEqual([first.id, doc.id, id, other.id]);
+    const active = useWorkspaceListStore.getState().workspaces[0].panes[0].tabs.find(t => t.id === id)!;
+    await act(async () => { rowButton(doc.id).focus(); });
+    await act(async () => { useWorkspaceListStore.setState({ workspaces: [workspace([doc, other, active], id)] }); });
+    expect(order()).toEqual([doc.id, id, other.id]);
+    await act(async () => {
+      withRegistry();
+      usePaneMetadataStore.getState().setMetadata(active.sessionId, { cwd: "D:/shirakaba" });
+    });
+    expect(order()).toEqual([doc.id, id, other.id]);
+    await act(async () => region().focus());
+    expect(headings()).toEqual(["白樺", "Workspace A"]);
+    expect(order()).toEqual([id, doc.id, other.id]);
+  });
+
+  it("highlights the selected seat in the unmoved map and jumps to the real tab by double click", async () => {
+    seedDashboard({ workspace: workspace([first, second]), selectedTabId: first.id });
+    ask(second);
+    const close = vi.fn();
+    await renderDashboard(close);
+    const chips = () => [...container.querySelectorAll<HTMLElement>("[data-minimap-tab]")].map(el => el.dataset.minimapTab);
+    const original = chips();
+    await toggle();
+    expect(order()).toEqual([second.id, first.id]);
+    await act(async () => row(second.id).click());
+    expect(chips()).toEqual(original);
+    expect(container.querySelector('[data-minimap-tab="list-second"]')?.classList.contains("is-selected")).toBe(true);
+    expect(useWorkspaceListStore.getState().workspaces[0].panes[0].activeTabId).toBe(first.id);
+    await act(async () => { row(second.id).dispatchEvent(new MouseEvent("dblclick", { bubbles: true })); });
+    expect(useWorkspaceListStore.getState().workspaces[0].panes[0].activeTabId).toBe(second.id);
+    expect(close).toHaveBeenCalledOnce();
+  });
+
+  it("shows no composer on a document and restores the conversation draft", async () => {
+    const doc = { ...second, type: "browser" as const, htmlPath: "D:/doc.html" };
+    seedDashboard({ workspace: workspace([doc, first], first.id), selectedTabId: first.id });
+    useComposerStore.getState().setDraft(first.sessionId, "続きの原稿");
+    await renderDashboard();
+    expect(order()).toEqual([first.id, second.id]);
+    await act(async () => row(doc.id).click());
+    expect(row(doc.id).textContent).toContain("資料");
+    expect(container.querySelector('[data-dashboard-chat-column="list-second"]')).not.toBeNull();
+    expect(container.querySelector('[data-dashboard-chat-column="list-second"] .cmux-dashboard-composer')).toBeNull();
+    await act(async () => row(first.id).click());
+    expect(container.querySelector<HTMLTextAreaElement>('[data-dashboard-chat-column="list-first"] textarea')?.value).toBe("続きの原稿");
+  });
+
+  it("respects a peer window during both switches and routes to its owner", async () => {
+    const navigate = vi.spyOn(ownerNavigation, "openSessionInWindow").mockResolvedValue(undefined);
+    try {
+      seedDashboard({ workspace: workspace([first]), selectedTabId: first.id });
+      usePeerWindowTabsStore.getState().acceptIndex(peerIndex("mycmux-w2", true));
+      await renderDashboard();
+      const before = useWorkspaceListStore.getState();
+      await toggle();
+      await act(async () => row("peer-tab").click());
+      await toggle();
+      expect(order()).toEqual([first.id, "peer-tab"]);
+      expect(row("peer-tab").dataset.dashboardActive).toBe("true");
+      expect(container.querySelector('[data-minimap-tab="peer-tab"]')).toBeNull();
+      await act(async () => { row("peer-tab").dispatchEvent(new MouseEvent("dblclick", { bubbles: true })); });
+      expect(navigate).toHaveBeenCalledWith("mycmux-w2", "peer-session");
+      expect(useWorkspaceListStore.getState()).toBe(before);
+    } finally { navigate.mockRestore(); }
+  });
+});
+
+describe("terminal activity timestamps", () => {
+  const now = Date.parse("2026-12-22T11:16:59+09:00");
+  afterEach(() => usePaneMetadataStore.setState({ volatileMetadata: {} }));
+  async function open(kind: "shell" | "codex", at: number, live = false) {
+    vi.setSystemTime(now);
+    const item = { ...tab("new-tab", "new-pty", "New"), agentId: kind, agentKind: kind === "codex" ? kind : undefined };
+    const sid = item.sessionId;
+    seedDashboard({ workspace: workspace([item]), selectedTabId: item.id,
+      briefs: live ? [brief({ ptySessionId: sid, lastEventAt: at, lastSuccessfulReadAt: at, updatedAt: at })] : [] });
+    usePaneMetadataStore.setState({ lastLogAt: { [sid]: at }, volatileMetadata: {
+      [sid]: { ptyAlive: true, liveAgentKind: item.agentKind ?? null, backendLastOutputAt: at },
+    } });
+    useDashboardViewStore.setState({ minimapCollapsed: false });
+    useStallStore.getState().replaceEntries({ [sid]: { sessionId: sid, reason: "silent", since: at } });
+    await renderDashboard();
+    const row = container.querySelector<HTMLElement>("[data-dashboard-row='new-tab']")!;
+    const column = container.querySelector<HTMLElement>("[data-dashboard-chat-column='new-tab']")!;
+    const heading = column.querySelector<HTMLElement>("[data-dashboard-breadcrumb]")!;
+    const chip = container.querySelector<HTMLElement>("[data-minimap-tab='new-tab']")!;
+    return { row, column, heading, chip };
+  }
+
+  it.each(["shell", "codex"] as const)("omits the missing stall time for a new %s but keeps its status", async kind => {
+    const { row, column, heading } = await open(kind, 0);
+    expect(column.querySelector(".cmux-dashboard-chat-header-stall")).not.toBeNull();
+    expect(row.querySelector(".cmux-dash-row-elapsed")).toBeNull();
+    expect(heading.title).not.toMatch(/\d+分/);
+    expect(column.textContent).not.toContain("最後の動きから");
+    expect(column.querySelector(".cmux-dashboard-chat-header-stall")?.textContent).toBe(dashboardStrings.stateNoUpdate);
+  });
+
+  it.each([0, -1])("omits missing live activity in the list and column (%i)", async at => {
+    const { row, heading } = await open("codex", at, true);
+    expect(row.querySelector(".cmux-dash-row-elapsed")).toBeNull();
+    expect(heading.title).not.toContain("最後の動きから");
+  });
+
+  it("omits a missing minimap age from the chip, tooltip and accessible name", async () => {
+    const { chip } = await open("codex", 0);
+    expect(chip.querySelector(".cmux-minimap-age")).toBeNull();
+    expect(chip.title).not.toContain("最終出力");
+    expect(chip.getAttribute("aria-label")).not.toContain("最終出力");
+  });
+
+  it.each([0, 5])("keeps a known activity time even when the elapsed value is %i minutes", async minutes => {
+    const { row, column, heading, chip } = await open("shell", now - minutes * 60_000);
+    expect(row.querySelector(".cmux-dash-row-elapsed")?.textContent).toBe(dashboardStrings.elapsed(minutes));
+    expect(heading.title).toContain(dashboardStrings.elapsed(minutes));
+    expect(column.textContent).toContain(dashboardStrings.stallSince(minutes));
+    expect(column.querySelector(".cmux-dashboard-chat-header-stall")?.textContent).toBe(dashboardStrings.stallNoOutput);
+    expect(chip.querySelector(".cmux-minimap-age")?.textContent).toBe(minutes === 0 ? "0秒" : "5分");
+  });
+});
+
 describe("dashboard before the first instruction", () => {
   const item = { ...tab("tab-new", "s-new", "New"), agentKind: "claude" as const, agentId: "claude" };
   const sid = item.sessionId;
@@ -416,11 +1018,11 @@ describe("dashboard before the first instruction", () => {
       expect.objectContaining({ sessionId: sid, noUpdateMinutes: null }));
   });
 
-  it("shows only the empty message without archive arrows until a terminal submission", async () => {
+  it("keeps the column quiet until a terminal submission and still reports a missing record", async () => {
     await renderDashboard();
     await act(async () => vi.advanceTimersByTimeAsync(30_000));
     const emptyText = () => container.querySelector("[data-dashboard-chat-empty]")?.textContent;
-    expect(emptyText()).toBe("まだ会話はありません");
+    expect(emptyText()).toBe("");
     expect(container.querySelector(".cmux-dashboard-telemetry-fallback")).toBeNull();
     expect(container.querySelector(".cmux-archive-boundary")).toBeNull();
     await act(async () => useRecentInputStore.getState().recordCommittedText(sid, "見本の指示"));
@@ -747,7 +1349,7 @@ describe("DashboardView split3 selection", () => {
     expect(container.querySelector(`[data-dashboard-manual-done='${target.id}']`)).toBeNull();
   });
 
-  it("keeps j/k navigation in the frozen rendered attention-row order", async () => {
+  it("keeps j/k navigation in the frozen rendered project order when attention changes", async () => {
     const cardA = tab("tab-a", "s-a", "A");
     const cardB = tab("tab-b", "s-b", "B");
     const cardC = tab("tab-c", "s-c", "C");
@@ -782,15 +1384,18 @@ describe("DashboardView split3 selection", () => {
 
     const renderedOrder = Array.from(container.querySelectorAll<HTMLElement>("[data-dashboard-row]"))
       .map((row) => row.dataset.dashboardRow);
-    expect(renderedOrder).toEqual([cardB.id, cardA.id, cardC.id]);
-
+    expect(renderedOrder).toEqual([cardA.id, cardB.id, cardC.id]);
+    expect(container.querySelector(".cmux-dash-list-section")?.getAttribute("aria-label")).toBe("Workspace A");
+    expect(container.querySelector("[data-dashboard-row='tab-b']")?.getAttribute("data-dashboard-state")).toBe("needsHuman");
     const region = container.querySelector<HTMLElement>("[role='region']");
     await act(async () => region?.dispatchEvent(new KeyboardEvent("keydown", { key: "j", bubbles: true })));
-    expect(useDashboardViewStore.getState().selectedTabId).toBe(cardA.id);
-    await act(async () => region?.dispatchEvent(new KeyboardEvent("keydown", { key: "j", bubbles: true })));
     expect(useDashboardViewStore.getState().selectedTabId).toBe(cardC.id);
-    await act(async () => region?.dispatchEvent(new KeyboardEvent("keydown", { key: "k", bubbles: true })));
+    await act(async () => region?.dispatchEvent(new KeyboardEvent("keydown", { key: "j", bubbles: true })));
     expect(useDashboardViewStore.getState().selectedTabId).toBe(cardA.id);
+    await act(async () => region?.dispatchEvent(new KeyboardEvent("keydown", { key: "k", bubbles: true })));
+    expect(useDashboardViewStore.getState().selectedTabId).toBe(cardC.id);
+    await act(async () => region?.dispatchEvent(new KeyboardEvent("keydown", { key: "Tab", bubbles: true })));
+    expect([cardA.id, cardB.id]).toContain(useDashboardViewStore.getState().selectedTabId);
   });
 
   it("keeps a completed card authoritative for click and j/k center navigation", async () => {
@@ -986,7 +1591,7 @@ describe("DashboardView split3 selection", () => {
 
     const liveEmpty = container.querySelector<HTMLElement>(".cmux-dashboard-chat-empty")!;
     expect(liveEmpty.dataset.dashboardChatEmpty).toBe("empty");
-    expect(liveEmpty.textContent).toContain(mode === "agent-wheel" ? "メッセージを送ると、ここに会話が表示されます" : "まだ会話の記録がありません");
+    expect(liveEmpty.textContent).toBe("");
   });
 
 
@@ -1165,6 +1770,220 @@ vi.mock("../../src/components/layout/socketCommands", async () => {
   return { ...actual, handleSocketCommand: mocks.handleSocketCommand };
 });
 
+describe("background work controls in the dashboard", () => {
+  const first = { ...tab("tab-first", "s-first", "First"), agentSessionId: "agent-first" };
+  const second = { ...tab("tab-ask", "s-ask", "Second"), agentSessionId: "agent-ask" };
+  const badge = "[data-dashboard-background-work]";
+  const popup = () => container.querySelector<HTMLElement>("[data-dashboard-background-list]");
+  const sessionRow = () => container.querySelector<HTMLElement>("[data-dashboard-row='tab-ask']")!;
+  const rowBadge = () => sessionRow().querySelector<HTMLButtonElement>(badge)!;
+  const search = () => container.querySelector<HTMLInputElement>(".cmux-dash-list-search input")!;
+
+  async function show() {
+    const close = vi.fn();
+    seedDashboard({
+      workspace: workspace([first, second]), selectedTabId: first.id, chatColumnTabIds: [first.id, second.id],
+      briefs: [first, second].map(item => brief({
+        ptySessionId: item.sessionId, agentSessionId: item.agentSessionId, ptyInstanceId: item.id,
+        pendingInputKind: null, pendingPrompt: null, pendingOptions: [], operationalState: "running",
+        autonomy: { turnState: "active", openToolCount: 0, armedBackgroundCount: 0, backgroundState: "known",
+          runningBackground: { command: 0, agent: 1, monitor: 0 } },
+      })),
+    });
+    await renderDashboard(close);
+    await act(async () => { vi.advanceTimersByTime(0); });
+    return close;
+  }
+
+  async function key(key: string) {
+    const press = new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true });
+    await act(async () => { document.activeElement!.dispatchEvent(press); });
+    return press;
+  }
+
+  // jsdom does not apply browser focus changes for mousedown or Tab.
+  async function click(target: HTMLElement) {
+    await act(async () => {
+      target.dispatchEvent(pointer("pointerdown", 42, 10, 10));
+      if (target.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, cancelable: true }))) {
+        const button = target.closest("button");
+        if (button) button.focus();
+        else (document.activeElement as HTMLElement).blur();
+      }
+      target.dispatchEvent(pointer("pointerup", 42, 10, 10));
+      target.dispatchEvent(new MouseEvent("mouseup", { bubbles: true }));
+      target.click();
+    });
+  }
+
+  async function move(from: HTMLElement | null, to: HTMLElement) {
+    await act(async () => {
+      for (const prefix of ["pointer", "mouse"]) {
+        from?.dispatchEvent(new MouseEvent(prefix + "out", { bubbles: true, relatedTarget: to }));
+        to.dispatchEvent(new MouseEvent(prefix + "over", { bubbles: true, relatedTarget: from }));
+      }
+    });
+  }
+
+  it("allows Escape to close the dashboard while merely hovering a count", async () => {
+    const close = await show();
+    await move(null, rowBadge());
+    expect(popup()).not.toBeNull();
+    await key("Escape");
+    expect(close).toHaveBeenCalledOnce();
+  });
+
+  it("allows Escape in search to clear the query while hovering a count", async () => {
+    const close = await show();
+    await act(async () => { search().focus(); useDashboardViewStore.getState().setQuery("Second"); });
+    await move(null, rowBadge());
+    expect(popup()).not.toBeNull();
+    await key("Escape");
+    expect(useDashboardViewStore.getState().query).toBe("");
+    expect(close).not.toHaveBeenCalled();
+  });
+
+  it("leaves Escape to a modal opened while a count is pinned", async () => {
+    const close = await show();
+    await click(rowBadge());
+    const dialog = document.createElement("div");
+    dialog.setAttribute("aria-modal", "true");
+    dialog.tabIndex = -1;
+    const handleKey = vi.fn();
+    dialog.addEventListener("keydown", handleKey);
+    container.append(dialog);
+    await act(async () => dialog.focus());
+    await key("Escape");
+    expect(handleKey).toHaveBeenCalledOnce();
+    expect(close).not.toHaveBeenCalled();
+  });
+
+  it.each(["Escape", "click"])("keeps j/k and search usable after dismissing a pinned count by %s", async how => {
+    const close = await show();
+    await click(rowBadge());
+    if (how === "Escape") await key("Escape");
+    else await click(rowBadge());
+    expect(popup()).toBeNull();
+    await key("j");
+    expect(useDashboardViewStore.getState().selectedTabId).toBe(second.id);
+    await key("k");
+    expect(useDashboardViewStore.getState().selectedTabId).toBe(first.id);
+    await key("/");
+    expect(document.activeElement).toBe(search());
+    expect(close).not.toHaveBeenCalled();
+  });
+
+  it("lets a second Escape close the dashboard after unpinning", async () => {
+    const close = await show();
+    await click(rowBadge());
+    await key("Escape");
+    expect(close).not.toHaveBeenCalled();
+    await key("Escape");
+    expect(close).toHaveBeenCalledOnce();
+  });
+
+  async function showActivity() {
+    await show();
+    const activity = container.querySelector<HTMLButtonElement>('[data-list-mode="activity"]')!;
+    await act(async () => activity.click());
+    expect(activity.getAttribute("aria-pressed")).toBe("true");
+  }
+
+  function finish(sessionId: string) {
+    useSessionAttentionStore.setState({
+      attentionBySession: { [sessionId]: { ...doneAttention(sessionId), sessionEpoch: 1 } },
+      statusSignalsBySession: { [sessionId]: { activity: "idle", health: "fresh",
+        lastMonitorAt: NOW, lastEvidenceAt: NOW, lastOutputAt: NOW, processStartedAt: NOW - 60_000 } },
+    });
+  }
+
+  it("freezes row order when moving directly to the portalled list of kinds", async () => {
+    await showActivity();
+    const order = () => [...container.querySelectorAll<HTMLElement>("[data-dashboard-row]")].map(row => row.dataset.dashboardRow);
+    expect(order()).toEqual([first.id, second.id]);
+    await move(null, rowBadge());
+    const panel = popup()!;
+    expect(panel.closest(".cmux-dash-list")).toBeNull();
+    await move(rowBadge(), panel);
+    await act(async () => {
+      vi.advanceTimersByTime(200);
+      usePaneMetadataStore.setState({ lastLogAt: { [first.sessionId]: NOW - 5_000, [second.sessionId]: NOW } });
+      // Activity order changes sections on a state change, not on output alone.
+      finish(first.sessionId);
+    });
+    expect(container.querySelector<HTMLElement>("[data-dashboard-row='tab-first']")!.dataset.dashboardState).toBe("done");
+    expect(popup()).not.toBeNull();
+    expect(order()).toEqual([first.id, second.id]);
+    await move(panel, container.querySelector<HTMLElement>(".cmux-dashboard-toolbar")!);
+    expect(order()).toEqual([second.id, first.id]);
+  });
+
+  it("keeps a pin when its parent changes from running to done in another section", async () => {
+    await showActivity();
+    expect(sessionRow().dataset.dashboardState).toBe("running");
+    const runningSection = sessionRow().closest("section")!;
+    await click(rowBadge());
+    expect(rowBadge().getAttribute("aria-pressed")).toBe("true");
+    // Let the section move while the count stays pinned.
+    await act(async () => container.querySelector<HTMLElement>(".cmux-dashboard-view")!.focus());
+    await act(async () => finish(second.sessionId));
+    expect(sessionRow().dataset.dashboardState).toBe("done");
+    expect(sessionRow().closest("section")).not.toBe(runningSection);
+    expect(rowBadge().getAttribute("aria-pressed")).toBe("true");
+    expect(popup()).not.toBeNull();
+    await key("Escape");
+    expect(popup()).toBeNull();
+  });
+
+  it.each([".cmux-dash-row-title", ".cmux-dash-row-status"])("keeps Enter from jumping to a tab after clicking %s", async selector => {
+    const close = await show();
+    await click(sessionRow().querySelector<HTMLElement>(selector)!);
+    expect(useDashboardViewStore.getState().selectedTabId).toBe(second.id);
+    await key("Enter");
+    expect(close).not.toHaveBeenCalled();
+    await key("k");
+    expect(useDashboardViewStore.getState().selectedTabId).toBe(first.id);
+    await key("j");
+    expect(useDashboardViewStore.getState().selectedTabId).toBe(second.id);
+    await key("Enter");
+    expect(close).toHaveBeenCalledOnce();
+  });
+
+  it("preserves ordinary focus activation when no Tab key left the count", async () => {
+    await show();
+    const column = container.querySelector<HTMLElement>("[data-dashboard-chat-column='tab-ask']")!;
+    await click(column.querySelector<HTMLButtonElement>(badge)!);
+    await act(async () => column.querySelector<HTMLButtonElement>(".cmux-dashboard-more button")!.focus());
+    expect(useDashboardViewStore.getState().activeChatColumn).toBe(1);
+  });
+
+  it("does not recover a stale pin when a finished task is replaced", async () => {
+    await show();
+    await click(rowBadge());
+    const source = useLiveBriefStore.getState().briefsBySession[second.sessionId];
+    await act(async () => useLiveBriefStore.getState().applyBriefs([{ ...source, briefRevision: 2,
+      autonomy: { ...source.autonomy!, runningBackground: { command: 0, agent: 0, monitor: 0 } },
+    }]));
+    expect(popup()).toBeNull();
+    await act(async () => useLiveBriefStore.getState().applyBriefs([{ ...source, briefRevision: 3 }]));
+    expect(rowBadge().getAttribute("aria-pressed")).toBe("false");
+    expect(popup()).toBeNull();
+  });
+
+  it("lets Tab move past the count without activating the inactive column", async () => {
+    await show();
+    const column = container.querySelector<HTMLElement>("[data-dashboard-chat-column='tab-ask']")!;
+    const trigger = column.querySelector<HTMLButtonElement>(badge)!;
+    await click(trigger);
+    expect(useDashboardViewStore.getState().activeChatColumn).toBe(0);
+    const tab = await key("Tab");
+    expect(tab.defaultPrevented).toBe(false);
+    await act(async () => column.querySelector<HTMLButtonElement>(".cmux-dashboard-more button")!.focus());
+    expect(popup()).toBeNull();
+    expect(useDashboardViewStore.getState()).toMatchObject({ selectedTabId: first.id, activeChatColumn: 0 });
+  });
+});
+
 describe("DashboardView Q1 chat columns", () => {
   it("adds a column on a list click instead of replacing the active one", async () => {
     const first = tab("tab-first", "s-first", "First");
@@ -1213,6 +2032,47 @@ describe("DashboardView Q1 chat columns", () => {
     });
     expect(useDashboardViewStore.getState().chatColumnTabIds).toEqual([first.id, DASHBOARD_INBOX_COLUMN_ID, second.id]);
     expect(useDashboardViewStore.getState().activeChatColumn).toBe(2);
+  });
+
+  it("keeps background work buttons independent of list and column selection, drag and Escape", async () => {
+    const first = tab("tab-first", "s-first", "First");
+    const second = { ...tab("tab-ask", "s-ask", "Second"), agentSessionId: "agent-ask" };
+    seedDashboard({
+      workspace: workspace([first, second]), selectedTabId: first.id, chatColumnTabIds: [first.id, second.id],
+      briefs: [brief({
+        pendingInputKind: null, pendingPrompt: null, pendingOptions: [], operationalState: "running",
+        autonomy: {
+          turnState: "active", openToolCount: 0, armedBackgroundCount: 1, backgroundState: "known",
+          runningBackground: { command: 1, agent: 0, monitor: 0 },
+        },
+      })],
+    });
+    const close = vi.fn();
+    await renderDashboard(close);
+    const buttons = container.querySelectorAll<HTMLButtonElement>("[data-dashboard-background-work]");
+    expect(buttons).toHaveLength(2);
+    stubElementFromPoint(container.querySelector("[data-dashboard-chat-drop-target='true']"));
+    for (const button of buttons) {
+      await act(async () => {
+        button.dispatchEvent(pointer("pointerdown", 77, 10, 10));
+        button.focus();
+        window.dispatchEvent(pointer("pointermove", 77, 40, 40));
+      });
+      expect(usePaneDragStore.getState().item).toBeNull();
+      await act(async () => {
+        window.dispatchEvent(pointer("pointerup", 77, 40, 40));
+        button.click();
+      });
+      expect(button.getAttribute("aria-pressed")).toBe("true");
+      await act(async () => {
+        button.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+      });
+      expect(button.getAttribute("aria-expanded")).toBe("false");
+      expect(close).not.toHaveBeenCalled();
+      expect(useDashboardViewStore.getState()).toMatchObject({
+        selectedTabId: first.id, activeChatColumn: 0, chatColumnTabIds: [first.id, second.id],
+      });
+    }
   });
 
   it("adds a column from a left-list drag without changing workspace layout", async () => {
@@ -1595,6 +2455,89 @@ describe("DashboardView Q1 chat columns", () => {
     expect(container.querySelector<HTMLElement>(`[data-minimap-tab='${first.id}']`)?.classList.contains("is-selected")).toBe(true);
   });
 
+  it.each([["codex", false], ["claude", true]] as const)(
+    "keeps the %s archive and scroll intent during a minimized window's PTY reattachment (following=%s)",
+    async (kind, following) => {
+      const item = { ...tab("restore-column", "restore-pty", "Reading"), agentKind: kind };
+      const sid = item.sessionId;
+      seedDashboard({ workspace: workspace([item]), selectedTabId: item.id });
+      const observe = (liveAgentKind: string | null, known: boolean, ptyAlive = true) =>
+        usePaneMetadataStore.setState({ volatileMetadata: { [sid]: { ptyAlive, liveAgentKind, liveAgentObservationKnown: known } } });
+      observe(kind, true);
+      mocks.mappings.mockResolvedValue({ [sid]: { agent_kind: kind, session_id: "same-conversation" } });
+      const page = {
+        readerId: sid, sourceGeneration: "g", snapshotEnd: "80",
+        items: Array.from({ length: 8 }, (_, i) => ({
+          occurrenceId: "g:" + i, sourceStart: String(i * 10), sourceEnd: String(i * 10 + 10),
+          slot: 0, kind: "assistant", timestamp: NOW + i, text: "archived reply " + i,
+          bodyRef: null, callId: null, tool: null, target: null, aliases: [],
+        })),
+        olderCursor: null, newerCursor: "tail", latestCursor: "latest", scanContinuation: null,
+        reachedStart: true, reachedFence: true, diagnostics: [],
+      };
+      mocks.invoke.mockImplementation(async (cmd: string) => cmd === "open_transcript_history" ? page
+        : cmd === "refresh_transcript_history_tail" ? { ...page, items: [] } : null);
+      useLiveBriefStore.setState({ eventsBySession: { [sid]: [{
+        eventId: "full", sourceRevision: 1, occurredAt: NOW, sourceByteStart: 0, sourceByteEnd: 80,
+        kind: { type: "agentMessage", text: "end of the full reply" },
+      }] } });
+      const hidden = vi.spyOn(document, "hidden", "get").mockReturnValue(false);
+      let intersect!: (value: boolean) => void;
+      vi.stubGlobal("IntersectionObserver", class {
+        constructor(private callback: IntersectionObserverCallback) {}
+        observe(target: Element) {
+          if (target.hasAttribute("data-dashboard-chat-column")) intersect = isIntersecting =>
+            this.callback([{ target, isIntersecting } as IntersectionObserverEntry], this as unknown as IntersectionObserver);
+        }
+        disconnect() {}
+      });
+      const log = () => container.querySelector<HTMLElement>("[data-dashboard-chat-column] .cmux-archive-log");
+      try {
+        await renderDashboard();
+        const original = log()!;
+        expect(original.textContent).toContain("archived reply 7");
+        let extent = 600, top = 400;
+        Object.defineProperties(original, {
+          scrollHeight: { get: () => extent }, clientHeight: { get: () => 200 },
+          scrollTop: { get: () => top, set: (v: number) => { top = Math.min(v, extent - 200); } },
+        });
+        if (!following) await act(async () => {
+          original.dispatchEvent(new WheelEvent("wheel", { bubbles: true, deltaY: -100 }));
+          original.scrollTop = 150;
+          original.dispatchEvent(new Event("scroll"));
+        });
+        const resize = async (minimized: boolean) => act(async () => {
+          setViewportWidth(minimized ? 147 : 1920);
+          hidden.mockReturnValue(minimized);
+          intersect(!minimized);
+          window.dispatchEvent(new Event("resize"));
+          document.dispatchEvent(new Event("visibilitychange"));
+        });
+        await resize(true);
+        expect(log()).toBe(original);
+        // Native reattach invalidates the owner, then publishes it before
+        // the process monitor knows the foreground agent again.
+        await act(async () => observe(null, false, false));
+        await act(async () => observe(null, false));
+        extent += 80;
+        await resize(false);
+        expect(log()).toBe(original);
+        expect(container.textContent).not.toContain("end of the full reply");
+        expect(top).toBe(following ? 480 : 150);
+        await act(async () => observe(kind, true));
+        expect(log()).toBe(original);
+        expect(mocks.invoke.mock.calls.filter(([cmd]) => cmd === "open_transcript_history")).toHaveLength(1);
+        expect(top).toBe(following ? 480 : 150);
+        await act(async () => observe(null, true));
+        expect(log()).toBeNull();
+        expect(container.textContent).toContain("end of the full reply");
+      } finally {
+        hidden.mockRestore();
+        await act(async () => usePaneMetadataStore.setState({ volatileMetadata: {} }));
+      }
+    },
+  );
+
   it("uses the last intersection of a column for archive polling", async () => {
     const callbacks = new Map<Element, (values: boolean[]) => void>();
     vi.stubGlobal("IntersectionObserver", class {
@@ -1713,6 +2656,16 @@ describe("DashboardView Q1 chat columns", () => {
     await act(async () => { field.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true })); });
     expect(mocks.handleSocketCommand).not.toHaveBeenCalledWith("pane.send_text", expect.anything());
     expect(field.value).toBe("宛先はこれから");
+  });
+
+  it("labels the empty preview in the header and leaves its body clear", async () => {
+    const first = tab("preview-tab", "s-preview", "左");
+    seedDashboard({ workspace: workspace([first]), selectedTabId: first.id,
+      chatColumnTabIds: [first.id, DASHBOARD_PREVIEW_COLUMN_ID] });
+    await renderDashboard();
+    const body = container.querySelector("[data-dashboard-preview-column]")!;
+    expect.soft(body.closest("article")?.querySelector("header strong")?.textContent).toBe("プレビュー");
+    expect(body.childElementCount).toBe(0);
   });
 
   it("keeps pasted and dropped images in their own columns and leaves a preview without an editor", async () => {
@@ -2115,6 +3068,56 @@ describe("DashboardView minimap resize", () => {
     expect(useDashboardViewStore.getState().query).toBe("Fictional");
     expect(useDashboardViewStore.getState().open).toBe(true);
     expect(useDashboardViewStore.getState().selectedTabId).toBe(item.id);
+  });
+
+  it("navigates enabled actions across the open column's portal and keeps its search on Escape", async () => {
+    const item = tab("column-keys", "s-column-keys", "Fictional column");
+    seedDashboard({ workspace: workspace([item]), selectedTabId: item.id });
+    const items = ["First", "Second"].map((text, i) => ({
+      occurrenceId: `g:${i}`, sourceStart: String(i * 100), sourceEnd: String((i + 1) * 100),
+      slot: 0, kind: "user", timestamp: NOW + i, text, bodyRef: null, callId: null, tool: null, target: null, aliases: [],
+    }));
+    mocks.invoke.mockImplementation(async (command: string) => command === "open_transcript_history" ? {
+      readerId: item.sessionId, sourceGeneration: "g", snapshotEnd: "200", items, olderCursor: null, newerCursor: "tail",
+      latestCursor: "latest", scanContinuation: null, reachedStart: true, reachedFence: true, diagnostics: [],
+    } : null);
+    await renderDashboard();
+    const column = stubChatColumnGeometry([{ left: 0, right: 420 }]);
+    await act(async () => useDashboardViewStore.getState().setQuery("Fictional"));
+    const toggle = column.querySelector<HTMLButtonElement>(".cmux-dashboard-more button")!;
+    const [first, previous, next] = column.querySelectorAll<HTMLButtonElement>(".cmux-dashboard-chat-navigation button");
+    const pin = column.querySelector<HTMLButtonElement>("[data-dashboard-chat-column-pin]")!;
+    const last = column.querySelector<HTMLButtonElement>("[data-dashboard-tab-close]")!;
+    const press = async (key: string, init?: KeyboardEventInit) => {
+      const event = new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true, ...init });
+      await act(async () => { document.activeElement!.dispatchEvent(event); });
+      return event.defaultPrevented;
+    };
+
+    await act(async () => { toggle.focus(); toggle.click(); });
+    await act(async () => previous.focus());
+    expect(document.activeElement).toBe(previous);
+    expect(next.disabled).toBe(true);
+    expect(await press("Home")).toBe(true);
+    expect(document.activeElement).toBe(first);
+    await press("ArrowDown");
+    expect(document.activeElement).toBe(previous);
+    await press("ArrowDown");
+    expect(document.activeElement).toBe(pin);
+    await press("ArrowUp");
+    expect(document.activeElement).toBe(previous);
+    await press("End");
+    expect(document.activeElement).toBe(last);
+    await press("ArrowDown");
+    expect(document.activeElement).toBe(first);
+    expect(await press("Tab")).toBe(false);
+    expect(await press("End", { ctrlKey: true })).toBe(false);
+    await press("Escape");
+    expect(document.activeElement).toBe(toggle);
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+    expect(useDashboardViewStore.getState().query).toBe("Fictional");
+    expect(useDashboardViewStore.getState().open).toBe(true);
+    expect(await press("ArrowDown")).toBe(false);
   });
 
   it("clears the search with Escape on a direct header action", async () => {
@@ -2624,6 +3627,22 @@ describe("Enter in a dashboard question column", () => {
     expect(send()).toHaveLength(0);
     expect(mocks.handleSocketCommand).not.toHaveBeenCalledWith("pane.send_text", expect.anything());
   });
+  it("guards the send button like Enter when a question arrives over a draft", async () => {
+    const field = await setup();
+    await type("before");
+    await ask();
+    const button = container.querySelector<HTMLButtonElement>(".cmux-dashboard-composer-send")!;
+    await act(async () => button.click());
+    expect(send()).toHaveLength(0);
+    expect(mocks.handleSocketCommand).not.toHaveBeenCalledWith("pane.send_text", expect.anything());
+    expect(field.value).toBe("before");
+    expect(container.querySelector(".cmux-dashboard-composer-note")?.textContent).toContain("入力欄を選び直");
+    await act(async () => field.click());
+    await act(async () => button.click());
+    expect(send()).toHaveLength(1);
+    expect(field.value).toBe("");
+  });
+
   it("protects an earlier draft across window focus, then accepts an explicit click", async () => {
     const field = await setup();
     await type("before");
@@ -2681,6 +3700,37 @@ describe("DashboardView AskUserQuestion screen questions", () => {
     mocks.submitAskQuestionChoice.mockClear();
     mocks.submitAskQuestionReview.mockClear();
     mocks.isAskQuestionBusy.mockReturnValue(false);
+  });
+
+  it("keeps a matching terminal question from submitting a draft during a read failure", async () => {
+    const item = askTab("read-failure", "ask-read-failure", "Request");
+    const sid = item.sessionId;
+    seedDashboard({ workspace: workspace([item]), selectedTabId: item.id, chatColumnTabIds: [item.id], activeChatColumn: 0,
+      attention: { [sid]: { ...inputAttention(sid, 1), stateSince: NOW, sessionEpoch: 1 } },
+      briefs: [brief({ ptySessionId: sid, agentKind: "claude", operationalState: "ended", telemetryHealth: "ended",
+        telemetryDetail: "readFailed", pendingInputKind: null, pendingPrompt: null, pendingOptions: [],
+        promptEventId: null, promptHash: null })] });
+    useSessionAttentionStore.setState({ statusSignalsBySession: { [sid]: { activity: "idle", health: "fresh",
+      lastMonitorAt: NOW, lastEvidenceAt: NOW, lastOutputAt: NOW, processStartedAt: NOW - 1000 } } });
+    ingestAskQuestionLines(sid, fixtures.single, NOW, 1);
+    useComposerStore.getState().setDraft(sid, "書きかけ");
+    await renderDashboard();
+    const column = container.querySelector<HTMLElement>("[data-dashboard-chat-column='read-failure']")!;
+    expect(column.querySelector(".cmux-dashboard-qcard-prompt")).toBeNull();
+    const field = column.querySelector("textarea")!;
+    const button = column.querySelector<HTMLButtonElement>(".cmux-dashboard-composer-send")!;
+    expect(field.disabled).toBe(false);
+    mocks.handleSocketCommand.mockClear();
+    await act(async () => { field.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true })); });
+    expect(mocks.handleSocketCommand).not.toHaveBeenCalledWith("pane.send_text", expect.anything());
+    expect(button.disabled).toBe(true);
+    expect(field.value).toBe("書きかけ");
+    expect(useComposerStore.getState().dashboardOptimisticMessagesBySession[sid]?.length ?? 0).toBe(0);
+    expect(column.querySelector(".cmux-dashboard-composer-note")?.textContent).toContain("端末で回答");
+    await act(async () => useSessionAttentionStore.setState({ attentionBySession: {
+      [sid]: { ...inputAttention(sid, 1), stateSince: NOW, sessionEpoch: 2 },
+    } }));
+    expect(button.disabled).toBe(false);
   });
 
   it("shows a question once in the conversation and keeps other pending questions in the strip", async () => {

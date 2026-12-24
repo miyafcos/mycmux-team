@@ -408,11 +408,68 @@ where
     previous_session_id.map(|session_id| AgentSessionAttribution::new(previous_kind, session_id))
 }
 
+/// The kind and ID an agent process has without a hook: the conversation in its
+/// arguments, or else the one the pane was launched with, unless the pane has
+/// moved on from it.
+pub(super) fn launched_conversation(
+    manager: &SessionManager,
+    pane: &str,
+    kind: DetectedAgentKind,
+    argument_id: Option<String>,
+    left: impl Fn(&str) -> bool,
+) -> Option<(String, String)> {
+    let fits = |(value, _): &(String, String)| {
+        value == kind.display_kind()
+            || (value == "claude-codex" && kind == DetectedAgentKind::Claude)
+    };
+    // A new process has nothing abandoned yet, but the request stays left.
+    let current = manager.current_requested_conversation(pane).filter(&fits);
+    let id = argument_id
+        .filter(|id| !left(id))
+        .or_else(|| current.map(|(_, id)| id).filter(|id| !left(id)))?;
+    let kind = manager
+        .requested_conversation(pane)
+        .filter(&fits)
+        .map_or_else(|| kind.display_kind().to_string(), |(kind, _)| kind);
+    Some((kind, id))
+}
+
+/// The identity a verified hook gives. When it names another conversation than the pane was launched with, the pane
+/// has moved on: once the process ends, a saved tab and the history must not go back to the one it left.
+pub(super) fn hooked_identity(
+    manager: &SessionManager,
+    pane: &str,
+    hook: crate::pty::manager::TrustedAgentIdentity,
+) -> crate::pty::manager::TrustedAgentIdentity {
+    if let Some((_, launched)) = manager.current_requested_conversation(pane).filter(|(_, id)| *id != hook.session_id) {
+        manager.leave_requested_conversation(pane, &launched);
+    }
+    hook
+}
+
+/// The conversation a Codex pane is on. The verified hook follows /new and
+/// /resume, without one it is where the monitor saw the pane move, and the
+/// arguments only name the conversation of the launch.
+pub(super) fn current_codex_conversation(
+    hook_id: Option<String>,
+    previous_id: Option<String>,
+    argument_id: Option<String>,
+    history: &ConversationOwnershipHistory,
+    pane: &str,
+) -> Option<String> {
+    let stayed = |id: &String| !history.abandoned(pane, id);
+    let moved_to = previous_id
+        .filter(|_| history.has_abandoned(pane))
+        .filter(stayed);
+    hook_id.or(moved_to).or_else(|| argument_id.filter(stayed))
+}
+
 /// Ownership is remembered for this app instance, including after a pane/process exits.
 #[derive(Default)]
 pub(super) struct ConversationOwnershipHistory {
     owners: HashMap<String, HashSet<String>>,
     abandoned: HashMap<String, HashSet<String>>,
+    processes: HashMap<String, Pid>,
 }
 
 impl ConversationOwnershipHistory {
@@ -428,6 +485,16 @@ impl ConversationOwnershipHistory {
     }
     pub(super) fn abandoned(&self, pane: &str, id: &str) -> bool {
         self.abandoned.get(pane).is_some_and(|ids| ids.contains(id))
+    }
+    pub(super) fn has_abandoned(&self, pane: &str) -> bool {
+        self.abandoned.contains_key(pane)
+    }
+    /// A new agent process in the pane may be resuming a conversation that the
+    /// one before it had left.
+    pub(super) fn observe_process(&mut self, pane: &str, pid: Pid) {
+        if self.processes.insert(pane.to_string(), pid).is_some_and(|previous| previous != pid) {
+            self.abandoned.remove(pane);
+        }
     }
 }
 
@@ -505,6 +572,72 @@ pub(super) fn confirm_agent_session_switch(
         attribution: Some(pinned.clone()),
         switched_from: None,
     }
+}
+
+/// How long a search that found no successor rests: each one reads the header
+/// of every record made since the pane fell silent.
+pub(super) const SUCCESSOR_RESCAN_INTERVAL: Duration = Duration::from_secs(60);
+
+/// What the search for a hookless pane's successor keeps between ticks.
+#[derive(Default)]
+pub(super) struct SuccessorWatch {
+    rival_present: bool,
+    /// A record made before this may belong to another Codex.
+    rival_until: Option<std::time::SystemTime>,
+    found_none_at: Option<std::time::SystemTime>,
+}
+
+/// Without a hook, /new shows only as a silent rollout with a newer one beside
+/// it. `scan` returns a sole candidate, and `rival` says whether another Codex
+/// that could have written it runs now. It is asked for on every tick.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn follow_codex_successor(
+    pending: &mut HashMap<String, PendingSessionSwitch>,
+    watch: &mut SuccessorWatch,
+    pane: &str,
+    agent_pid: Pid,
+    current: String,
+    write: Option<(std::time::SystemTime, std::time::SystemTime)>,
+    agent_min_created: Option<std::time::SystemTime>,
+    now: std::time::SystemTime,
+    rival: bool,
+    scan: impl FnOnce(Option<std::time::SystemTime>) -> Option<String>,
+) -> AgentSessionSelection {
+    // The tick that first misses the rival still covers what it wrote last.
+    if rival || watch.rival_present {
+        watch.rival_until = Some(now);
+    }
+    watch.rival_present = rival;
+    let rested = watch.found_none_at.is_none_or(|at| {
+        now.duration_since(at)
+            .is_ok_and(|elapsed| elapsed >= SUCCESSOR_RESCAN_INTERVAL)
+    });
+    let pinned = AgentSessionAttribution::new("codex", current);
+    let proposed = write
+        .filter(|(at, _)| rested && !rival && transcript_is_silent(Some(*at), now))
+        .and_then(|(_, floor)| {
+            let floor = successor_scan_floor(agent_min_created, Some(floor));
+            let found = scan(floor.max(watch.rival_until));
+            watch.found_none_at = found.is_none().then_some(now);
+            found
+        })
+        .map(|id| AgentSessionAttribution::new("codex", id))
+        .unwrap_or_else(|| pinned.clone());
+    confirm_agent_session_switch(pending, pane, agent_pid, Some(&pinned), Some(proposed))
+}
+
+/// Whether a Codex outside this pane runs in the same folder.
+pub(super) fn another_codex_in_folder(sys: &System, pane_root: Pid, cwd: &str) -> bool {
+    let folder = normalize_cwd_key(cwd);
+    sys.processes().iter().any(|(pid, process)| {
+        process
+            .cwd()
+            .is_some_and(|other| normalize_cwd_key(&other.to_string_lossy()) == folder)
+            && !std::iter::successors(Some(*pid), |pid| sys.process(*pid)?.parent())
+                .take(64)
+                .any(|ancestor| ancestor == pane_root)
+            && agent_kind_from_process(sys, *pid) == Some(DetectedAgentKind::Codex)
+    })
 }
 
 pub(super) fn mapping_matches_agent_session(
@@ -703,7 +836,8 @@ fn agent_kind_from_executable_name(name: &str) -> Option<DetectedAgentKind> {
         "claude-codex" => Some(DetectedAgentKind::ClaudeCodex),
         "claude" => Some(DetectedAgentKind::Claude),
         "codex" => Some(DetectedAgentKind::Codex),
-        "grok" => Some(DetectedAgentKind::Grok),
+        // Grok Build ships gork as another name for itself.
+        "grok" | "gork" => Some(DetectedAgentKind::Grok),
         "agy" => Some(DetectedAgentKind::Antigravity),
         "hermes" => Some(DetectedAgentKind::Hermes),
         "omp" => Some(DetectedAgentKind::Omp),
@@ -737,6 +871,10 @@ pub(super) fn classify_interpreter_cmdline(args: &[String]) -> Option<DetectedAg
     match leaf {
         "codex.js" => Some(DetectedAgentKind::Codex),
         "claude.js" => Some(DetectedAgentKind::Claude),
+        // npm's bin link. On macOS a process seen before codex.js replaced
+        // itself with the native binary keeps the name node and this argument.
+        "codex" if matches!(parent, "bin" | ".bin") => Some(DetectedAgentKind::Codex),
+        "claude" if matches!(parent, "bin" | ".bin") => Some(DetectedAgentKind::Claude),
         "claude-codex.js" => Some(DetectedAgentKind::ClaudeCodex),
         "grok.js" => Some(DetectedAgentKind::Grok),
         "agy.js" => Some(DetectedAgentKind::Antigravity),
@@ -1666,6 +1804,7 @@ mod tests {
             ("/usr/bin/codex", DetectedAgentKind::Codex),
             (r"C:\tools\claude-codex.exe", DetectedAgentKind::ClaudeCodex),
             ("grok", DetectedAgentKind::Grok),
+            ("gork.exe", DetectedAgentKind::Grok),
             ("agy.exe", DetectedAgentKind::Antigravity),
             ("hermes", DetectedAgentKind::Hermes),
             ("omp.exe", DetectedAgentKind::Omp),
@@ -1705,6 +1844,8 @@ mod tests {
             ("/tools/agy.js", DetectedAgentKind::Antigravity),
             ("/tools/hermes.js", DetectedAgentKind::Hermes),
             ("/tools/omp.js", DetectedAgentKind::Omp),
+            ("/opt/homebrew/bin/codex", DetectedAgentKind::Codex),
+            ("/work/app/node_modules/.bin/claude", DetectedAgentKind::Claude),
         ] {
             let args = vec!["/usr/bin/node".into(), script.into()];
             assert_eq!(classify_interpreter_cmdline(&args), Some(kind), "{script}");
@@ -1718,6 +1859,9 @@ mod tests {
             "/OpenAI/Codex/runtimes/cua_node/codex.js",
             "/node_modules/@openai/codex-tools/cli.js",
             "/hermes-worker.js",
+            "/work/codex",
+            "/home/me/claude",
+            "/opt/codex/bin/helper",
         ] {
             assert_eq!(
                 classify_interpreter_cmdline(&["bun.exe".into(), script.into()]),

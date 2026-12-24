@@ -5,6 +5,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { useComposerStore } from "../../src/stores/composerStore";
 import { ChatTranscript } from "../../src/components/dashboard/ChatTranscript";
 import * as chatModel from "../../src/components/dashboard/chatModel";
 import * as linkedTextModule from "../../src/components/dashboard/DashboardLinkedText";
@@ -30,6 +31,59 @@ function userMessage(text: string): SemanticEventEnvelope {
 
 const NEXT_LABEL = dashboardStrings.userTurnNextAriaLabel;
 const PREV_LABEL = dashboardStrings.userTurnPrevAriaLabel;
+
+describe("ChatTranscript sent images", () => {
+  it("keeps the thumbnail on a record row that has no image of its own", () => {
+    URL.createObjectURL ??= () => "blob:test";
+    URL.revokeObjectURL ??= () => {};
+    const store = useComposerStore.getState();
+    const file = new File(["x"], "shot.png", { type: "image/png" });
+    const id = store.addDashboardOptimisticMessage("grok-pane", "look\n/tmp/shot.png", [file]);
+    const record = userMessage("look\n/tmp/shot.png");
+    store.collapseDashboardOptimisticMessages("grok-pane",
+      [{ text: "look\n/tmp/shot.png", occurredAt: Date.now() + 1, occurrenceId: record.eventId, keepImages: true }]);
+    expect(useComposerStore.getState().dashboardOptimisticMessagesBySession["grok-pane"]?.some((m) => m.id === id) ?? false).toBe(false);
+
+    vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+    const host = document.createElement("div");
+    const root = createRoot(host);
+    act(() => root.render(<ChatTranscript events={[record]} sessionId="grok-pane" />));
+    expect(host.querySelector(".cmux-image-strip")).not.toBeNull();
+    act(() => root.render(<ChatTranscript events={[record]} sessionId="other-pane" />));
+    expect(host.querySelector(".cmux-image-strip")).toBeNull();
+    act(() => root.unmount());
+    vi.unstubAllGlobals();
+  });
+
+  it("holds no more than eight kept images", () => {
+    const store = useComposerStore.getState();
+    for (let n = 0; n < 5; n += 1) {
+      const files = [0, 1, 2].map((i) => new File(["x"], `${n}-${i}.png`, { type: "image/png" }));
+      store.addDashboardOptimisticMessage("cap-pane", `message ${n}`, files);
+      store.collapseDashboardOptimisticMessages("cap-pane",
+        [{ text: `message ${n}`, occurredAt: Date.now() + 1, occurrenceId: `cap-${n}`, keepImages: true }]);
+    }
+    const kept = useComposerStore.getState().dashboardEchoImages;
+    expect(Object.values(kept).reduce((sum, files) => sum + files.length, 0)).toBeLessThanOrEqual(8);
+    expect(Object.keys(kept)).toContain("cap-pane:cap-4");
+  });
+});
+
+describe("ChatTranscript older records", () => {
+  const notice = "これより前は端末で確認してください";
+
+  it("says where the earlier conversation is only when the full slice was cut", () => {
+    const first = { ...userMessage("途中からの命令"), olderOmitted: true };
+    expect(renderToStaticMarkup(<ChatTranscript events={[first]} detailLoaded />)).toContain(notice);
+    expect(renderToStaticMarkup(<ChatTranscript events={[first]} />)).not.toContain(notice);
+    expect(renderToStaticMarkup(<ChatTranscript events={[userMessage("最初の命令")]} detailLoaded />)).not.toContain(notice);
+  });
+
+  it("says so even when only tool work is left to show", () => {
+    const tool = { ...envelope({ type: "toolStart", call_id: "c", tool: "Read", target: null }), olderOmitted: true };
+    expect(renderToStaticMarkup(<ChatTranscript compact events={[tool]} detailLoaded displayState="running" />)).toContain(notice);
+  });
+});
 
 describe("ChatTranscript user-turn nav", () => {
   it("shows n/total for three user messages and disables next at the latest turn", () => {
@@ -129,6 +183,21 @@ describe("ChatTranscript next-to-latest", () => {
       });
     });
   }
+
+  it.each(["column", "tab", "panel"])("hides only the Claude user paste wrapper in the legacy %s", async surface => {
+    const body = "one\ntwo\nthree\nfour";
+    const text = '<pasted_content id="p1">\n' + body + '\n</pasted_content id="p1">';
+    const events = [userMessage(text), envelope({ type: "agentMessage", text })];
+    const navigationTarget = surface === "tab" ? document.createElement("header") : null;
+    await act(async () => root.render(<ChatTranscript compact={surface !== "panel"} navigationTarget={navigationTarget}
+      agentKind="claude" events={events} />));
+    expect(host.querySelector(".is-user .cmux-dashboard-msg-plain")?.textContent).toBe(body);
+    expect(host.querySelector(".is-agent .cmux-dashboard-markdown")?.textContent).toContain("pasted_content");
+    expect(events[0].kind).toMatchObject({ text });
+    await act(async () => root.render(<ChatTranscript compact={surface !== "panel"} navigationTarget={navigationTarget}
+      agentKind="codex" events={events} />));
+    expect(host.querySelector(".is-user .cmux-dashboard-msg-plain")?.textContent).toBe(text);
+  });
 
   it("moves compact turn navigation into the header and preserves its labels and focus behavior", async () => {
     const target = document.createElement("header");
@@ -584,13 +653,13 @@ describe("ChatTranscript scroll work", () => {
     expect(evictions.reduce((total, count) => total + count, 0)).toBe(2);
   });
 
-  function mountScrollProbe() {
+  function mountScrollProbe(sessionId?: string) {
     vi.spyOn(linkedTextModule, "DashboardLinkedText").mockImplementation(({ text }) => <>{text}</>);
     let events = [envelope({ type: "agentMessage", text: "**First reply**" })];
     const samples: number[] = [];
     function Probe({ slice }: { slice: SemanticEventEnvelope[] }) {
       useLayoutEffect(() => { samples.push(host.querySelector<HTMLElement>("[role=log]")!.scrollTop); }, [slice]);
-      return <ChatTranscript compact events={slice} />;
+      return <ChatTranscript compact events={slice} sessionId={sessionId} />;
     }
     act(() => root.render(<Probe slice={events} />));
     const log = host.querySelector<HTMLElement>("[role=log]")!;
@@ -611,6 +680,20 @@ describe("ChatTranscript scroll work", () => {
       scroll: (position: number) => act(() => { log.scrollTop = position; log.dispatchEvent(new Event("scroll")); }),
     };
   }
+
+  it("returns a compact event column to the bottom after its own send", () => {
+    const { log, wheel, scroll, grow, append } = mountScrollProbe("legacy-pty");
+    wheel(-100); scroll(200);
+    grow(80); append();
+    expect(log.scrollTop).toBe(200);
+    const composer = useComposerStore.getState();
+    act(() => {
+      const id = composer.addDashboardOptimisticMessage("legacy-pty", "my reply");
+      composer.setDashboardOptimisticMessageState("legacy-pty", id, "sent");
+    });
+    expect(log.scrollTop).toBe(380);
+    act(() => useComposerStore.setState({ dashboardOptimisticMessagesBySession: {}, dashboardSentAtBySession: {} }));
+  });
 
   it("0919 follows an appended message before the parent's layout sample", () => {
     const { log, samples, grow, append } = mountScrollProbe();

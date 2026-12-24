@@ -79,6 +79,7 @@ def test_capability_covers_child_window_labels() -> None:
         "core:window:allow-show",
         "core:window:allow-hide",
         "core:window:allow-set-focus",
+        "core:window:allow-unminimize",
         "core:window:allow-destroy",
         "core:window:allow-set-position",
         "core:window:allow-set-size",
@@ -131,7 +132,7 @@ def test_socket_request_handler_is_role_owner_only() -> None:
     end = text.index('return () => {', start)
     handler = text[start:end]
     guard = handler.index("if (!isLeader.current) return;")
-    dispatch = handler.index("handleSocketCommand(cmd, args)")
+    dispatch = handler.index("handleSocketCommand(cmd, args, undefined, deadline)")
     assert "await " not in handler[guard:dispatch].replace("const result = await ", "")
     socket_rs = read_repo_text("src-tauri/src/socket.rs")
     assert 'app.emit("socket-request", &req)' in socket_rs
@@ -310,7 +311,7 @@ def test_window_registry_commands_are_exposed() -> None:
     for snippet in [
         'invoke<string>("open_workspace_window", {',
         'invoke<void>("publish_window_fragment", { fragment, publicationId })',
-        'invoke<void>("quit_prepared", { attempt, fragmentPublished, sealed, timedOut, dirtyArtifacts })',
+        'invoke<void>("quit_prepared", { attempt, fragmentPublished, sealed, timedOut, dirtyArtifacts, ...impact })',
         'invoke<void>("quit_saved", { attempt })',
         'invoke<WorkspaceConfig[]>("take_pending_adoption", { label })',
         'invoke<number>("release_workspaces", { fromLabel, workspaceIds, toLabel })',

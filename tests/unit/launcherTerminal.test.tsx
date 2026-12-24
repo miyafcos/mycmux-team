@@ -57,6 +57,16 @@ const launched = () => mocks.layout.addTabToPaneWithOptions.mock.calls.at(-1)?.[
 const rows = () => [...host.querySelectorAll("[data-nav]")];
 
 describe("Launch Menu terminal", () => {
+  it.each([true, false])("pins the launcher's session when opening a terminal (dashboard=%s)", async dashboard => {
+    const create = vi.fn((start: () => void) => { start(); return true; });
+    await act(async () => root.render(<LauncherPane workspaceId="ws" paneId="pane" tabId="tab" sessionId="session"
+      isActive onDashboardLaunch={dashboard ? create : undefined} />));
+    await click(S.terminal);
+    expect(create).toHaveBeenCalledTimes(dashboard ? 1 : 0);
+    expect(mocks.close).toHaveBeenCalledExactlyOnceWith(
+      { kind: "tab", workspaceId: "ws", paneId: "pane", tabId: "tab" }, "ui", { launcherSessionId: "session" });
+  });
+
   it("U1 appends the shell to new launches and preserves agent keyboard order", async () => {
     await render();
     const expected = launchItems().filter(item => item.kind === "agent").map(item => item.short);

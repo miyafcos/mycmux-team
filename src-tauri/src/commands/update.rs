@@ -62,7 +62,12 @@ async fn install_update(
         let bytes = update.download(|_, _| {}, || {}).await.map_err(|_| "update_install_failed")?;
         // On Windows the installer can exit the process before relaunch() runs.
         let _drafts = prepare_update(&app, Some(approved_attempt)).await?;
-        update.install(bytes).map_err(|_| "update_install_failed")?;
+        // The phone server steps aside for the install (and is brought back where
+        // this process lives on); see `around_update_install`.
+        let installed = crate::pocket_server::around_update_install(&app, || update.install(bytes).is_ok()).await;
+        if !installed {
+            return Err("update_install_failed".into());
+        }
     }
     let installed = PendingRestart { version, current_version: app.package_info().version.to_string() };
     *pending = Some(installed.clone());

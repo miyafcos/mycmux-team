@@ -18,6 +18,7 @@ import { symbolMap } from "../../src/components/skills/symbolMap";
 import { searchSkills } from "../../src/components/skills/skillSearch";
 import { skillsApi } from "../../src/lib/skillsApi";
 import { createReadOnlySkillsApi } from "../../src/components/agentDesign/readOnlySkillsApi";
+import { useAgentServiceDetectionStore } from "../../src/stores/agentServiceDetectionStore";
 
 const row = (id: string, overrides: Partial<SkillRow> = {}): SkillRow => ({ id, label: id, description: "Sample description", line: "Sample line", kind: "own", plugin: null, category: "gate", symbol: "checkmark.shield", glyph: "S", agents: ["claude", "codex"], aliases: [], curation: "manual", isNew: false, docPath: `/sample/${id}/SKILL.md`, calls: { claude: `/${id}`, codex: `$${id}` }, usageCount: 4, usage: { claude: 2, codex: 2 }, lastUsedAt: null, body: "# Example\nThe body contains blueberry", triggers: ["special-trigger"], modifiedAt: 0, fileSize: 200, codexRecorded: true, ...overrides });
 const catalog: SkillCatalog = { generatedAt: "2026-10-07T00:00:00Z", categories: [{ id: "gate", name: "Reviews", color: "#2FB36B", symbol: "checkmark.shield" }], skills: [row("alpha"), row("beta", { usageCount: 1, body: "# Other\n" })], hiddenCount: 0, newCount: 0 };
@@ -35,13 +36,27 @@ beforeEach(() => {
   });
   host = document.createElement("div"); host.dataset.cmuxThemedRoot = "true"; document.body.append(host); root = createRoot(host);
 });
-afterEach(() => { act(() => root.unmount()); document.body.replaceChildren(); });
+afterEach(() => { act(() => root.unmount()); document.body.replaceChildren(); useAgentServiceDetectionStore.setState({ detection: { status: "idle" } }); });
 async function panel() { await act(async () => root.render(<SkillsPanel open onClose={vi.fn()} initialCatalog={catalog} />)); }
 function button(text: string): HTMLButtonElement { const result = [...document.querySelectorAll("button")].find(b => b.textContent === text); expect(result).toBeDefined(); return result!; }
 async function click(text: string) { await act(async () => button(text).click()); }
 function input(value: string) { const element = document.querySelector<HTMLInputElement>(`input[aria-label="${s.search}"]`)!; Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(element, value); element.dispatchEvent(new Event("input", { bubbles: true })); }
 
 describe("skills manager stage 1", () => {
+  it.each([true, false])("offers claude-codex and Grok only when installed (%s)", async found => {
+    const original = mocks.invoke.getMockImplementation()!;
+    const installed = { claude: true, codex: true, "claude-codex": found, grok: found, agy: false, hermes: false, omp: false, cursor: false };
+    mocks.invoke.mockImplementation(async (command: string, args?: { action?: string }) =>
+      command === "detect_agent_services" ? { status: "success", installed }
+        : command === "skills_refresh" ? { ...catalog, skills: [row("alpha", { calls: { claude: "/alpha", grok: "/alpha" } })] }
+          : original(command, args));
+    await act(async () => root.render(<SkillsView onClose={vi.fn()} />));
+    const labels = [...document.querySelectorAll("button")].map(b => b.textContent);
+    for (const label of [s.startClaudeCodex, s.startGrok]) expect(labels.includes(label)).toBe(found);
+    if (!found) return;
+    await click(s.startClaudeCodex);
+    expect(mocks.launch).toHaveBeenLastCalledWith(expect.objectContaining({ id: "alpha" }), "claude-codex", false);
+  });
   it("embeds without an overlay or portal and accepts the requested skill and close handler", async () => {
     const close = vi.fn();
     await act(async () => root.render(<SkillsView initialSkillId="beta" onClose={close} initialCatalog={catalog} />));

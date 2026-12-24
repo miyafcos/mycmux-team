@@ -87,6 +87,9 @@ export const onlineStrings = {
   expiresSoon: "まもなく期限切れ",
   joinSummary: "Claude Codeへ渡す",
   joinCodex: "Codexへ渡す",
+  joinClaudeCodex: "claude-codexへ渡す",
+  joinGrok: "Grokへ渡す",
+  joinAgy: "agyへ渡す",
   joinFull: "会話ごと続ける",
   joinFullNotice: "新しいタブで、保存した会話の続きから始めます。",
   pinOn: "ピン留めする",
@@ -171,6 +174,7 @@ export const onlineStrings = {
   // --- local sessions section (Online panel publish path) ---
   panelLocalSessionsEmpty: "現在開いているエージェントの作業はありません",
   panelLocalSessionsHint: "ここでも、タブの見出しの ⋮ と同じように引き継ぎ記録を保存できます。",
+  panelLocalSessionsKinds: "保存できるのは Claude Code・Codex・claude-codex の会話です。Grok と agy の会話は保存できません。",
   panelPublishButton: "ここまでを保存",
   panelPublishButtonUpdate: "保存内容を更新",
   panelSessionNoId: "作業IDを確認中",

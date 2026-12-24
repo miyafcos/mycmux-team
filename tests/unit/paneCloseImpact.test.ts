@@ -52,4 +52,11 @@ describe("collectPaneCloseVictims", () => {
       { sessionId: "session-codex", label: "codex", reason: "agent" },
     ]);
   });
+
+  it("counts an agy tab, known only from the live observation, beside other agents", () => {
+    const tabs = [tab("claude", { agentKind: "claude" }), tab("agy")];
+    expect(collectLiveAgentTabs([pane(tabs, "claude")], {}, {
+      "session-agy": { liveAgentKind: "antigravity", ptyAlive: true },
+    }).map((victim) => victim.label)).toEqual(["claude", "agy"]);
+  });
 });

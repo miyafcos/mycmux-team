@@ -69,6 +69,68 @@ describe("resolveComposerTarget", () => {
   });
 });
 
+describe("the CLI that runs in the pane now", () => {
+  const seen = (liveAgentKind: string | null) => ({ liveAgentKind, liveAgentSeen: true });
+  const opened = (kind: string) => ({ command: "pwsh.exe", agentId: kind, agentKind: kind,
+    launchEnv: { MYCMUX_LAUNCH_TARGET: kind }, processTitle: "pwsh.exe" });
+
+  it.each([
+    ["grok", "claude", "claude", "claude"],
+    ["claude-codex", "claude", "claude", "claude"],
+    ["codex", "claude", "claude", "claude"],
+    ["grok", "codex", "codex", "codex"],
+    ["claude-codex", "codex", "codex", "codex"],
+    ["grok", "claude-codex", "claude", "claude-codex"],
+    ["codex", "grok", "claude", "grok"],
+  ] as const)("replaces a %s launch record with %s", (launched, live, target, label) => {
+    const input = { ...opened(launched), live: seen(live) };
+    expect(resolveComposerTarget(input)).toBe(target);
+    expect(resolveComposerAgentLabelKind(input)).toBe(label);
+  });
+
+  it.each(["claude", "codex", "claude-codex", "grok"])("keeps the %s record until the monitor has seen a CLI", kind => {
+    const unseen = { ...opened(kind), live: { liveAgentKind: null } };
+    expect(resolveComposerTarget(unseen)).toBe(resolveComposerTarget(opened(kind)));
+    expect(resolveComposerAgentLabelKind(unseen)).toBe(kind);
+  });
+
+  it.each(["claude", "codex", "claude-codex", "grok"])("treats the pane as a shell once %s has exited", kind => {
+    const exited = { ...opened(kind), live: seen(null) };
+    expect(resolveComposerTarget(exited)).toBe("shell");
+    expect(resolveComposerAgentLabelKind(exited)).toBe("shell");
+    expect(startsAsAgentTui(exited)).toBe(false);
+    expect(shiftEnterSequence(exited)).toBe(`${PASTE_START}\n${PASTE_END}`);
+  });
+
+  it("still reads the program in front after an exit, for a CLI the monitor cannot detect", () => {
+    const input = { ...opened("claude"), processTitle: "cursor-agent.exe", live: seen(null) };
+    expect(resolveComposerAgentLabelKind(input)).toBe("cursor");
+  });
+
+  it.each([["codex", "node_repl.exe", "codex"], ["grok", "node.exe", "claude"]] as const)(
+    "knows a hand-typed %s under its helper process", (live, processTitle, target) => {
+      const input = { command: "pwsh.exe", processTitle, live: seen(live) };
+      expect(resolveComposerTarget(input)).toBe(target);
+      expect(resolveComposerAgentLabelKind(input)).toBe(live);
+    });
+});
+
+describe("agy", () => {
+  it.each([
+    { command: "powershell.exe", launchEnv: { MYCMUX_LAUNCH_TARGET: "agy" } },
+    { command: "pwsh.exe", agentKind: "antigravity" },
+    { command: "pwsh.exe", agentKind: "gemini" },
+    { command: "C:/Users/me/AppData/Local/agy/bin/agy.exe" },
+    { command: "pwsh.exe", processTitle: "agy.exe" },
+    { command: "pwsh.exe", live: { liveAgentKind: "antigravity", liveAgentSeen: true } },
+  ])("keeps several lines as one paste and names it Antigravity (%#)", input => {
+    const target = resolveComposerTarget(input);
+    expect(target).toBe("claude");
+    expect(resolveComposerAgentLabelKind(input)).toBe("antigravity");
+    expect(buildComposerPayload({ text: "one\ntwo", target }).body).toBe(`${PASTE_START}one\ntwo${PASTE_END}`);
+  });
+});
+
 describe("shiftEnterSequence", () => {
   it("keeps the per-target sequences the terminal already relied on", () => {
     expect(shiftEnterSequence({ command: "codex" })).toBe(CODEX_SHIFT_ENTER);

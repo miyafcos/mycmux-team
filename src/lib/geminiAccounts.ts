@@ -1,4 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
+import type { PaneVolatileMetadata } from "../stores/paneMetadataStore";
+import { normalizeDisplayAgentKind } from "./agentDisplayKind";
 
 /**
  * Gemini (agy) accounts. agy keeps its login in one Windows credential;
@@ -56,10 +58,19 @@ export function geminiAccountMessage(code: unknown, fallback: (value: unknown) =
   return MESSAGES[raw] ?? fallback(code);
 }
 
-/** agy tabs mycmux opened (launch target agy); agy started elsewhere is unseen. */
-export function countAgyTabs(workspaces: readonly { panes: readonly { tabs: readonly { launchEnv?: Record<string, string> }[] }[] }[]): number {
+/** Tabs running agy, however it was started. Only a tab whose process has not
+ * been observed counts by its launch target. agy outside mycmux is unseen. */
+export function countAgyTabs(
+  workspaces: readonly { panes: readonly { tabs: readonly { sessionId: string; launchEnv?: Record<string, string> }[] }[] }[],
+  observed: Record<string, Pick<PaneVolatileMetadata, "liveAgentKind" | "liveAgentObservationKnown">>,
+): number {
   return workspaces.reduce((total, workspace) => total + workspace.panes.reduce(
-    (sum, pane) => sum + pane.tabs.filter(tab => tab.launchEnv?.MYCMUX_LAUNCH_TARGET === "agy").length, 0), 0);
+    (sum, pane) => sum + pane.tabs.filter(tab => {
+      const live = observed[tab.sessionId];
+      return live?.liveAgentObservationKnown
+        ? normalizeDisplayAgentKind(live.liveAgentKind) === "antigravity"
+        : ["agy", "agy-resume"].includes(tab.launchEnv?.MYCMUX_LAUNCH_TARGET ?? "");
+    }).length, 0), 0);
 }
 
 export function geminiSwitchWarningText(agyTabs: number, targetLabel: string): string {

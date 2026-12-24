@@ -117,6 +117,22 @@
           "label": "Gemini 4 Carbon (Low)"
         },
         {
+          "value": "gemini-helium-high",
+          "label": "Gemini Helium (High)"
+        },
+        {
+          "value": "gemini-helium-xhigh",
+          "label": "Gemini Helium (XHigh)"
+        },
+        {
+          "value": "gemini-helium-medium",
+          "label": "Gemini Helium (Medium)"
+        },
+        {
+          "value": "gemini-helium-low",
+          "label": "Gemini Helium (Low)"
+        },
+        {
           "value": "gemini-4-hydrogen-high",
           "label": "Gemini 4 Hydrogen (High)"
         },
@@ -139,10 +155,6 @@
         {
           "value": "gemini-pro-orchestrator",
           "label": "Orchestrator (Carbon)"
-        },
-        {
-          "value": "gemini-pro-orchestrator-argon",
-          "label": "Orchestrator (Argon)"
         },
         {
           "value": "claude-opus-5-5-low",

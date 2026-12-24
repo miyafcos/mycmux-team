@@ -6,7 +6,10 @@ use serde_json::Value;
 use super::autonomy::{AutonomyTracker, SessionAutonomy};
 use super::native_ids::NativeIds;
 use super::reducer::{PendingInputKind, PendingOption};
-use super::telemetry::{extract_claude, extract_codex, BillableTokens, CodexTotals, TelemetryDelta};
+use super::telemetry::{
+    claude_codex_window, extract_claude, extract_codex, extract_grok, load_claude_codex_windows,
+    BillableTokens, CodexTotals, TelemetryDelta,
+};
 use super::{sha256_hex, unix_ms};
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -129,9 +132,19 @@ pub struct AgentAdapter {
     claude_billed: HashMap<String, BillableTokens>,
     codex_turn_id: Option<String>,
     codex_unpaired_users: Vec<(bool, String)>,
+    // The message the last Grok chunk belonged to, and whether the record just
+    // decoded continued it.
+    grok_chunk: Option<(bool, Option<String>)>,
+    grok_continues: bool,
+    grok_trailing_space: String,
+    // Events older than the retained ring exist only in the transcript.
+    history_omitted: bool,
     codex_model: Option<String>,
     codex_effort: Option<String>,
     last_codex_total: Option<CodexTotals>,
+    grok_model: Option<String>,
+    // Read on the first claude-codex reply.
+    claude_codex_windows: Option<HashMap<String, u64>>,
     last_telemetry_delta: Option<TelemetryDelta>,
     presend_reply_time: Option<(u64, i64)>,
 }
@@ -162,9 +175,15 @@ impl AgentAdapter {
             claude_billed: HashMap::new(),
             codex_turn_id: None,
             codex_unpaired_users: Vec::new(),
+            grok_chunk: None,
+            grok_continues: false,
+            grok_trailing_space: String::new(),
+            history_omitted: false,
             codex_model: None,
             codex_effort: None,
             last_codex_total: None,
+            grok_model: None,
+            claude_codex_windows: None,
             last_telemetry_delta: None,
             presend_reply_time: None,
         })
@@ -223,6 +242,7 @@ impl AgentAdapter {
         byte_range: ByteRange,
         source_revision: u64,
     ) -> Result<Option<Vec<SemanticEventEnvelope>>, String> {
+        self.grok_continues = false;
         let Ok(value) = serde_json::from_str::<Value>(raw_line) else {
             return Ok(None);
         };
@@ -253,14 +273,16 @@ impl AgentAdapter {
             value.get("timestamp").and_then(Value::as_str).and_then(parse_timestamp)
         };
         let occurred_at = recorded_at.unwrap_or_else(unix_ms);
-        if !already_observed { self.autonomy.observe(&self.kind, &value, occurred_at); }
+        if !already_observed { self.autonomy.observe(&self.kind, &value, occurred_at, recorded_at.is_some()); }
         let mut kinds = match self.kind.as_str() {
             "codex" => self.decode_codex(&value),
             "grok" => self.decode_grok(&value),
             _ => self.decode_claude(&value),
         };
         if kinds.iter().any(|kind| matches!(kind, SemanticEventKind::AgentMessage { .. })) {
-            self.presend_reply_time = recorded_at.map(|at| (byte_range.start, at));
+            // A further Grok chunk is folded into the message that began earlier.
+            let start = self.presend_reply_time.filter(|_| self.grok_continues).map_or(byte_range.start, |(start, _)| start);
+            self.presend_reply_time = recorded_at.map(|at| (start, at));
         }
         if !already_observed && !kinds.is_empty() { self.autonomy.record_activity(occurred_at); }
         for kind in &kinds {
@@ -305,8 +327,20 @@ impl AgentAdapter {
         self.autonomy.mark_truncated_history(self.kind == "claude");
     }
 
+    pub(super) fn mark_background_gap(&mut self) {
+        self.autonomy.mark_background_gap();
+    }
+
     pub fn inherit_autonomy(&mut self, previous: &Self, now: i64, process_started_at: Option<i64>) {
         self.autonomy.inherit_current_work(&previous.autonomy, now, process_started_at);
+    }
+
+    pub(super) fn preserve_background_gap(&mut self, previous: &Self, start: Option<i64>) {
+        self.autonomy.preserve_background_gap(&previous.autonomy, start);
+    }
+
+    pub(super) fn confirm_continuing_background(&mut self) {
+        self.autonomy.confirm_continuing_background();
     }
 
     /// Seed only current work before replay; display/history parser state starts fresh.
@@ -401,13 +435,25 @@ impl AgentAdapter {
 
     fn extract_telemetry(&mut self, value: &Value) -> Option<TelemetryDelta> {
         match self.kind.as_str() {
-            "claude" => extract_claude(value, &mut self.claude_billed),
+            "claude" => {
+                let mut delta = extract_claude(value, &mut self.claude_billed)?;
+                if self.provider_kind == "claude-codex" {
+                    if let Some(model) = delta.model.as_deref() {
+                        let windows = self
+                            .claude_codex_windows
+                            .get_or_insert_with(load_claude_codex_windows);
+                        delta.context_window = claude_codex_window(windows, model);
+                    }
+                }
+                Some(delta)
+            }
             "codex" => extract_codex(
                 value,
                 &mut self.codex_model,
                 &mut self.codex_effort,
                 &mut self.last_codex_total,
             ),
+            "grok" => extract_grok(value, &mut self.grok_model),
             _ => None,
         }
     }
@@ -524,6 +570,53 @@ impl AgentAdapter {
         }
     }
 
+    pub(super) fn mark_history_omitted(&mut self) {
+        self.history_omitted = true;
+    }
+
+    pub(super) fn history_omitted(&self) -> bool {
+        self.history_omitted
+    }
+
+    /// The last record was a further chunk of the Grok message before it.
+    pub(super) fn grok_continues(&self) -> bool {
+        self.grok_continues
+    }
+
+    fn grok_chunk_of(&mut self, user: bool, update: &Value, record: &Value) -> bool {
+        let id = update.pointer("/_meta/promptIndex")
+            .filter(|_| user)
+            .or_else(|| update.pointer("/_meta/promptId"))
+            .or_else(|| record.pointer("/params/_meta/promptId"))
+            .map(Value::to_string);
+        // Two instructions with no prompt identity are not proven to be one.
+        let continues = self.grok_chunk.as_ref().is_some_and(|(by_user, seen)| *by_user == user && *seen == id)
+            && (id.is_some() || !user);
+        self.grok_chunk = Some((user, id));
+        continues
+    }
+
+    fn grok_user_chunk(&mut self, text: &str, update: &Value, record: &Value) -> Option<SemanticEventKind> {
+        let previous = self.grok_chunk.clone();
+        let continues = self.grok_chunk_of(true, update, record);
+        if text.trim().is_empty() {
+            if continues { self.grok_trailing_space.push_str(text); }
+            else { self.grok_chunk = previous; }
+            return None;
+        }
+        let shown = text.trim_end();
+        let spacing = std::mem::replace(&mut self.grok_trailing_space, text[shown.len()..].to_string());
+        let mut event = self.user_message(text);
+        if continues {
+            // Appending this to the earlier chunk restores the typed text.
+            if let SemanticEventKind::UserMessage { text, .. } = &mut event {
+                *text = format!("{spacing}{shown}");
+            }
+        }
+        self.grok_continues = continues;
+        Some(event)
+    }
+
     fn decode_grok(&mut self, value: &Value) -> Vec<SemanticEventKind> {
         let update = value.pointer("/params/update").unwrap_or(value);
         match update
@@ -535,20 +628,27 @@ impl AgentAdapter {
                 .get("content")
                 .and_then(|content| content.get("text"))
                 .and_then(Value::as_str)
-                .map(|text| self.user_message(text))
+                .and_then(|text| self.grok_user_chunk(text, update, value))
                 .into_iter()
                 .collect(),
             "agent_message_chunk" => update
                 .get("content")
                 .and_then(|content| content.get("text"))
                 .and_then(Value::as_str)
-                .map(|text| SemanticEventKind::AgentMessage {
-                    text: text.to_string(),
+                .map(|text| {
+                    self.grok_continues = self.grok_chunk_of(false, update, value);
+                    SemanticEventKind::AgentMessage {
+                        text: text.to_string(),
+                    }
                 })
                 .into_iter()
                 .collect(),
-            "tool_call" => self.grok_tool_start(update),
-            "tool_call_update" => self.grok_tool_end(update),
+            kind @ ("tool_call" | "tool_call_update") => {
+                let events = if kind == "tool_call" { self.grok_tool_start(update) } else { self.grok_tool_end(update) };
+                // A tool between two chunks ends the message they would fold into.
+                if !events.is_empty() { self.grok_chunk = None; }
+                events
+            }
             // Thoughts, hooks, turn completion, and provider-specific records
             // are intentionally not livebrief chat events.
             _ => Vec::new(),
@@ -613,10 +713,8 @@ impl AgentAdapter {
         if collect_text(message.get("content")).is_some_and(|text| text.trim_start().starts_with("[Request interrupted by user")) {
             return self.interrupt_current_turn();
         }
-        let is_meta = record
-            .get("isMeta")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
+        let is_meta = record.get("isMeta").and_then(Value::as_bool) == Some(true);
+        let not_typed = |text: &str| is_meta || is_machine_user_record(record, text);
         let mut out = Vec::new();
         match message.get("content") {
             Some(Value::Array(blocks)) => {
@@ -626,7 +724,7 @@ impl AgentAdapter {
                     .filter_map(|block| block.get("text").and_then(Value::as_str))
                     .collect::<Vec<_>>()
                     .join("\n");
-                if let Some(event) = self.operator_message(&text, is_meta) {
+                if let Some(event) = self.operator_message(&text, not_typed(&text)) {
                     out.push(event);
                 }
                 for block in blocks {
@@ -636,7 +734,7 @@ impl AgentAdapter {
                 }
             }
             Some(Value::String(text)) => {
-                if let Some(event) = self.operator_message(text, is_meta) {
+                if let Some(event) = self.operator_message(text, not_typed(text)) {
                     out.push(event);
                 }
             }
@@ -646,8 +744,8 @@ impl AgentAdapter {
     }
 
     /// `None` when the text is not something the operator typed: meta records,
-    /// slash-command scaffolding and injected reminders all reach the
-    /// transcript as `user` content.
+    /// slash-command scaffolding, injected reminders and the CLI's own
+    /// notices all reach the transcript as `user` content.
     fn operator_message(&mut self, text: &str, is_meta: bool) -> Option<SemanticEventKind> {
         if is_meta || text.trim().is_empty() || is_injected_user_text(text) {
             return None;
@@ -1008,13 +1106,14 @@ pub(super) struct CodexInjectionProbe {
     invalid: bool,
 }
 
-const CODEX_CONTEXT_TAGS: [(&str, &str); 6] = [
+const CODEX_CONTEXT_TAGS: [(&str, &str); 7] = [
     ("<INSTRUCTIONS>", "</INSTRUCTIONS>"),
     ("<user_instructions>", "</user_instructions>"),
     ("<environment_context>", "</environment_context>"),
     ("<recommended_plugins>", "</recommended_plugins>"),
     ("<plan_mode>", "</plan_mode>"),
     ("<system_reminder>", "</system_reminder>"),
+    ("<skill>", "</skill>"),
 ];
 
 impl CodexInjectionProbe {
@@ -1274,14 +1373,40 @@ pub(super) fn claude_user_starts_turn(record: &Value, text: &str) -> bool {
         .iter().any(|prefix| text.starts_with(prefix)) {
         return false;
     }
-    if matches!(record.pointer("/origin/kind").and_then(Value::as_str),
-        Some("human" | "peer" | "task-notification" | "hook" | "stop-hook"))
-        || record.get("turnOrigin").and_then(Value::as_str) == Some("task_notification")
-        || ["<task-notification>", "<peer-message>", "<teammate-message>", "<stop-hook-feedback>", "Stop hook feedback:"]
-            .iter().any(|prefix| text.starts_with(prefix)) {
+    if record.pointer("/origin/kind").and_then(Value::as_str) == Some("human")
+        || is_machine_user_record(record, text) {
         return true;
     }
     record.get("isMeta").and_then(Value::as_bool) != Some(true) && !is_injected_user_text(text)
+}
+
+/// Envelopes of model input that the CLI, another session or a hook wrote.
+const MACHINE_USER_PREFIXES: [&str; 5] = [
+    "<task-notification>",
+    "<peer-message>",
+    "<teammate-message>",
+    "<stop-hook-feedback>",
+    "Stop hook feedback:",
+];
+
+pub(super) fn is_machine_user_text(text: &str) -> bool {
+    let text = text.trim_start();
+    MACHINE_USER_PREFIXES.iter().any(|prefix| text.starts_with(prefix))
+}
+
+/// A `user` record the CLI wrote itself: a notice that may start a turn, or
+/// the summary left by compaction. Neither is shown as the operator's words.
+pub(super) fn is_machine_user_record(record: &Value, text: &str) -> bool {
+    if record.get("isCompactSummary").and_then(Value::as_bool) == Some(true) {
+        return true;
+    }
+    match record.pointer("/origin/kind").and_then(Value::as_str) {
+        // A person may paste a notice to ask about it.
+        Some("human") => false,
+        Some("peer" | "task-notification" | "hook" | "stop-hook") => true,
+        _ => record.get("turnOrigin").and_then(Value::as_str) == Some("task_notification")
+            || is_machine_user_text(text),
+    }
 }
 
 pub(super) fn is_injected_user_text(text: &str) -> bool {
@@ -1511,7 +1636,7 @@ mod tests {
     #[test]
     fn codex_injected_blocks_require_a_known_leading_marker() {
         for prefix in ["# AGENTS.md instructions", "<INSTRUCTIONS>", "<user_instructions>",
-            "<environment_context>", "<recommended_plugins>", "<plan_mode>", "<system_reminder>", "# Codex CLI"] {
+            "<environment_context>", "<recommended_plugins>", "<plan_mode>", "<system_reminder>", "<skill>", "# Codex CLI"] {
             let injected = match prefix {
                 "# AGENTS.md instructions" => " \n# AGENTS.md instructions for C:\\synthetic\n<INSTRUCTIONS>synthetic</INSTRUCTIONS>".to_string(),
                 "# Codex CLI" => "# Codex CLI\n<INSTRUCTIONS>synthetic</INSTRUCTIONS>".to_string(),
@@ -1527,7 +1652,8 @@ mod tests {
             }
         }
         for text in ["#AGENTS please keep", "<environment>please keep", "<environment_context_extra>keep",
-            "<instructions>keep", "<send_user_message_question_reply>answer"] {
+            "<instructions>keep", "<send_user_message_question_reply>answer",
+            "explain <skill> here", "<skill>sample</skill> is a tag", "<skill>unfinished"] {
             assert!(!is_codex_injected_block(text));
         }
     }
@@ -1605,6 +1731,66 @@ mod tests {
             }
         })
         .to_string()
+    }
+
+    #[test]
+    fn grok_turn_usage_is_exposed_as_telemetry_without_a_chat_event() {
+        let mut adapter = AgentAdapter::new("grok").unwrap();
+        let line = grok_line(
+            "grok-turn-1",
+            1_700_000_000_123,
+            serde_json::json!({
+                "sessionUpdate": "turn_completed",
+                "usage": {"inputTokens": 900, "modelCalls": 1, "modelUsage": {"grok-4.6": {}}}
+            }),
+        );
+        assert!(decode(&mut adapter, &line).is_empty());
+        let delta = adapter.take_telemetry_delta().expect("telemetry");
+        assert_eq!(delta.model.as_deref(), Some("grok-4.6"));
+        assert_eq!(delta.occupancy_tokens, Some(900));
+    }
+
+    #[test]
+    fn only_a_claude_codex_reply_takes_its_window_from_the_model_table() {
+        let line = serde_json::json!({
+            "type": "assistant",
+            "uuid": "ccx-1",
+            "message": {"id": "m1", "model": "glm-5.3", "usage": {"input_tokens": 50_000}}
+        })
+        .to_string();
+        for (kind, expected) in [("claude-codex", Some(128_000)), ("claude", None)] {
+            let mut adapter = AgentAdapter::new(kind).unwrap();
+            adapter.claude_codex_windows = Some(HashMap::from([("glm-5.3".to_string(), 128_000)]));
+            decode(&mut adapter, &line);
+            let delta = adapter.take_telemetry_delta().expect("telemetry");
+            assert_eq!(delta.context_window, expected, "{kind}");
+        }
+    }
+
+    #[test]
+    fn claude_notices_and_compaction_summaries_are_not_operator_messages() {
+        for kind in ["claude", "claude-codex"] {
+            let mut adapter = AgentAdapter::new(kind).unwrap();
+            let notices = [
+                serde_json::json!({"type":"user","message":{"content":"<task-notification><task-id>job</task-id></task-notification>"}}),
+                serde_json::json!({"type":"user","message":{"content":[{"type":"text","text":"<teammate-message>done</teammate-message>"}]}}),
+                serde_json::json!({"type":"user","message":{"content":"Stop hook feedback:\nrun the checks"}}),
+                serde_json::json!({"type":"user","origin":{"kind":"peer"},"message":{"content":"from another session"}}),
+                serde_json::json!({"type":"user","turnOrigin":"task_notification","message":{"content":"finished"}}),
+                serde_json::json!({"type":"user","isCompactSummary":true,"message":{"content":"the earlier work in short"}}),
+            ];
+            for record in notices {
+                assert!(decode(&mut adapter, &record.to_string()).is_empty(), "{kind}: {record}");
+            }
+            for text in ["Explain <task-notification> in this log", "please continue"] {
+                let typed = serde_json::json!({"type":"user","message":{"content":text}});
+                assert!(matches!(&decode(&mut adapter, &typed.to_string())[0],
+                    SemanticEventKind::UserMessage { text: shown, .. } if shown == text), "{kind}: {text}");
+            }
+            let pasted = serde_json::json!({"type":"user","origin":{"kind":"human"},
+                "message":{"content":"<task-notification> what is this?"}});
+            assert_eq!(decode(&mut adapter, &pasted.to_string()).len(), 1);
+        }
     }
 
     #[test]

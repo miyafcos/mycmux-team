@@ -296,3 +296,58 @@ describe("workspace close bulk push selection", () => {
     expect(popClosedPane()).toMatchObject({ workspaceId: "ws-bulk", agentSessionId: null });
   });
 });
+
+describe("closed tabs without a conversation to resume", () => {
+  beforeEach(() => usePaneMetadataStore.setState({ volatileMetadata: {} }));
+
+  function reopenedLaunchEnv(): Record<string, string> | undefined {
+    const anchor = makePane([makeTab({ id: "remaining", sessionId: "remaining-pty" })]);
+    const workspace = makeWorkspace([anchor]);
+    const addPane = vi.fn();
+    restoreOrdinaryClosedPane({
+      workspaces: [workspace], activeId: workspace.id, activePaneId: anchor.sessionId, lastActivePaneId: null,
+    }, vi.fn(), addPane);
+    return addPane.mock.calls[0]?.[3]?.launchEnv;
+  }
+
+  it("starts a new agy for a closed agy tab, with the same choices", () => {
+    const tab = makeTab({ launchEnv: {
+      MYCMUX_LAUNCH_TARGET: "agy", MYCMUX_LAUNCH_MODEL: "gemini-4-neon-high", UNRELATED: "1",
+    } });
+    pushClosedTab(makePane([tab]), tab);
+    expect(reopenedLaunchEnv()).toEqual({ MYCMUX_LAUNCH_TARGET: "agy", MYCMUX_LAUNCH_MODEL: "gemini-4-neon-high" });
+  });
+
+  it("does the same when the whole pane is closed", () => {
+    const tab = makeTab({ launchEnv: { MYCMUX_LAUNCH_TARGET: "gemini" } });
+    pushClosedPane(makePane([tab]));
+    expect(reopenedLaunchEnv()).toEqual({ MYCMUX_LAUNCH_TARGET: "agy" });
+  });
+
+  it("starts the CLI observed in the tab, without another CLI's choices", () => {
+    const typed = makeTab();
+    usePaneMetadataStore.getState().setLiveAgent(typed.sessionId, "antigravity", true);
+    pushClosedTab(makePane([typed]), typed);
+    expect(reopenedLaunchEnv()).toEqual({ MYCMUX_LAUNCH_TARGET: "agy" });
+
+    const switched = makeTab({ launchEnv: { MYCMUX_LAUNCH_TARGET: "grok", MYCMUX_LAUNCH_MODEL: "grok-4.7" } });
+    usePaneMetadataStore.getState().setLiveAgent(switched.sessionId, "antigravity", true);
+    pushClosedTab(makePane([switched]), switched);
+    expect(reopenedLaunchEnv()).toEqual({ MYCMUX_LAUNCH_TARGET: "agy" });
+  });
+
+  it("keeps claude-codex when its screen is observed as claude", () => {
+    const tab = makeTab({ launchEnv: { MYCMUX_LAUNCH_TARGET: "claude-codex" } });
+    usePaneMetadataStore.getState().setLiveAgent(tab.sessionId, "claude", true);
+    pushClosedTab(makePane([tab]), tab);
+    expect(reopenedLaunchEnv()).toEqual({ MYCMUX_LAUNCH_TARGET: "claude-codex" });
+  });
+
+  it("leaves plain shells and web rows to the launcher", () => {
+    for (const launchEnv of [undefined, { MYCMUX_LAUNCH_TARGET: "shell" }, { MYCMUX_LAUNCH_TARGET: "web-gemini" }]) {
+      const tab = makeTab({ launchEnv });
+      pushClosedTab(makePane([tab]), tab);
+      expect(reopenedLaunchEnv()).toBeUndefined();
+    }
+  });
+});

@@ -1,3 +1,8 @@
+/* Ported from T3 Code (MIT License, Copyright (c) 2026 T3 Tools Inc.), commit 8a7035ff, in part:
+   apps/web/src/index.css, the fade of a streaming Markdown block (2250-2265) and the live-tool shine (552-578),
+   and the height transition of apps/web/src/components/AnimatedHeight.tsx, written out below. The chat column,
+   the user turn and the Markdown values are read from T3 and rebuilt on the --cmux-* tokens (no code copied).
+   The other rules are mycmux's own. The licence is in THIRD_PARTY_NOTICES.md. */
 .trial-conversation {
   display: flex;
   flex: 1;
@@ -22,11 +27,13 @@
   min-height: 5rem;
   overflow: auto;
 }
-.trial-conversation__scroll article {
-  border-block-end: 1px solid var(--cmux-border);
-  padding-block: .55rem;
+[data-trial-conversation] .trial-conversation__scroll article {
+  padding-block: .5rem;
 }
-.trial-conversation__scroll pre,
+[data-trial-conversation] .trial-conversation__scroll pre {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
 .trial-conversation__request pre {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
@@ -68,11 +75,27 @@
   max-height: 10rem;
   resize: vertical;
 }
-.trial-conversation__scroll [data-search-hit="true"] {
+[data-trial-conversation] .trial-conversation__scroll [data-search-hit="true"] {
   outline: 1px solid var(--cmux-accent);
 }
 .trial-conversation__error { color: var(--cmux-red); }
-.trial-conversation__history { align-self: start; }
+.trial-conversation__starting {
+  padding: .35rem .75rem;
+  border-bottom: 1px solid var(--cmux-border);
+  color: var(--cmux-text-secondary);
+  font-size: var(--cmux-chat-meta-size);
+}
+.trial-conversation__history {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  min-height: calc(var(--cmux-chat-button-size) + .5rem);
+  gap: .5rem;
+  padding-block: .25rem;
+  color: var(--cmux-text-secondary);
+  overflow-wrap: anywhere;
+}
 
 .trial-conversation__tabs,
 .trial-dashboard-tabs {
@@ -83,9 +106,484 @@
   min-width: 0;
   overflow-x: auto;
 }
-.trial-conversation__tabs > span {
+.trial-conversation__tabs { align-self: stretch; gap: 2px; }
+/* The same box, line and colours as the pane's own tab (.pane-active-heading in global.css). */
+.trial-conversation__tab {
   display: inline-flex;
   flex: none;
+  align-items: center;
+  box-sizing: border-box;
+  height: 36px;
+  border-bottom: 2px solid color-mix(in srgb, var(--agent-kind-color) 55%, transparent);
+  transition: background var(--cmux-motion-fast) var(--cmux-ease);
 }
-.trial-conversation__tabs [aria-selected="true"],
+.trial-conversation__tab:hover { background: var(--cmux-hover); }
+.trial-conversation__tab.is-active {
+  border-bottom-color: color-mix(in srgb, var(--agent-kind-color) 85%, transparent);
+  background: color-mix(in srgb, var(--cmux-accent) 10%, var(--cmux-selected));
+}
+.trial-conversation__tab > [data-trial-tab] {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 100%;
+  padding: 0 6px;
+  border: 0;
+  background: transparent;
+  color: var(--panel-ink, var(--cmux-text));
+  font-family: var(--cmux-font-mono);
+  font-size: var(--cmux-font-size-xs);
+  white-space: nowrap;
+  cursor: pointer;
+}
+.trial-conversation__tab > [data-trial-tab]:focus-visible { outline: 2px solid var(--cmux-accent); outline-offset: -2px; }
+.trial-conversation__tabs [aria-pressed="true"],
 .trial-dashboard-tabs [aria-pressed="true"] { font-weight: 600; }
+/* C3f1 step 3: T3's fade (index.css:2250-2265, MIT). A block drawn while its message streams fades
+   in; data-streaming gates it, so opening a finished conversation never replays the fade. */
+@media (prefers-reduced-motion: no-preference) {
+  [data-trial-conversation] [data-trial-markdown][data-streaming] > * {
+    transition: opacity 600ms ease-out;
+  }
+  @starting-style {
+    [data-trial-conversation] [data-trial-markdown][data-streaming] > * { opacity: 0; }
+  }
+}
+/* C3f1 step 4: T3's live-tool-shine (index.css:552-578, MIT) and AnimatedHeight's classes. */
+@keyframes trial-live-shine {
+  from { background-position: -4.5rem 0, 0 0; }
+  to { background-position: calc(100% + 4.5rem) 0, 0 0; }
+}
+@media (prefers-reduced-motion: no-preference) and (forced-colors: none) {
+  [data-trial-conversation] .trial-live-shine {
+    color: transparent;
+    background-image:
+      linear-gradient(to right, transparent, var(--cmux-text), transparent),
+      linear-gradient(var(--trial-shine-base, var(--cmux-text-secondary)), var(--trial-shine-base, var(--cmux-text-secondary)));
+    background-size: 4.5rem 100%, 100% 100%;
+    background-repeat: no-repeat;
+    background-clip: text;
+    animation: trial-live-shine 2.2s steps(30) infinite;
+    animation-play-state: var(--visible-animation-state, paused);
+  }
+}
+[data-trial-conversation] .trial-animated-height {
+  /* T3's `ease-out` is Tailwind's, cubic-bezier(0, 0, 0.2, 1); the CSS keyword is cubic-bezier(0, 0, 0.58, 1). */
+  transition: height 200ms cubic-bezier(0, 0, 0.2, 1);
+  overflow-clip-margin: 2px;
+}
+@media (prefers-reduced-motion: reduce) {
+  [data-trial-conversation] .trial-animated-height { transition: none; }
+}
+/* C3f1 step 5: the line of a folded run of tools or of a finished turn (TrialTranscript.tsx). */
+[data-trial-conversation] .trial-fold__line {
+  display: flex;
+  align-items: baseline;
+  gap: .5rem;
+  width: 100%;
+  min-width: 0;
+  padding: .3rem 0;
+  border: 0;
+  background: none;
+  color: var(--cmux-text-secondary);
+  font: inherit;
+  text-align: start;
+  cursor: pointer;
+}
+[data-trial-conversation] .trial-fold__line::before { content: "\25B8"; color: var(--cmux-text-tertiary); }
+[data-trial-conversation] .trial-fold__line[aria-expanded="true"]::before { content: "\25BE"; }
+[data-trial-conversation] .trial-fold__line:focus-visible { outline: 2px solid var(--cmux-focus-ring); outline-offset: 2px; }
+[data-trial-conversation] .trial-work > .trial-fold__line {
+  white-space: nowrap;
+  overflow: hidden;
+}
+[data-trial-conversation] .trial-fold__summary { flex: 0 0 auto; max-width: 70%; }
+[data-trial-conversation] .trial-fold__summary,
+[data-trial-conversation] .trial-work > .trial-fold__line .trial-live-shine {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+[data-trial-conversation] .trial-fold__target {
+  min-width: 0;
+  flex: 1;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--cmux-text-tertiary);
+  font-family: var(--cmux-font-mono);
+  font-size: var(--cmux-chat-meta-size);
+}
+[data-trial-conversation] .trial-fold__count { color: var(--cmux-text-tertiary); }
+[data-trial-conversation] .trial-reply-time {
+  color: var(--cmux-text-secondary);
+  font-size: var(--cmux-chat-meta-size);
+  white-space: nowrap;
+}
+[data-trial-conversation] .trial-reply-time:has(> .trial-live-shine) {
+  /* Only a reply in progress has a shining label. Keep the moving highlight above a readable base. */
+  color: var(--cmux-text);
+  --trial-shine-base: color-mix(in srgb, var(--cmux-text) 90%, var(--cmux-text-secondary));
+}
+[data-trial-conversation] .trial-turn > .trial-reply-time {
+  display: block;
+  padding-block: .3rem;
+}
+[data-trial-conversation] .trial-reply-counts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--cmux-space-4);
+  font-size: var(--cmux-chat-meta-size);
+}
+[data-trial-conversation] .trial-fold__failed { color: var(--cmux-red); white-space: nowrap; }
+[data-trial-conversation] .trial-fold__declined { color: var(--cmux-text-secondary); white-space: nowrap; }
+[data-trial-conversation] .trial-fold__rows > * { padding-inline-start: .75rem; }
+/* C3f1 step 6: T3's chat column, user turn and Markdown values (index.css:94-151, 1114-1229,
+   1871-2320; TimelineUserMessageRow.tsx:941-948), rebuilt on the --cmux-* tokens. The Markdown rules
+   are three classes deep so they outrank the dashboard's (two deep) whatever the order of the sheets. */
+[data-trial-conversation] {
+  --cmux-chat-message-surface: color-mix(in srgb, var(--cmux-text) 8%, var(--cmux-bg-solid));
+  --cmux-chat-code-surface: color-mix(in srgb, var(--cmux-text) 4%, var(--cmux-bg-solid));
+}
+[data-trial-conversation] .trial-conversation__scroll > *,
+[data-trial-conversation] .trial-conversation__reply {
+  box-sizing: border-box;
+  width: 100%;
+  max-width: var(--cmux-chat-content-max-width);
+  margin-inline: auto;
+}
+[data-trial-conversation] .trial-conversation__scroll article[data-trial-role="detail"] { padding-block: .15rem; }
+[data-trial-conversation] .trial-conversation__scroll article[data-trial-role="user"] {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+}
+[data-trial-conversation] article[data-trial-role="user"] > [data-trial-markdown] {
+  min-width: 0;
+  max-width: 80%;
+  border-radius: 1rem;
+  padding: .75rem;
+  background: var(--cmux-chat-message-surface);
+  color: var(--cmux-text);
+}
+[data-trial-conversation] .trial-role {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+/* Reading size. T3's text-sm (14px), h1 (1.25rem) and table (.875rem) are the values at the standard setting; here
+   they follow the reader's scale and density through --cmux-font-size-md (13px x scale at standard, set once at
+   the themed root and not overridden by the dashboard or the terminal), so both entrances read alike: the body
+   is that x 14 / 13 (14px at standard), h1 is 1.4286em of it (T3's 1.25rem / .875rem) and the table is as big
+   as the body. Neither entrance's own size (the terminal's font, the dashboard's reading size) reaches the text. */
+[data-trial-conversation] .cmux-dashboard-markdown[data-trial-markdown] {
+  gap: .65rem;
+  font-size: calc(var(--cmux-font-size-md) * 14 / 13);
+  line-height: 1.625;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+[data-trial-conversation] .cmux-dashboard-markdown[data-trial-markdown] :is(h1, h2, h3, h4, h5, h6) {
+  font-weight: 600;
+  line-height: 1.3;
+  color: var(--cmux-text);
+}
+[data-trial-conversation] .cmux-dashboard-markdown[data-trial-markdown] > :is(h1, h2, h3, h4, h5, h6):not(:first-child) { margin-top: .6rem; }
+[data-trial-conversation] .cmux-dashboard-markdown[data-trial-markdown] h1 { font-size: 1.4286em; }
+[data-trial-conversation] .cmux-dashboard-markdown[data-trial-markdown] h2 { font-size: 1.2857em; }
+[data-trial-conversation] .cmux-dashboard-markdown[data-trial-markdown] h3 { font-size: 1.1429em; }
+[data-trial-conversation] .cmux-dashboard-markdown[data-trial-markdown] :is(h4, h5, h6) { font-size: 1em; }
+[data-trial-conversation] .cmux-dashboard-markdown[data-trial-markdown] h6 { color: color-mix(in srgb, var(--cmux-text) 85%, var(--cmux-bg-solid)); }
+[data-trial-conversation] .cmux-dashboard-markdown[data-trial-markdown] .cmux-dashboard-markdown-list {
+  padding-inline-start: 1.25rem;
+  gap: .25rem;
+}
+[data-trial-conversation] .cmux-dashboard-markdown[data-trial-markdown] .cmux-dashboard-markdown-list .cmux-dashboard-markdown-list { margin-top: .25rem; }
+[data-trial-conversation] .cmux-dashboard-markdown[data-trial-markdown] .cmux-dashboard-markdown-list.is-checklist { padding-inline-start: 0; }
+/* T3's ordered-list gutter (index.css:1937-1943, ChatMarkdown.tsx orderedListGutterStyle): a marker outside the
+   list paints past its padding, so the gutter fits the widest number, "(digits + 2)ch". The list says its own digits
+   (`--trial-ol-digits`, set on the `ol` from the number it starts at and how many items it has); one that does not
+   say takes 1. Each list sets its own, as an inner list inherits the outer's (C3f1 stage review, round 2, F1B2-03). */
+[data-trial-conversation] .cmux-dashboard-markdown[data-trial-markdown] ol.cmux-dashboard-markdown-list:not(.is-checklist) {
+  --list-gutter: max(1.25rem, calc((var(--trial-ol-digits, 1) + 2) * 1ch));
+  padding-inline-start: var(--list-gutter);
+}
+[data-trial-conversation] .cmux-dashboard-markdown[data-trial-markdown] ol ol { list-style-type: lower-alpha; }
+[data-trial-conversation] .cmux-dashboard-markdown[data-trial-markdown] ol ol ol { list-style-type: lower-roman; }
+/* T3: .chat-markdown.user-message-markdown ol { list-style-type: decimal } (index.css:2006-2016). */
+[data-trial-conversation] article[data-trial-role="user"] .cmux-dashboard-markdown[data-trial-markdown] ol { list-style-type: decimal; }
+[data-trial-conversation] .cmux-dashboard-markdown[data-trial-markdown] ol > li::marker { font-variant-numeric: tabular-nums; }
+[data-trial-conversation] .cmux-dashboard-markdown[data-trial-markdown] .cmux-dashboard-markdown-quote {
+  border-inline-start: 2px solid color-mix(in srgb, currentcolor 35%, transparent);
+  padding-inline-start: .8rem;
+  color: inherit;
+}
+[data-trial-conversation] .cmux-dashboard-markdown[data-trial-markdown] .cmux-dashboard-markdown-inline-code {
+  border: 1px solid transparent;
+  border-radius: .25rem;
+  -webkit-box-decoration-break: clone;
+  box-decoration-break: clone;
+  background: color-mix(in srgb, var(--cmux-text) 10%, transparent);
+  padding: .1em .35em;
+  color: var(--cmux-text);
+  font-family: var(--cmux-font-mono);
+  font-size: .85em;
+}
+[data-trial-conversation] .cmux-dashboard-markdown[data-trial-markdown] .cmux-dashboard-markdown-code {
+  max-width: 100%;
+  overflow-x: auto;
+  border: 1px solid var(--cmux-border);
+  border-radius: .5rem;
+  background: var(--cmux-chat-code-surface);
+  padding: .8rem .9rem;
+  font-family: var(--cmux-font-mono);
+  font-size: 1em;
+  line-height: 1.375;
+  scrollbar-width: thin;
+}
+[data-trial-conversation] .cmux-dashboard-markdown[data-trial-markdown] .cmux-dashboard-markdown-table-scroll {
+  width: 100%;
+  font-size: 1em;
+  line-height: inherit;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+}
+[data-trial-conversation] .cmux-dashboard-markdown[data-trial-markdown] .cmux-dashboard-markdown-table {
+  width: 100%;
+  min-width: 0;
+  border-collapse: collapse;
+  overflow-wrap: normal;
+  word-break: normal;
+}
+[data-trial-conversation] .cmux-dashboard-markdown[data-trial-markdown] .cmux-dashboard-markdown-table :is(th, td) {
+  max-width: 24rem;
+  border-right: 0;
+  border-bottom: 1px solid color-mix(in srgb, var(--cmux-border) 60%, transparent);
+  padding: .45rem .75rem;
+  overflow-wrap: break-word;
+  text-wrap: pretty;
+  vertical-align: top;
+}
+[data-trial-conversation] .cmux-dashboard-markdown[data-trial-markdown] .cmux-dashboard-markdown-table :is(th, td):first-child { padding-inline-start: 0; }
+[data-trial-conversation] .cmux-dashboard-markdown[data-trial-markdown] .cmux-dashboard-markdown-table :is(th, td):last-child { padding-inline-end: 0; }
+[data-trial-conversation] .cmux-dashboard-markdown[data-trial-markdown] .cmux-dashboard-markdown-table th {
+  background: transparent;
+  padding-block: .55rem;
+  font-weight: 600;
+}
+[data-trial-conversation] .cmux-dashboard-markdown[data-trial-markdown] .cmux-dashboard-markdown-table tbody tr:last-child td {
+  border-bottom: 1px solid color-mix(in srgb, var(--cmux-border) 60%, transparent);
+}
+[data-trial-conversation] .cmux-dashboard-markdown[data-trial-markdown] .cmux-dashboard-markdown-rule {
+  margin: 0;
+  border-top-color: var(--cmux-border);
+}
+[data-trial-conversation] .cmux-dashboard-markdown[data-trial-markdown] a {
+  color: var(--cmux-accent-text);
+  text-decoration: none;
+}
+/* C3f1 step 7: the approval and question panels (T3's TimelinePendingApprovalRow and
+   ComposerPendingUserInputPanel, rebuilt). */
+[data-trial-conversation] .trial-request__head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: .5rem;
+}
+[data-trial-conversation] .trial-request__kind { font-weight: 600; }
+[data-trial-conversation] .trial-request__waiting { color: var(--status-waiting); }
+[data-trial-conversation] .trial-request__progress {
+  margin-inline-start: auto;
+  color: var(--cmux-text-tertiary);
+  font-variant-numeric: tabular-nums;
+}
+[data-trial-conversation] .trial-request__target {
+  display: block;
+  overflow: hidden;
+  font-family: var(--cmux-font-mono);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+[data-trial-conversation] .trial-request__reason { color: var(--cmux-text-secondary); }
+[data-trial-conversation] .trial-request__detail {
+  max-height: 10rem;
+  overflow: auto;
+  font-family: var(--cmux-font-mono);
+  scrollbar-width: thin;
+}
+[data-trial-conversation] .trial-request__detail:focus-visible { outline: 2px solid var(--cmux-focus-ring); outline-offset: -2px; }
+/* The heading takes the focus when a choice moves to the next question (tabIndex -1, so global.css draws no ring
+   on it): the keyboard sees where it went; a click, which does not match :focus-visible, draws nothing. */
+[data-trial-conversation] .trial-conversation__request legend:focus-visible { outline: 2px solid var(--cmux-accent); outline-offset: 2px; }
+/* Match the dashboard's question badge, including the chat surface's size override. */
+[data-trial-conversation] .trial-request__number {
+  display: inline-flex;
+  min-width: 17px;
+  height: 17px;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid color-mix(in srgb, var(--status-waiting) 40%, transparent);
+  border-radius: 4px;
+  color: var(--status-waiting);
+  font-family: var(--cmux-font-mono);
+  font-size: var(--cmux-chat-meta-size);
+}
+[data-trial-conversation] .trial-request__actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: .5rem;
+}
+
+/* Use the dashboard's control sizes in both the pane and the dashboard.
+   Keep links, Markdown controls and the folding buttons independent. */
+[data-trial-conversation] .trial-conversation__status,
+[data-trial-conversation] .trial-conversation__search,
+[data-trial-conversation] .trial-conversation__requests,
+[data-trial-conversation] > :is([role="status"], [role="note"], [role="alert"]) {
+  box-sizing: border-box;
+  width: 100%;
+  max-width: var(--cmux-chat-content-max-width);
+  margin-inline: auto;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+/* The notes under the status line (a lost connection, the version, an error) read as one block with it. */
+[data-trial-conversation] > :is([role="status"], [role="note"], [role="alert"]) { font-size: var(--cmux-chat-meta-size); }
+[data-trial-conversation] .trial-conversation__status {
+  font-size: var(--cmux-chat-meta-size);
+  color: var(--cmux-text-secondary);
+}
+[data-trial-conversation] .trial-conversation__search input,
+[data-trial-conversation] .trial-conversation__request textarea {
+  box-sizing: border-box;
+  min-width: 0;
+  max-width: 100%;
+  min-height: var(--cmux-chat-button-size);
+  padding: var(--cmux-space-2) var(--cmux-space-4);
+  border: var(--cmux-chat-hairline) solid var(--cmux-border);
+  border-radius: var(--cmux-chat-radius-button);
+  background: var(--cmux-bg-solid);
+  color: var(--cmux-text);
+  font: inherit;
+}
+[data-trial-conversation] .trial-conversation__search input {
+  flex: 1;
+  font-size: var(--cmux-font-size-sm);
+}
+[data-trial-conversation] .trial-conversation__search input::placeholder { color: var(--cmux-text-secondary); }
+[data-trial-conversation] .trial-conversation__request textarea {
+  display: block;
+  width: 100%;
+  resize: vertical;
+}
+[data-trial-conversation] .trial-conversation__reply.cmux-composer-shell {
+  flex: none;
+  background: var(--cmux-surface-solid);
+}
+[data-trial-conversation] .trial-conversation__reply:focus-within {
+  box-shadow: inset 0 0 0 var(--cmux-chat-hairline) var(--cmux-accent);
+}
+[data-trial-conversation] .trial-conversation__reply .cmux-composer-field {
+  padding-inline: var(--cmux-space-2);
+  font-size: var(--cmux-read-font-size);
+  line-height: var(--cmux-read-line-height);
+}
+[data-trial-conversation] button:not(.trial-fold__line) {
+  min-height: var(--cmux-chat-button-size);
+  max-width: 100%;
+  padding: 0 var(--cmux-space-4);
+  border: var(--cmux-chat-hairline) solid var(--cmux-border);
+  border-radius: var(--cmux-chat-radius-button);
+  background: var(--cmux-surface-solid);
+  color: var(--cmux-text);
+  font: inherit;
+  font-size: var(--cmux-font-size-sm);
+  cursor: pointer;
+}
+[data-trial-conversation] .cmux-composer-send:enabled,
+[data-trial-conversation] .trial-request__actions .trial-request__primary:enabled,
+[data-trial-conversation] button[aria-pressed="true"]:enabled {
+  border-color: var(--cmux-accent);
+  background: var(--cmux-selected);
+  font-weight: var(--cmux-chat-strong-weight);
+}
+[data-trial-conversation] button:enabled:hover,
+[data-trial-conversation] summary:hover,
+[data-trial-conversation] .trial-conversation__option:hover {
+  background: var(--cmux-hover);
+  color: var(--cmux-text);
+}
+[data-trial-conversation] button:disabled {
+  opacity: 0.5;
+  color: var(--cmux-text);
+  border-style: dashed;
+  border-color: var(--cmux-text-secondary);
+  cursor: default;
+}
+[data-trial-conversation] .trial-conversation__requests {
+  flex: 0 1 auto;
+  border: 0;
+}
+[data-trial-conversation] .trial-conversation__request {
+  grid-template-columns: minmax(0, 1fr);
+  background: var(--cmux-surface-solid);
+  color: var(--cmux-text);
+}
+[data-trial-conversation] .trial-conversation__request fieldset {
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+[data-trial-conversation] .trial-conversation__request p { margin-block: var(--cmux-space-2); }
+[data-trial-conversation] .trial-conversation__option {
+  border-radius: var(--cmux-chat-radius-button);
+  min-width: 0;
+  cursor: pointer;
+  accent-color: var(--cmux-accent);
+}
+[data-trial-conversation] .trial-conversation__option:has(:checked) { background: var(--cmux-selected); }
+[data-trial-conversation] .trial-request__waiting,
+[data-trial-conversation] .trial-request__progress,
+[data-trial-conversation] .trial-fold__count { color: var(--cmux-text-secondary); }
+[data-trial-conversation] .trial-request__detail,
+[data-trial-conversation] article[data-trial-role="detail"] pre {
+  margin-block: var(--cmux-space-2);
+  background: var(--cmux-chat-code-surface);
+  border-radius: var(--cmux-chat-radius-block);
+  padding: var(--cmux-chat-space-4);
+}
+[data-trial-conversation] .trial-fold__line,
+[data-trial-conversation] article[data-trial-role="detail"] summary,
+[data-trial-conversation] .trial-conversation__request summary {
+  min-height: var(--cmux-chat-space-10);
+  padding: var(--cmux-chat-space-2);
+  border-radius: var(--cmux-chat-radius-inline);
+  color: var(--cmux-text-secondary);
+  font-size: var(--cmux-chat-meta-size);
+  line-height: var(--cmux-chat-meta-line-height);
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+/* The outline must also fit inside the scrollable cards and work log. */
+[data-trial-conversation] :is(summary, button, input, textarea):focus-visible {
+  outline: var(--cmux-chat-space-1) solid var(--cmux-accent) !important;
+  outline-offset: calc(-1 * var(--cmux-chat-space-1)) !important;
+}
+@media (forced-colors: active) {
+  [data-trial-conversation] .trial-conversation__reply,
+  [data-trial-conversation] .trial-conversation__request {
+    border: var(--cmux-chat-hairline) solid CanvasText;
+  }
+  [data-trial-conversation] button:disabled { opacity: 1; color: GrayText; border-color: GrayText; }
+  [data-trial-conversation] :is(summary, button, input, textarea):focus-visible {
+    outline-color: Highlight !important;
+  }
+}

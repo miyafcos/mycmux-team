@@ -65,6 +65,11 @@
       "aliases": { "fable": "fugu-ultra", "haiku": "fugu" },
       "display": { "fableName": "Fugu Ultra", "haikuName": "Fu\u001b[31mgu\n" }
     },
+    "opencodego": {
+      "availableModels": ["opencode-go/glm-5.3", "opencode-go/qwen3.8-max", "bare-model", "opencode-go/", "other/kimi-k3"],
+      "aliases": { "opus": "opencode-go/qwen3.8-max" },
+      "display": { "opusName": "Qwen 3.8 Max" }
+    },
     "someday": {
       "availableModels": ["not-offered"]
     }

@@ -45,13 +45,16 @@ import { useAgentServiceVisibility } from "../../hooks/useAgentServiceVisibility
 import { isAgentServiceVisible, normalizeAgentServiceVisibility } from "../../lib/agentServiceVisibility";
 import { useAgentServiceDetectionStore } from "../../stores/agentServiceDetectionStore";
 import { useSettingsStore } from "../../stores/settingsStore";
+import { useCliAccountStore } from "../../stores/cliAccountStore";
 import { applyExternalStoreUpdate, readSyncedPersistedState } from "../../stores/syncedPersist";
 import { useWorkspaceListStore } from "../../stores/workspaceListStore";
 import { usePaneHoverFocus } from "../../hooks/usePaneHoverFocus";
+import { warnIfCodexOwnerUnknown } from "../../lib/codexHookNotice";
 import { isRestorableTab } from "../../lib/tabLifecycle";
 import { isStartupSessionPending } from "../../lib/startupSessionGate";
 import { isTearoutSessionDormant } from "../../lib/tearout/sessionAttachment";
 import {
+  continueItems,
   cycleChoice,
   dirSections,
   dirCandidateCount,
@@ -64,6 +67,7 @@ import {
   specRowsFor,
   terminalLaunchItem,
   tailPath,
+  type LauncherContinueItem,
   type LauncherDirItem,
   type LauncherItem,
   type LauncherLaunchItem,
@@ -532,6 +536,7 @@ function LauncherTab({
   const serviceVisible = useAgentServiceVisibility();
   useEffect(() => { if (specTarget && !serviceVisible(specTarget)) setSpecTarget(null); }, [specTarget, serviceVisible]);
   const hiddenIds = useSettingsStore((s) => s.launcherHiddenIds);
+  const hasCodexAccount = useCliAccountStore((s) => s.profiles.some((profile) => profile.provider === "codex"));
   const savedCombinations = useSettingsStore((s) => s.savedClaudeLaunches) ?? EMPTY_SAVED_COMBINATIONS;
   const addSaved = useSettingsStore((s) => s.addSavedClaudeLaunch);
   const removeSaved = useSettingsStore((s) => s.removeSavedClaudeLaunch);
@@ -655,7 +660,12 @@ function LauncherTab({
   const saved: LauncherSavedItem[] = useMemo(() => hidden.has("claude") || !serviceVisible("claude")
     ? [] : savedCombinations.map((entry) => ({ kind: "saved", entry, label: entry.name })),
   [hidden, savedCombinations, serviceVisible]);
+  const continues = useMemo(
+    () => (showResume ? continueItems().filter((item) => serviceVisible(item.service)) : []),
+    [showResume, serviceVisible],
+  );
   const trimmed = query.trim();
+  const matchedContinues = useMemo(() => searchItems(continues, trimmed), [continues, trimmed]);
   const matchedSaved = useMemo(() => searchItems(saved, trimmed), [saved, trimmed]);
   const commandError = query ? terminalCommandError(query) : null;
   const commandErrorText = commandError === "too-long" ? S.commandTooLong : commandError ? S.commandSingleLine : null;
@@ -674,7 +684,7 @@ function LauncherTab({
 
   /** Keyboard order (S12). Mirrors what the body renders, top to bottom. */
   const navigable = useMemo<LauncherItem[]>(() => {
-    if (trimmed) return [...matchedLaunch, ...matchedSaved, ...matchedDirs, ...matchedResumes, { kind: "command", command: query }];
+    if (trimmed) return [...matchedLaunch, ...matchedSaved, ...matchedDirs, ...matchedResumes, ...matchedContinues, { kind: "command", command: query }];
     const slice = <T,>(items: T[], key: string) =>
       expanded[key] ? items : items.slice(0, SECTION_PREVIEW);
     return [
@@ -683,10 +693,11 @@ function LauncherTab({
       ...webs,
       ...sections.flatMap((section) => slice(section.items, section.id)),
       ...slice(resumes, "resume"),
+      ...continues,
     ];
   }, [
-    trimmed, query, matchedLaunch, matchedDirs, matchedResumes,
-    agents, saved, matchedSaved, webs, sections, resumes, expanded,
+    trimmed, query, matchedLaunch, matchedDirs, matchedResumes, matchedContinues,
+    agents, saved, matchedSaved, webs, sections, resumes, continues, expanded,
   ]);
 
   useEffect(() => {
@@ -706,9 +717,9 @@ function LauncherTab({
       if (!isActive || covered || !paneRef.current?.isConnected || paneRef.current.closest("[inert]")
         || !onDashboardLaunch(create)) return false;
     } else create();
-    void closePaneOperation({ kind: "tab", workspaceId, paneId, tabId }, "ui");
+    void closePaneOperation({ kind: "tab", workspaceId, paneId, tabId }, "ui", { launcherSessionId: sessionId });
     return true;
-  }, [workspaceId, paneId, tabId, onDashboardLaunch, isActive, covered]);
+  }, [workspaceId, paneId, tabId, sessionId, onDashboardLaunch, isActive, covered]);
 
   const readLatestLauncherGate = useCallback((): {
     gate: LauncherGateSnapshot;
@@ -849,6 +860,7 @@ function LauncherTab({
       // Same env pair CrsmPalette sends (CrsmPalette.tsx:912): launcher.sh
       // resolves the session file, restores its cwd and picks the resume flags
       // per CLI, so none of that is rebuilt here.
+      if (item.agentKind === "codex") void warnIfCodexOwnerUnknown();
       startFromLauncher(() => addTabToPaneWithOptions(workspaceId, paneId, {
         agentId: "shell-starter",
         label: item.label,
@@ -863,6 +875,23 @@ function LauncherTab({
       }));
     },
     [addTabToPaneWithOptions, workspaceId, paneId, startFromLauncher, readLatestLauncherGate, sessions],
+  );
+
+  const launchContinue = useCallback(
+    (item: LauncherContinueItem) => {
+      const { gate, isServiceVisible, syncBlockedView } = readLatestLauncherGate();
+      if (gate.launcherHiddenIds.includes("resume") || !isServiceVisible(item.service)) {
+        syncBlockedView();
+        return;
+      }
+      startFromLauncher(() => addTabToPaneWithOptions(workspaceId, paneId, {
+        agentId: agentIdForSessionKind(item.agentKind) ?? "shell-starter",
+        agentKind: item.agentKind,
+        cwd: targetCwd,
+        launchEnv: { MYCMUX_LAUNCH_TARGET: item.target },
+      }));
+    },
+    [addTabToPaneWithOptions, workspaceId, paneId, targetCwd, startFromLauncher, readLatestLauncherGate],
   );
 
   const openSpec = useCallback((target: string, saved?: SavedClaudeLaunch) => {
@@ -916,6 +945,10 @@ function LauncherTab({
         launchResume(item);
         return;
       }
+      if (item.kind === "continue") {
+        launchContinue(item);
+        return;
+      }
       if (item.kind === "dir") {
         // Changing where a launch lands, not launching (§2.1 ordering).
         setTargetCwd(item.path);
@@ -929,7 +962,7 @@ function LauncherTab({
       }
       launchAgent(item.target);
     },
-    [isActive, covered, launchAgent, launchWeb, launchResume, launchTerminal, openSpec],
+    [isActive, covered, launchAgent, launchWeb, launchResume, launchContinue, launchTerminal, openSpec],
   );
 
   const closeSpec = () => {
@@ -1244,6 +1277,34 @@ function LauncherTab({
     </button>
   );
 
+  const continueRow = (item: LauncherContinueItem, index: number) => (
+    <button
+      type="button"
+      onMouseDown={keepFocus}
+      key={item.target}
+      data-nav={index}
+      onClick={() => activate(item)}
+      style={{
+        ...row,
+        ...(isActive && index === cursor ? rowSelected : null),
+        alignItems: "flex-start",
+      }}
+    >
+      <AgentKindIcon kind={item.iconKind} size={16} />
+      <span style={{ flex: "1 1 auto", minWidth: 0 }}>
+        <span style={{ ...primaryText, display: "block" }}>{item.label}</span>
+        <span style={secondaryText}>{item.preview}</span>
+      </span>
+    </button>
+  );
+
+  // The session list has no records for these, so say where they are instead of
+  // letting an absent conversation read as a lost one.
+  const listScopeLines = [
+    continues.length > 0 ? S.listScopeContinueRows(continues.map((item) => item.service)) : null,
+    hasCodexAccount && serviceVisible("codex") && crsmShowCodex ? S.listScopeCodexAccount : null,
+  ].filter((line): line is string => line !== null);
+
   const savedRows = (items: LauncherSavedItem[], start: number) => [
     <div key="h-saved" style={{ ...sectionHeading, borderTop: "1px solid var(--cmux-border-hairline)" }}>
       <span>{S.savedCombinations}</span>
@@ -1314,16 +1375,19 @@ function LauncherTab({
       body.push(...savedRows(matchedSaved, offset));
       offset += matchedSaved.length;
     }
-    if (matchedDirs.length + matchedResumes.length > 0) {
+    const flatTotal = matchedDirs.length + matchedResumes.length + matchedContinues.length;
+    if (flatTotal > 0) {
       body.push(
         <div key="flat" style={{ fontSize: "var(--cmux-font-size-xs)", color: "var(--cmux-accent)", padding: "6px 10px 2px", fontFamily: "var(--cmux-font-mono)" }}>
-          {S.flatCount(matchedDirs.length + matchedResumes.length)}
+          {S.flatCount(flatTotal)}
         </div>,
         ...matchedDirs.map((item, i) => dirRow(item, offset + i)),
       );
       offset += matchedDirs.length;
       body.push(...matchedResumes.map((item, i) => resumeRow(item, offset + i)));
       offset += matchedResumes.length;
+      body.push(...matchedContinues.map((item, i) => continueRow(item, offset + i)));
+      offset += matchedContinues.length;
     }
     body.push(
       <button
@@ -1403,6 +1467,15 @@ function LauncherTab({
         body.push(
           <div key="resume-empty" style={{ padding: "6px 12px", fontSize: "var(--cmux-font-size-xs)", color: "var(--cmux-text-tertiary)" }}>
             {S.resumeEmpty}
+          </div>,
+        );
+      }
+      body.push(...continues.map((item, i) => continueRow(item, offset + i)));
+      offset += continues.length;
+      if (listScopeLines.length > 0) {
+        body.push(
+          <div key="resume-scope" style={{ padding: "6px 12px", fontSize: "var(--cmux-font-size-xs)", color: "var(--cmux-text-tertiary)" }}>
+            {listScopeLines.map((line) => <span key={line} style={{ display: "block" }}>{line}</span>)}
           </div>,
         );
       }

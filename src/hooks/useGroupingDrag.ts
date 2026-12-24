@@ -72,6 +72,7 @@ interface DragSession {
   readonly scrollContainer: HTMLElement | null;
   readonly reducedMotion: boolean;
   dragStarted: boolean;
+  captureFailed: boolean;
   lostCaptureTimeout: number | null;
   handlePointerMove: (event: PointerEvent) => void;
   handlePointerUp: (event: PointerEvent) => void;
@@ -243,7 +244,8 @@ export function useGroupingDrag(options: UseGroupingDragOptions): UseGroupingDra
         try {
           session.source.setPointerCapture(session.pointerId);
         } catch {
-          // Pointer capture is an enhancement; window listeners remain authoritative.
+          // A real pointerup may be flushing this frame and must still finish the drop.
+          session.captureFailed = true;
         }
       }
       session.source.classList.add("is-dragging");
@@ -380,6 +382,7 @@ export function useGroupingDrag(options: UseGroupingDragOptions): UseGroupingDra
       reducedMotion: typeof window.matchMedia === "function"
         && window.matchMedia("(prefers-reduced-motion: reduce)").matches,
       dragStarted: false,
+      captureFailed: false,
       lostCaptureTimeout: null,
       handlePointerMove: () => undefined,
       handlePointerUp: () => undefined,
@@ -449,8 +452,21 @@ export function useGroupingDrag(options: UseGroupingDragOptions): UseGroupingDra
       }
     };
 
+    const mousePress = event.pointerType === "mouse";
     session.handlePointerMove = (nativeEvent): void => {
       if (nativeEvent.pointerId !== session.pointerId) return;
+      // A release outside the webview can be missed before the first drag frame captures the mouse.
+      if (mousePress && nativeEvent.pointerType === "mouse" && nativeEvent.buttons === 0) {
+        if (stateRef.current.phase === "armed") {
+          cancelSession("pointercancel");
+          return;
+        }
+        if (stateRef.current.phase === "dragging"
+          && (session.captureFailed || session.source.hasPointerCapture?.(session.pointerId) === false)) {
+          session.handleLostPointerCapture();
+          return;
+        }
+      }
       latestPointRef.current = {
         pointerId: nativeEvent.pointerId,
         x: nativeEvent.clientX,
@@ -491,6 +507,7 @@ export function useGroupingDrag(options: UseGroupingDragOptions): UseGroupingDra
       cancelSession("pointercancel");
     };
     session.handleKeyDown = (nativeEvent): void => {
+      if (document.querySelector("[data-cmux-app-confirmation]")) return;
       if (nativeEvent.key === "Escape") {
         nativeEvent.preventDefault();
         nativeEvent.stopPropagation();

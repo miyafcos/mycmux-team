@@ -20,10 +20,14 @@ export interface HeadlessAppearance {
 /** Same launch resolution, process-title policy and theme correction as live. */
 export function readHeadlessAppearance(sessionId: string): HeadlessAppearance {
   let command = "";
+  let launchTarget: string | undefined;
   for (const workspace of useWorkspaceListStore.getState().workspaces) {
     for (const pane of workspace.panes) {
       const tab = pane.tabs.find(candidate => candidate.sessionId === sessionId);
-      if (tab) command = buildTerminalPaneLaunch(pane, tab, { getAgent, getDefaultAgent }).launchCommand;
+      if (!tab) continue;
+      const launch = buildTerminalPaneLaunch(pane, tab, { getAgent, getDefaultAgent });
+      command = launch.launchCommand;
+      launchTarget = launch.launchEnv?.MYCMUX_LAUNCH_TARGET;
     }
   }
   const theme = useThemeStore.getState().theme;
@@ -35,7 +39,7 @@ export function readHeadlessAppearance(sessionId: string): HeadlessAppearance {
     light: theme.colorScheme === "light",
     adaptColors: shouldAdaptLightColorsForPane(command,
       usePaneMetadataStore.getState().volatileMetadata[sessionId]?.processTitle,
-      useSettingsStore.getState().colorAdaptCommands),
+      useSettingsStore.getState().colorAdaptCommands, { sessionId, launchTarget }),
   };
 }
 

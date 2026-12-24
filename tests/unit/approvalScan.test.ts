@@ -17,6 +17,8 @@ describe("scanForApproval", () => {
     "> 1. まず設定ファイルを開く",
     "see docs/ask user question flow for details",
     "if you type your answer in the form it is saved automatically",
+    "the CLI asks: do you trust the contents of this directory?",
+    "Codex then asks: Trust this folder? before it runs anything",
   ])("does not match an idle or finished line: %s", (line) => {
     expect(scanForApproval([line])).toBe(0);
   });
@@ -35,6 +37,10 @@ describe("scanForApproval", () => {
     ["Type your response", 7],
     ["Shift + Tab to approve", 8],
     ["Continue? (y/n):", 10],
+    ["Do you trust the contents of this directory?", 12],
+    ["  Do you trust the contents of this directory? Working with untrusted contents", 12],
+    ["\u2502 Do you trust the contents of this project?", 12],
+    ["  Trust this folder? Codex can read, edit, and run files here", 12],
   ] as const)("matches a real approval line: %s", (line, patternId) => {
     expect(scanForApproval([line])).toBe(patternId);
   });

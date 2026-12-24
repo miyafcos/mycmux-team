@@ -1064,15 +1064,153 @@ fn production_index_has_no_historical_null_heal_sql() {
 }
 
 #[test]
-fn default_roots_exclude_claude_codex_projects() {
+fn default_roots_include_claude_codex_projects() {
     let roots = crate::ailog::index::default_roots_for_test();
-    for (_, path) in roots {
-        let rendered = path.to_string_lossy();
-        assert!(
-            !rendered.contains(".claude-codex"),
-            "default roots must not include claude-codex: {rendered}"
-        );
+    let expected = crate::ailog::claude_codex_root().unwrap();
+    let found: Vec<_> = roots.iter().filter(|(_, path)| *path == expected).collect();
+    assert_eq!(found.len(), 1, "{roots:?}");
+    assert_eq!(found[0].0, crate::ailog::KIND_CLAUDE_CODEX);
+}
+
+#[test]
+fn claude_codex_sessions_count_once_and_keep_their_total_from_the_archive() {
+    let fixture = Fixture::new();
+    let kind = crate::ailog::KIND_CLAUDE_CODEX;
+    let lines: Vec<String> = (1..=3)
+        .map(|turn| {
+            serde_json::json!({
+                "type": "assistant", "sessionId": "hybrid", "requestId": format!("request-{turn}"),
+                "timestamp": format!("2026-08-01T01:00:0{turn}Z"), "cwd": "/sample", "entrypoint": "cli",
+                "uuid": format!("line-{turn}"), "message": { "id": format!("message-{turn}"), "model": "gpt-5.6-sol",
+                    "role": "assistant", "content": [], "usage": { "input_tokens": 100, "output_tokens": 200 } },
+            })
+            .to_string()
+        })
+        .collect();
+    let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+    let live = fixture.write("hybrid.jsonl", &lines);
+    let totals = || -> (Vec<String>, i64, i64) {
+        let conn = fixture.conn();
+        let kinds = conn
+            .prepare("SELECT kind FROM session")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let (turns, input) = conn
+            .query_row("SELECT COUNT(*), SUM(input_tokens) FROM turn WHERE kind='claude-codex'", [], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .unwrap();
+        (kinds, turns, input)
+    };
+
+    fixture.index(kind, false);
+    let first = totals();
+    assert_eq!(first, (vec![kind.to_string()], 3, 300));
+    // The summarizer only picks sessions whose source rows match their kind.
+    let all = crate::ailog::ResolvedRange { from: 0, to: i64::MAX };
+    assert_eq!(crate::ailog::summarize::pending_count(&fixture.conn(), false, all).unwrap(), 1);
+
+    std::fs::remove_file(live).unwrap();
+    fixture.write_gzip(kind, "hybrid.jsonl.gz", &lines);
+    fixture.index_with_archive(kind, false);
+    assert_eq!(totals(), first);
+
+    // A full reindex replaces what an earlier version stored as "claude".
+    fixture.index_with_archive(kind, true);
+    let conn = fixture.conn();
+    for table in ["session", "turn", "usage_occurrence"] {
+        conn.execute(&format!("UPDATE {table} SET kind='claude'"), []).unwrap();
     }
+    drop(conn);
+    fixture.index_with_archive(kind, true);
+    assert_eq!(totals(), first);
+}
+
+fn claude_shape_line(turn: &str, input: i64) -> String {
+    serde_json::json!({
+        "type": "assistant", "sessionId": "hybrid", "requestId": format!("request-{turn}"),
+        "timestamp": "2026-08-01T01:00:00Z", "cwd": "/sample", "entrypoint": "cli",
+        "uuid": format!("line-{turn}"), "message": { "id": format!("message-{turn}"), "model": "gpt-5.6-sol",
+            "role": "assistant", "content": [], "usage": { "input_tokens": input, "output_tokens": 200 } },
+    })
+    .to_string()
+}
+
+/// (kind, turns, input tokens) as stored.
+fn turns_by_kind(fixture: &Fixture) -> Vec<(String, i64, i64)> {
+    fixture
+        .conn()
+        .prepare("SELECT kind, COUNT(*), SUM(input_tokens) FROM turn GROUP BY kind ORDER BY kind")
+        .unwrap()
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+        .unwrap()
+        .map(|row| row.unwrap())
+        .collect()
+}
+
+/// The archived claude-codex session as an earlier version stored it.
+fn file_archive_as_claude(fixture: &Fixture) {
+    let kind = crate::ailog::KIND_CLAUDE_CODEX;
+    let lines = [claude_shape_line("copy-1", 100), claude_shape_line("copy-2", 100)];
+    fixture.write_gzip(kind, "hybrid.jsonl.gz", &[lines[0].as_str(), lines[1].as_str()]);
+    fixture.index_with_archive(kind, false);
+    let conn = fixture.conn();
+    for table in ["session", "turn", "usage_occurrence"] {
+        conn.execute(&format!("UPDATE {table} SET kind='claude'"), []).unwrap();
+    }
+}
+
+fn repair_archive(fixture: &Fixture) {
+    crate::ailog::repair::repair_pending(
+        &mut fixture.conn(),
+        None,
+        Some(&fixture.archive),
+        &std::sync::atomic::AtomicBool::new(false),
+        None,
+    )
+    .unwrap();
+}
+
+#[test]
+fn a_normal_pass_drops_the_claude_labelled_copy_of_a_claude_codex_session() {
+    let fixture = Fixture::new();
+    let kind = crate::ailog::KIND_CLAUDE_CODEX;
+    let replaced = vec![(kind.to_string(), 2, 200)];
+    file_archive_as_claude(&fixture);
+
+    // Without claude-codex rows the old copy is the only record, so it stays.
+    fixture.index_with_archive(kind, false);
+    assert_eq!(turns_by_kind(&fixture), vec![("claude".to_string(), 2, 200)]);
+
+    repair_archive(&fixture);
+    assert_eq!(turns_by_kind(&fixture).len(), 2);
+    fixture.index_with_archive(kind, false);
+    assert_eq!(turns_by_kind(&fixture), replaced);
+    assert_eq!(fixture.count("session"), 1);
+    assert_eq!(fixture.count("usage_occurrence"), 2);
+}
+
+#[test]
+fn dropping_the_claude_labelled_copy_keeps_a_real_claude_record_of_the_same_id() {
+    let fixture = Fixture::new();
+    let kind = crate::ailog::KIND_CLAUDE_CODEX;
+    file_archive_as_claude(&fixture);
+    let claude_logs = fixture.archive.with_file_name("claude-logs");
+    std::fs::create_dir_all(&claude_logs).unwrap();
+    std::fs::write(claude_logs.join("hybrid.jsonl"), claude_shape_line("real", 7) + "\n").unwrap();
+    super::fixtures::index_dir(KIND_CLAUDE, &claude_logs, &fixture.db, false);
+    assert_eq!(turns_by_kind(&fixture), vec![("claude".to_string(), 3, 207)]);
+
+    repair_archive(&fixture);
+    fixture.index_with_archive(kind, false);
+    assert_eq!(
+        turns_by_kind(&fixture),
+        vec![("claude".to_string(), 1, 7), (kind.to_string(), 2, 200)]
+    );
+    assert_eq!(fixture.count("session"), 2);
 }
 
 #[test]

@@ -1,6 +1,7 @@
 import { OptimisticContent } from "./AttachmentImages";
 import { ColumnActions, ColumnNavigation } from "./DashboardChatNavigation";
 import { windowLabel } from "../../lib/windowContext";
+import { resolveAgentConversationKind } from "../../lib/agentConversationKind";
 import { getAgentDormancyRecord, getWindowFragments, type PreviewArtifactInfo } from "../../lib/ipc";
 import { PEER_WEB_TRANSCRIPT_UNAVAILABLE } from "../../stores/webPaneTranscriptStore";
 import { dormantAgentDescription, resolveDormantResumeIdentity } from "../../lib/agentDormancy";
@@ -14,14 +15,18 @@ import { useToastStore } from "../../stores/toastStore";
 import { confirm } from "../../lib/appConfirmation";
 import { isPreparingLayoutQuit } from "../../lib/layoutQuit";
 import { closePaneOperation, isPaneTabClosing } from "../../lib/paneCloseOperation";
+import { sessionsWithUnsentDrafts } from "../../lib/paneCloseImpact";
 import { isRestorableTab } from "../../lib/tabLifecycle";
 import type { WebPaneTranscriptEntry } from "../../stores/webPaneTranscriptStore";
 import { useSessionAttentionStore } from "../../stores/sessionAttentionStore";
-import { dashboardRetryBusy, useComposerStore, type DashboardOptimisticMessage } from "../../stores/composerStore";
+import { canRetryDashboardMessage, dashboardRetryBusy, useComposerStore, type DashboardOptimisticMessage } from "../../stores/composerStore";
 import { DashboardTelemetryFallback } from "./DashboardSessionDetail";
 import { ChatTranscript } from "./ChatTranscript";
+import { BackgroundWorkBadge } from "./BackgroundWorkBadge";
 import { displayStateLabel, stallLabel } from "./DashboardCardRow";
-import { type DashboardCardModel, resolveDisplayState } from "./dashboardModel";
+import { activityAgeMinutes } from "../../lib/activityAge";
+import { type DashboardCardModel, isAgentCard, resolveDisplayState, terminalAgentKind } from "./dashboardModel";
+import { isRecordlessAgentKind } from "../../lib/agentDisplayKind";
 import { dashboardStrings } from "./dashboardStrings";
 import { dashboardActivity } from "./dashboardActivity";
 import { instrumentLineFromTelemetry } from "./instrumentLine";
@@ -31,7 +36,7 @@ import { useArchiveDescriptor } from "./useTranscriptHistory";
 import { conversationPreparationDeadline, useConversationPreparation } from "./conversationPreparation";
 import { useSettingsStore } from "../../stores/settingsStore";
 import { delegationReadWithTimeout } from "./delegationModel";
-import { Check, ExternalLink, EyeOff, Globe, Info, PanelsTopLeft, Pin, PinOff, RotateCcw, SquareX } from "lucide-react";
+import { Check, ExternalLink, EyeOff, Globe, Info, LoaderCircle, PanelsTopLeft, Pin, PinOff, RotateCcw, SquareX } from "lucide-react";
 import { DashboardGlyph, DashboardIconButton, DashboardStatusMark } from "./DashboardUi";
 
 const EMPTY_OPTIMISTIC_MESSAGES: readonly DashboardOptimisticMessage[] = [];
@@ -44,7 +49,7 @@ function currentLocalPane(card: DashboardCardModel) {
     && tab.type === card.tab.type && tab.lifecycle === card.tab.lifecycle) ? pane : undefined;
 }
 
-function launchInColumn(card: DashboardCardModel, create: () => void): boolean {
+function launchInColumn(card: DashboardCardModel, create: () => void, onReplaced?: (from: string, to: string) => void): boolean {
   const view = useDashboardViewStore.getState();
   const before = currentLocalPane(card);
   if (!before || !view.open || view.chatColumnTabIds[view.activeChatColumn] !== card.tab.id
@@ -53,6 +58,7 @@ function launchInColumn(card: DashboardCardModel, create: () => void): boolean {
   const after = currentLocalPane(card);
   const created = after?.tabs.find(tab => tab.id === after.activeTabId && !before.tabs.some(old => old.id === tab.id));
   if (!created) return false;
+  onReplaced?.(card.tab.id, created.id);
   view.replaceLauncherColumn(card.tab.id, created.id);
   const list = useWorkspaceListStore.getState();
   if (list.activeWorkspaceId !== card.workspaceId) list.setActiveWorkspace(card.workspaceId);
@@ -66,12 +72,11 @@ function CloseDashboardTab({ card }: { card: DashboardCardModel }) {
     setPending(true);
     try {
       const { workspaceId, paneId, tab } = card;
-      const drafts = useComposerStore.getState();
-      const hasDraft = drafts.draftBySession[tab.sessionId] || drafts.dashboardImagesBySession[tab.sessionId]?.length;
+      const hasDraft = sessionsWithUnsentDrafts([tab.sessionId], useComposerStore.getState()).length > 0;
       const message = `「${card.workspace.name} › ${card.label}」のタブ自体を閉じますか？${hasDraft ? "\n未送信の下書きがあります。" : ""}`;
       if (!await confirm(message, { title: "タブを閉じる", okLabel: "タブを閉じる", kind: "warning" })) return;
       if (!currentLocalPane(card)) return;
-      const result = await closePaneOperation({ kind: "tab", workspaceId, paneId, tabId: tab.id }, "ui");
+      const result = await closePaneOperation({ kind: "tab", workspaceId, paneId, tabId: tab.id }, "ui", { draftsAccepted: hasDraft });
       if (result.status === "closed" && result.closedTabIds?.includes(tab.id)) {
         const view = useDashboardViewStore.getState();
         const index = view.chatColumnTabIds.indexOf(tab.id);
@@ -125,6 +130,7 @@ export function ChatColumn({
   onClose,
   onFocusComposer,
   onJump,
+  onLauncherReplaced,
   onReorderKeyDown,
   onPreviewArtifact,
   webTranscript = null,
@@ -149,6 +155,7 @@ export function ChatColumn({
   onClose: () => void;
   onFocusComposer: (brief: LiveSessionBrief | undefined) => void;
   onJump: () => void;
+  onLauncherReplaced?: (from: string, to: string) => void;
   onReorderKeyDown: (event: ReactKeyboardEvent<HTMLElement>) => void;
   onPreviewArtifact?: (info: PreviewArtifactInfo) => void;
   /** Set for a Web tab: what its pane was showing at the last read. */
@@ -185,10 +192,16 @@ export function ChatColumn({
   const recordLoaded = recordKey !== null && record?.key === recordKey;
   const historyMode = useSettingsStore((s) => s.conversationHistoryMode);
   const launcher = card.tab.type === "launcher" && isRestorableTab(card.tab) && !card.windowLabel;
-  const shell = card.tab.type === "terminal" && card.tab.launchEnv?.MYCMUX_LAUNCH_TARGET === "shell"
-    && !card.windowLabel && card.agentKind === "none" && !card.brief;
-  const archiveEligible = !launcher && historyMode !== "legacy" && !webTranscript && !recordKey && !card.neverStarted && (card.agentKind === "claude" || card.agentKind === "claude-codex" || card.agentKind === "codex");
+  // Reattaching a PTY briefly clears the live badge. Keep the same reader
+  // until the monitor observes the foreground process again. The mapping
+  // still has to match this tab, PTY and kind before the reader can bind.
+  const archiveKind = card.agentKind === "none" && card.volatileMetadata?.liveAgentObservationKnown === false
+    ? resolveAgentConversationKind(card.volatileMetadata, card.metadata?.agentKind, card.tab.agentKind ?? card.brief?.agentKind)
+    : card.agentKind;
+  const archiveEligible = !launcher && historyMode !== "legacy" && !webTranscript && !recordKey && !card.neverStarted
+    && (archiveKind === "claude" || archiveKind === "claude-codex" || archiveKind === "codex");
   const column = useRef<HTMLElement>(null);
+  const tabFromBadge = useRef<EventTarget | null>(null);
   const [header, setHeader] = useState<HTMLDivElement | null>(null);
   const [footer, setFooter] = useState<HTMLDivElement | null>(null);
   const navigation = useMemo(() => ({ header, footer }), [header, footer]);
@@ -203,7 +216,7 @@ export function ChatColumn({
     return () => observer.disconnect();
   }, [archiveEligible]);
   const archiveVisible = inView && motion !== "exit";
-  const archiveDescriptor = useArchiveDescriptor(sessionId, card.tab.id, archiveEligible && archiveVisible, card.agentKind);
+  const archiveDescriptor = useArchiveDescriptor(sessionId, card.tab.id, archiveEligible && archiveVisible, archiveKind);
   const preparationDeadline = archiveEligible && !dormantDescription ? conversationPreparationDeadline(card) : null;
   const preparingConversation = useConversationPreparation(preparationDeadline);
   const transcriptEvents = recordKey ? recordLoaded ? record.events : EMPTY_EVENTS : events;
@@ -236,15 +249,14 @@ export function ChatColumn({
   }, [peerLabel]);
   const reducedMotion = useReducedMotion();
   const displayState = resolveDisplayState(card);
-  const stateTooltip = stateLabels(displayState, card.agentKind !== "none").tooltip;
+  const stateTooltip = stateLabels(displayState, isAgentCard(card)).tooltip;
   const eventOutputAt = transcriptEvents.reduce((latest, event) => (
     event.kind.type === "agentMessage" || event.kind.type === "toolEnd" || event.kind.type === "error"
       ? Math.max(latest, event.occurredAt)
       : latest
   ), 0);
   const lastOutputAt = card.volatileMetadata?.backendLastOutputAt ?? (eventOutputAt || null);
-  const elapsedMinutes = card.noUpdateMinutes
-    ?? (card.lastActivityAt ? Math.max(0, Math.floor((now - card.lastActivityAt) / 60_000)) : null);
+  const elapsedMinutes = card.noUpdateMinutes ?? activityAgeMinutes(card.lastActivityAt, now);
   const elapsedText = elapsedMinutes === null
     ? ""
     : displayState === "noUpdate"
@@ -273,7 +285,7 @@ export function ChatColumn({
   useEffect(() => {
     if (archiveEligible) return;
     const transcriptMessages = transcriptEvents.flatMap((event) => (
-      event.kind.type === "userMessage" ? [{ text: event.kind.text, occurredAt: event.occurredAt, occurrenceId: event.eventId }] : []
+      event.kind.type === "userMessage" ? [{ text: event.kind.text, occurredAt: event.occurredAt, occurrenceId: event.eventId, keepImages: true }] : []
     ));
     if (transcriptMessages.length) collapseOptimisticMessages(sessionId, transcriptMessages);
   }, [collapseOptimisticMessages, transcriptEvents, sessionId, archiveEligible]);
@@ -286,7 +298,15 @@ export function ChatColumn({
     style={columnColor ? { "--cmux-chat-column-color": columnColor } as CSSProperties : undefined}
     className={`cmux-dashboard-chat-column${active ? " is-active" : ""}${dragging ? " is-drag-source" : ""}${dropPreview ? " is-drop-existing" : ""}${motion ? ` is-${motion}` : ""}`}
     onPointerDown={onActivate}
-    onFocusCapture={onActivate}
+    onKeyDownCapture={event => {
+      tabFromBadge.current = event.key === "Tab" && (event.target as Element).matches("[data-dashboard-background-work]")
+        ? event.target : null;
+    }}
+    onFocusCapture={event => {
+      const leavingBadge = tabFromBadge.current !== null && tabFromBadge.current === event.relatedTarget;
+      tabFromBadge.current = null;
+      if (!leavingBadge && !event.target.closest("[data-dashboard-background-work]")) onActivate();
+    }}
   >
     <header
       className="cmux-dashboard-chat-header"
@@ -304,8 +324,9 @@ export function ChatColumn({
         {card.windowLabel && card.windowLabel !== windowLabel() ? <DashboardGlyph icon={PanelsTopLeft} label={dashboardStrings.peerWindow} className="cmux-dashboard-peer-window" /> : null}
         <div className="cmux-dashboard-chat-header-meta" title={stateTooltip}>
           <DashboardStatusMark showUnknown state={card.neverStarted ? "notStarted" : displayState} label={card.neverStarted ? dashboardStrings.stateNotStarted : stateTooltip} />
+          <BackgroundWorkBadge card={card} />
           {card.manualDoneAt !== undefined ? <span data-dashboard-manual-done={card.tab.id}><DashboardStatusMark state="acknowledged" label={dashboardStrings.manualDoneBadge} /></span> : null}
-          {card.stall && (card.telemetryHealth !== "live" || card.stall.reason !== "no_output") ? <DashboardStatusMark state={card.stall.reason === "pty_dead" ? "stopped" : "noUpdate"} label={stallLabel(card.stall.reason)} className="cmux-dashboard-chat-header-stall" /> : null}
+          {card.stall && (card.telemetryHealth !== "live" || card.stall.reason !== "no_output") ? <DashboardStatusMark state={card.stall.reason === "pty_dead" ? "stopped" : "noUpdate"} label={stallLabel(card.stall.reason, activityAgeMinutes(card.stall.since, now))} className="cmux-dashboard-chat-header-stall" /> : null}
         </div>
       </div>
       <ColumnActions>
@@ -346,11 +367,13 @@ export function ChatColumn({
       <ErrorBoundary>
         <LauncherPane workspaceId={workspaceId} paneId={paneId} tabId={card.tab.id} sessionId={sessionId}
           cwd={card.tab.cwd ?? card.pane.cwd} isActive={active && motion !== "exit"}
-          onDashboardLaunch={create => launchInColumn(card, create)} />
+          onDashboardLaunch={create => launchInColumn(card, create, onLauncherReplaced)} />
       </ErrorBoundary>
     </div> : <div className="cmux-dashboard-chat-column-body">
       {dormantDescription ? <p><DashboardGlyph icon={Info} label={dormantDescription} /></p> : null}
-      {recordKey && !recordLoaded ? <p role="status"><DashboardStatusMark state="running" label="保存した会話を読み込んでいます" /></p> : null}
+      {recordKey && !recordLoaded ? <p role="status" aria-label="会話を読み込み中" aria-busy="true">
+        <span className="cmux-dashboard-chat-preparing"><LoaderCircle aria-hidden="true" /></span>
+      </p> : null}
       {recordLoaded && record.error ? <p role="alert">{record.error}</p> : null}
       {card.tab.type === "web" && card.windowLabel
         ? <p><DashboardGlyph icon={Info} label={PEER_WEB_TRANSCRIPT_UNAVAILABLE} /></p>
@@ -364,13 +387,15 @@ export function ChatColumn({
         compact
         preparationDeadline={preparationDeadline}
         beforeFirstInstruction={!recordKey && card.beforeFirstInstruction}
-        emptyHint={shell && active && !card.neverStarted && card.volatileMetadata?.ptyAlive !== false
-          ? "下の入力欄から端末にコマンドを送れます。" : undefined}
         events={transcriptEvents}
         sessionId={card.tab.sessionId}
         tabId={card.tab.id}
         displayState={displayState}
+        turnStartedAt={card.brief?.telemetryHealth === "live" && card.brief.autonomy?.turnState === "active"
+          ? card.brief.autonomy.turnStartedAt : undefined}
+        dashboardSentAt={card.dashboardSentAt}
         agentKind={card.agentKind ?? "none"}
+        recordUnsupported={isRecordlessAgentKind(terminalAgentKind(card))}
         lastOutputAt={lastOutputAt}
         telemetryHealth={recordKey ? "ended" : card.telemetryHealth}
         targetEventId={active ? targetEventId : null}
@@ -380,7 +405,7 @@ export function ChatColumn({
         linkContext={linkContext}
         archiveEnabled={archiveEligible}
         archiveVisible={archiveVisible}
-        archiveDescriptor={archiveDescriptor}
+        archiveDescriptor={archiveEligible ? archiveDescriptor : null}
         onArchiveUserMessages={archiveEcho}
       />
       </ColumnNavigation.Provider>
@@ -394,7 +419,10 @@ export function ChatColumn({
         >
           <div className="cmux-dashboard-msg-who"><DashboardStatusMark state={message.state === "sent" && message.error ? "unknown" : message.state} label={message.state === "sending" ? dashboardStrings.composerMessageSending : message.state === "sent" ? message.error ? dashboardStrings.dispatchUnconfirmed : dashboardStrings.composerMessageSent : dashboardStrings.composerMessageFailed} /></div>
           <OptimisticContent message={message} />
-          {message.state === "failed" ? <div className="cmux-dashboard-optimistic-retry"><span>{message.error ?? dashboardStrings.composerMessageFailed}</span><button type="button" disabled={retryBusy} onClick={() => requestOptimisticRetry(sessionId, message.id)}>{dashboardStrings.composerRetry}</button></div> : null}
+          {message.state === "failed" ? <div className="cmux-dashboard-optimistic-retry">
+            <span>{message.error ?? dashboardStrings.composerMessageFailed}</span>
+            {canRetryDashboardMessage(message) ? <button type="button" disabled={retryBusy} onClick={() => requestOptimisticRetry(sessionId, message.id)}>{dashboardStrings.composerRetry}</button> : null}
+          </div> : null}
         </div>)}
       </div> : null}
       {!webTranscript && !recordKey && card.telemetryHealth !== "ended" ? <QuestionCard

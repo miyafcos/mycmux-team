@@ -29,10 +29,22 @@ function setup() {
   screen.getBoundingClientRect = () => new DOMRect(30, 20, 800, 480);
   const active = { type: "alternate" as "normal" | "alternate" };
   const hasSelection = vi.fn(() => false);
-  const grid = { element, cols: 80, rows: 24, buffer: { active }, hasSelection, scrollLines: vi.fn() };
+  type Rows = { start: number; end: number };
+  let invalidate!: (range?: Rows) => void;
+  let paint!: (range: Rows) => void;
+  let resize!: () => void;
+  const grid = {
+    element, cols: 80, rows: 24, buffer: { active }, hasSelection, scrollLines: vi.fn(),
+    _core: { _inputHandler: { onRequestRefreshRows(listener: typeof invalidate) {
+      invalidate = listener; return { dispose() {} };
+    } } },
+    onRender(listener: typeof paint) { paint = listener; return { dispose() {} }; },
+    onResize(listener: typeof resize) { resize = listener; return { dispose() {} }; },
+  };
   const term = grid as unknown as Terminal;
   const send = vi.fn();
   const stopClick = attachTerminalClick(term, session, () => 1, send);
+  paint({ start: 0, end: grid.rows - 1 });
   const stopWheel = attachTerminalWheelScroll(element, term, session, false);
   detach = () => { stopClick(); stopWheel(); };
 
@@ -45,7 +57,7 @@ function setup() {
   function wheel(clientX = 155, clientY = 119) {
     canvas.dispatchEvent(new WheelEvent("wheel", { bubbles: true, cancelable: true, deltaY: 40, clientX, clientY }));
   }
-  return { active, hasSelection, pointer, screen, slider, overlay, send, grid, wheel };
+  return { active, hasSelection, pointer, screen, slider, overlay, send, grid, wheel, invalidate, paint, resize };
 }
 
 afterEach(() => {
@@ -151,6 +163,45 @@ describe("mouse reporting controls", () => {
 });
 
 describe("xterm click gestures", () => {
+  it("only unlocks rows that have actually rendered since their last invalidation", () => {
+    const { pointer, send, invalidate, paint } = setup();
+    output(session, enable);
+    const click = () => { pointer("pointerdown"); pointer("pointerup"); };
+    invalidate();
+    paint({ start: 0, end: 3 });
+    paint({ start: 5, end: 23 });
+    click();
+    expect(send).not.toHaveBeenCalled();
+    paint({ start: 4, end: 4 });
+    pointer("pointerdown");
+    invalidate({ start: 5, end: 6 });
+    pointer("pointerup");
+    expect(send).toHaveBeenCalledOnce();
+    invalidate({ start: 4, end: 4 });
+    pointer("pointerdown");
+    paint({ start: 4, end: 4 });
+    pointer("pointerup");
+    expect(send).toHaveBeenCalledOnce();
+  });
+
+  it.each([1, 2, 3, 4])("accepts %ipx of motion across a painted row boundary", delta => {
+    const { pointer, send } = setup();
+    output(session, enable);
+    pointer("pointerdown");
+    pointer("pointermove", { clientY: 119 + delta });
+    pointer("pointerup", { clientY: 119 + delta });
+    expect(send).toHaveBeenCalledExactlyOnceWith("\x1b[<0;13;6M\x1b[<0;13;6m");
+  });
+
+  it("rejects crossing into an unpainted row even by one pixel", () => {
+    const { pointer, send, invalidate } = setup();
+    output(session, enable);
+    pointer("pointerdown");
+    invalidate({ start: 5, end: 5 });
+    pointer("pointerup", { clientY: 120 });
+    expect(send).not.toHaveBeenCalled();
+  });
+
   it("cancels when rows, columns, or the screen rectangle change under a stationary pointer", () => {
     const { pointer, screen, send, grid } = setup();
     output(session, enable);
@@ -170,9 +221,11 @@ describe("xterm click gestures", () => {
   });
 
   it("maps exact column and row boundaries to the next cell and preserves off-boundary wheel reports", () => {
-    const { pointer, screen, send, grid, wheel } = setup();
+    const { pointer, screen, send, grid, wheel, resize, paint } = setup();
     const write = vi.spyOn(terminalCache, "chunkedWrite").mockImplementation(() => {});
     grid.cols = grid.rows = 100;
+    resize();
+    paint({ start: 0, end: grid.rows - 1 });
     grid.element.getBoundingClientRect = screen.getBoundingClientRect = () => new DOMRect(30, 20, 1000, 1000);
     output(session, enable);
     for (const offset of [289.999, 290, 290.001]) {

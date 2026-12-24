@@ -9,42 +9,55 @@ export function useArchiveDescriptor(sessionId: string | null, tabId: string | n
   const [descriptor, setDescriptor] = useState<TranscriptDescriptor | null>(null);
   useEffect(() => {
     if (!enabled || !sessionId || !tabId) return;
-    let revision = 0;
+    const newGeneration = () => ({ issued: 0, accepted: 0, pending: 0 });
+    let generation = newGeneration();
     let delay = 1500;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const poll = async () => {
       clearTimeout(timer);
-      const ticket = ++revision;
       if (document.hidden) return;
-      // A response from before sleep cannot replace a newer mapping.
+      // Allow one overlapping retry. Issuing it must not invalidate a slow
+      // success unless a newer sample has already arrived.
       timer = setTimeout(poll, 4500);
+      const active = generation;
+      if (active.pending >= 2) return;
+      active.pending++;
+      const ticket = ++active.issued;
       try {
         const mapping = (await readAgentSessionMappings([sessionId]))?.[sessionId];
-        if (revision !== ticket) return;
+        if (active !== generation || ticket < active.accepted) return;
+        active.accepted = ticket;
         const kind = mapping?.agent_kind;
         if (mapping?.session_id && (!expectedKind || kind === expectedKind) && (kind === "claude" || kind === "claude-codex" || kind === "codex")) {
           const next: TranscriptDescriptor = { ptySessionId: sessionId, tabId, expectedAgentKind: kind, expectedAgentSessionId: mapping.session_id };
           setDescriptor(old => old && descriptorKey(old) === descriptorKey(next) ? old : next);
-          clearTimeout(timer);
           delay = 1500;
+          if (ticket !== active.issued) return;
+          clearTimeout(timer);
           timer = setTimeout(poll, 3000);
           return;
         }
         setDescriptor(null);
       } catch { /* Retry with the last confirmed binding still on screen. */ }
-      if (revision !== ticket) return;
+      finally { active.pending--; }
+      if (active !== generation || ticket !== active.issued) return;
       clearTimeout(timer);
       timer = setTimeout(poll, delay);
       delay = Math.min(5000, delay * 2);
     };
+    const restart = () => {
+      // Requests from before sleep cannot bind a resumed view.
+      generation = newGeneration();
+      void poll();
+    };
     void poll();
-    document.addEventListener("visibilitychange", poll);
-    window.addEventListener("pageshow", poll);
+    document.addEventListener("visibilitychange", restart);
+    window.addEventListener("pageshow", restart);
     return () => {
-      revision++;
+      generation = newGeneration();
       clearTimeout(timer);
-      document.removeEventListener("visibilitychange", poll);
-      window.removeEventListener("pageshow", poll);
+      document.removeEventListener("visibilitychange", restart);
+      window.removeEventListener("pageshow", restart);
     };
   }, [enabled, sessionId, tabId, expectedKind]);
   return descriptor?.ptySessionId === sessionId && descriptor?.tabId === tabId && (!expectedKind || descriptor.expectedAgentKind === expectedKind) ? descriptor : null;

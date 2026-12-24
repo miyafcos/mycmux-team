@@ -984,9 +984,13 @@ pub fn handle_app_run_event(app: &AppHandle, event: tauri::RunEvent) {
             let state = worker_app.state::<AppState>();
             let setup_tokens = worker_app.state::<Arc<crate::cli_accounts::setup_token::SetupTokenRegistry>>();
             setup_tokens.close_for_exit();
+            // The phone server: only its pipe is closed here (it starts finishing by
+            // itself); it is waited for at the very end, within what is left of the budget.
+            worker_app.state::<Arc<crate::pocket_server::PocketRuntime>>().close_pipe_for_exit();
             #[cfg(target_os = "macos")]
             crate::settings_flush::flush_at_exit(&worker_app, deadline);
             crate::commands::quit::fill_in_unsaved_workspaces(&worker_app, deadline);
+            crate::db::storage::record_run_closed(&worker_app);
             if std::time::Instant::now() < deadline {
                 if let Some(dir) = state.scrollback_dir.get() {
                     if let Err(error) = state.session_manager.flush_all_scrollbacks(dir) {
@@ -1001,6 +1005,9 @@ pub fn handle_app_run_event(app: &AppHandle, event: tauri::RunEvent) {
                     crate::diag_warn!("shutdown", "setup-token shutdown timed out");
                 }
             }
+            // Last: see the phone server out, but only for as long as the budget allows
+            // (Windows: its job object ends it even if the budget is already spent).
+            worker_app.state::<Arc<crate::pocket_server::PocketRuntime>>().see_out_for_exit(deadline);
         }) {
             Ok(cleanup) => { let _ = CLEANUP.set(cleanup); }
             Err(error) => crate::watchdog::log_with_memory(format!("[shutdown] {error}")),

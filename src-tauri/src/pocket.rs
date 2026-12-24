@@ -7,10 +7,11 @@
 //! it: look for a `tailscale serve` handler whose path is `/pocket` and
 //! turn it into a QR code.
 //!
-//! The phone opens that URL in its browser. The iOS app carries an
-//! Associated Domains entitlement for the same host but does not ship it
-//! (a Personal signing team cannot), so scanning never hands off to the
-//! app today — and will, with no change here, once that is signed.
+//! The QR carries `pocketios://pair?u=<https URL>&m=<PC name>`, which the
+//! iOS app registers as a URL scheme: scanning it with the camera opens the
+//! app and pairs it. The plain https URL stays visible (and copyable) for a
+//! phone that does not have the app yet. Starting the server and publishing
+//! it with `tailscale serve` lives in `pocket_server.rs`.
 
 use qrcode::QrCode;
 use serde::Serialize;
@@ -32,7 +33,10 @@ const POCKET_PATH: &str = "/pocket";
 pub struct PocketEntry {
     /// URL the phone should open. Empty when no `/pocket` handler exists.
     pub url: String,
-    /// QR code for `url`. Empty when `url` is empty.
+    /// What the QR encodes: `pocketios://pair?u=<url>&m=<PC name>`. Empty
+    /// when `url` is empty.
+    pub pair_url: String,
+    /// QR code for `pair_url`. Empty when `url` is empty.
     pub qr_svg: String,
     /// Whether `url` answered with a usable status just now. False with a
     /// non-empty `url` means the route is published but nothing behind it
@@ -43,31 +47,200 @@ pub struct PocketEntry {
 /// Resolve the phone entry, probing it so the panel can distinguish
 /// lookup failures, "not published", and "published but not answering".
 pub async fn resolve_entry() -> Result<PocketEntry, String> {
-    resolve_entry_from_serve_json(tailscale_serve_status_json().await).await
+    let serve = tailscale_serve_status_json().await;
+    // This PC's names only matter once a route exists; skip the second CLI
+    // call when the first one already says there is nothing to show.
+    let published = serve
+        .as_deref()
+        .is_some_and(|json| parse_pocket_url_from_serve(json, "").is_ok_and(|url| url.is_some()));
+    let info = if published { tailscale_info().await } else { TailscaleInfo::default() };
+    resolve_entry_from_serve_json(serve, &info.host_name, &info.dns_name).await
 }
 
-async fn resolve_entry_from_serve_json(status_json: Option<String>) -> Result<PocketEntry, String> {
+async fn resolve_entry_from_serve_json(
+    status_json: Option<String>,
+    host_name: &str,
+    dns_name: &str,
+) -> Result<PocketEntry, String> {
     let json = status_json.ok_or_else(|| "failed to query tailscale serve status".to_string())?;
-    let Some(url) = parse_pocket_url_from_serve(&json)? else {
+    let Some(url) = parse_pocket_url_from_serve(&json, dns_name)? else {
         return Ok(PocketEntry {
             url: String::new(),
+            pair_url: String::new(),
             qr_svg: String::new(),
             reachable: false,
         });
     };
 
     let reachable = probe_reachable(&url).await;
+    let pair = pair_url(&url, host_name);
     Ok(PocketEntry {
-        qr_svg: svg_qr(&url),
+        qr_svg: svg_qr(&pair),
+        pair_url: pair,
         url,
         reachable,
     })
 }
 
+/// URL scheme the iOS app registers for pairing (`Sources/Pairing.swift`).
+const PAIR_SCHEME_URL: &str = "pocketios://pair";
+
+/// The text the QR encodes. The app takes exactly two query items, `u` (the
+/// https base of the server, ending in `/pocket/`) and `m` (a display name
+/// for the PC, optional). `m` falls back to the first label of the host when
+/// Tailscale gave no host name.
+pub fn pair_url(pocket_url: &str, host_name: &str) -> String {
+    // Written by hand: the `url` crate's form encoding turns a space into `+`,
+    // which iOS `URLComponents.queryItems` keeps as a plus sign. `%20` is read
+    // as a space by both (and by the server's own `quote(..., safe="")`).
+    let name = machine_name(pocket_url, host_name);
+    let mut out = format!("{PAIR_SCHEME_URL}?u={}", crate::pocket_server::percent_encode(pocket_url));
+    if !name.is_empty() {
+        out.push_str("&m=");
+        out.push_str(&crate::pocket_server::percent_encode(&name));
+    }
+    out
+}
+
+fn machine_name(pocket_url: &str, host_name: &str) -> String {
+    let host_name = host_name.trim();
+    if !host_name.is_empty() {
+        return host_name.to_string();
+    }
+    reqwest::Url::parse(pocket_url)
+        .ok()
+        .and_then(|url| {
+            url.host_str()
+                .and_then(|host| host.split('.').next())
+                .map(str::to_string)
+        })
+        .unwrap_or_default()
+}
+
+/// What `tailscale status --json` says about this PC, reduced to what the
+/// setup panel and the publishing step need.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct TailscaleInfo {
+    /// The CLI could be found or ran.
+    pub installed: bool,
+    /// `Running` when the PC is logged in and connected.
+    pub backend_state: String,
+    /// `<host>.<tailnet>.ts.net` without the trailing dot.
+    pub dns_name: String,
+    pub host_name: String,
+    /// The tailnet has HTTPS certificates enabled for this PC (`CertDomains`
+    /// lists its DNS name). Without it `tailscale serve` cannot publish https.
+    pub https_enabled: bool,
+}
+
+impl TailscaleInfo {
+    /// Logged in and connected, with a name other devices can reach.
+    pub fn running(&self) -> bool {
+        self.backend_state == "Running" && !self.dns_name.is_empty()
+    }
+}
+
+/// Parse `tailscale status --json`. Unparsable output keeps `installed` and
+/// leaves everything else empty, which the panel reads as "not logged in".
+pub fn parse_tailscale_status(installed: bool, json: &str) -> TailscaleInfo {
+    let mut info = TailscaleInfo {
+        installed,
+        ..TailscaleInfo::default()
+    };
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(json) else {
+        return info;
+    };
+    info.backend_state = value
+        .get("BackendState")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .to_string();
+    let own = value.get("Self");
+    info.dns_name = own
+        .and_then(|s| s.get("DNSName"))
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .trim_end_matches('.')
+        .to_string();
+    info.host_name = own
+        .and_then(|s| s.get("HostName"))
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .to_string();
+    info.https_enabled = !info.dns_name.is_empty()
+        && value
+            .get("CertDomains")
+            .and_then(|v| v.as_array())
+            .is_some_and(|names| {
+                names.iter().filter_map(|n| n.as_str()).any(|name| {
+                    name.trim_end_matches('.')
+                        .eq_ignore_ascii_case(&info.dns_name)
+                })
+            });
+    info
+}
+
+pub async fn tailscale_info() -> TailscaleInfo {
+    let probe = run_tailscale_probe(&["status", "--json"], PROBE_TIMEOUT).await;
+    parse_tailscale_status(probe.installed, probe.stdout.as_deref().unwrap_or(""))
+}
+
+/// Stands for a `/pocket` handler that is not a proxy (a folder, a text, a
+/// redirect). It is a route all the same, and never one of ours.
+pub const NOT_A_PROXY: &str = "not-a-proxy";
+
+/// The entries of a `serve status` `Web` section this PC answers for, port 443
+/// first. `dns_name` is this PC's current name: entries under another host (the
+/// name before a rename) stay in the configuration but nothing reaches them.
+/// An empty `dns_name` (unknown) keeps them all.
+fn own_listens<'a>(
+    web: &'a serde_json::Map<String, serde_json::Value>,
+    dns_name: &str,
+) -> Vec<(&'a String, &'a serde_json::Value)> {
+    let mut entries: Vec<_> = web
+        .iter()
+        .filter(|(listen, _)| {
+            dns_name.is_empty()
+                || split_listen(listen).is_none_or(|(host, _)| host.eq_ignore_ascii_case(dns_name))
+        })
+        .collect();
+    entries.sort_by_key(|(listen, _)| !listen.ends_with(":443"));
+    entries
+}
+
+/// The proxy target of this PC's `/pocket` handler, e.g.
+/// `http://127.0.0.1:8994/pocket`, or [`NOT_A_PROXY`]. `None`: no such route.
+pub fn pocket_proxy_from_serve(json: &str, dns_name: &str) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(json).ok()?;
+    let web = value.get("Web")?.as_object()?;
+    own_listens(web, dns_name).into_iter().find_map(|(_, spec)| {
+        let handlers = spec.get("Handlers")?.as_object()?;
+        let (_, handler) = handlers.iter().find(|(path, _)| is_pocket_path(path))?;
+        let proxy = handler.get("Proxy").and_then(|p| p.as_str());
+        Some(proxy.unwrap_or(NOT_A_PROXY).to_string())
+    })
+}
+
+/// Port 443 of this PC is open to the internet (`tailscale funnel`). A
+/// `tailscale serve` on the same port switches that off.
+pub fn funnel_on_443(json: &str, dns_name: &str) -> bool {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(json) else {
+        return false;
+    };
+    value.get("AllowFunnel").and_then(|v| v.as_object()).is_some_and(|map| {
+        map.iter().any(|(listen, on)| {
+            on.as_bool() == Some(true)
+                && split_listen(listen).is_some_and(|(host, port)| {
+                    port == 443 && (dns_name.is_empty() || host.eq_ignore_ascii_case(dns_name))
+                })
+        })
+    })
+}
+
 /// Parse `tailscale serve status --json` and build the URL of the `/pocket`
 /// handler. Distinguishes invalid/unparsable JSON (`Err`) from a valid serve
-/// configuration that has no `/pocket` route (`Ok(None)`).
-pub fn parse_pocket_url_from_serve(json: &str) -> Result<Option<String>, String> {
+/// configuration that has no `/pocket` route on this PC (`Ok(None)`).
+pub fn parse_pocket_url_from_serve(json: &str, dns_name: &str) -> Result<Option<String>, String> {
     let value: serde_json::Value = serde_json::from_str(json)
         .map_err(|_| "tailscale serve status returned invalid JSON".to_string())?;
     let root = value
@@ -83,7 +256,7 @@ pub fn parse_pocket_url_from_serve(json: &str) -> Result<Option<String>, String>
         .as_object()
         .ok_or_else(|| "tailscale serve status Web section must be a JSON object".to_string())?;
 
-    for (listen, spec) in web {
+    for (listen, spec) in own_listens(web, dns_name) {
         let Some(handlers) = spec.get("Handlers").and_then(|h| h.as_object()) else {
             continue;
         };
@@ -101,15 +274,9 @@ pub fn parse_pocket_url_from_serve(json: &str) -> Result<Option<String>, String>
     Ok(None)
 }
 
-/// Parse `tailscale serve status --json` and build the URL of the
-/// `/pocket` handler. Returns `None` when no such handler is published.
-pub fn pocket_url_from_serve(json: &str) -> Option<String> {
-    parse_pocket_url_from_serve(json).ok().flatten()
-}
-
 /// `/pocket` itself, or anything nested under it. `/pocketbook` is a
 /// different route and must not match.
-fn is_pocket_path(path: &str) -> bool {
+pub(crate) fn is_pocket_path(path: &str) -> bool {
     let trimmed = path.trim_end_matches('/');
     trimmed == POCKET_PATH || path.starts_with("/pocket/")
 }
@@ -219,13 +386,72 @@ async fn tailscale_serve_status_json() -> Option<String> {
     run_tailscale(&["serve", "status", "--json"]).await
 }
 
-async fn run_tailscale(args: &[&str]) -> Option<String> {
-    for path in existing_tailscale_paths(std::path::Path::exists) {
-        if let Some(output) = run_tailscale_cmd(path, args).await {
-            return Some(output);
+/// Read-only calls (status, serve status). Two seconds each.
+pub(crate) async fn run_tailscale(args: &[&str]) -> Option<String> {
+    let probe = run_tailscale_probe(args, PROBE_TIMEOUT).await;
+    probe.success.then_some(probe.stdout).flatten()
+}
+
+/// The one call that changes Tailscale's serve configuration is slower than a
+/// status read (it talks to the daemon and may wait on it). It runs once, with
+/// the first Tailscale program that can be started, and is never repeated
+/// with another candidate (a second `serve --bg` could undo or double it).
+pub(crate) const SERVE_CHANGE_TIMEOUT: Duration = Duration::from_secs(20);
+
+pub(crate) async fn run_tailscale_change(args: &[&str]) -> bool {
+    let candidates = existing_tailscale_paths(std::path::Path::exists);
+    for program in candidates.iter().copied().chain(std::iter::once("tailscale")) {
+        match run_tailscale_cmd(program, args, SERVE_CHANGE_TIMEOUT).await {
+            CmdOutcome::Done(success, _) => return success,
+            // It started and did not finish: it may still have taken effect.
+            // Do not run it again anywhere else.
+            CmdOutcome::TimedOut => return false,
+            CmdOutcome::CouldNotStart => {}
         }
     }
-    run_tailscale_cmd("tailscale", args).await
+    false
+}
+
+pub(crate) struct TailscaleProbe {
+    /// A candidate binary exists or the command could be started at all.
+    pub installed: bool,
+    /// The command exited with status 0.
+    pub success: bool,
+    /// stdout, also when the exit status was not 0 (`status --json` still
+    /// prints the state when Tailscale is stopped or logged out).
+    pub stdout: Option<String>,
+}
+
+/// A read-only call. The candidates are tried in order; one that exits with
+/// status 0 wins, otherwise the first output seen is kept.
+pub(crate) async fn run_tailscale_probe(args: &[&str], limit: Duration) -> TailscaleProbe {
+    let candidates = existing_tailscale_paths(std::path::Path::exists);
+    let installed = !candidates.is_empty();
+    let mut ran = false;
+    let mut first_stdout: Option<String> = None;
+    for program in candidates.iter().copied().chain(std::iter::once("tailscale")) {
+        match run_tailscale_cmd(program, args, limit).await {
+            CmdOutcome::Done(true, stdout) => {
+                return TailscaleProbe {
+                    installed: true,
+                    success: true,
+                    stdout,
+                };
+            }
+            CmdOutcome::Done(false, stdout) => {
+                ran = true;
+                if first_stdout.is_none() {
+                    first_stdout = stdout;
+                }
+            }
+            CmdOutcome::TimedOut | CmdOutcome::CouldNotStart => {}
+        }
+    }
+    TailscaleProbe {
+        installed: installed || ran,
+        success: false,
+        stdout: first_stdout,
+    }
 }
 
 fn existing_tailscale_paths(exists: impl Fn(&std::path::Path) -> bool) -> Vec<&'static str> {
@@ -259,9 +485,18 @@ fn tailscale_absolute_candidates() -> &'static [&'static str] {
     &[]
 }
 
-async fn run_tailscale_cmd(program: &str, args: &[&str]) -> Option<String> {
+enum CmdOutcome {
+    /// Ran to completion: (exited with 0, stdout when not blank).
+    Done(bool, Option<String>),
+    TimedOut,
+    CouldNotStart,
+}
+
+async fn run_tailscale_cmd(program: &str, args: &[&str], limit: Duration) -> CmdOutcome {
     let mut cmd = TokioCommand::new(program);
     cmd.args(args);
+    // A timed-out `serve` must not linger behind the panel.
+    cmd.kill_on_drop(true);
     #[cfg(windows)]
     {
         // Without this the console subsystem flashes a window every time the
@@ -269,15 +504,16 @@ async fn run_tailscale_cmd(program: &str, args: &[&str]) -> Option<String> {
         cmd.creation_flags(crate::util::process::CREATE_NO_WINDOW);
     }
 
-    let output = match timeout(PROBE_TIMEOUT, cmd.output()).await {
+    let output = match timeout(limit, cmd.output()).await {
         Ok(Ok(output)) => output,
-        Ok(Err(_)) | Err(_) => return None,
+        Ok(Err(_)) => return CmdOutcome::CouldNotStart,
+        Err(_) => return CmdOutcome::TimedOut,
     };
-
-    if !output.status.success() {
-        return None;
-    }
-    Some(String::from_utf8_lossy(&output.stdout).to_string())
+    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+    CmdOutcome::Done(
+        output.status.success(),
+        (!stdout.trim().is_empty()).then_some(stdout),
+    )
 }
 
 #[tauri::command(async)]
@@ -288,6 +524,10 @@ pub async fn get_pocket_entry() -> Result<PocketEntry, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn pocket_url_from_serve(json: &str) -> Option<String> {
+        parse_pocket_url_from_serve(json, "").ok().flatten()
+    }
 
     const SERVE_WITH_POCKET: &str = r#"{
         "TCP": {
@@ -440,26 +680,200 @@ mod tests {
 
     #[tokio::test]
     async fn returns_err_when_tailscale_command_fails_or_json_is_unparsable() {
-        assert!(resolve_entry_from_serve_json(None).await.is_err());
-        assert!(resolve_entry_from_serve_json(Some("not json".to_string())).await.is_err());
-        assert!(resolve_entry_from_serve_json(Some("[]".to_string())).await.is_err());
-        assert!(resolve_entry_from_serve_json(Some(r#"{"Web":"corrupt"}"#.to_string())).await.is_err());
+        assert!(resolve_entry_from_serve_json(None, "", "").await.is_err());
+        assert!(resolve_entry_from_serve_json(Some("not json".to_string()), "", "").await.is_err());
+        assert!(resolve_entry_from_serve_json(Some("[]".to_string()), "", "").await.is_err());
+        assert!(resolve_entry_from_serve_json(Some(r#"{"Web":"corrupt"}"#.to_string()), "", "").await.is_err());
     }
 
     #[tokio::test]
     async fn returns_unpublished_entry_only_for_valid_status_without_pocket() {
         let empty = PocketEntry {
             url: String::new(),
+            pair_url: String::new(),
             qr_svg: String::new(),
             reachable: false,
         };
         assert_eq!(
-            resolve_entry_from_serve_json(Some("{}".to_string())).await,
+            resolve_entry_from_serve_json(Some("{}".to_string()), "", "").await,
             Ok(empty.clone())
         );
         assert_eq!(
-            resolve_entry_from_serve_json(Some(SERVE_WITHOUT_POCKET.to_string())).await,
+            resolve_entry_from_serve_json(Some(SERVE_WITHOUT_POCKET.to_string()), "", "").await,
             Ok(empty)
         );
+    }
+
+    /// Reads query items the way iOS `URLComponents.queryItems` does: only
+    /// `%XX` is decoded, a `+` stays a plus sign.
+    fn ios_query_items(url: &str) -> Vec<(String, String)> {
+        fn decode(text: &str) -> String {
+            let bytes = text.as_bytes();
+            let mut out = Vec::new();
+            let mut i = 0;
+            while i < bytes.len() {
+                if bytes[i] == b'%' && i + 2 < bytes.len() {
+                    let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap();
+                    out.push(u8::from_str_radix(hex, 16).unwrap());
+                    i += 3;
+                } else {
+                    out.push(bytes[i]);
+                    i += 1;
+                }
+            }
+            String::from_utf8(out).unwrap()
+        }
+        let query = url.split_once('?').map(|(_, q)| q).unwrap_or("");
+        query
+            .split('&')
+            .map(|item| {
+                let (k, v) = item.split_once('=').unwrap_or((item, ""));
+                (decode(k), decode(v))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_qr_carries_the_pairing_scheme_with_the_https_url_and_the_pc_name() {
+        let pair = pair_url("https://pc.example.ts.net/pocket/", "MY-PC");
+        assert_eq!(
+            pair,
+            "pocketios://pair?u=https%3A%2F%2Fpc.example.ts.net%2Fpocket%2F&m=MY-PC"
+        );
+        // What the app reads back is exactly the https URL we started from.
+        let parsed = reqwest::Url::parse(&pair).unwrap();
+        assert_eq!(parsed.scheme(), "pocketios");
+        assert_eq!(parsed.host_str(), Some("pair"));
+        assert_eq!(
+            ios_query_items(&pair),
+            vec![
+                ("u".to_string(), "https://pc.example.ts.net/pocket/".to_string()),
+                ("m".to_string(), "MY-PC".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_pc_name_is_escaped_so_that_ios_reads_back_the_same_name() {
+        for name in ["Taro & Co PC", "a+b c", "100% 日本語 PC", "x=y&z"] {
+            let pair = pair_url("https://pc.example.ts.net/pocket/", name);
+            assert!(!pair.contains('+'), "no plus signs: {pair}");
+            let items = ios_query_items(&pair);
+            assert_eq!(items.len(), 2, "{pair}");
+            assert_eq!(items[1], ("m".to_string(), name.to_string()), "{pair}");
+        }
+        let spaced = pair_url("https://pc.example.ts.net/pocket/", "Taro & Co PC");
+        assert!(spaced.ends_with("&m=Taro%20%26%20Co%20PC"), "{spaced}");
+        let fallback = pair_url("https://mypc.example.ts.net/pocket/", "  ");
+        assert!(fallback.ends_with("&m=mypc"), "{fallback}");
+    }
+
+    #[tokio::test]
+    async fn a_published_entry_gets_a_pairing_qr_but_keeps_the_plain_url() {
+        // Nothing listens on the published address, so reachable is false;
+        // the entry still carries both forms.
+        let entry = resolve_entry_from_serve_json(Some(SERVE_WITH_POCKET.to_string()), "MY-PC", "")
+            .await
+            .unwrap();
+        assert_eq!(entry.url, "https://pc.example.ts.net/pocket/");
+        assert!(entry.pair_url.starts_with("pocketios://pair?u="));
+        assert!(entry.pair_url.ends_with("&m=MY-PC"));
+        assert_eq!(entry.qr_svg, svg_qr(&entry.pair_url));
+        assert_ne!(entry.qr_svg, svg_qr(&entry.url));
+    }
+
+    const STATUS_READY: &str = r#"{
+        "BackendState": "Running",
+        "Self": { "HostName": "MY-PC", "DNSName": "my-pc.example.ts.net.", "UserID": 7 },
+        "CertDomains": ["my-pc.example.ts.net"]
+    }"#;
+
+    #[test]
+    fn only_this_pcs_current_name_counts_and_port_443_comes_first() {
+        let json = r#"{"Web":{
+            "old-name.example.ts.net:443":{"Handlers":{"/pocket":{"Proxy":"http://127.0.0.1:50001/pocket"}}},
+            "pc.example.ts.net:10000":{"Handlers":{"/pocket":{"Proxy":"http://127.0.0.1:50002/pocket"}}},
+            "pc.example.ts.net:443":{"Handlers":{"/pocket":{"Proxy":"http://127.0.0.1:50003/pocket"}}}}}"#;
+        assert_eq!(
+            pocket_proxy_from_serve(json, "pc.example.ts.net").as_deref(),
+            Some("http://127.0.0.1:50003/pocket")
+        );
+        assert_eq!(
+            parse_pocket_url_from_serve(json, "PC.example.ts.net").unwrap().as_deref(),
+            Some("https://pc.example.ts.net/pocket/")
+        );
+        // After a rename the old entry stays behind; nothing reaches it.
+        assert_eq!(pocket_proxy_from_serve(json, "renamed.example.ts.net"), None);
+        assert_eq!(parse_pocket_url_from_serve(json, "renamed.example.ts.net"), Ok(None));
+    }
+
+    #[test]
+    fn a_funnel_is_seen_only_on_this_pcs_port_443() {
+        let json = r#"{"AllowFunnel":{"pc.example.ts.net:443":true}}"#;
+        assert!(funnel_on_443(json, "pc.example.ts.net"));
+        assert!(funnel_on_443(json, ""));
+        assert!(!funnel_on_443(json, "other.example.ts.net"));
+        assert!(!funnel_on_443(r#"{"AllowFunnel":{"pc.example.ts.net:8443":true}}"#, "pc.example.ts.net"));
+        assert!(!funnel_on_443(r#"{"AllowFunnel":{"pc.example.ts.net:443":false}}"#, "pc.example.ts.net"));
+        assert!(!funnel_on_443("{}", "pc.example.ts.net"));
+    }
+
+    #[test]
+    fn a_running_tailscale_with_certificates_is_ready() {
+        let info = parse_tailscale_status(true, STATUS_READY);
+        assert!(info.installed && info.running() && info.https_enabled);
+        assert_eq!(info.dns_name, "my-pc.example.ts.net");
+        assert_eq!(info.host_name, "MY-PC");
+    }
+
+    #[test]
+    fn empty_cert_domains_means_https_is_not_enabled() {
+        let json = STATUS_READY.replace(r#""CertDomains": ["my-pc.example.ts.net"]"#, r#""CertDomains": []"#);
+        let info = parse_tailscale_status(true, &json);
+        assert!(info.running());
+        assert!(!info.https_enabled);
+        let mut value: serde_json::Value = serde_json::from_str(STATUS_READY).unwrap();
+        value.as_object_mut().unwrap().remove("CertDomains");
+        assert!(!parse_tailscale_status(true, &value.to_string()).https_enabled);
+        let null = STATUS_READY.replace(r#"["my-pc.example.ts.net"]"#, "null");
+        assert!(!parse_tailscale_status(true, &null).https_enabled);
+    }
+
+    #[test]
+    fn a_logged_out_or_stopped_tailscale_is_not_running() {
+        for state in ["NeedsLogin", "Stopped", "Starting", "NoState"] {
+            let json = STATUS_READY.replace("Running", state);
+            let info = parse_tailscale_status(true, &json);
+            assert!(!info.running(), "{state}");
+        }
+        let no_name = r#"{"BackendState":"Running","Self":{"HostName":"x","DNSName":""}}"#;
+        assert!(!parse_tailscale_status(true, no_name).running());
+    }
+
+    #[test]
+    fn unparsable_status_keeps_installed_and_nothing_else() {
+        assert_eq!(
+            parse_tailscale_status(true, "Tailscale is stopped."),
+            TailscaleInfo {
+                installed: true,
+                ..TailscaleInfo::default()
+            }
+        );
+        assert_eq!(parse_tailscale_status(false, ""), TailscaleInfo::default());
+    }
+
+    #[test]
+    fn the_proxy_target_of_the_pocket_route_is_readable() {
+        assert_eq!(
+            pocket_proxy_from_serve(SERVE_WITH_POCKET, "").as_deref(),
+            Some("http://127.0.0.1:8994/pocket")
+        );
+        assert_eq!(pocket_proxy_from_serve(SERVE_WITHOUT_POCKET, ""), None);
+        // A folder, a text or a redirect on /pocket is a route too, not "none".
+        for handler in [r#"{"Path":"C:\\share"}"#, r#"{"Text":"hi"}"#, r#"{"Redirect":"https://x.example"}"#] {
+            let json = format!(r#"{{"Web":{{"pc.example.ts.net:443":{{"Handlers":{{"/pocket/":{handler}}}}}}}}}"#);
+            assert_eq!(pocket_proxy_from_serve(&json, "pc.example.ts.net").as_deref(), Some(NOT_A_PROXY), "{json}");
+        }
+        assert_eq!(pocket_proxy_from_serve("not json", ""), None);
     }
 }

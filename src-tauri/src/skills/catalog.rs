@@ -93,6 +93,7 @@ pub fn sources(home: &Path) -> (Vec<Document>, Vec<String>, BTreeMap<String, Pat
         (".agents", "codex"),
         (".codex", "codex"),
         (".hermes", "hermes"),
+        (".grok", "grok"),
     ] {
         for folder in children(&home.join(relative).join("skills")) {
             let name = filename(&folder);
@@ -525,6 +526,31 @@ pub fn collect(home: &Path, shared: &Path, shipped: Value) -> Value {
     decorate(home, shared, shipped, rows, true)
 }
 
+/// The slash name Grok gives this row, if it reads it. Besides its own folder,
+/// Grok reads the Claude and shared skill folders and the Claude command files.
+fn grok_name(home: &Path, id: &str, row: &Row) -> Option<String> {
+    let skill = row.agents.contains("grok")
+        || row.documents.iter().any(|(_, path)| {
+            let root = path.parent().and_then(Path::parent);
+            [".claude/skills", ".agents/skills"]
+                .iter()
+                .any(|relative| root == Some(home.join(relative).as_path()))
+        });
+    if skill {
+        // Grok registers skill names with hyphens for spaces and underscores.
+        return Some(id.replace([' ', '_'], "-"));
+    }
+    let commands = home.join(".claude/commands");
+    let (_, path) = row.documents.iter().find(|(_, path)| path.parent() == Some(commands.as_path()))?;
+    // A valid frontmatter name replaces the file name of a command.
+    let content = text(path);
+    let (fm, _) = frontmatter::split(&content);
+    let named = fm["name"].as_str().filter(|name| {
+        !name.is_empty() && name.len() <= 64 && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    });
+    Some(named.unwrap_or(id).to_owned())
+}
+
 /// Apply the shared usage, aliases and curation rules to already known sources.
 /// Read-only hosts pass false to keep bodies out of their catalogue and never
 /// scan transcripts or write the stage 1 snapshot.
@@ -710,16 +736,19 @@ pub(crate) fn decorate(
         if !categories.iter().any(|c| c["id"] == row.value["category"]) {
             row.value["category"] = json!("unsorted");
         }
-        let agents: Vec<_> = ["claude", "codex", "hermes"]
+        let agents: Vec<_> = ["claude", "codex", "hermes", "grok"]
             .into_iter()
             .filter(|a| row.agents.contains(*a))
             .collect();
         row.value["agents"] = json!(agents);
-        let calls: Map<_, _> = [("claude", "/"), ("codex", "$")]
+        let mut calls: Map<_, _> = [("claude", "/"), ("codex", "$")]
             .into_iter()
-            .filter(|(a, _)| row.agents.contains(*a))
-            .map(|(a, p)| (a.to_owned(), json!(format!("{p}{id}"))))
+            .filter(|(agent, _)| row.agents.contains(*agent))
+            .map(|(agent, prefix)| (agent.to_owned(), json!(format!("{prefix}{id}"))))
             .collect();
+        if let Some(name) = grok_name(home, &id, &row) {
+            calls.insert("grok".to_owned(), json!(format!("/{name}")));
+        }
         row.value["calls"] = json!(calls);
         row.value["duplicateCodex"] = json!(
             row.documents

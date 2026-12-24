@@ -95,7 +95,7 @@ it("discards the pending launch while the detached dashboard is still loading an
       useWorkspaceListStore.setState({ workspaces: [detached], activeWorkspaceId: detached.id });
       root.render(<DetachedPaneShell workspace={detached} />);
     });
-    await click(launcherStrings.specTooltip("Grok Build"));
+    await click(launcherStrings.specTooltip("Grok"));
     await click("Grok fixture");
     expect(button("Grok fixture").getAttribute("aria-pressed")).toBe("true");
     check = new Promise(resolve => { finishCheck = resolve; });

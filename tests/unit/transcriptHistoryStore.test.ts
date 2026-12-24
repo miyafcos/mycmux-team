@@ -2,8 +2,13 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 const mocks=vi.hoisted(()=>({invoke:vi.fn()}));
 vi.mock("@tauri-apps/api/core",async(importOriginal)=>({...await importOriginal<typeof import("@tauri-apps/api/core")>(),invoke:mocks.invoke}));
-import { TranscriptHistoryReader, archiveCacheStats } from "../../src/stores/transcriptHistoryStore";
-import type { ArchiveItem, TranscriptDescriptor, TranscriptPage } from "../../src/lib/livebrief";
+import { TranscriptHistoryReader, archiveCacheStats, ARCHIVE_CACHE_BYTES } from "../../src/stores/transcriptHistoryStore";
+import type { ArchiveItem, LiveSessionBrief, TranscriptDescriptor, TranscriptPage } from "../../src/lib/livebrief";
+import { useLiveBriefStore } from "../../src/stores/liveBriefStore";
+import { useComposerStore } from "../../src/stores/composerStore";
+import { recordRecentInputText, recordRecentKeystroke, useRecentInputStore } from "../../src/stores/recentInputStore";
+import { useSessionAttentionStore } from "../../src/stores/sessionAttentionStore";
+import { readSessionStatusSignals } from "../../src/lib/sessionStatusSignals";
 
 const readers:TranscriptHistoryReader[]=[];
 let sequence=0;
@@ -14,7 +19,300 @@ async function settled(reader:TranscriptHistoryReader):Promise<void> { for(let n
 beforeEach(()=>{mocks.invoke.mockReset();mocks.invoke.mockImplementation(async(command:string)=>{if(command==="close_transcript_history")return null;if(command==="open_transcript_history")return page(900,1000);throw new Error(command);});});
 afterEach(()=>{for(const reader of readers.splice(0))reader.dispose();vi.useRealTimers();});
 function reader(d=descriptor()):TranscriptHistoryReader {const r=new TranscriptHistoryReader(d);readers.push(r);return r;}
+describe("archive discovery over multiple scan slices", () => {
+  let opened: number, closed: number, available: boolean, failure: string, lastOpenedAt: number;
+  const wait = (ms: number) => vi.advanceTimersByTimeAsync(ms);
+  beforeEach(() => {
+    vi.useFakeTimers();
+    opened = closed = 0;
+    available = false;
+    failure = "recordMissing";
+    mocks.invoke.mockImplementation(async (command: string, args) => {
+      if (command === "open_transcript_history") {
+        lastOpenedAt = Date.now();
+        const readerId = `reader-${++opened}`;
+        if (available) return page(999, 1000, { readerId });
+        return page(0, 0, {
+          readerId, sourceGeneration: "", snapshotEnd: "0", scanContinuation: "locating",
+          startCursor: null, newerCursor: null, latestCursor: null, reachedStart: false,
+          diagnostics: [{ reason: "locatingRecord", sourceStart: "0", sourceEnd: "0" }],
+        });
+      }
+      if (command === "read_transcript_history_page") {
+        expect(args.request.cursor).toBe("locating");
+        throw failure;
+      }
+      if (command === "refresh_transcript_history_tail") return page(1000, 1000, { readerId: args.readerId });
+      if (command === "close_transcript_history") closed++;
+      return null;
+    });
+  });
+  afterEach(() => {
+    useLiveBriefStore.getState().reset();
+    useComposerStore.setState({ dashboardSentAtBySession: {}, dashboardOptimisticMessagesBySession: {} });
+    useRecentInputStore.setState({ recentBySession: {} });
+    useSessionAttentionStore.setState({ statusSignalsBySession: {} });
+  });
+
+  it.each([1, 3])("backs off repeated full searches across %i visible columns", async columns => {
+    const views = Array.from({ length: columns }, () => reader());
+    await wait(4600);
+    expect(opened).toBe(3 * columns); // immediate, 1.5s, 3s
+    expect(views.every(r => r.snapshot.error === "recordMissing")).toBe(true);
+    await wait(55_400);
+    expect(opened).toBe(6 * columns); // then 6s, 12s and 24s
+    expect(closed).toBe(opened);
+    await wait(17_000);
+    expect(opened).toBe(7 * columns); // subsequent waits bounded at 30s
+  });
+
+  it.each(["visible", "binding", "sent", "live"])("discovers an arriving record promptly after %s", async reason => {
+    const d = descriptor();
+    const view = reader(d);
+    await wait(12_000);
+    expect(view.snapshot.error).toBe("recordMissing");
+    const before = opened;
+    const id = d.ptySessionId;
+    const live = (agentSessionId: string) => useLiveBriefStore.setState({ briefsBySession: {
+      [id]: { ptySessionId: id, agentKind: d.expectedAgentKind, agentSessionId, telemetryHealth: "live",
+        lastSuccessfulReadAt: Date.now() } as LiveSessionBrief,
+    } });
+    live("another-conversation");
+    await wait(1600);
+    expect(opened).toBe(before);
+    available = true;
+    if (reason === "visible") {
+      view.setVisible(false);
+      await wait(60_000);
+      expect(opened).toBe(before);
+      view.setVisible(true);
+    } else if (reason === "binding") view.bind({ ...d, expectedAgentSessionId: "new" });
+    else if (reason === "sent") useComposerStore.setState({ dashboardSentAtBySession: { [id]: Date.now() } });
+    else live(d.expectedAgentSessionId);
+    await wait(1600);
+    expect(view.snapshot.status).toBe("ready");
+    expect(opened).toBe(before + 1);
+  });
+
+  function missingBrief(d: TranscriptDescriptor, revision: number, generation = 1) {
+    useLiveBriefStore.getState().applyBrief({
+      ptySessionId: d.ptySessionId, agentKind: d.expectedAgentKind, agentSessionId: d.expectedAgentSessionId,
+      ptyInstanceId: "instance", ptyGeneration: generation, ptyInputRevision: revision,
+      briefRevision: revision, serviceEpoch: "epoch", updatedAt: Date.now(),
+      telemetryHealth: "unavailable", telemetryDetail: "recordNotFound", lastSuccessfulReadAt: null,
+    } as LiveSessionBrief);
+  }
+
+  it.each(["terminal", "pane composer", "another window", "turn hook"])(
+    "finds a first record after input from %s while live discovery is still waiting", async route => {
+      const d = descriptor();
+      const id = d.ptySessionId;
+      missingBrief(d, 7);
+      const view = reader(d);
+      await wait(46_600); // Just entered the 30 s retry interval.
+      expect(opened).toBe(6);
+      expect(view.snapshot.error).toBe("recordMissing");
+      const sentAt = Date.now();
+      available = true;
+      if (route === "terminal") recordRecentKeystroke(id, "first\n");
+      if (route === "pane composer") recordRecentInputText(id, "first");
+      if (route === "another window") missingBrief(d, 8);
+      if (route === "turn hook") useSessionAttentionStore.setState({ statusSignalsBySession: {
+        [id]: readSessionStatusSignals({ hook_turn_active_at: sentAt }),
+      } });
+      await wait(30_000);
+      expect(view.snapshot.status).toBe("ready");
+      expect(opened).toBe(7);
+      expect(lastOpenedAt - sentAt).toBeLessThanOrEqual(1600);
+    },
+  );
+
+  it("ignores prior input, a different pane or conversation, and a replacement PTY", async () => {
+    const d = descriptor();
+    missingBrief(d, 7);
+    recordRecentInputText(d.ptySessionId, "before opening");
+    reader(d);
+    await wait(46_600);
+    expect(opened).toBe(6);
+    recordRecentInputText("different-pane", "elsewhere");
+    missingBrief({ ...d, expectedAgentSessionId: "elsewhere" }, 8);
+    await wait(1600);
+    expect(opened).toBe(6);
+    missingBrief(d, 9, 2);
+    await wait(1600);
+    expect(opened).toBe(6);
+  });
+
+  it("uses a late first brief as a baseline and wakes on the next matching input", async () => {
+    const d = descriptor();
+    const view = reader(d);
+    await wait(46_600);
+    missingBrief(d, 7);
+    await wait(1600);
+    expect(opened).toBe(6);
+    missingBrief(d, 8);
+    available = true;
+    await wait(1600);
+    expect(view.snapshot.status).toBe("ready");
+    expect(opened).toBe(7);
+  });
+
+  it("coalesces a burst of input revisions and ignores it once a new search has started", async () => {
+    const d = descriptor();
+    missingBrief(d, 7);
+    reader(d);
+    await wait(46_600);
+    for (let n = 8; n < 108; n++) missingBrief(d, n);
+    await wait(1600);
+    expect(opened).toBe(7);
+    await wait(58_400);
+    expect(opened).toBe(12);
+  });
+
+  it("returns to backoff after one dashboard send, even if the record stays missing", async () => {
+    const d = descriptor();
+    reader(d);
+    await wait(46_600);
+    expect(opened).toBe(6);
+    useComposerStore.getState().addDashboardOptimisticMessage(d.ptySessionId, "first");
+    await wait(1600);
+    expect(opened).toBe(7);
+    await wait(58_400);
+    expect(opened).toBe(12); // One wake and five retries, not a full scan on every visible poll.
+  });
+
+  it("leaves ambiguous sources closed until a manual retry or a new binding", async () => {
+    failure = "ambiguousSource";
+    const view = reader();
+    await wait(60_000);
+    expect(view.snapshot.error).toBe("ambiguousSource");
+    expect(opened).toBe(1);
+    expect(closed).toBe(1);
+    available = true;
+    view.reopen();
+    await wait(1);
+    expect(view.snapshot.status).toBe("ready");
+  });
+});
+
 describe("bounded archive consumers",()=>{
+  it("keeps a historical dashboard window across polls even if its former end was a fence", async () => {
+    vi.useFakeTimers();
+    const view = reader();
+    view.setDashboardColumn(true);
+    await vi.advanceTimersByTimeAsync(10);
+    let end = 1000;
+    const atEnd = (from: number) => page(from, end, {
+      snapshotEnd: String(end * 100), latestCursor: "latest-" + end, reachedFence: true,
+    });
+    mocks.invoke.mockImplementation(async (cmd: string, args) => {
+      if (cmd === "refresh_transcript_history_tail") return atEnd(Number(args.afterCursor.split("-")[1]));
+      if (cmd === "read_transcript_history_page") {
+        if (args.request.cursor === "older-900") return page(800, 900);
+        if (args.request.cursor === "latest-" + end) return atEnd(end - 100);
+        throw new Error(args.request.cursor);
+      }
+      return { hasNewBytes: true };
+    });
+    for (let i = 0; i < 4; i++) {
+      end += 100;
+      await vi.advanceTimersByTimeAsync(1500);
+    }
+    expect(view.snapshot.pages).toHaveLength(5);
+    view.setFollowing(false);
+    view.setAnchor("g:935");
+    await view.load("older");
+    expect(view.snapshot.items[0].text).toBe("message 800");
+    const kept = view.snapshot.items;
+    await vi.advanceTimersByTimeAsync(3100);
+    expect(view.snapshot.items).toBe(kept);
+    end++;
+    await vi.advanceTimersByTimeAsync(1500);
+    expect(view.snapshot.items).toBe(kept);
+    expect(view.snapshot.newTail).toBe(true);
+    await view.latest();
+    expect(view.snapshot.items.map(i => i.text)).toEqual(atEnd(end - 100).items.map(i => i.text));
+    expect(view.snapshot).toMatchObject({ following: true, reachedFence: true, newTail: false, newerCursor: "newer-1401" });
+  });
+
+  it.each([4, 5])("marks new answers without evicting any of %i dashboard pages under cache pressure", async count => {
+    vi.useFakeTimers();
+    const large = (from: number) => page(from, from + 100, {
+      items: Array.from({ length: 100 }, (_, i) => ({ ...item(from + i), text: "a".repeat(4700) })),
+    });
+    mocks.invoke.mockImplementation(async (cmd: string, args) => {
+      if (cmd === "open_transcript_history") return large(900);
+      if (cmd === "read_transcript_history_page") {
+        if (args.request.cursor === "after-long") return { ...large(1000), reachedFence: true, snapshotEnd: "110000" };
+        return large(Number(args.request.cursor.split("-")[1]) - 100);
+      }
+      if (cmd === "refresh_transcript_history_tail") {
+        return { ...large(1000), reachedFence: true, snapshotEnd: "110000", latestCursor: "after-long" };
+      }
+      return { hasNewBytes: true };
+    });
+    // Keep 25 replies pinned in both variants. One reaches the byte limit
+    // before the fifth page, the other reaches the page limit first.
+    const windows = Array.from({ length: count === 4 ? 6 : 5 }, () => reader());
+    await vi.advanceTimersByTimeAsync(5);
+    const current = windows[0];
+    for (const [index, r] of windows.entries()) {
+      const pages = r === current ? count : index === 5 ? 1 : 5;
+      for (let i = 1; i < pages; i++) await r.load("older");
+      expect(r.snapshot.pages).toHaveLength(pages);
+      r.setSelection(true);
+    }
+    current.setDashboardColumn(true);
+    current.setSelection(false);
+    current.setAnchor("g:650");
+    const rows = current.snapshot.items;
+    expect(archiveCacheStats().bytes).toBeGreaterThan(ARCHIVE_CACHE_BYTES - 480000);
+    await vi.advanceTimersByTimeAsync(3100);
+    expect(current.snapshot.items).toBe(rows);
+    expect(current.snapshot).toMatchObject({ newTail: true, following: false, newerCursor: "newer-1000" });
+    expect(archiveCacheStats().bytes).toBeLessThanOrEqual(ARCHIVE_CACHE_BYTES);
+    expect(current.snapshot.notice).toBeNull();
+    await current.latest();
+    expect(current.snapshot.items.map(i => i.occurrenceId)).toEqual(large(1000).items.map(i => i.occurrenceId));
+    expect(current.snapshot).toMatchObject({ following: true, newTail: false, newerCursor: "newer-1100" });
+    expect(archiveCacheStats().bytes).toBeLessThanOrEqual(ARCHIVE_CACHE_BYTES);
+  });
+
+  it("joins small tail samples without losing signed positions, shared pages or a multi-page backlog", async () => {
+    vi.useFakeTimers();
+    const d = descriptor();
+    const view = reader(d), other = reader(d);
+    view.setDashboardColumn(true);
+    await vi.advanceTimersByTimeAsync(5);
+    view.setFollowing(false);
+    view.setAnchor("g:905");
+    other.setFollowing(false);
+    const original = other.snapshot.pages[0];
+    const cursors: string[] = [];
+    let end = 1000;
+    mocks.invoke.mockImplementation(async (cmd: string, args) => {
+      if (cmd === "refresh_transcript_history_tail") {
+        cursors.push(args.afterCursor);
+        const from = end++;
+        return page(from, end, { reachedFence: end !== 1002, snapshotEnd: String(end === 1002 ? 100500 : end * 100) });
+      }
+      if (cmd === "read_transcript_history_page") {
+        cursors.push(args.request.cursor);
+        end = 1005;
+        return page(1002, end, { reachedFence: true, snapshotEnd: "100500" });
+      }
+      return { hasNewBytes: true };
+    });
+    await vi.advanceTimersByTimeAsync(4600);
+    expect(cursors).toEqual(["newer-1000", "newer-1001", "newer-1002", "newer-1005"]);
+    expect(view.snapshot.items.map(it => it.text)).toEqual(page(900, 1006).items.map(it => it.text));
+    expect(view.snapshot.pages.length).toBeLessThanOrEqual(2);
+    expect(view.snapshot).toMatchObject({ newerCursor: "newer-1006", olderCursor: "older-900", reachedFence: true, following: false });
+    expect(other.snapshot.pages[0]).toBe(original);
+    expect(original.items).toHaveLength(100);
+    expect(other.snapshot.newerCursor).toBe("newer-1000");
+  });
+
   it("shares one source lease and immutable pages while keeping follow/windows independent",async()=>{
     const d=descriptor();const a=reader(d),b=reader(d);await settled(a);await settled(b);
     expect(mocks.invoke.mock.calls.filter(([c])=>c==="open_transcript_history")).toHaveLength(1);

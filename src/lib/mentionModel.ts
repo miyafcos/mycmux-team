@@ -100,12 +100,16 @@ export function filterMentionCandidates(candidates: readonly MentionMenuCandidat
 export function mentionTokenFromCandidate(candidate: MentionMenuCandidate): MentionToken {
   return candidate.kind === "working-all"
     ? { kind: "working-all", labelSnapshot: candidate.label }
-    : {
-        kind: "session",
-        logicalSessionId: candidate.logicalSessionId,
-        sessionId: candidate.sessionId,
-        labelSnapshot: candidate.label,
-      };
+    : mentionTokenFromRecipient(candidate);
+}
+
+export function mentionTokenFromRecipient(member: MentionRecipient): MentionToken {
+  return {
+    kind: "session",
+    logicalSessionId: member.logicalSessionId,
+    sessionId: member.sessionId,
+    labelSnapshot: member.label,
+  };
 }
 
 /**
@@ -165,13 +169,7 @@ export function resolveMentionRecipients(tokens: readonly MentionToken[], candid
 
 /** A GO seals its membership. Retries use this, never a fresh all-working scan. */
 export function resolveSealedMentionRecipients(members: readonly MentionRecipient[], candidates: readonly MentionMenuCandidate[]): MentionResolution {
-  const tokens: MentionToken[] = members.map((member) => ({
-    kind: "session",
-    logicalSessionId: member.logicalSessionId,
-    sessionId: member.sessionId,
-    labelSnapshot: member.label,
-  }));
-  return resolveMentionRecipients(tokens, candidates);
+  return resolveMentionRecipients(members.map(mentionTokenFromRecipient), candidates);
 }
 
 export function findMentionQuery(text: string, cursor: number): { start: number; end: number; query: string } | null {

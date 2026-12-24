@@ -623,12 +623,15 @@ export const useThemeStore = create<ThemeState>((set) => ({
     // unrelated theme or the previous in-memory snapshot of this window.
     const stored = nextThemeId === "hanabi" ? hydratedTweaks : normalizeThemeTweaks(hydratedTweaks);
     const theme = resolveTheme(nextThemeId, stored);
-    const themeTweaks = {
+    // Only themeTweaksForLoad supplies the shared default when no background
+    // was saved. A solid read from JSON can have identical values and still
+    // needs its v1 policy for the memo created by a later switch to Hanabi.
+    const input = settings.themeTweaks;
+    const savedSolid = stored.background.mode === "solid" && input != null && typeof input === "object"
+      && "background" in input && input.background !== READABLE_THEME_BACKGROUND;
+    const themeTweaks = stored.hanabiBackgroundRestore || savedSolid ? stored : {
       ...stored,
       background: migrateSurfaceOpacity(theme, stored.background, true),
-      ...(stored.hanabiBackgroundRestore ? {
-        hanabiBackgroundRestore: migrateSurfaceOpacity(theme, stored.hanabiBackgroundRestore, true),
-      } : {}),
     };
     const nextFont = normalizeFontSize(settings.fontSize);
     const savedFontFamily = normalizeFontFamily(settings.fontFamily);

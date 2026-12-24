@@ -1,10 +1,13 @@
 import { getCurrentWindow } from "@tauri-apps/api/window";
+import { captureOverlayFocus, isolateOverlayBackground, overlayPortalTarget } from "./overlayIsolation";
 
 export interface AppConfirmationOptions {
   title?: string;
   kind?: "info" | "warning" | "error";
   okLabel?: string;
   cancelLabel?: string;
+  /** The person asked for this from outside the window (its taskbar button): a minimized one must come back to be answered. */
+  restoreWindow?: boolean;
 }
 
 type Request = {
@@ -37,14 +40,14 @@ function showNext(): void {
   if (dismissActive) return;
   const request = queue.shift();
   if (!request) return;
-  const target = document.querySelector<HTMLElement>("[data-cmux-themed-root]")
-    ?? document.querySelector<HTMLElement>("[data-cmux-app-font-scope]")
-    ?? document.body;
-  const previousFocus = document.activeElement;
+  const target = overlayPortalTarget();
+  const focus = captureOverlayFocus(target);
   const backdrop = document.createElement("div");
   backdrop.className = "cmux-overlay-backdrop";
   backdrop.dataset.cmuxOverlayRoot = "true";
   backdrop.dataset.cmuxNativeWebviewOccluder = "true";
+  // Drawn above the closing notice, so it keeps its keys and focus while a window closes (C3 R0).
+  backdrop.dataset.cmuxAppConfirmation = "true";
   Object.assign(backdrop.style, {
     position: "fixed", inset: "0", display: "flex", alignItems: "center",
     justifyContent: "center", padding: "var(--cmux-overlay-gutter)",
@@ -86,12 +89,7 @@ function showNext(): void {
   actions.append(cancel, accept);
   panel.append(title, body, actions);
   backdrop.append(panel);
-  const isolated = [...target.children].filter((node): node is HTMLElement => node instanceof HTMLElement)
-    .map((element) => ({ element, inert: element.hasAttribute("inert"), hidden: element.getAttribute("aria-hidden") }));
-  for (const { element } of isolated) {
-    element.setAttribute("inert", "");
-    element.setAttribute("aria-hidden", "true");
-  }
+  const restoreBackground = isolateOverlayBackground(target, "confirmation", focus.origin);
   target.append(backdrop);
   let settled = false;
   const unlisteners: Array<Promise<() => void>> = [];
@@ -99,24 +97,26 @@ function showNext(): void {
     if (settled) return;
     settled = true;
     dismissActive = null;
-    document.removeEventListener("keydown", keydown, true);
+    window.removeEventListener("keydown", keydown, true);
     window.removeEventListener("beforeunload", windowClosed);
     window.removeEventListener("pagehide", windowClosed);
     for (const stop of unlisteners) void stop.then((unlisten) => unlisten()).catch(() => {});
     backdrop.remove();
-    for (const { element, inert, hidden } of isolated) {
-      if (!inert) element.removeAttribute("inert");
-      if (hidden === null) element.removeAttribute("aria-hidden");
-      else element.setAttribute("aria-hidden", hidden);
-    }
-    if (panel.contains(document.activeElement) || document.activeElement === document.body) {
-      if (previousFocus instanceof HTMLElement && previousFocus.isConnected) previousFocus.focus();
-    }
+    restoreBackground();
+    focus.restore();
     request.resolve(accepted);
     showNext();
   };
   const windowClosed = () => { cancelAppConfirmations(); };
+  // Let buttons receive their normal keys but keep them out of the shell's shortcuts.
+  backdrop.onkeydown = (event) => event.stopPropagation();
   const keydown = (event: KeyboardEvent) => {
+    // Forwarded shortcuts from child webviews can target the window directly.
+    if (event.target === event.currentTarget) {
+      event.stopImmediatePropagation();
+      return;
+    }
+    if (event.isComposing || event.keyCode === 229) return;
     if (event.key === "Escape") {
       event.preventDefault();
       event.stopImmediatePropagation();
@@ -125,6 +125,8 @@ function showNext(): void {
       event.preventDefault();
       event.stopImmediatePropagation();
       (document.activeElement === cancel ? accept : cancel).focus();
+    } else if (!(event.target instanceof Node) || !backdrop.contains(event.target)) {
+      event.stopImmediatePropagation();
     }
   };
   dismissActive = finish;
@@ -133,7 +135,7 @@ function showNext(): void {
   backdrop.onmousedown = (event) => {
     if (event.target === backdrop && event.button === 0) finish(false);
   };
-  document.addEventListener("keydown", keydown, true);
+  window.addEventListener("keydown", keydown, true);
   window.addEventListener("beforeunload", windowClosed);
   window.addEventListener("pagehide", windowClosed);
   cancel.focus();
@@ -147,6 +149,7 @@ function showNext(): void {
       }));
       unlisteners.push(currentWindow.once("tauri://destroyed", () => { if (!settled) windowClosed(); }));
       // Dispatch both at presentation time; a late show reply must not steal focus.
+      if (request.options.restoreWindow) void currentWindow.unminimize().catch(() => {});
       void currentWindow.show().catch(() => {});
       void currentWindow.setFocus().catch(() => {});
     } catch { /* A missing native API must never approve an action. */ }

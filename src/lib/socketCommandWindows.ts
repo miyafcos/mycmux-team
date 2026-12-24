@@ -7,7 +7,7 @@ export const PEER_COMMAND_EVENTS = {
   request: "mycmux://socket-command",
   response: "mycmux://socket-command-result",
 };
-const PEER_COMMAND_TIMEOUT_MS = 20_000;
+export const PEER_COMMAND_TIMEOUT_MS = 20_000;
 
 export class SocketCommandDeadlineError extends Error {
   constructor(command: string, readonly phase: "before_dispatch" | "after_dispatch") {

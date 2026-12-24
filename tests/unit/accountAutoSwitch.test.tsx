@@ -9,7 +9,8 @@ const mocks = vi.hoisted(() => ({ cli: {} as any, usage: {} as any, toast: vi.fn
 vi.mock("../../src/stores/cliAccountStore", () => ({ useCliAccountStore: { getState: () => mocks.cli, subscribe: () => () => undefined } }));
 vi.mock("../../src/stores/usageStore", () => ({ useUsageStore: { getState: () => mocks.usage, subscribe: () => () => undefined } }));
 vi.mock("../../src/stores/toastStore", () => ({ useToastStore: { getState: () => ({ pushToast: mocks.toast }) } }));
-import { excludedTargetsFor, useAccountAutoSwitchStore as store } from "../../src/stores/accountAutoSwitchStore";
+import { AUTO_SWITCH_HOLD_RETRY_MS, excludedTargetsFor, useAccountAutoSwitchStore as store } from "../../src/stores/accountAutoSwitchStore";
+import { TRIAL_SWITCH_HOLDS, trialHoldMessage, trialHoldReason } from "../../src/lib/agentWireLifecycle";
 import { AutoSwitchCandidateCheckbox, AutoSwitchToggle } from "../../src/components/settings/AccountAutoSwitchSettings";
 import { useAccountAutoSwitch } from "../../src/hooks/useAccountAutoSwitch";
 
@@ -135,7 +136,8 @@ describe("switch target candidates", () => {
     mocks.cli.profiles = [profile("a"), profile("b"), profile("c")];
     store.getState().setTargetIncluded("claude", "b", false);
     await store.getState().evaluate();
-    expect(mocks.cli.switchTo).toHaveBeenCalledWith("claude", "c", expect.any(Function));
+    // C3g review F-12: the switch is also given where to report a hold of the conversation view.
+    expect(mocks.cli.switchTo).toHaveBeenCalledWith("claude", "c", expect.any(Function), expect.any(Function));
   });
   it("waits and says why when every other account is taken out", async () => {
     store.getState().setEnabled("claude", true);
@@ -345,6 +347,16 @@ describe("automatic switching lifecycle", () => {
     expect(store.getState().enabled.claude).toBe(false);
     expect(mocks.cli.switchTo).not.toHaveBeenCalled();
   });
+  it("says that a Grok candidate without a reading is never picked", async () => {
+    (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
+    const host = document.createElement("div"); const root = createRoot(host);
+    const note = "残量を確かめられないアカウントは、切り替え先に選びません。";
+    await act(async () => root.render(<AutoSwitchToggle provider="codex" profiles={[profile("x", "codex"), profile("y", "codex")]} live={live("codex")} />));
+    expect(host.textContent).not.toContain(note);
+    await act(async () => root.render(<AutoSwitchToggle provider="grok" profiles={[profile("g", "grok"), profile("h", "grok")]} live={undefined} />));
+    expect(host.textContent).toContain(note);
+    await act(async () => root.unmount());
+  });
   it("renders a switch per provider and a candidate tick per account", async () => {
     (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
     const host = document.createElement("div"); const root = createRoot(host);
@@ -388,4 +400,105 @@ it("does not auto-switch from a live token owner mismatch", () => {
   source.error_code = "usage.error.live_token_foreign";
   source.token_owner_email = "x@example.test";
   expect(pick([source, row("b", 1)])).toBeNull();
+});
+
+describe("C3g review F-12: a hold of the conversation view", () => {
+  type Hold = (code: string) => void;
+  it.each([
+    ["an earlier attempt", { source: "z", target: "a", at: NOW - AUTO_SWITCH_COOLDOWN_MS - 1 }],
+    ["no earlier attempt", undefined],
+  ] as const)("keeps the automatic switch on and takes the attempt back (%s)", async (_name, earlier) => {
+    store.getState().setEnabled("claude", true);
+    store.setState({ attempts: earlier ? { claude: earlier } : {} });
+    mocks.cli.switchTo.mockImplementation(async (_p: string, _id: string, guard: () => boolean, onHold: Hold) => {
+      expect(guard()).toBe(true);
+      onHold("trial_account_switching_codex");
+      return null;
+    });
+    await store.getState().evaluate();
+    expect(store.getState().enabled.claude).toBe(true);
+    expect(store.getState().attempts.claude).toEqual(earlier);
+    expect(store.getState().status.claude).toBe("会話の表示の処理が終わるまで、切り替えを待っています。");
+    expect(mocks.toast).toHaveBeenCalledWith(expect.stringContaining("切り替えを待っています"), "info");
+    // New usage tries again at once (review SA2-17: an outside change); a switch that started and
+    // failed still turns it off.
+    mocks.cli.switchTo.mockImplementation(async (_p: string, _id: string, guard: () => boolean) => {
+      expect(guard()).toBe(true);
+      return null;
+    });
+    await store.getState().evaluate("usage");
+    expect(mocks.cli.switchTo).toHaveBeenCalledTimes(2);
+    expect(store.getState().enabled.claude).toBe(false);
+  });
+
+  it.each([
+    "trial_conversation_stop_waiting_codex", "trial_conversation_stop_waiting_gemini",
+    "trial_conversation_stop_waiting_grok", "trial_conversation_stop_waiting_claude", "trial_lifecycle_failed",
+  ])("C3g review SA2-07: a hold that ends by itself keeps the automatic switch on (%s)", async (code) => {
+    store.getState().setEnabled("claude", true);
+    store.setState({ attempts: {} });
+    mocks.cli.switchTo.mockImplementation(async (_p: string, _id: string, guard: () => boolean, onHold: Hold) => {
+      expect(guard()).toBe(true);
+      onHold(code);
+      return null;
+    });
+    await store.getState().evaluate("usage");
+    expect(store.getState().enabled.claude).toBe(true);
+    expect(store.getState().attempts.claude).toBeUndefined();
+    expect(TRIAL_SWITCH_HOLDS.has(code)).toBe(true);
+    expect(trialHoldMessage(code)).toBeTruthy();
+    expect(store.getState().status.claude).toBe("会話の表示の処理が終わるまで、切り替えを待っています。");
+  });
+
+  it("C3g review SA2-17: its own store updates do not try again after a hold, the timer and the person's change do", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      store.getState().setEnabled("claude", true);
+      store.setState({ attempts: {} });
+      mocks.cli.switchTo.mockImplementation(async (_p: string, _id: string, guard: () => boolean, onHold: Hold) => {
+        expect(guard()).toBe(true);
+        onHold("trial_conversation_stop_waiting_codex");
+        return null;
+      });
+      await store.getState().evaluate("usage");
+      expect(mocks.cli.switchTo).toHaveBeenCalledTimes(1);
+      // The refresh before a switch and the queue's release update the account store: not a reason to try again.
+      await store.getState().evaluate("accounts");
+      await store.getState().evaluate("accounts");
+      expect(mocks.cli.switchTo).toHaveBeenCalledTimes(1);
+      // The timer tries again once.
+      await vi.advanceTimersByTimeAsync(AUTO_SWITCH_HOLD_RETRY_MS);
+      expect(mocks.cli.switchTo).toHaveBeenCalledTimes(2);
+      await store.getState().evaluate("accounts");
+      expect(mocks.cli.switchTo).toHaveBeenCalledTimes(2);
+      // A change of the settings tries again at once.
+      await store.getState().evaluate("setting");
+      expect(mocks.cli.switchTo).toHaveBeenCalledTimes(3);
+    } finally {
+      store.getState().setEnabled("claude", false);
+      await vi.advanceTimersByTimeAsync(AUTO_SWITCH_HOLD_RETRY_MS);
+      vi.useRealTimers();
+    }
+  });
+
+  it.each([
+    "trial_store_unavailable", "trial_store_unconfirmed", "trial_conversation_stop_unconfirmed",
+    "trial_conversation_stop_unconfirmed_gemini", "trial_conversation_stop_unconfirmed_grok",
+    "trial_conversation_stop_unconfirmed_claude",
+  ])("C3g review SA-06: a hold that waiting does not end turns the automatic switch off and says why (%s)", async (code) => {
+    store.getState().setEnabled("claude", true);
+    store.setState({ attempts: {} });
+    mocks.cli.switchTo.mockImplementation(async (_p: string, _id: string, guard: () => boolean, onHold: Hold) => {
+      expect(guard()).toBe(true);
+      onHold(code);
+      return null;
+    });
+    await store.getState().evaluate();
+    expect(store.getState().enabled.claude).toBe(false);
+    expect(store.getState().attempts.claude).toBeUndefined();
+    expect(trialHoldReason(code)).toBeTruthy();
+    expect(store.getState().status.claude)
+      .toBe(`${trialHoldReason(code)}、アカウントの自動切り替えをオフにしました。mycmux を起動し直してから、設定でオンに戻してください。`);
+    expect(mocks.toast).toHaveBeenCalledWith(expect.stringContaining("自動切り替えをオフにしました"), "warning");
+  });
 });

@@ -103,7 +103,7 @@ export default function TitleBar({
       ? {
         provider: requestedAccountProvider,
         profileId: requestedProfileId ?? undefined,
-        recentProfileIdAtOpen: requestedProfileId
+        recentProfileIdAtOpen: requestedProfileId && requestedAccountProvider !== "gemini"
           ? useCliAccountStore.getState().recentlyAdded?.[requestedAccountProvider]
           : undefined,
       }

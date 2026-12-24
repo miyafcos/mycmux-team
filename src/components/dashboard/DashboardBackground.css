@@ -26,6 +26,9 @@
   .cmux-dashboard-view[data-dashboard-background="true"] .cmux-dashboard-chat-columns:not([data-visible-columns="1"]) .cmux-dashboard-chat-column.is-active > .cmux-dashboard-chat-header {
     box-shadow: inset 0 -2px var(--cmux-chat-column-color, var(--cmux-accent));
   }
+  .cmux-dashboard-view[data-dashboard-background="true"] .cmux-archive-body {
+    background: var(--cmux-surface-solid);
+  }
   .cmux-dashboard-view[data-dashboard-background="true"] .cmux-dashboard-chat-column > .cmux-dashboard-composer:not(.is-mention-drop-over) { background: transparent; }
   .cmux-dashboard-view[data-dashboard-background="true"] .cmux-dashboard-chat-column > .cmux-dashboard-composer > .cmux-composer-shell.is-focused {
     --cmux-surface-raised: var(--cmux-surface-solid);

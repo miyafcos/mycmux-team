@@ -45,6 +45,134 @@
     }
 
     #[test]
+    fn a_left_conversation_is_no_longer_the_saved_identity_of_its_process() {
+        let manager = crate::pty::manager::SessionManager::new();
+        manager.install_fixture_owner("pane", 0, Duration::ZERO, new_metadata_store());
+        manager.remember_requested_conversation("pane", "codex", "old");
+        let mut history = ConversationOwnershipHistory::default();
+        history.observe_process("pane", Pid::from_u32(7));
+        let saved = |history: &ConversationOwnershipHistory, argument: Option<&str>| {
+            launched_conversation(
+                &manager,
+                "pane",
+                DetectedAgentKind::Codex,
+                argument.map(str::to_string),
+                |id| history.abandoned("pane", id),
+            )
+            .map(|(_, id)| id)
+        };
+        assert_eq!(saved(&history, None).as_deref(), Some("old"));
+        history.abandon("pane", "old");
+        manager.leave_requested_conversation("pane", "old");
+        history.observe_process("pane", Pid::from_u32(7));
+        assert_eq!(saved(&history, Some("old")), None);
+        assert_eq!(saved(&history, None), None);
+        // A new process is back on it only if its arguments resume it.
+        history.observe_process("pane", Pid::from_u32(8));
+        assert_eq!(saved(&history, None), None);
+        assert_eq!(saved(&history, Some("old")).as_deref(), Some("old"));
+    }
+
+    #[test]
+    fn a_hook_on_another_conversation_ends_the_claim_of_the_launched_one() {
+        for kind in [DetectedAgentKind::Codex, DetectedAgentKind::Grok, DetectedAgentKind::Claude] {
+            let manager = crate::pty::manager::SessionManager::new();
+            manager.install_fixture_owner("pane", 0, Duration::ZERO, new_metadata_store());
+            manager.remember_requested_conversation("pane", kind.display_kind(), "a");
+            let hook = |id: &str| crate::pty::manager::TrustedAgentIdentity {
+                kind: kind.display_kind().to_string(), session_epoch: 0, session_id: id.to_string(),
+                agent_pid: 7, agent_started_at: 1, from_hook: true,
+            };
+            let resumed = |manager: &SessionManager| manager.current_requested_conversation("pane").map(|(_, id)| id);
+            assert_eq!(hooked_identity(&manager, "pane", hook("a")).session_id, "a");
+            assert_eq!(resumed(&manager).as_deref(), Some("a"));
+            // /new: the process ends later, and a new one starts without an ID in its arguments.
+            assert_eq!(hooked_identity(&manager, "pane", hook("b")).session_id, "b");
+            assert_eq!(resumed(&manager), None);
+            assert_eq!(launched_conversation(&manager, "pane", kind, None, |_| false), None);
+        }
+    }
+
+    #[test]
+    fn a_codex_pane_is_on_the_hooked_conversation_then_the_one_it_moved_to() {
+        let mut history = ConversationOwnershipHistory::default();
+        let id = |value: &str| Some(value.to_string());
+        let current = |history: &ConversationOwnershipHistory, hook, previous| {
+            current_codex_conversation(hook, previous, id("a"), history, "pane")
+        };
+        // `codex resume a`, then the hook reports b.
+        assert_eq!(current(&history, id("b"), id("a")), id("b"));
+        assert_eq!(current(&history, None, id("x")), id("a"));
+        history.abandon("pane", "a");
+        assert_eq!(current(&history, None, id("b")), id("b"));
+        assert_eq!(current(&history, id("c"), id("b")), id("c"));
+        // The arguments still name the one that was left.
+        assert_eq!(current(&history, None, None), None);
+        assert_eq!(current(&history, None, id("a")), None);
+    }
+
+    /// Ticks of one hookless pane on "old", at seconds after its launch.
+    struct Successor {
+        pending: HashMap<String, PendingSessionSwitch>,
+        watch: SuccessorWatch,
+    }
+
+    impl Successor {
+        fn new() -> Self {
+            Self { pending: HashMap::new(), watch: SuccessorWatch::default() }
+        }
+
+        /// `made` is when the sole other record of the folder was created, and
+        /// `quiet` how long "old" has not been written.
+        fn tick(&mut self, at: u64, quiet: u64, rival: bool, made: Option<u64>) -> (bool, bool) {
+            let time = |seconds| std::time::UNIX_EPOCH + Duration::from_secs(seconds);
+            let mut scanned = false;
+            let selection = follow_codex_successor(
+                &mut self.pending, &mut self.watch, "pane", Pid::from_u32(7), "old".into(),
+                Some((time(at - quiet), time(at - quiet))), None, time(at), rival,
+                |floor| {
+                    scanned = true;
+                    made.filter(|made| floor.is_none_or(|floor| time(*made) >= floor))
+                        .map(|_| "new".to_string())
+                },
+            );
+            let moved = selection.switched_from.is_some();
+            assert_eq!(selection.attribution.unwrap().session_id, if moved { "new" } else { "old" });
+            (scanned, moved)
+        }
+    }
+
+    #[test]
+    fn a_hookless_codex_follows_a_sole_successor_seen_twice() {
+        let mut pane = Successor::new();
+        // Still being written.
+        assert_eq!(pane.tick(1_000, 5, false, Some(999)), (false, false));
+        assert_eq!(pane.tick(1_010, 15, false, Some(999)), (false, false));
+        assert_eq!(pane.tick(1_100, 90, false, Some(1_050)), (true, false));
+        assert_eq!(pane.tick(1_110, 100, false, Some(1_050)), (true, true));
+        // An empty search rests before the next one.
+        let mut pane = Successor::new();
+        assert_eq!(pane.tick(1_100, 90, false, None), (true, false));
+        assert_eq!(pane.tick(1_110, 100, false, Some(1_105)), (false, false));
+        assert_eq!(pane.tick(1_160, 150, false, Some(1_105)), (true, false));
+        assert_eq!(pane.tick(1_170, 160, false, Some(1_105)), (true, true));
+    }
+
+    #[test]
+    fn a_record_made_beside_another_codex_is_not_followed_after_it_exits() {
+        let mut pane = Successor::new();
+        // It comes and goes, here while "old" is still being written.
+        assert_eq!(pane.tick(1_000, 5, true, Some(999)), (false, false));
+        assert_eq!(pane.tick(1_100, 105, true, Some(999)), (false, false));
+        // Its last record was made between two ticks.
+        assert_eq!(pane.tick(1_110, 115, false, Some(1_105)), (true, false));
+        assert_eq!(pane.tick(1_180, 185, false, Some(1_105)), (true, false));
+        // A /new of this pane after that is followed.
+        assert_eq!(pane.tick(1_250, 255, false, Some(1_200)), (true, false));
+        assert_eq!(pane.tick(1_260, 265, false, Some(1_200)), (true, true));
+    }
+
+    #[test]
     fn grok_mapping_matches_the_detected_grok_process() {
         let mapping = AgentSessionMapping {
             hook_confirmed: false,

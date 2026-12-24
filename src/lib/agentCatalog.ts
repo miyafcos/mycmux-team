@@ -163,7 +163,7 @@ export const AGENT_CATALOG: readonly AgentCatalogEntry[] = [
   },
   {
     target: "grok",
-    label: "Grok Build",
+    label: "Grok",
     kind: "agent",
     cli: "grok",
     agentKind: "grok",
@@ -178,7 +178,7 @@ export const AGENT_CATALOG: readonly AgentCatalogEntry[] = [
   // route); a socket or CLI spawn names catalog rows only.
   {
     target: "agy",
-    label: "Antigravity (agy)",
+    label: "agy",
     kind: "agent",
     cli: "agy",
     models: AGY_MODELS,
@@ -237,6 +237,10 @@ export function getLaunchEfforts(
   model?: string,
   models = entry?.models,
 ): readonly string[] {
+  // Most listed agy ids end in their effort. `--effort` beside one could
+  // contradict it and agy does not say which wins, so none is offered.
+  if (entry?.cli === "agy" && /-(low|medium|high|xhigh|max)$/.test(model?.trim() ?? "")
+    && models?.some((choice) => choice.value === model?.trim())) return NO_EFFORTS;
   if (entry?.cli === "codex") {
     const value = model?.trim() ?? "";
     const installedEfforts = models?.find((choice) => choice.value === value)?.efforts;

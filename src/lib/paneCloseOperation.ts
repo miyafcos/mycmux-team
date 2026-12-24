@@ -2,16 +2,17 @@ import {
   discardArtifactDrafts, hasDirtyArtifactDrafts, pendingArtifactDiscard, type ArtifactDiscardConsent,
 } from "../stores/artifactDraftStore";
 import type { Workspace } from "../types";
+import { getCurrentSessionEpoch } from "./attachEpoch";
 import {
   trialClosePresentation,
-  agentWireTrialBoot, cancelTrialClose, confirmTrialClose, finalizeTrialClose,
+  agentWireTrialBoot, cancelTrialClose, confirmFreshTrialClose, finalizeTrialClose,
   captureTrialCloseOwners, prepareTrialClose, stoppedTrialCloseOwners, wireTabs, type TrialCloseScope,
 } from "./agentWireProduct";
 import type { PaneCloseOwner, PaneCloseTarget } from "./paneClosePreflight";
 import { preflightPaneClose } from "./paneClosePreflight";
 import { confirmPaneClose } from "./paneCloseConfirmation";
 import { beginLayoutOperation, isPreparingLayoutQuit } from "./layoutQuit";
-import { collectPaneCloseVictims } from "./paneCloseImpact";
+import { collectPaneCloseVictims, sessionsWithUnsentDrafts, type PaneCloseVictim } from "./paneCloseImpact";
 import { confirm } from "./appConfirmation";
 import { isDeclaredTab } from "./tabLifecycle";
 import { killSession } from "./ipc";
@@ -35,6 +36,10 @@ export interface PaneCloseOptions {
   commitBulkLayout?: (workspaces: Workspace[]) => void;
   /** Only bypass the tab flag. Automation cannot discard an actual draft. */
   force?: boolean;
+  /** Automatic cleanup must never close a repurposed launcher or an editor. */
+  launcherSessionId?: string;
+  /** The caller's question already said that the unsent drafts go with the tab. */
+  draftsAccepted?: boolean;
 }
 export interface PaneCloseResult {
   status: "closed" | "needs_confirmation" | "refused" | "cancelled" | "failed" | "pending";
@@ -58,6 +63,21 @@ const operations = new Map<string, CloseOperation>();
 // Keep acknowledged kills only while their tabs remain visible after a partial failure.
 const terminatedSessions = new Set<string>();
 
+// The caller may time out while killSession is still running. Only the
+// operation's own completion releases its editors, including on failure.
+function syncClosingSessions(): void {
+  const closingSessions = new Set([...operations.values()]
+    .filter(op => op.phase === "terminating")
+    .flatMap(op => op.owners.map(owner => owner.tab.sessionId)));
+  useComposerStore.setState({ closingSessions });
+}
+
+function markTerminating(op: CloseOperation): void {
+  op.phase = "terminating";
+  syncClosingSessions();
+  op.startTermination();
+}
+
 /** A reserved tab must not accept queued input while its close is in flight. */
 export function isPaneTabClosing(tabId: string): boolean {
   return [...operations.values()].some(op => op.owners.some(owner => owner.tab.id === tabId));
@@ -78,7 +98,23 @@ function readPlan(target: PaneCloseTarget, own?: CloseOperation) {
   }));
   const projectedPlan = preflightPaneClose(projected, target);
   if (!projectedPlan.ok) return projectedPlan;
-  return preflightPaneClose(useWorkspaceListStore.getState().workspaces, target);
+  const live = preflightPaneClose(useWorkspaceListStore.getState().workspaces, target);
+  const launcher = own?.options.launcherSessionId;
+  if (live.ok && launcher !== undefined) {
+    const tab = live.owners[0]?.tab;
+    if (live.owners.length !== 1 || tab?.type !== "launcher" || tab.sessionId !== launcher || isDeclaredTab(tab)) {
+      return { ok: false, reason: "missing" } as const;
+    }
+    // A second pane is not a replacement. Discount siblings reserved by another close.
+    if (projectedPlan.owners[0].pane.tabs.length < 2) return { ok: false, reason: "last" } as const;
+    const composer = useComposerStore.getState();
+    if (tab.isDirty || hasDirtyArtifactDrafts([tab.id]) || composer.draftBySession[launcher]
+      || composer.dashboardImagesBySession[launcher]?.length || composer.mentionTokensBySession[launcher]?.length
+      || composer.pendingBySession[launcher] || composer.paneSendsBySession[launcher]?.length) {
+      return { ok: false, reason: "unsaved" } as const;
+    }
+  }
+  return live;
 }
 function fingerprint(plan: Extract<ReturnType<typeof preflightPaneClose>, { ok: true }>): string {
   const metadata = usePaneMetadataStore.getState();
@@ -86,6 +122,34 @@ function fingerprint(plan: Extract<ReturnType<typeof preflightPaneClose>, { ok: 
     targets: plan.owners.map(({ workspace, pane, tab }) => [workspace.id, pane.id, tab.id, tab.sessionId, tab.type, tab.lifecycle, tab.isDirty]),
     victims: collectPaneCloseVictims(plan.panes, metadata.metadata, metadata.volatileMetadata),
   });
+}
+
+type ClosePlan = Extract<ReturnType<typeof preflightPaneClose>, { ok: true }>;
+function unsentDrafts(plan: ClosePlan): string[] {
+  return sessionsWithUnsentDrafts(plan.owners.map(owner => owner.tab.sessionId), useComposerStore.getState());
+}
+interface TrialCloseCheck { targets: string; victims: Map<string, PaneCloseVictim["reason"]> }
+/** What a trial close would stop, not what it is called (C3 R0): a rename or a new title while the
+ * dialog is open must not refuse the close the person agreed to. The default close keeps
+ * `fingerprint` as v0.90.17 had it (DESIGN-C3 section 12). */
+function trialCloseCheck(plan: ClosePlan): TrialCloseCheck {
+  const metadata = usePaneMetadataStore.getState();
+  return {
+    targets: JSON.stringify(plan.owners.map(({ workspace, pane, tab }) => [workspace.id, pane.id, tab.id, tab.sessionId, tab.type, tab.lifecycle, tab.isDirty])),
+    victims: new Map(collectPaneCloseVictims(plan.panes, metadata.metadata, metadata.volatileMetadata)
+      .map(({ sessionId, reason }) => [sessionId, reason])),
+  };
+}
+/** The close grew while the dialog was open: another tab to close, a new session to stop, or an agent
+ * that started working. An agent that finished, or a stop that is no longer needed, stops nothing the
+ * person did not agree to (C3 R0 third review D). */
+function trialCloseGrew(agreed: TrialCloseCheck, current: TrialCloseCheck): boolean {
+  if (current.targets !== agreed.targets) return true;
+  for (const [sessionId, reason] of current.victims) {
+    const before = agreed.victims.get(sessionId);
+    if (!before || (before === "agent" && reason === "working")) return true;
+  }
+  return false;
 }
 function ownsPty({ tab }: PaneCloseOwner): boolean {
   return paneKindCapabilities(tab).closeEffect === "kill" && !isDeclaredTab(tab);
@@ -127,24 +191,28 @@ async function execute(op: CloseOperation): Promise<PaneCloseResult> {
   let plan = readPlan(op.target, op);
   if (!plan.ok) return { status: "refused", reason: plan.reason };
   const approved: ArtifactDiscardConsent = new Set();
+  let draftsAccepted = op.options.draftsAccepted;
   while (true) {
     approved.clear();
     op.owners = plan.owners;
     const refusal = automationRefusal(op, plan.owners);
     if (refusal) return refusal;
     const before = fingerprint(plan);
+    const warnedDrafts = unsentDrafts(plan);
     if (op.source === "ui") {
-      if (!await confirmPaneClose(plan.panes, op.target.kind === "tab" ? "tab" : "pane", { targetKind: op.target.kind })) return { status: "cancelled" };
+      if (!await confirmPaneClose(plan.panes, op.target.kind === "tab" ? "tab" : "pane", { targetKind: op.target.kind, draftsAccepted })) return { status: "cancelled" };
       if (!await approveDocumentDiscards(plan.owners, approved)) return { status: "cancelled" };
     }
     const current = readPlan(op.target, op);
     if (!current.ok) return { status: "refused", reason: current.reason };
-    if (fingerprint(current) === before) { plan = current; break; }
+    // Only a draft that appeared while asking needs a new answer; one that was sent does not.
+    const newDraft = op.source === "ui" && unsentDrafts(current).some(id => !warnedDrafts.includes(id));
+    if (fingerprint(current) === before && !newDraft) { plan = current; break; }
+    draftsAccepted = false;
     plan = current;
   }
   op.owners = plan.owners;
-  op.phase = "terminating";
-  op.startTermination();
+  markTerminating(op);
   const sessions = [...new Set(plan.owners.filter(ownsPty).map(owner => owner.tab.sessionId))];
   const results = await Promise.allSettled(sessions.map(async sessionId => {
     if (!terminatedSessions.has(sessionId)) {
@@ -167,6 +235,10 @@ function commitStoppedLayout(
 ): PaneCloseResult {
   // No await from here through the layout commit: never remove a newly spawned
   // or moved replacement because it reused a tab/pane id while kills were pending.
+  if (op.options.launcherSessionId !== undefined) {
+    const current = readPlan(op.target, op);
+    if (!current.ok) return { status: "refused", reason: current.reason };
+  }
   const live = useWorkspaceListStore.getState().workspaces;
   const currentOwners = live.flatMap(workspace => workspace.panes.flatMap(pane => pane.tabs.map(tab => ({ workspace, pane, tab }))));
   const matched = currentOwners.filter(owner => plan.owners.some(original =>
@@ -222,12 +294,16 @@ function commitStoppedLayout(
     useUiStore.getState().setActivePaneId(nextTab?.sessionId ?? null);
   }
   for (const owner of closing) {
+    const { sessionId } = owner.tab;
+    const composer = useComposerStore.getState();
     if (ownsPty(owner)) {
-      evictTerminalCache(owner.tab.sessionId);
-      if (!preserveDraft) useComposerStore.getState().clearDraft(owner.tab.sessionId);
+      evictTerminalCache(sessionId);
+      if (!preserveDraft) composer.clearDraft(sessionId);
     }
-    usePaneMetadataStore.getState().removeMetadata(owner.tab.sessionId);
-    terminatedSessions.delete(owner.tab.sessionId);
+    // Even a Web or unstarted tab can compose an @ batch with images.
+    if (composer.dashboardImagesBySession[sessionId]) composer.setDashboardImages(sessionId, []);
+    usePaneMetadataStore.getState().removeMetadata(sessionId);
+    terminatedSessions.delete(sessionId);
   }
   if (op.toastId) useToastStore.getState().dismissToast(op.toastId);
   if (keptEdits && op.source === "ui") notifyKeptEdits();
@@ -268,27 +344,40 @@ async function executeTrial(op: CloseOperation): Promise<PaneCloseResult> {
   const refusal = automationRefusal(op, plan.owners);
   if (refusal) return refusal;
   const tabs = () => wireTabs(useWorkspaceListStore.getState().workspaces, scope);
-  const prepared = await prepareTrialClose(scope, tabs(), op.source === "cli");
+  const single = target.kind === "tab" && op.source === "ui" ? plan.owners[0]?.tab : undefined;
+  const epoch = single && getCurrentSessionEpoch(single.sessionId);
+  const prepared = await prepareTrialClose(scope, tabs(), op.source === "cli", single && (() => {
+    const current = readPlan(target, op);
+    return current.ok && current.owners.length === 1 && current.owners[0].tab === single
+      && getCurrentSessionEpoch(single.sessionId) === epoch;
+  }));
+  let active = prepared;
   let confirmed = false;
   const approved: ArtifactDiscardConsent = new Set();
   try {
-    const before = fingerprint(plan);
+    const agreed = trialCloseCheck(plan);
+    const warnedDrafts = unsentDrafts(plan);
     if (op.source === "ui") {
       const presentation = target.kind === "pane" && prepared.trialTargets?.length
         ? trialClosePresentation(prepared, useWorkspaceListStore.getState().workspaces, scope)
         : { panes: plan.panes, targetLabels: undefined };
       if (!await confirmPaneClose(presentation.panes, target.kind === "tab" ? "tab" : "pane",
-        { targetKind: target.kind, targetLabels: presentation.targetLabels })) return { status: "cancelled" };
+        { targetKind: target.kind, targetLabels: presentation.targetLabels, draftsAccepted: op.options.draftsAccepted })) return { status: "cancelled" };
       if (!await approveDocumentDiscards(plan.owners, approved)) return { status: "cancelled" };
     }
     const current = readPlan(op.target, op);
-    if (!current.ok || fingerprint(current) !== before) return { status: "refused", reason: "busy" };
+    if (!current.ok || trialCloseGrew(agreed, trialCloseCheck(current))) return { status: "refused", reason: "busy" };
+    // A draft that appeared while asking was not part of the answer.
+    if (op.source === "ui" && unsentDrafts(current).some(id => !warnedDrafts.includes(id))) return { status: "refused", reason: "busy" };
     const changed = automationRefusal(op, current.owners);
     if (changed) return changed;
-    op.phase = "terminating";
-    op.startTermination();
-    const owners = captureTrialCloseOwners(useWorkspaceListStore.getState().workspaces);
-    const receipt = await confirmTrialClose(prepared.operation, tabs());
+    markTerminating(op);
+    let owners = captureTrialCloseOwners(useWorkspaceListStore.getState().workspaces);
+    const receipt = await confirmFreshTrialClose(prepared, tabs,
+      () => prepareTrialClose(scope, tabs(), op.source === "cli"), fresh => {
+        active = fresh;
+        owners = captureTrialCloseOwners(useWorkspaceListStore.getState().workspaces);
+      });
     confirmed = true;
     const stopped = stoppedTrialCloseOwners(receipt, useWorkspaceListStore.getState().workspaces, owners);
     const complete = receipt.phase === "complete" && stopped.length === receipt.targets.length;
@@ -297,18 +386,18 @@ async function executeTrial(op: CloseOperation): Promise<PaneCloseResult> {
       ? withClosedPaneOrder(receipt.normalCloseOrder, () => commitStoppedLayout(op, { ...plan, owners: stopped }, approved, true, complete))
       : undefined;
     if (complete) {
-      await finalizeTrialClose(prepared.operation);
+      await finalizeTrialClose(active.operation);
       return next ?? { status: "closed", closedTabIds: [] };
     }
     if (terminal) {
-      await cancelTrialClose(prepared.operation);
+      await cancelTrialClose(active.operation);
       showFailure(op, false);
       return { status: "failed", closedTabIds: next?.closedTabIds, error: receipt };
     }
     showFailure(op, true);
     return { status: "pending", error: receipt };
   } finally {
-    if (!confirmed) await cancelTrialClose(prepared.operation).catch(() => {});
+    if (!confirmed) await cancelTrialClose(active.operation).catch(() => {});
   }
 }
 
@@ -337,17 +426,21 @@ async function closeTrialPaneOperation(
     return { status: "failed", error };
   } finally {
     operations.delete(key);
+    if (op.phase === "terminating") syncClosingSessions();
     finish();
   }
 }
 
 /** GUI and explicit CLI closes share the same preflight and commit-after-kill path. */
 export async function closePaneOperation(target: PaneCloseTarget, source: PaneCloseSource, options: PaneCloseOptions = {}): Promise<PaneCloseResult> {
-  if (agentWireTrialBoot()) return closeTrialPaneOperation(target, source, options);
+  const launcherCleanup = options.launcherSessionId !== undefined;
+  if (launcherCleanup && (source !== "ui" || target.kind !== "tab")) return { status: "refused", reason: "missing" };
+  if (!launcherCleanup && agentWireTrialBoot()) return closeTrialPaneOperation(target, source, options);
   if (isPreparingLayoutQuit()) return { status: "refused", reason: "busy" };
   const key = keyOf(target);
   const existing = operations.get(key);
   if (existing) {
+    if (launcherCleanup) return { status: "refused", reason: "busy" };
     // Explicit automation never waits on a GUI prompt already in progress.
     if (source === "cli" && existing.source === "ui" && existing.phase === "confirming") return { status: "refused", reason: "busy" };
     return observe(existing);
@@ -362,16 +455,27 @@ export async function closePaneOperation(target: PaneCloseTarget, source: PaneCl
   const started = new Promise<void>(resolve => { startTermination = resolve; });
   const op: CloseOperation = { target, source, options, owners: plan.owners, phase: "confirming", started, startTermination, promise: Promise.resolve({ status: "pending" }) };
   operations.set(key, op);
-  op.promise = execute(op).catch(error => {
+  const failed = (error: unknown): PaneCloseResult => {
     showFailure(op, false);
-    return { status: "failed", error } as PaneCloseResult;
-  }).finally(() => {
+    return { status: "failed", error };
+  };
+  const release = () => {
     operations.delete(key);
+    if (op.phase === "terminating") syncClosingSessions();
     finish();
-  });
+  };
+  if (launcherCleanup) {
+    // A launcher has no PTY or conversation to stop. Recheck its identity and
+    // drafts in the shared commit path and remove it before the next launch.
+    try { return commitStoppedLayout(op, plan, new Set()); }
+    catch (error) { return failed(error); }
+    finally { release(); }
+  }
+  op.promise = execute(op).catch(failed).finally(release);
   return observe(op);
 }
 
 export function resetPaneCloseOperationsForTests(): void {
   operations.clear(); terminatedSessions.clear();
+  syncClosingSessions();
 }

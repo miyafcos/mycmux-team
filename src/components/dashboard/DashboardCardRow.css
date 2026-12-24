@@ -36,7 +36,21 @@
 }
 .cmux-dash-row-agent { width: 3px; flex: 0 0 3px; border-radius: 2px; }
 .cmux-dash-row-body { display: block; flex: 1; min-width: 0; }
-.cmux-dash-row-title { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.cmux-dash-row-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: inherit;
+  cursor: inherit;
+}
+.cmux-dash-row-title:focus-visible { outline: 2px solid var(--cmux-accent); }
 .cmux-dash-row-title strong { overflow: hidden; flex: 1; color: var(--cmux-text); font-size: var(--cmux-font-size-md); font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
 .cmux-dash-row-workspace { min-width: 0; flex: 0 1 auto; max-width: 42%; overflow: hidden; border-radius: 4px; padding: 0 5px; background: var(--cmux-popover); color: var(--cmux-text-secondary); font-size: var(--cmux-font-size-xs); text-overflow: ellipsis; white-space: nowrap; }
 .cmux-dash-row-preview { display: block; margin-top: 2px; overflow: hidden; color: var(--cmux-text-tertiary); font-size: 11.5px; text-overflow: ellipsis; white-space: nowrap; }

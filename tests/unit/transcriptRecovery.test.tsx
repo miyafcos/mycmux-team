@@ -25,8 +25,8 @@ let open: () => TranscriptPage | Promise<TranscriptPage>;
 let tail: () => TranscriptPage | Promise<TranscriptPage>;
 let current: string;
 let count: number;
-function Bound() {
-  const descriptor = useArchiveDescriptor(d.ptySessionId, d.tabId);
+function Bound({ tabId = d.tabId }: { tabId?: string }) {
+  const descriptor = useArchiveDescriptor(d.ptySessionId, tabId);
   return <ArchiveTranscript compact descriptor={descriptor} />;
 }
 const advance = async (ms: number) => { await act(async () => { await vi.advanceTimersByTimeAsync(ms); }); };
@@ -66,6 +66,58 @@ it("keeps trying after the preparation deadline, pauses while hidden, and opens 
   await act(async () => root.render(<ArchiveTranscript compact descriptor={d} />));
   await advance(5000);
   expect(host.textContent).toContain("回答4");
+});
+
+it("opens the first record when every mapping takes five seconds", async () => {
+  api.mappings.mockImplementation(() => new Promise(resolve => {
+    setTimeout(() => resolve({ "demo-pty": { agent_kind: "claude", session_id: current } }), 5000);
+  }));
+  await act(async () => root.render(<Bound />));
+  await advance(5000);
+  expect(api.mappings).toHaveBeenCalledTimes(2);
+  expect(count).toBe(1);
+  expect(host.textContent).toContain("回答1");
+});
+
+it("bounds stalled mapping requests and polls again when a slot opens", async () => {
+  let finish!: (value: unknown) => void;
+  api.mappings.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }))
+    .mockImplementation(() => new Promise(() => {}));
+  await act(async () => root.render(<Bound />));
+  await advance(60_000);
+  expect(api.mappings).toHaveBeenCalledTimes(2);
+  await act(async () => finish({ "demo-pty": { agent_kind: "claude", session_id: "first" } }));
+  expect(count).toBe(1);
+  current = "second";
+  api.mappings.mockResolvedValue({ "demo-pty": { agent_kind: "claude", session_id: current } });
+  await advance(5000);
+  expect(host.textContent).toContain("回答7");
+});
+
+it.each(["changed", "missing"])("ignores a late mapping after a newer %s binding", async outcome => {
+  let finish!: (value: unknown) => void;
+  api.mappings.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+  await act(async () => root.render(<Bound />));
+  current = "second";
+  if (outcome === "missing") api.mappings.mockResolvedValueOnce({});
+  await advance(4500);
+  await act(async () => finish({ "demo-pty": { agent_kind: "claude", session_id: "first" } }));
+  expect(count).toBe(outcome === "missing" ? 0 : 1);
+  if (outcome === "changed") expect(host.textContent).toContain("回答7");
+});
+
+it.each(["pageshow", "tab change"])("ignores a mapping issued before %s while the new poll is pending", async change => {
+  let finish!: (value: unknown) => void;
+  api.mappings.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }))
+    .mockImplementationOnce(() => new Promise(() => {}));
+  await act(async () => root.render(<Bound />));
+  await act(async () => {
+    if (change === "pageshow") window.dispatchEvent(new Event("pageshow"));
+    else root.render(<Bound tabId="new-tab" />);
+  });
+  expect(api.mappings).toHaveBeenCalledTimes(2);
+  await act(async () => finish({ "demo-pty": { agent_kind: "claude", session_id: "first" } }));
+  expect(count).toBe(0);
 });
 
 it.each(["rejected", "absent"])("keeps a known binding through one %s mapping poll", async reason => {

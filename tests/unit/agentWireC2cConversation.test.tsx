@@ -253,12 +253,94 @@ it("C2CR-016 shares the selected answer between the two visible conversation sur
   }
 });
 
-it("C2CR-017 translates the native login-required code into dedicated-home guidance", () => {
-  expect(trialError("trial_login_required")).toContain("会話の表示用の保存先で Codex 公式のログイン");
+it("C2CR-017 translates the native login-required code into terminal guidance", () => {
+  expect(trialError("trial_login_required")).toBe("Codex にログインしていません。端末で codex を開いてログインしてから、もう一度試してください。");
 });
 
-it("C2I R3-001 names the account comparison results of the dedicated home", () => {
-  expect(trialError("trial_home_login_required")).toContain("会話の表示用の保存先で Codex 公式のログイン");
-  expect(trialError("trial_account_mismatch")).toContain("ログインしているアカウントが違います");
-  expect(trialError("trial_account_unverified")).toContain("既定の Codex のアカウントを確認できない");
+it("explains why a conversation from the previous Codex home cannot be continued here", () => {
+  expect(trialError("trial_legacy_codex")).toBe("前の版の mycmux で始めた会話なので、ここでは続けられません。");
+});
+
+it("C3g names the agent whose account is switching, and the other holds", () => {
+  expect(trialError("trial_account_switching_claude")).toBe("Claude のアカウントを切り替えています。終わるまで待ってください。");
+  expect(trialError(new Error("trial_account_switching_gemini"))).toBe("Gemini のアカウントを切り替えています。終わるまで待ってください。");
+  expect(trialError("trial_account_switching_grok")).toContain("Grok のアカウント");
+  expect(trialError("trial_account_switching_codex")).toContain("Codex のアカウント");
+  // Review F-05: the words name the restart and the window close too (were 更新・終了・タブを閉じる).
+  expect(trialError("trial_lifecycle_busy")).toBe("会話の表示で、更新・終了・再起動・タブやウィンドウを閉じる処理のどれかが進んでいます。終わってから、もう一度お試しください。");
+  // A draft refused while its conversation is being sent has its own words (was trial_lifecycle_busy).
+  expect(trialError("trial_conversation_sending")).toBe("送信の途中のため、書きかけの文の保存を待っています。");
+});
+
+it("C3g step 4 says how much memory is missing and how many conversations may run at once", () => {
+  // DESIGN-C3 §3.2 (C3D-016, R2-010): the number comes from Rust, so the words never disagree with it.
+  expect(trialError("trial_memory_short:93")).toBe("空きメモリが足りません (あと約 93 MB 要ります)。ほかの会話やアプリを閉じてから、もう一度お試しください。");
+  expect(trialError(new Error("trial_memory_short:1"))).toContain("あと約 1 MB 要ります");
+  expect(trialError("trial_conversation_limit_claude:2")).toBe("同時に開ける Claude と claude-codex の会話は、合わせて 2 件までです。ほかの会話を閉じてから、もう一度お試しください。");
+  expect(trialError("trial_conversation_limit_acp:2")).toBe("同時に開ける Gemini と Grok の会話は、合わせて 2 件までです。ほかの会話を閉じてから、もう一度お試しください。");
+  // Review SB2-09: every writer in use says the limit.
+  expect(trialError("trial_writers_full:8")).toBe("同時に開ける会話は 8 件までです。ほかの会話を閉じてから、もう一度お試しください。");
+});
+
+function located(sequence: string, notice: Record<string, unknown>, at: typeof ref = ref): WireNotice {
+  return { generation: at.generation, threadId: at.threadId, subscriptionId: at.subscriptionId,
+    turnId: "sample-turn", sequence, ...notice } as WireNotice;
+}
+
+it("C3g step 8 keeps the neutral rate limits, the models, the commands, an unverified version and a compaction's summary", () => {
+  let state = reconcileTrialConversation(undefined, snapshot());
+  state = applyTrialNotice(state, located("9007199254740993", { kind: "rateLimit", limits: { name: "codex",
+    windows: [{ name: "primary", usedPercent: 21, windowMinutes: "300", resetsAt: "1764900000" }] } }));
+  expect(state.rateLimits?.windows.map(window => window.usedPercent)).toEqual([21]);
+  state = applyTrialNotice(state, located("9007199254740994", { kind: "modelsAvailable", models: [
+    { id: "sample-model", name: "サンプル", efforts: ["low", "high"], defaultEffort: "high" }] }));
+  expect(state.models).toEqual([{ id: "sample-model", name: "サンプル", efforts: ["low", "high"], defaultEffort: "high" }]);
+  state = applyTrialNotice(state, located("9007199254740995", { kind: "slashCommands", commands: [
+    { name: "review", description: null, source: "skill" }, { name: "compact", description: "要約", source: "port" }] }));
+  expect(state.commands?.map(command => command.source)).toEqual(["skill", "port"]);
+  state = applyTrialNotice(state, located("9007199254740996", { kind: "versionUnverified", port: "acp", version: "0.99.0" }));
+  expect(state.unverifiedVersion).toEqual({ port: "acp", version: "0.99.0" });
+  state = applyTrialNotice(state, located("9007199254740997", { kind: "contextCompaction", itemId: "compact-1", completed: false, summary: null }));
+  state = applyTrialNotice(state, located("9007199254740998", { kind: "contextCompaction", itemId: "compact-1", completed: true, summary: "ここまでの要約" }));
+  const compactions = state.items.filter(item => item.title === "会話の要約");
+  expect(compactions).toHaveLength(1);
+  expect(compactions[0]).toMatchObject({ text: "ここまでの要約", complete: true });
+  // A later notice of another kind keeps them; a snapshot of the same subscription keeps them, another drops them.
+  state = applyTrialNotice(state, delta("9007199254740999", "続き"));
+  expect(state.models?.length).toBe(1);
+  const same = reconcileTrialConversation(state, snapshot({ sequence: "9007199254740999" }));
+  expect([same.rateLimits?.name, same.models?.length, same.commands?.length, same.unverifiedVersion?.port]).toEqual(["codex", 1, 2, "acp"]);
+  const other = reconcileTrialConversation(state, snapshot({ conversation: { ...ref, subscriptionId: "next-subscription" } }));
+  expect([other.rateLimits, other.models, other.commands, other.unverifiedVersion]).toEqual([undefined, undefined, undefined, undefined]);
+});
+
+it("C3g step 8 shows the first window of the neutral rate limits", async () => {
+  // Its own tab, thread and subscription: the earlier tests' conversation outlives the store reset.
+  const rateRef = { tabId: "rate-tab", threadId: "rate-thread", generation: "child", subscriptionId: "rate-subscription" };
+  const rateTab: AgentWireTabProjection = { ...projection, tabId: rateRef.tabId };
+  window.__MYCMUX_AGENT_WIRE_BOOT__ = { runningEnabled: true, generation: "boot" };
+  window.__MYCMUX_AGENT_WIRE_DOCUMENT__ = "fixture-proof";
+  const callbacks: ((e: { payload: WireNotice }) => void)[] = [];
+  native.listen.mockImplementation(async (_name, fn) => { callbacks.push(fn); return () => {}; });
+  native.invoke.mockImplementation(async (_name, args) => {
+    if (args.request.action === "placement") return { generation: "boot", revision: "1", tabs: [rateTab] };
+    if (args.request.action === "closedTab") return null;
+    return { ...snapshot({ conversation: rateRef }), draft: "", hasHistory: true, verifiedVersion: true };
+  });
+  const element = document.createElement("div");
+  const root = createRoot(element);
+  let stop = () => {};
+  try {
+    await act(async () => { stop = retainTrialWindow(); });
+    await act(async () => root.render(<TrialConversation tab={rateTab} />));
+    expect(element.textContent).not.toContain("利用枠");
+    act(() => callbacks[0]!({ payload: located("9007199254740993", { kind: "rateLimit", limits: { name: null, windows: [
+      { name: "primary", usedPercent: 21, windowMinutes: "300", resetsAt: null },
+      { name: "secondary", usedPercent: 64, windowMinutes: "10080", resetsAt: null }] } }, rateRef) }));
+    expect(element.textContent).toContain("Codex の利用枠 21% 使用");
+    expect(element.textContent).not.toContain("64%");
+  } finally {
+    stop();
+    await act(async () => root.unmount());
+  }
 });

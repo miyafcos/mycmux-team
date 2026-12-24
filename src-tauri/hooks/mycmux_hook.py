@@ -24,7 +24,13 @@ NON_BLOCKING_NOTIFICATION_TYPES = (
     "quota_auto_resume_fired",
     "quota_auto_resume_stale",
     "quota_auto_resume_disabled",
+    # Grok announces finished work as a notification; nothing waits for an answer.
+    "task_complete",
+    "turn_complete",
 )
+
+# Grok also runs Stop while it closes a conversation. That is not a finished reply.
+GROK_CLOSING_STOP_REASONS = ("channel_closed", "shutdown")
 
 RESUMING_PRE_TOOL_NAMES = (
     "Bash", "PowerShell", "Edit", "Write", "MultiEdit", "NotebookEdit",
@@ -68,8 +74,10 @@ def _identity(payload: dict[str, Any], provider: str, event_kind: str) -> dict[s
     )
     if provider_session_id is None:
         return None
+    # Sending the same prompt twice can give the same input, and this helper
+    # never sends an event twice. So each run is an event of its own.
     canonical = json.dumps(
-        {"provider": provider, "event_kind": event_kind, "payload": payload},
+        {"provider": provider, "event_kind": event_kind, "payload": payload, "run": [time.time_ns(), os.getpid()]},
         ensure_ascii=False,
         sort_keys=True,
         separators=(",", ":"),
@@ -162,6 +170,7 @@ def _run() -> None:
     event_kind = _argument("--event-kind")
     if provider not in {"claude", "codex", "grok"} or event_kind not in {
         "turn_active",
+        "post_tool_use",
         "session_start",
         "pre_tool_use",
         "attention_required",
@@ -181,6 +190,29 @@ def _run() -> None:
         return
     if provider == "claude" and _is_cursor_hook_payload(payload):
         return
+    notification_type = payload.get("notification_type") or payload.get("notificationType")
+    subagent = False
+    prompt_id = None
+    own_request_only = False
+    if provider == "grok":
+        # A subagent runs hooks under its own conversation id. Only its own
+        # permission prompt concerns the pane, and it must not rebind the tab.
+        subagent = _first_text(payload, "subagentType", "subagent_type") is not None
+        if subagent and not (
+            event_kind in ("post_tool_use", "cancelled")
+            or (event_kind == "attention_required" and notification_type == "permission_prompt")
+        ):
+            return
+        if event_kind == "turn_ended" and payload.get("reason") in GROK_CLOSING_STOP_REASONS:
+            return
+        # A tool result names the turn it ran in, not the latest one started.
+        if not subagent and event_kind in ("turn_active", "cancelled"):
+            prompt_id = _first_text(payload, "promptId", "prompt_id")
+    # A tool result, or a subagent's declined prompt, ends only what its own
+    # sender asked: another agent's request can still be on screen.
+    if event_kind == "post_tool_use" or (subagent and event_kind == "cancelled"):
+        own_request_only = True
+        event_kind = "turn_active"
     if event_kind == "pre_tool_use":
         tool_name = payload.get("tool_name")
         if tool_name == "AskUserQuestion":
@@ -189,14 +221,30 @@ def _run() -> None:
             event_kind = "turn_active"
         else:
             return
-    elif (
-        event_kind == "attention_required"
-        and payload.get("notification_type") in NON_BLOCKING_NOTIFICATION_TYPES
-    ):
+    elif event_kind == "attention_required" and notification_type in NON_BLOCKING_NOTIFICATION_TYPES:
         return
     body = _identity(payload, provider, event_kind)
     if body is None:
         return
+    # A permission prompt is on screen while it waits, so the screen can tell
+    # when it was answered. A question may not be, and is left to its own hook.
+    if (
+        event_kind == "attention_required"
+        and payload.get("tool_name") != "AskUserQuestion"
+        and (
+            payload.get("hook_event_name") == "PermissionRequest"
+            or notification_type == "permission_prompt"
+        )
+    ):
+        body["permission"] = True
+    if subagent:
+        # Not every event is sure to name the subagent. Its conversation id
+        # already tells subagents apart, so they all share one agent id.
+        body["agent_id"] = "grok-subagent"
+    if own_request_only:
+        body["own_request_only"] = True
+    if prompt_id is not None:
+        body["prompt_id"] = prompt_id
     if event_kind == "session_start":
         source = payload.get("source")
         if provider != "claude" or source not in ("startup", "resume", "clear", "compact", "fork"):

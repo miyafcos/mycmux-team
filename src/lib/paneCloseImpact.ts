@@ -3,6 +3,10 @@ import type { PaneMetadata, PaneVolatileMetadata } from "../stores/paneMetadataS
 import { getTabDisplayLabel } from "./tabDisplayLabel";
 import { deriveDisplayStatus } from "./notificationStatus";
 import { isDeclaredTab } from "./tabLifecycle";
+import type { useComposerStore } from "../stores/composerStore";
+
+type ComposerDrafts = Pick<ReturnType<typeof useComposerStore.getState>,
+  "draftBySession" | "dashboardImagesBySession" | "mentionTokensBySession" | "pendingBySession" | "paneSendsBySession">;
 
 export interface PaneCloseVictim {
   sessionId: string;
@@ -36,8 +40,10 @@ export function collectLiveAgentTabs(
 ): PaneCloseVictim[] {
   return panes.flatMap((pane) => pane.tabs.flatMap((tab) => {
     const metadata = metadataBySession[tab.sessionId];
-    const agentKind = metadata?.agentKind ?? tab.agentKind;
-    if (!agentKind || !deriveVictimReason(tab, metadata, volatileMetadataBySession[tab.sessionId])) return [];
+    const volatileMetadata = volatileMetadataBySession[tab.sessionId];
+    // agy has no saved agent kind; only the live observation names it.
+    const agentKind = volatileMetadata?.liveAgentKind ?? metadata?.agentKind ?? tab.agentKind;
+    if (!agentKind || !deriveVictimReason(tab, metadata, volatileMetadata)) return [];
     return [{
       sessionId: tab.sessionId,
       label: getTabDisplayLabel(tab, tab.id === pane.activeTabId, metadataBySession, volatileMetadataBySession),
@@ -54,8 +60,15 @@ function deriveVictimReason(
   if ((tab.type !== undefined && tab.type !== "terminal") || isDeclaredTab(tab)
     || volatileMetadata?.ptyAlive === false || metadata?.processIsShell === true) return null;
   if (deriveDisplayStatus(metadata, volatileMetadata) === "working") return "working";
-  if (tab.agentKind || metadata?.agentKind || metadata?.processIsShell === false) return "agent";
+  if (volatileMetadata?.liveAgentKind || tab.agentKind || metadata?.agentKind || metadata?.processIsShell === false) return "agent";
   return null;
+}
+
+/** Sessions whose reply box holds input that no file keeps, so ending them loses it. */
+export function sessionsWithUnsentDrafts(sessionIds: Iterable<string>, composer: ComposerDrafts): string[] {
+  return [...new Set(sessionIds)].filter((id) => Boolean(composer.draftBySession[id]?.trim()
+    || composer.dashboardImagesBySession[id]?.length || composer.mentionTokensBySession[id]?.length
+    || composer.pendingBySession[id] || composer.paneSendsBySession[id]?.length));
 }
 
 export function paneCloseImpactMessage(victims: readonly PaneCloseVictim[]): string {

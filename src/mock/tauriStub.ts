@@ -76,8 +76,16 @@ export async function emit(): Promise<void> {
   return undefined;
 }
 
+export async function emitTo<T>(_target: string, _event: string, _payload?: T): Promise<void> {
+  return undefined;
+}
+
 export async function homeDir(): Promise<string> {
   return "C:\\Users\\example";
+}
+
+export function isTauri(): boolean {
+  return false;
 }
 
 export function convertFileSrc(path: string): string {
@@ -100,6 +108,10 @@ const inertWindow = {
 
 export function getCurrentWindow() {
   return inertWindow;
+}
+
+export async function getAllWindows() {
+  return [inertWindow];
 }
 
 export function getCurrentWebview() {

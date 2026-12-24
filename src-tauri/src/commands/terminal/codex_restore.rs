@@ -388,9 +388,15 @@ pub(super) fn codex_restore_requested(command: &str, args: &[String], env: &Hash
         || exact_resume_id(command, args).is_some() || reason == Some("saved-codex-pane")
 }
 
-fn codex_restore_helpers(source: &str) -> &str {
-    source.split("# BEGIN CODEX RESTORE HELPERS").nth(1).unwrap()
-        .split("# END CODEX RESTORE HELPERS").next().unwrap()
+// The direct supervisor runs a resolved executable, bypassing the launcher's
+// codex function. Share its per-PTY grant request and child-only scope, so a
+// fresh fallback can establish its own identity without a saved ID or cwd scan.
+fn codex_restore_helpers(source: &str) -> String {
+    let hooks = source.split("# BEGIN CODEX RESTORE HOOKS").skip(1)
+        .map(|part| part.split_once("# END CODEX RESTORE HOOKS").unwrap().0);
+    let restore = source.split_once("# BEGIN CODEX RESTORE HELPERS").unwrap().1
+        .split_once("# END CODEX RESTORE HELPERS").unwrap().0;
+    hooks.chain(std::iter::once(restore)).collect()
 }
 
 fn shell_literal(value: &str) -> String {
@@ -421,7 +427,7 @@ pub(super) fn wrap_codex_restore(command: &str, args: &mut Vec<String>, fresh_co
         let array = |command: &str, args: &[String]| std::iter::once(command).chain(args.iter().map(String::as_str))
             .map(powershell_literal).collect::<Vec<_>>().join(", ");
         let script = format!(
-            "{}\nfunction Write-MycmuxSessionMapping {{}}\nfunction Invoke-MycmuxCommandArray {{ param([string[]]$Command) $exe=$Command[0]; $argv=@(); if ($Command.Count -gt 1) {{ $argv=$Command[1..($Command.Count-1)] }}; & $exe @argv }}\nInvoke-MycmuxCodexRestore -ResumeCommand @({}) -FreshCommand @({})",
+            "{}\nfunction Write-MycmuxSessionMapping {{}}\nfunction Invoke-MycmuxCommandArray {{ param([string[]]$Command) $exe=$Command[0]; $argv=@(); if ($Command.Count -gt 1) {{ $argv=$Command[1..($Command.Count-1)] }}; Invoke-MycmuxAgentWithHook -Provider 'codex' -Executable $exe -AgentArgs $argv }}\nInvoke-MycmuxCodexRestore -ResumeCommand @({}) -FreshCommand @({})",
             codex_restore_helpers(include_str!("../../launcher.ps1")), array(command, args), array(fresh_command, fresh_args));
         *args = vec!["-NoLogo".into(), "-NoProfile".into(), "-NoExit".into(), "-Command".into(), script];
         "powershell.exe".into()
@@ -481,6 +487,121 @@ mod codex_restore_tests {
         assert!(!invalid.contains("secret") && !invalid.contains("prompt"));
         assert!(invalid.contains("requested=<invalid>"));
         assert_eq!(powershell_literal("C:\\a'b.ps1"), "'C:\\a''b.ps1'");
+    }
+    // Execute the actual direct supervisor with no real provider, socket or profile.
+    // Two panes share the same directory; the only distinguishing evidence is
+    // the grant requested for that PTY. A missing grant must never be guessed.
+    #[test]
+    fn fix5_unstarted_codex_restore_delivers_only_its_own_pane_hook() {
+        let cwd = tempfile::tempdir().unwrap();
+        for (pane, expected) in [("pane-A", "bound-A"), ("pane-B", "bound-B"), ("no-owner", "unlinked")] {
+            let mut args = vec!["resume".into()];
+            let shell = wrap_codex_restore("Test-Codex", &mut args, "Test-Codex", &["--no-alt-screen".into()]);
+            let source = args.last().unwrap();
+            assert!(source.contains("launch.issue_hook_cap"));
+            #[cfg(windows)]
+            let mut command = {
+                let (prefix, invoke) = source.rsplit_once("\nInvoke-MycmuxCodexRestore ").unwrap();
+                let fixture = r##"
+function global:Get-MycmuxHookCapability {
+  param([string]$Provider)
+  if ($Provider -eq 'codex' -and $env:MYCMUX_PANE_SESSION_ID -ne 'no-owner') {
+    return "fixture-$env:MYCMUX_PANE_SESSION_ID"
+  }
+}
+function Write-MycmuxCodexRestoreReport { $script:MycmuxCodexReportWritten = $true }
+function Remove-MycmuxCodexRestoreMapping {}
+function Test-Codex {
+  if ($env:MYCMUX_LAUNCH_KIND -ne 'new' -or $args.Count -ne 1 -or $args[0] -ne '--no-alt-screen') { throw 'wrong launch' }
+  switch ($env:MYCMUX_HOOK_CAP) {
+    'fixture-pane-A' { Write-Output 'result=bound-A' }
+    'fixture-pane-B' { Write-Output 'result=bound-B' }
+    default { Write-Output 'result=unlinked' }
+  }
+}
+"##;
+                let mut c = std::process::Command::new(shell);
+                c.args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command"]).arg(format!(
+                    "{prefix}\n{fixture}\nInvoke-MycmuxCodexRestore {invoke}\nif ($env:MYCMUX_HOOK_CAP) {{ exit 91 }}"));
+                c
+            };
+            #[cfg(not(windows))]
+            let mut command = {
+                let (prefix, _) = source.rsplit_once("\n__mycmux_restore_codex\n").unwrap();
+                let fixture = r##"
+__mycmux_issue_hook_cap() {
+  [ "$1" = codex ] && [ "$MYCMUX_PANE_SESSION_ID" != no-owner ] && printf 'fixture-%s' "$MYCMUX_PANE_SESSION_ID"
+}
+__mycmux_codex_restore_report() { __MYCMUX_CODEX_REPORT_WRITTEN=1; }
+__mycmux_drop_codex_restore_mapping() { :; }
+__mycmux_ensure_dispatch_guard() { :; }
+Test-Codex() {
+  [ "$MYCMUX_LAUNCH_KIND" = new ] && [ "$#" = 1 ] && [ "$1" = '--no-alt-screen' ] || return 90
+  case "$MYCMUX_HOOK_CAP" in
+    fixture-pane-A) echo result=bound-A ;;
+    fixture-pane-B) echo result=bound-B ;;
+    *) echo result=unlinked ;;
+  esac
+}
+__mycmux_restore_codex
+[ -z "$MYCMUX_HOOK_CAP" ]
+"##;
+                let mut c = std::process::Command::new(shell);
+                c.arg("-c").arg(format!("{prefix}\n{fixture}"));
+                c
+            };
+            let result = command.current_dir(cwd.path()).env_remove("MYCMUX_HOOK_CAP")
+                .env_remove("MYCMUX_SESSION_ID").env_remove("MYCMUX_ACCOUNT_HOME_KIND")
+                .env("MYCMUX_RUNTIME_DIR", cwd.path()).env("MYCMUX_PANE_SESSION_ID", pane)
+                .env("MYCMUX_CODEX_RESTORE_REASON", "missing-id").output().unwrap();
+            assert!(result.status.success(), "direct supervisor failed for {pane}");
+            let stdout = String::from_utf8_lossy(&result.stdout);
+            assert_eq!(stdout.lines().filter_map(|line| line.strip_prefix("result=")).collect::<Vec<_>>(), [expected], "{pane}");
+        }
+    }
+    #[test]
+    fn fix5_two_restored_codex_panes_only_accept_their_own_hook_mapping() {
+        use crate::agent_state::{HookService, Provider};
+        use crate::commands::session_mapping::read_session_mapping_files_for_ids;
+
+        let cwd = tempfile::tempdir().unwrap();
+        let service = HookService::for_mapping_test(Some(cwd.path().to_path_buf()));
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+        let grant = |pty: &str| {
+            runtime.block_on(service.issue_capability(pty.into(), Provider::Codex, None)).unwrap().hook_cap
+        };
+        let first = grant("pane-A");
+        let second = grant("pane-B");
+        // The second tab receives an answer first. Neither tab started with an ID.
+        for (sequence, cap, conversation) in [(1, second, "reply-B"), (2, first, "reply-A")] {
+            let response = runtime.block_on(service.handle_hook(sequence, cap, "hook.observe".into(), serde_json::json!({
+                "provider": "codex", "event_kind": "turn_active", "provider_session_id": conversation,
+                "provider_turn_id": format!("turn-{sequence}"), "source_event_id": format!("source-{sequence}"),
+                "sender_pid": 1,
+            })));
+            assert!(response.ok, "{:?}", response.reason);
+            let mappings = read_session_mapping_files_for_ids(cwd.path(), ["pane-A", "pane-B", "no-owner"]);
+            assert!(!mappings.contains_key("no-owner"));
+            assert!(mappings["pane-B"].hook_confirmed);
+            assert_eq!(mappings["pane-B"].session_id, "reply-B");
+            if sequence == 1 {
+                assert!(!mappings.contains_key("pane-A"));
+            } else {
+                assert!(mappings["pane-A"].hook_confirmed);
+                assert_eq!(mappings["pane-A"].session_id, "reply-A");
+            }
+        }
+    }
+    #[test]
+    fn fix5_fresh_claude_variants_do_not_enter_the_codex_restore_supervisor() {
+        for kind in ["claude", "claude-codex"] {
+            assert!(!codex_restore_requested(kind, &[], &HashMap::new(), Some("saved-codex-pane")));
+            let fresh = HashMap::from([("MYCMUX_LAUNCH_TARGET".into(), kind.to_string())]);
+            assert!(!codex_restore_requested("powershell.exe", &["launcher.ps1".into()], &fresh, None));
+            let env = HashMap::from([("MYCMUX_RESUME".into(), kind.to_string())]);
+            assert!(!codex_restore_requested(kind, &[], &env, Some("saved-codex-pane")));
+            assert!(!codex_restore_requested("powershell.exe", &["launcher.ps1".into()], &env, Some("saved-codex-pane")));
+        }
     }
     #[test]
     fn direct_restore_uses_the_same_helpers_as_the_launcher() {

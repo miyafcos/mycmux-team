@@ -714,6 +714,14 @@ pub(crate) fn scrub_account_home_parent_env(cmd: &mut CommandBuilder, extra: Opt
     for name in aliases { cmd.env_remove(name); }
 }
 
+/// A terminal answers DECSET 1004 with these when its pane gains or loses the
+/// focus. They never reach the input line, so they are not operator input, and
+/// a click or a tab switch must not cancel a send that is under way.
+fn is_focus_report(data: &[u8]) -> bool {
+    !data.is_empty() && data.len() % 3 == 0
+        && data.chunks(3).all(|report| report == b"\x1b[I" || report == b"\x1b[O")
+}
+
 impl PtySession {
     #[allow(clippy::too_many_arguments)]
     pub fn spawn(
@@ -1313,7 +1321,9 @@ impl PtySession {
             .lock()
             .map_err(|_| "PTY_INPUT_WRITER_FAILED: input gate is poisoned".to_string())?;
         self.enqueue_input(data, None)?;
-        self.input_revision.fetch_add(1, Ordering::AcqRel);
+        if !is_focus_report(data) {
+            self.input_revision.fetch_add(1, Ordering::AcqRel);
+        }
         Ok(())
     }
 
@@ -2284,6 +2294,21 @@ mod scrollback_live_tail_tests {
         assert_eq!(ScrollbackSnapshot::from_wire(&wire).unwrap().persisted_end, None);
         wire[44..48].copy_from_slice(&4u32.to_le_bytes());
         assert!(ScrollbackSnapshot::from_wire(&wire).is_err());
+    }
+}
+
+#[cfg(test)]
+mod focus_report_tests {
+    use super::*;
+
+    #[test]
+    fn only_whole_focus_reports_leave_the_input_revision_alone() {
+        for data in ["\x1b[I", "\x1b[O", "\x1b[O\x1b[I"] {
+            assert!(is_focus_report(data.as_bytes()), "{data:?}");
+        }
+        for data in ["", "\x1b", "\x1b[", "\x1b[A", "\x1b[Ix", "x\x1b[I", "\x1b[I\r", "\x1b[I\x1b[A", "abc"] {
+            assert!(!is_focus_report(data.as_bytes()), "{data:?}");
+        }
     }
 }
 

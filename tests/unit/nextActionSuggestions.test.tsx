@@ -258,15 +258,22 @@ describe("NextActionSuggestions one-line row (N9 plan 1)", () => {
     expect(container.querySelector("button")?.textContent).toBe("提案を読む");
   });
 
-  it("uses a short wording and a compact row before suggestions are read", async () => {
+  it("offers the read button without a placeholder before suggestions are read", async () => {
     await act(async () => root.render(render("s-not-read")));
     const section = container.querySelector("[data-next-action-status='not-requested']")!;
     expect(section.className).toContain("is-balanced");
-    expect(section.querySelector("span")?.textContent).toBe(dashboardStrings.nextActionNotRequested);
-    expect(dashboardStrings.nextActionNotRequested.length).toBeLessThan("提案はまだ読み込んでいません".length);
-    expect(section.querySelector("button")?.textContent).toBe("提案を読む");
-    await act(async () => root.render(render("s-not-read", { displayState: "running" })));
-    expect(container.querySelector("[data-next-action-status='not-requested'] span")?.textContent).toBe(dashboardStrings.nextActionWaitSettle);
+    expect(section.textContent).toBe("提案を読む");
+    const button = section.querySelector("button")!;
+    expect(button.disabled).toBe(false);
+    expect(button.hasAttribute("title")).toBe(false);
+    for (const state of [{ displayState: "running" as const }, { sending: true }]) {
+      await act(async () => root.render(render("s-not-read", state)));
+      expect(section.textContent).toBe("提案を読む");
+      expect(button.disabled).toBe(true);
+      expect.soft(button.title).toBe("返答が終わると読めます");
+    }
+    await act(async () => root.render(render("s-not-read")));
+    expect(button.hasAttribute("title")).toBe(false);
   });
 
   it("keeps the failed row compact and retryable", async () => {

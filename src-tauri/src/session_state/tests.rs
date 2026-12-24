@@ -432,6 +432,104 @@ fn current_view_guard_blocks_same_session_updates_until_operation_finishes() {
 }
 
 
+/// A screen prompt and the hook requests that follow it, ingested in order.
+/// `true` marks a permission request, as the hook channel does.
+fn after_requests(events: &[(Evidence, bool)]) -> SessionView {
+    let store = SessionStateStore::with_clock(std::sync::Arc::new(|| 1_000));
+    for (evidence, permission) in events {
+        if let EvidenceSignal::Hook { attention_id, .. } = &evidence.signal {
+            store.expect_permission("session-a", attention_id.as_deref().filter(|_| *permission));
+        }
+        store.ingest("session-a", evidence.clone());
+    }
+    store.current_view("session-a").unwrap()
+}
+
+fn prompt(observed_at: u64) -> Evidence {
+    screen(observed_at, EPOCH, AttentionKind::Approval, Some("screen-prompt"), None, true, false)
+}
+
+fn prompt_gone(observed_at: u64) -> Evidence {
+    screen(observed_at, EPOCH, AttentionKind::None, None, None, true, false)
+}
+
+fn request(observed_at: u64, id: &str) -> Evidence {
+    hook(observed_at, EPOCH, AttentionKind::Input, id, "request")
+}
+
+#[test]
+fn an_answered_prompt_clears_the_hook_request_that_replaced_it() {
+    // Approved, denied and interrupted prompts all leave the screen the same way.
+    let answered = after_requests(&[
+        (prompt(10), false),
+        (request(11, "permission"), true),
+        (prompt_gone(20), false),
+    ]);
+    assert_eq!(answered.attention.kind, AttentionKind::None);
+
+    // Claude reminds of the same prompt under a new id.
+    let reminded = after_requests(&[
+        (prompt(10), false),
+        (request(11, "permission"), true),
+        (request(12, "reminder"), true),
+        (prompt_gone(20), false),
+    ]);
+    assert_eq!(reminded.attention.kind, AttentionKind::None);
+
+    // The hook can also arrive before the screen sees the prompt.
+    let hook_first = after_requests(&[
+        (request(9, "permission"), true),
+        (prompt(10), false),
+        (request(11, "reminder"), true),
+        (prompt_gone(20), false),
+    ]);
+    assert_eq!(hook_first.attention.kind, AttentionKind::None);
+}
+
+#[test]
+fn an_answered_prompt_leaves_every_other_request() {
+    let kept = |events: &[(Evidence, bool)]| {
+        let view = after_requests(events);
+        assert_eq!(view.attention.kind, AttentionKind::Input);
+        view.attention.attention_id.unwrap()
+    };
+    // The screen never saw this one.
+    assert_eq!(kept(&[(request(11, "unseen"), true), (prompt_gone(20), false)]), "unseen");
+    // A question that arrives while the prompt is still up.
+    assert_eq!(kept(&[(prompt(10), false), (request(11, "question"), false), (prompt_gone(20), false)]), "question");
+    assert_eq!(kept(&[
+        (prompt(10), false),
+        (request(11, "permission"), true),
+        (request(12, "question"), false),
+        (prompt_gone(20), false),
+    ]), "question");
+    // A request newer than the scan.
+    assert_eq!(kept(&[(prompt(10), false), (request(30, "newer"), true), (prompt_gone(20), false)]), "newer");
+    // A request made after the answered one was already cleared.
+    assert_eq!(kept(&[
+        (prompt(10), false),
+        (request(11, "permission"), true),
+        (hook_clear(12), false),
+        (request(13, "next"), true),
+        (prompt_gone(20), false),
+    ]), "next");
+    // A turn reuses one id for all its requests.
+    assert_eq!(kept(&[
+        (prompt(10), false),
+        (request(11, "turn-id"), true),
+        (prompt_gone(12), false),
+        (request(13, "turn-id"), false),
+        (prompt_gone(20), false),
+    ]), "turn-id");
+    // Replayed or partial scans answer nothing.
+    for scan in [
+        screen(20, EPOCH, AttentionKind::None, None, None, true, true),
+        screen(20, EPOCH, AttentionKind::None, None, None, false, false),
+    ] {
+        assert_eq!(kept(&[(prompt(10), false), (request(11, "permission"), true), (scan, false)]), "permission");
+    }
+}
+
 fn hook_clear(observed_at: u64) -> Evidence {
     Evidence {
         observed_at,
@@ -589,6 +687,34 @@ fn hook_clear_removes_codex_rollout_done_without_pinning_its_identity() {
     let cleared = reduce(&hook_done, &hook_clear(12));
     assert_eq!(cleared.attention.kind, AttentionKind::None);
     assert!(cleared.attention.sources.is_empty());
+}
+
+#[test]
+fn f07_aliased_done_feed_keeps_latest_hook_time_without_advancing_on_reads() {
+    let store = SessionStateStore::with_clock(std::sync::Arc::new(|| 400));
+    let session = "session-a";
+    store.ingest(session, lifecycle(1, EPOCH, Lifecycle::Alive));
+    let feed = || crate::status_feed::FeedSession::from(&store.snapshot(Some(session)).sessions[0]);
+    let first = hook(100, EPOCH, AttentionKind::Done, "done-1", "Turn ended");
+    store.ingest_with_turn(session, first.clone(), Some(false));
+    assert_eq!(feed().status.attention.observed_at, 100);
+
+    // A duplicate and a new monitor sample do not complete the next response.
+    store.ingest_with_turn(session, first, Some(false));
+    store.ingest(session, Evidence::monitor_status(250, EPOCH, MonitorStatus::Working, None));
+    let sampled = feed();
+    assert_eq!(sampled.status.attention.observed_at, 100);
+    assert_eq!(sampled.status.last_monitor_at, 250);
+
+    // A tool-free response has no intervening TurnActive hook.
+    let second = hook(300, EPOCH, AttentionKind::Done, "done-2", "Turn ended");
+    store.ingest_with_turn(session, second, Some(false));
+    let done = feed();
+    assert!(done.session_revision > sampled.session_revision);
+    assert_eq!(done.status.attention.attention_id.as_deref(), Some("done-1"));
+    assert_eq!(done.status.attention.state_since, 100);
+    assert_eq!(done.status.attention.observed_at, 300);
+    assert_eq!(done.status.ui_state, UiSessionState::Done);
 }
 
 #[test]

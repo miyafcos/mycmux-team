@@ -213,6 +213,9 @@ fn select_ordered(
             }
         }
         if codex {
+            if string_at(&text, "originator", 0).as_deref() == Some("mycmux") {
+                continue;
+            }
             let Some(folder) = string_at(&text, "cwd", 0) else {
                 continue;
             };

@@ -452,7 +452,25 @@ fn config_text(provider: CliProvider, source: &str, local: &str) -> Result<Strin
                 let mut rendered = String::new();
                 emit_table(table, local, &["projects".into(), name.into()], false, &mut rendered)?;
                 output.push_str(&rendered);
-                preserved.push((name.to_string(), rendered));
+                preserved.push((vec!["projects".into(), name.to_string()], rendered));
+            }
+        }
+        // Keep the hook approvals the user gave inside this home. The source wins
+        // per key, and nothing is re-keyed: mycmux never approves for Codex.
+        let inline = |item: Option<&toml_edit::Item>| item.is_some_and(|item| item.as_inline_table().is_some());
+        let theirs = document.get("hooks").and_then(|hooks| hooks.get("state"));
+        // A header cannot extend an inline table; do not block the launch on it.
+        if !inline(document.get("hooks")) && !inline(theirs) {
+            if let Some(state) = local_doc.get("hooks").and_then(|hooks| hooks.get("state")).and_then(|state| state.as_table_like()) {
+                for (name, entry) in state.iter() {
+                    if theirs.and_then(|state| state.get(name)).is_some() { continue; }
+                    let Some(table) = entry.as_table_like() else { continue; };
+                    let path = vec!["hooks".into(), "state".into(), name.to_string()];
+                    let mut rendered = String::new();
+                    emit_table(table, local, &path, false, &mut rendered)?;
+                    output.push_str(&rendered);
+                    preserved.push((path, rendered));
+                }
             }
         }
     }
@@ -460,10 +478,10 @@ fn config_text(provider: CliProvider, source: &str, local: &str) -> Result<Strin
     if provider == CliProvider::Codex {
         if checked.get("cli_auth_credentials_store").and_then(|i| i.as_str()) != Some("file")
             || checked.get("sqlite_home").is_some() || checked.get("log_dir").is_some() { return Err(ERR_HOME_ISOLATION_UNAVAILABLE.into()); }
-        for (name, expected) in preserved {
-            let table = checked.get("projects").and_then(|p| p.get(&name)).and_then(|i| i.as_table_like()).ok_or_else(|| ERR_HOME_ISOLATION_UNAVAILABLE.to_string())?;
+        for (path, expected) in preserved {
+            let table = path.iter().try_fold(checked.as_item(), |item, key| item.get(key.as_str())).and_then(|i| i.as_table_like()).ok_or_else(|| ERR_HOME_ISOLATION_UNAVAILABLE.to_string())?;
             let mut rendered = String::new();
-            emit_table(table, &output, &["projects".into(), name], false, &mut rendered)?;
+            emit_table(table, &output, &path, false, &mut rendered)?;
             if rendered != expected { return Err(ERR_HOME_ISOLATION_UNAVAILABLE.into()); }
         }
     }

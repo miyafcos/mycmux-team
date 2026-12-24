@@ -9,6 +9,8 @@ import { buildWorkspaceRecord, normalizeWorkspaceLayout } from "../../src/stores
 import { structuralUndoSignature } from "./helpers/groupingTestEntrypoint";
 import { persistentLayoutSignature } from "../../src/lib/persistentLayoutProjection";
 import { resolvePaneIdentities } from "../../src/lib/paneIdentity";
+import { isRecordlessTab } from "../../src/lib/autoNameEvidence";
+import { usePaneMetadataStore } from "../../src/stores/paneMetadataStore";
 import { holdRestoredNames, isPaneNameHeld, isWorkspaceNameHeld, clearNamingHolds, useAutoNameRuntimeStore } from "../../src/stores/autoNameRuntimeStore";
 
 // vi.mock is hoisted to the top of the file, so it replaces the terminal
@@ -281,4 +283,19 @@ it("K4 workspace support: reset and prune remove only the selected workspace sup
     expect(policy.candidate(other, retained)).toBeNull(); now = 330_000;
     expect.soft(policy.candidate(other, retained), reset + " other").toBe("解説スライド制作");
   }
+});
+
+it("keeps the name when no tab of the workspace can ever be read", () => {
+  const agy = [tab("a1", { agentKind: "antigravity" }), tab("a2", { agentKind: "antigravity" })];
+  const unreadable = (value: PaneTab) => value.agentKind === "antigravity";
+  expect(aggregateWorkspaceName(workspace(agy), new Map(), namingBinding, unreadable).name).toBeNull();
+  const mixed = [tab("known"), tab("a1", { agentKind: "antigravity" })];
+  expect(aggregateWorkspaceName(workspace(mixed), meanings(mixed, ["解説スライドを作る"]), namingBinding, unreadable).name)
+    .toBe("解説スライド制作・ほか1");
+  usePaneMetadataStore.setState({ volatileMetadata: { "pty-t": { liveAgentKind: "antigravity" } } });
+  expect(isRecordlessTab(tab("t"))).toBe(true);
+  usePaneMetadataStore.setState({ volatileMetadata: { "pty-t": { liveAgentKind: null } } });
+  expect(isRecordlessTab(tab("t", { agentKind: undefined, commandArgv: ["launcher"], launchEnv: { MYCMUX_LAUNCH_TARGET: "agy" } }))).toBe(true);
+  expect(isRecordlessTab(tab("t"))).toBe(false);
+  usePaneMetadataStore.setState({ volatileMetadata: {} });
 });

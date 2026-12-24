@@ -1,3 +1,4 @@
+import { useComposerStore } from "../../src/stores/composerStore";
 import { ChatTranscript } from "../../src/components/dashboard/ChatTranscript";
 import { dashboardName } from "../helpers/dashboardA11y";
 import { dashboardText } from "../helpers/dashboardA11y";
@@ -18,6 +19,82 @@ beforeEach(()=>{vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT",true);host=document.cre
 afterEach(async()=>{await act(async()=>root.unmount());reader?.dispose();reader=null;host.remove();vi.unstubAllGlobals();});
 async function render(){await act(async()=>{root.render(<ArchiveTranscript descriptor={descriptor}/>);await new Promise(r=>setTimeout(r,10));});}
 describe("shared read-only archive view",()=>{
+  it.each(["latest", "sent", "echo"] as const)("keeps a reading column current without moving it until %s", async action => {
+    vi.useFakeTimers();
+    const codex = { ...descriptor, expectedAgentKind: "codex" as const, ptySessionId: "column-" + action };
+    const session = codex.ptySessionId;
+    let end = 14;
+    const batch = (from: number) => ({ ...page(from, end), snapshotEnd: String(end * 10),
+      newerCursor: "tail-" + end, latestCursor: "latest-" + end });
+    mocks.invoke.mockImplementation(async (command: string, args: { afterCursor: string }) => {
+      if (command === "open_transcript_history" || command === "read_transcript_history_page") return batch(2);
+      if (command === "refresh_transcript_history_tail") return batch(Number(args.afterCursor.split("-")[1]));
+      return { hasNewBytes: true };
+    });
+    const composer = useComposerStore.getState();
+    try {
+      reader = new TranscriptHistoryReader(codex);
+      await act(async () => root.render(<ChatTranscript compact events={[]} sessionId={session} archiveDescriptor={codex} archiveReader={reader!} />));
+      await act(async () => vi.advanceTimersByTimeAsync(5));
+      const log = host.querySelector<HTMLElement>("[role=log]")!;
+      const extent = () => reader!.snapshot.items.length * 80;
+      let top = extent() - 240;
+      Object.defineProperties(log, {
+        clientHeight: { configurable: true, value: 240 },
+        scrollHeight: { configurable: true, get: extent },
+        scrollTop: { configurable: true, get: () => top, set: (y: number) => { top = Math.min(y, extent() - 240); } },
+      });
+      await act(async () => {
+        log.dispatchEvent(new WheelEvent("wheel", { deltaY: -300, bubbles: true }));
+        log.scrollTop = 240;
+        log.dispatchEvent(new Event("scroll"));
+      });
+      expect(reader.snapshot.following).toBe(false);
+      end++;
+      await act(async () => vi.advanceTimersByTimeAsync(3100));
+      expect(log.scrollTop).toBe(240);
+      expect(reader.snapshot.newTail).toBe(true);
+      expect(host.textContent).toContain("新しい返答");
+      if (action === "latest") {
+        expect(reader.snapshot.items.map(row => row.text)).toEqual(page(2, 15).items.map(row => row.text));
+        expect(log.scrollHeight).toBe(1040);
+        for (let n = 0; n < 19; n++) {
+          end++;
+          await act(async () => vi.advanceTimersByTimeAsync(1500));
+          expect(log.scrollTop).toBe(240);
+        }
+        expect(reader.snapshot.items.map(row => row.text)).toEqual(page(2, end).items.map(row => row.text));
+        expect(log.scrollHeight).toBe(2560);
+        expect(reader.snapshot.newerCursor).toBe("tail-34");
+        expect(reader.snapshot.newTail).toBe(true);
+        await act(async () => host.querySelector<HTMLButtonElement>(".cmux-dashboard-chat-latest button")!.click());
+      } else {
+        await act(async () => {
+          const failed = composer.addDashboardOptimisticMessage(session, "failed");
+          composer.setDashboardOptimisticMessageState(session, failed, "failed");
+          const other = composer.addDashboardOptimisticMessage("different", "other");
+          composer.setDashboardOptimisticMessageState("different", other, "sent");
+        });
+        expect(log.scrollTop).toBe(240);
+        await act(async () => {
+          const id = composer.addDashboardOptimisticMessage(session, "my text");
+          if (action === "sent") composer.setDashboardOptimisticMessageState(session, id, "sent");
+          else composer.collapseDashboardOptimisticMessages(session, [{ text: "my text", occurredAt: Date.now() }]);
+        });
+      }
+      expect(reader.snapshot.following).toBe(true);
+      expect(reader.snapshot.newTail).toBe(false);
+      expect(log.scrollTop).toBe(log.scrollHeight - log.clientHeight);
+      end++;
+      await act(async () => vi.advanceTimersByTimeAsync(1600));
+      expect(reader.snapshot.items.at(-1)?.text).toBe("paragraph " + (end - 1));
+      expect(log.scrollTop).toBe(log.scrollHeight - log.clientHeight);
+    } finally {
+      vi.useRealTimers();
+      useComposerStore.setState({ dashboardOptimisticMessagesBySession: {}, dashboardSentAtBySession: {}, dashboardEchoesBySession: {} });
+    }
+  });
+
   it("extends only a dashboard history on an upward gesture, once per pending page", async () => {
     let finish!: (page: TranscriptPage) => void;
     const pending = new Promise<TranscriptPage>(resolve => { finish = resolve; });
@@ -225,7 +302,7 @@ describe("shared read-only archive view",()=>{
     p.items[0] = { ...p.items[0], kind: "diagnostic", text: "raw diagnostic" };
     mocks.invoke.mockImplementation(async command => command === "open_transcript_history" ? p : null);
     await act(async () => root.render(<ArchiveTranscript compact descriptor={descriptor} />));
-    expect(dashboardText(host)).toContain("この範囲には表示できる会話本文がありません");
+    expect(dashboardText(host)).not.toContain("この範囲には表示できる会話本文がありません");
     expect(dashboardText(host)).not.toContain("記録の詳細");
     expect(host.querySelectorAll(".cmux-dashboard-chat-navigation button")).toHaveLength(3);
   });
@@ -337,6 +414,8 @@ describe("shared read-only archive view",()=>{
   it("R11 preserves the empty-state marker for a successfully read empty archive",async()=>{
     mocks.invoke.mockImplementation(async(c:string)=>c==="open_transcript_history"?page(0,0):null);
     await render();expect(host.querySelector<HTMLElement>("[data-dashboard-chat-empty]")?.dataset.dashboardChatEmpty).toBe("empty");
+    expect(host.querySelector("[data-dashboard-chat-empty]")?.textContent).toBe("");
+    expect(host.textContent).not.toContain("指示はまだありません");
   });
 
   it("shows one preparation status while a dashboard mapping is not ready, with a deadline", async () => {
@@ -345,7 +424,8 @@ describe("shared read-only archive view",()=>{
       await act(async () => root.render(<ArchiveTranscript descriptor={null} compact preparationDeadline={Date.now() + 30_000} />));
       const empty = host.querySelector<HTMLElement>("[data-dashboard-chat-empty]")!;
       expect(empty.dataset.dashboardChatEmpty).toBe("loading");
-      expect(empty.textContent).toBe("会話を準備しています…");
+      expect(empty.textContent).toBe("");
+      expect(empty.getAttribute("aria-busy")).toBe("true");
       expect(host.querySelectorAll("[role=status]")).toHaveLength(1);
       expect(host.textContent).not.toContain("読み込めていません");
       await act(async () => vi.advanceTimersByTimeAsync(30_000));
@@ -366,7 +446,8 @@ describe("shared read-only archive view",()=>{
     });
     try {
       await act(async () => root.render(<ArchiveTranscript descriptor={descriptor} compact preparationDeadline={Date.now() + 30_000} />));
-      expect(host.textContent).toContain("会話を準備しています…");
+      expect(host.textContent).not.toContain("会話を準備しています…");
+      expect(host.querySelector("[data-dashboard-chat-empty=loading] svg")).not.toBeNull();
       expect(host.querySelector(".cmux-archive-notice")).toBeNull();
       expect([...host.querySelectorAll("button")].some(button => button.getAttribute("aria-label") === "もう一度開く")).toBe(false);
       await act(async () => vi.advanceTimersByTimeAsync(1500));

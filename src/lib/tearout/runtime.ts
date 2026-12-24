@@ -1,4 +1,5 @@
-import { hasDirtyArtifactDrafts, unsavedMoveNotice } from "../../stores/artifactDraftStore";
+import { captureTearoutPetHistory, planTearoutPet } from "./pets";
+import { refuseDockWithDrafts } from "./dockDrafts";
 import { invoke } from "@tauri-apps/api/core";
 import { emit, emitTo, listen } from "@tauri-apps/api/event";
 import { flushSync } from "react-dom";
@@ -107,6 +108,7 @@ const receipts = new Map<string, (receipt: Receipt) => void>();
 interface Incoming { delivery: Delivery; before: Workspace[]; revoked: boolean; workspace: string | null; session: string | null;
   zoom: string | null; remembered: Record<string, string>; settled: Promise<void>; settle: () => void; addedIds: Set<string>;
   failed: boolean; cancel: () => void; receiving: boolean; finalized: boolean; notices: Set<string>;
+  restorePetHistory?: () => void;
   finishComposerSends?: (committed: boolean) => void }
 const incoming = new Map<string, Incoming>();
 let incomingCheckTimer: number | null = null;
@@ -359,6 +361,7 @@ function removeReceived(entry: Incoming): void {
   });
   flushSync(() => {
     list._replaceWorkspaces(next);
+    entry.restorePetHistory?.();
     if (entry.workspace && next.some((workspace) => workspace.id === entry.workspace)) list.setActiveWorkspace(entry.workspace);
     else useWorkspaceListStore.setState({ activeWorkspaceId: next[0]?.id ?? null });
     useUiStore.getState().setActivePaneId(entry.session);
@@ -487,9 +490,8 @@ async function receive(delivery: Delivery & { receiverCreationId?: string }): Pr
         const pending = new Set(delivery.pendingPresendPauses);
         for (const id of sessions(delivery.configs)) adoptPresendPause(id, pending.has(id));
       }
-      const configs = delivery.placement?.kind === "workspace"
-        ? delivery.configs.map((config) => ({ ...config, detached: false, detached_from: null })) : delivery.configs;
-      restoreWorkspaceConfigs(configs, {
+      entry.restorePetHistory = captureTearoutPetHistory(entry.before);
+      restoreWorkspaceConfigs(delivery.configs, {
         dockDetached: Boolean(delivery.placement),
         placementByWorkspaceId: delivery.placement ? Object.fromEntries(delivery.configs.map((config) => [config.id, delivery.placement!])) : {},
       });
@@ -825,9 +827,8 @@ async function dockOutgoing(request: DockRequest): Promise<void> {
     await refuseOutgoingDock(request);
     return;
   }
-  if (hasDirtyArtifactDrafts()) {
+  if (refuseDockWithDrafts()) {
     finishLayout();
-    useToastStore.getState().pushToast(unsavedMoveNotice, "warning");
     await emitTo(request.requester, RECEIPT, { token: request.token, ok: false, error: "unsaved",
       refusal: { kind: "unsaved", pre_ownership: true, source: windowLabel(), deliveryToken: request.deliveryToken } } satisfies Receipt);
     return;
@@ -876,10 +877,7 @@ async function dockOutgoing(request: DockRequest): Promise<void> {
     stage("phase_shown");
     await invoke("tearout_phase", { id, phase: "committed" });
     stage("phase_committed");
-    if (hasDirtyArtifactDrafts()) {
-      useToastStore.getState().pushToast(unsavedMoveNotice, "warning");
-      throw new Error("unsaved");
-    }
+    if (refuseDockWithDrafts()) throw new Error("unsaved");
     removed = true;
     flushSync(() => {
       useWorkspaceListStore.getState()._replaceWorkspaces([]);
@@ -894,6 +892,9 @@ async function dockOutgoing(request: DockRequest): Promise<void> {
       { requester: request.requester, details }, undefined, sendTransfer.drafts());
     await invoke("tearout_phase", { id, phase: "received" });
     await invoke("tearout_phase", { id, phase: "cleaned" });
+    // A late edit can still arrive while waiting for the receiver. The
+    // original tabs are no longer mounted, but the transfer can be revoked.
+    if (refuseDockWithDrafts(before)) throw new Error("unsaved");
     const selfRequested = request.requester === windowLabel();
     await invoke("tearout_retire", { label: windowLabel(), receiptLabel: request.requester,
       receiptToken: request.token, transferId: id,
@@ -934,7 +935,9 @@ async function dockOutgoing(request: DockRequest): Promise<void> {
         const alive = await Promise.all(liveSessions.map(isSessionAlive));
         if (!alive.every(Boolean)) throw new TransferFailure("tearout_restore_session_not_alive", liveSessions.filter((_, index) => !alive[index]));
         await adapter!.publish();
-        recoveryFinished(name, location, reasonOf(error), undefined, () => visitTearoutLocation(before[0]?.id ?? "", selection.session));
+        if (reasonOf(error) !== "unsaved") {
+          recoveryFinished(name, location, reasonOf(error), undefined, () => visitTearoutLocation(before[0]?.id ?? "", selection.session));
+        }
       } catch (restoreError) {
         recoveryError = restoreError;
         const failed = (retryError: unknown): void => recoveryFailed(name, location, reasonOf(retryError), () => {
@@ -1352,7 +1355,7 @@ export async function regrabTearoutWindow(record?: TearoutRecord, onEnd?: (sampl
       }
       const unconfirmed = error instanceof TransferFailure && error.recoveryFailed;
       record!.failure(reasonOf(error), unconfirmed ? "restoring" : stage, unconfirmed && error instanceof TransferFailure ? error.sessionIds : [], unconfirmed ? stage : undefined);
-      if (!unconfirmed) recoveryFinished(name, location, reasonOf(error), undefined, visit);
+      if (!unconfirmed && reason !== "unsaved") recoveryFinished(name, location, reason, undefined, visit);
       await record!.finish(unconfirmed ? "restore_failed" : "failed_restored", null, unconfirmed ? false : undefined)
         .catch(logError => console.warn("[tearout] log failed", logError));
     }).finally(() => {
@@ -1450,6 +1453,7 @@ export async function performNativePaneMove(
   const selectedSession = movedTabs.find(tab => tab.sessionId === sourceSelection.session)?.sessionId
     ?? movedTabs.find(tab => tab.sessionId === sourceSelection.lastActive)?.sessionId ?? movedTabs[0].sessionId;
   const carriesWorkspace = item.kind === "workspace" || (source.panes.length === 1 && movedTabs.length === pane.tabs.length);
+  const splitPet = carriesWorkspace ? undefined : planTearoutPet();
   const transfer = carriesWorkspace ? source : item.kind === "pane"
     ? { ...source, id: crypto.randomUUID(), panes: [pane], splitColumns: [[pane.id]],
       columnWidths: [1], rowHeightsPerCol: [[1]], columnDividerPins: [], rowDividerPinsPerCol: [[]] }
@@ -1459,10 +1463,14 @@ export async function performNativePaneMove(
     .find(element => element.dataset.dndPaneId === pane.id && element.dataset.dndWorkspaceId === source.id);
   const logicalExtent = sourceLogicalExtent(item.kind, sourceElement?.getBoundingClientRect() ?? null,
     { width: window.innerWidth, height: window.innerHeight });
-  const serialized = adapter.serialize(transfer);
+  const serialized = adapter.serialize(splitPet ? { ...transfer, pet: splitPet.petId } : transfer);
   const origin = item.kind === "tab" ? detachedOriginForDrag(source, item) : undefined;
+  // A split pane uses the ordinary window shell. Its first tab records the
+  // source workspace without opting into automatic single-tab docking.
+  const paneOrigin = item.kind === "pane" && !carriesWorkspace
+    ? detachedOriginForDrag(source, { kind: "tab", paneId: pane.id, tabId: movedTabs[0].id }) : null;
   const config = item.kind === "tab" ? origin && detachedWorkspaceConfig(serialized, origin)
-    : { ...serialized, detached: false, detached_from: null };
+    : { ...serialized, detached: false, detached_from: paneOrigin };
   if (!config) throw new Error("tearout_config_invalid");
   record ??= new TearoutRecord(request.operationId, item.kind === "tab" ? item.tabId : item.kind === "pane" ? pane.id : source.id,
     windowLabel(), Date.now(), item.kind === "tab" ? "pane" : item.kind === "pane" ? "tab" : "workspace", movedTabs.length);
@@ -1486,6 +1494,7 @@ export async function performNativePaneMove(
   let removed = false;
   let prepared = false;
   let refusedBeforeOwnership = false;
+  let restorePetHistory: (() => void) | undefined;
   let spareTaken = false;
   let rolledBack = false;
   let transferFailed = false;
@@ -1557,6 +1566,7 @@ export async function performNativePaneMove(
             const macRemembered = isMacTearoutPlatform() ? { ...list.lastActivePaneByWorkspace } : null;
             list._replaceWorkspaces(item.kind === "tab" ? restoreTearoutSource(list.workspaces, source, tab!.id, sourceIndex)
               : restoreTearoutGroup(list.workspaces, source, movedPanes.map(pane => pane.id), sourceIndex));
+            restorePetHistory?.();
             if (sourceSelection.workspace) list.setActiveWorkspace(sourceSelection.workspace);
             useUiStore.getState().setActivePaneId(sourceSelection.session);
             useUiStore.getState().setZoomedPaneId(sourceSelection.zoom);
@@ -1622,6 +1632,7 @@ export async function performNativePaneMove(
         await published;
         await invoke("tearout_settle", { label });
         await invoke("tearout_finalize", { id, token: deliveryToken });
+        splitPet?.commit();
         sendTransfer?.finish(true);
         sendTransfer = undefined;
         for (const tab of movedTabs) clearPresendAttempts(tab.sessionId);
@@ -1674,6 +1685,7 @@ export async function performNativePaneMove(
     flushSync(() => {
       removed = true;
       const list = useWorkspaceListStore.getState();
+      if (carriesWorkspace) restorePetHistory = captureTearoutPetHistory(list.workspaces);
       if (item.kind === "tab") {
         const withoutLast = removeTearoutTab(source.id, pane.id, tab!.id, list.workspaces);
         if (withoutLast) {

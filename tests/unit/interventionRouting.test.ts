@@ -169,6 +169,12 @@ describe("runIntervention", () => {
     useLiveBriefStore.getState().reset();
   });
 
+  it("says why an unproven conversation was not answered", async () => {
+    const { interventionResultText } = await import("../../src/components/dashboard/interventionRouting");
+    expect(interventionResultText({ type: "rejectedBeforeWrite", reason: "agent_identity" }))
+      .toBe("送っていません: このタブの会話を確かめられません。端末で答えてください");
+  });
+
   it("never writes when the prompt identity is missing", async () => {
     const result = await runIntervention(brief({ promptEventId: null }), { type: "choose", optionId: "yes" });
     expect(result).toEqual({ type: "rejectedBeforeWrite", reason: "target_missing" });

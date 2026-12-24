@@ -4,7 +4,7 @@ import { act, createElement } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { useToastStore } from "../../src/stores/toastStore";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 const orderingMocks = vi.hoisted(() => ({
   claimLeader: vi.fn(),
@@ -193,6 +193,8 @@ async function flushMicrotasks(iterations = 20): Promise<void> {
 }
 
 describe("SocketListener persistent write ordering", () => {
+  // What the next mount loads from disk.
+  let startupWorkspaces: unknown[] = [];
   let host: HTMLDivElement | null = null;
   let root: Root | null = null;
   const originalWorkspaceState = useWorkspaceListStore.getState();
@@ -213,7 +215,7 @@ describe("SocketListener persistent write ordering", () => {
       supported: true,
       data: {
         schema_version: 1,
-        workspaces: [],
+        workspaces: startupWorkspaces,
         settings: {
           font_size: 14,
           line_height: 1.2,
@@ -257,6 +259,25 @@ describe("SocketListener persistent write ordering", () => {
     host = null;
     vi.restoreAllMocks();
     vi.useRealTimers();
+  });
+
+  describe("an agy tab in the loaded layout", () => {
+    beforeAll(() => {
+      startupWorkspaces = [{
+        id: "workspace-agy", name: "agy", grid_template_id: "single", created_at: 1,
+        panes: [{ pane_id: "pane-agy", agent_id: "shell-starter", tabs: [{
+          tab_id: "tab-agy", session_id: "session-agy", agent_id: "shell-starter",
+          type: "terminal", last_process: "agy",
+        }] }],
+      }];
+    });
+    afterAll(() => { startupWorkspaces = []; });
+
+    it("says once that the conversation is not resumed and how to continue it", () => {
+      const notices = useToastStore.getState().toasts.filter(({ message }) => message.includes("agy --continue"));
+      expect(notices).toHaveLength(1);
+      expect(notices[0].message).toContain("1 件あります (agy / 端末)");
+    });
   });
 
   it("shows a profile-only restore failure and preserves the saved Claude identity", async () => {

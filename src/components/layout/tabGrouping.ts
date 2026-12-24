@@ -502,7 +502,11 @@ export async function scanGroupingContext(
           const metadata = source.metadata[tab.sessionId];
           const process = source.processMetadata[tab.sessionId];
           const nativeConversationKind = normalizeDisplayAgentKind(process?.agent_kind);
-          const nativeKind = normalizeDisplayAgentKind(process?.live_agent_kind) ?? nativeConversationKind;
+          // A trusted claude-codex conversation observed as claude is still claude-codex,
+          // as in applyPtyMetadata; the naming binding check compares against that.
+          const liveKind = normalizeDisplayAgentKind(process?.live_agent_kind);
+          const nativeKind = process?.agent_session_trusted === true && nativeConversationKind === "claude-codex" && liveKind === "claude"
+            ? nativeConversationKind : liveKind ?? nativeConversationKind;
           const storedKind = normalizeDisplayAgentKind(metadata?.agentKind);
           const tabKind = resolveDisplayAgentKind(tab.agentKind, tab.commandArgv, tab.launchEnv?.MYCMUX_LAUNCH_TARGET)
             ?? normalizeDisplayAgentKind(tab.launchEnv?.MYCMUX_AGENT_KIND ?? tab.launchEnv?.MYCMUX_RESUME);

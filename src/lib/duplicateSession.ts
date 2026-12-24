@@ -2,6 +2,7 @@ import type { AgentSessionKind } from "../types";
 import type { PaneMetadata } from "../stores/paneMetadataStore";
 import type { DuplicateAgentSessionResult } from "./ipc";
 import { agentIdForSessionKind } from "./agentSessionConfig";
+import { grokForkArgv } from "./grokFork";
 import { liveHandoffLaunchSpecEnv } from "./handoffLaunchSpec";
 
 export interface DuplicateSessionSource {
@@ -46,6 +47,20 @@ export function buildClonedDuplicateSessionPaneOptions(
     cwd: clone.resolved_cwd,
     agentKind: clone.agent_kind,
     agentSessionId: clone.new_session_id,
+  };
+}
+
+/**
+ * No agentSessionId here: the tab runs the fork command, and a saved id would
+ * ask for a conversation that has no record yet.
+ */
+export function buildGrokForkPaneOptions(source: DuplicateSessionSource, newSessionId: string) {
+  return {
+    agentId: "grok" as const,
+    label: source.label,
+    cwd: source.cwd,
+    agentKind: "grok" as const,
+    commandArgv: grokForkArgv(source.agentSessionId, newSessionId),
   };
 }
 

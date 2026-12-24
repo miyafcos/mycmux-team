@@ -8,6 +8,7 @@ mod adapter;
 mod display_records;
 pub(crate) use display_records::init_display_records;
 mod archive_images;
+pub(crate) mod world_state;
 pub(crate) mod archive_projection;
 pub(crate) mod archive_scan;
 pub(crate) mod archive;
@@ -63,6 +64,9 @@ const EVENT_NAME: &str = "livebrief://update";
 const MAX_BOOTSTRAP_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_LINE_BYTES: usize = 1024 * 1024;
 const RING_CAPACITY: usize = 200;
+/// A message folded from Grok's chunks stops growing here.
+const MAX_FOLDED_BYTES: usize = 256 * 1024;
+const FOLD_OMITTED: &str = "\n（長いため途中までです。続きは端末で確認してください）";
 const DEFAULT_EVENT_LIMIT: usize = 50;
 const MIN_EVENT_LIMIT: usize = 8;
 /// Turn-mark restore only ever needs the prompts that can still be on screen,
@@ -160,6 +164,9 @@ pub struct LiveSessionEvents {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub read_observation: Option<LiveReadObservation>,
     pub events: Vec<SemanticEventEnvelope>,
+    /// The conversation has records before the first event returned here.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub older_omitted: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     presend_reply_source: Option<crate::ai::presend::PresendReplySource>,
 }
@@ -805,6 +812,7 @@ impl LiveBriefService {
                             service_epoch: snapshot.brief.service_epoch.clone(),
                         }),
                     events: snapshot.events.iter().skip(skip).cloned().collect(),
+                    older_omitted: skip > 0 || snapshot.adapter.history_omitted(),
                     presend_reply_source: (include_source && presend_snapshot_recent(&state))
                         .then(|| self.verified_presend_reply_source(&state, pty_session_id)).flatten(),
                 })
@@ -920,10 +928,32 @@ fn session_identity_changed(previous: &LiveBinding, next: &LiveBinding) -> bool 
         || previous.pty_generation != next.pty_generation
 }
 
-fn keep_last_picture(previous: Option<&SessionSnapshot>, next: SessionSnapshot) -> SessionSnapshot {
+fn waiting_for_claude_record(brief: &LiveSessionBrief) -> bool {
+    matches!(brief.binding.agent_kind.as_str(), "claude" | "claude-codex")
+        && !brief.binding.agent_session_id.is_empty()
+        && brief.telemetry_health == "unavailable"
+        && brief.telemetry_detail.as_deref() == Some("recordNotFound")
+}
+
+fn same_agent_pty(old: &LiveBinding, new: &LiveBinding) -> bool {
+    old.pty_session_id == new.pty_session_id && old.pty_instance_id == new.pty_instance_id
+        && old.pty_generation == new.pty_generation && old.agent_kind == new.agent_kind
+}
+
+fn keep_last_picture(previous: Option<&SessionSnapshot>, mut next: SessionSnapshot) -> SessionSnapshot {
     if next.brief.telemetry_health == "live" || !next.events.is_empty() { return next; }
     let Some(previous) = previous else { return next };
     let session_changed = session_identity_changed(&previous.brief.binding, &next.brief.binding);
+    // SessionStart after /clear can precede the first record. A new conversation
+    // must not inherit a failed read, prompt or cursor from the previous one.
+    if waiting_for_claude_record(&next.brief)
+        && (session_changed || waiting_for_claude_record(&previous.brief))
+    {
+        if next.brief.autonomy.is_none() && same_agent_pty(&previous.brief.binding, &next.brief.binding) {
+            next.adapter.inherit_before_replay(&previous.adapter, false);
+        }
+        return next;
+    }
     if previous.brief.telemetry_health == "ended" && !session_changed {
         let mut kept = previous.clone();
         kept.brief.binding.pty_input_revision = next.brief.binding.pty_input_revision;
@@ -967,7 +997,7 @@ fn apply_autonomy(adapter: &AgentAdapter, brief: &mut LiveSessionBrief, now: i64
 // retires the ambiguous first second as old work; unchanged/first observations
 // keep the original timestamp rule. Never attach a reply to an uncertain owner.
 fn refresh_autonomy_for_process(
-    next: Option<SessionSnapshot>, prior: Option<&SessionSnapshot>, now: i64,
+    mut next: Option<SessionSnapshot>, prior: Option<&SessionSnapshot>, now: i64,
     process_started_at: Option<i64>, process: Option<AgentProcessIdentity>,
 ) -> Option<SessionSnapshot> {
     let previous_process = prior.and_then(|snapshot| snapshot.agent_process);
@@ -981,6 +1011,36 @@ fn refresh_autonomy_for_process(
         previous_cutoff.filter(|cutoff| process_started_at == Some(cutoff.saturating_sub(1000)))
             .or(process_started_at)
     };
+    if let (Some(old), Some(snapshot)) = (prior, next.as_mut()) {
+        let before = &old.brief.binding;
+        let after = &snapshot.brief.binding;
+        let changed_conversation = before.agent_session_id != after.agent_session_id;
+        let waiting = waiting_for_claude_record(&snapshot.brief);
+        if process.is_some() && previous_process == process && same_agent_pty(before, after)
+            && matches!(after.agent_kind.as_str(), "claude" | "claude-codex")
+            && (changed_conversation || waiting_for_claude_record(&old.brief))
+            && (waiting || snapshot.brief.telemetry_health == "live")
+        {
+            // /clear can happen entirely between polls. Missing evidence belongs
+            // to the process, even when no job remains to carry across the clear.
+            snapshot.adapter.preserve_background_gap(&old.adapter, cutoff);
+            if waiting {
+                // A missing first record is not a read. Publish only surviving
+                // process work, never the previous conversation's prompt or clock.
+                // With no badge, keep_last_picture alone carries the fallback.
+                let work = old.adapter.autonomy_at(now, cutoff).running_background;
+                if work.command > 0 || work.agent > 0 || work.monitor > 0 {
+                    snapshot.adapter.inherit_autonomy(&old.adapter, now, cutoff);
+                    snapshot.adapter.confirm_continuing_background();
+                    snapshot.brief.autonomy = Some(snapshot.adapter.autonomy_at(now, cutoff));
+                }
+            } else if !changed_conversation {
+                // Only the first replay of the conversation we waited for can
+                // confirm surviving jobs. Do not reinsert work or notifications.
+                snapshot.adapter.confirm_continuing_background();
+            }
+        }
+    }
     let mut next = refresh_autonomy(next, prior, now, cutoff);
     if process.is_some() && previous_process != process && next.is_none() { next = prior.cloned(); }
     if let Some(snapshot) = &mut next {
@@ -1034,13 +1094,14 @@ fn retire_prior_process(snapshot: &mut SessionSnapshot, now: i64, start: Option<
                 snapshot.reducer.naming_evicted(evicted);
             }
             snapshot.events.pop_front();
+            snapshot.adapter.mark_history_omitted();
         }
     }
     snapshot.brief = snapshot.reducer.to_brief(binding, "live", &snapshot.brief.service_epoch, now);
 }
 
-/// Read/poll timestamps and brief_revision are excluded: silence does not
-/// publish a new state. Autonomy changes and expiry do publish a new state.
+/// Normally timestamps do not publish a new state. During a first-record
+/// wait there is no read observation to refresh a verified badge's 30s lease.
 fn brief_changed(old: &LiveSessionBrief, new: &LiveSessionBrief) -> bool {
     old.binding != new.binding
         || old.task != new.task
@@ -1061,6 +1122,8 @@ fn brief_changed(old: &LiveSessionBrief, new: &LiveSessionBrief) -> bool {
         || old.event_seq != new.event_seq
         || old.operational_state != new.operational_state
         || old.autonomy != new.autonomy
+        || (new.autonomy.is_some() && waiting_for_claude_record(new)
+            && old.updated_at.div_euclid(15_000) != new.updated_at.div_euclid(15_000))
         || old.telemetry_health != new.telemetry_health
         || old.telemetry_detail != new.telemetry_detail
         || old.last_event_at != new.last_event_at
@@ -1071,11 +1134,7 @@ fn brief_changed(old: &LiveSessionBrief, new: &LiveSessionBrief) -> bool {
 /// Transcript identity excludes source and input revisions. Input changes
 /// still reach the brief for intervention guards, without resetting the tail.
 fn binding_matches(prior: &LiveBinding, next: &LiveBinding) -> bool {
-    prior.pty_session_id == next.pty_session_id
-        && prior.agent_session_id == next.agent_session_id
-        && prior.agent_kind == next.agent_kind
-        && prior.pty_instance_id == next.pty_instance_id
-        && prior.pty_generation == next.pty_generation
+    same_agent_pty(prior, next) && prior.agent_session_id == next.agent_session_id
 }
 
 fn reuses_prior_snapshot(prior: Option<&SessionSnapshot>, path: &Path, metadata: &std::fs::Metadata, binding: &LiveBinding) -> bool {
@@ -1255,8 +1314,7 @@ fn apply_known_transcript_path(
             }
         }
     }
-    let seed = prior.filter(|old| old.brief.binding.pty_instance_id == binding.pty_instance_id
-        && old.brief.binding.pty_generation == binding.pty_generation && old.brief.binding.agent_kind == binding.agent_kind);
+    let seed = prior.filter(|old| same_agent_pty(&old.brief.binding, binding));
     match bootstrap_transcript_seeded(path, kind, binding, service_epoch, history, MAX_BOOTSTRAP_BYTES, seed) {
         Ok(snapshot) => PathApply::Ready(snapshot),
         Err(_) => PathApply::Unavailable,
@@ -1576,6 +1634,7 @@ pub(crate) fn write_dormancy_record(
             revision += 1;
             let range = ByteRange { start, end: start + line.len() as u64 };
             for event in adapter.decode_record(raw, range, revision)? {
+                if adapter.grok_continues() && fold_chunk(events.back_mut(), &event) { continue; }
                 reducer.apply(&event);
                 events.push_back(event);
                 if events.len() > RING_CAPACITY { events.pop_front(); }
@@ -1604,6 +1663,7 @@ pub(crate) fn read_dormancy_record_events(path: &Path, kind: &str, session_id: &
         brief_revision: snapshot.brief.brief_revision,
         telemetry_health: "ended".into(),
         read_observation: None,
+        older_omitted: snapshot.adapter.history_omitted(),
         events: snapshot.events.into_iter().collect(),
         presend_reply_source: None,
     })
@@ -1627,23 +1687,27 @@ fn bootstrap_transcript_seeded(
 ) -> Result<SessionSnapshot, String> {
     let metadata = std::fs::metadata(path).map_err(|error| format!("stat transcript: {error}"))?;
     crate::perf_timeline::mark("livebrief.bootstrap.enter", Some(&binding.pty_session_id));
-    let (bytes, base_offset) = read_bootstrap_window_limited(path, metadata.len(), max_bootstrap_bytes)?;
-    crate::perf_timeline::mark_value("livebrief.bootstrap.bytes", Some(&binding.pty_session_id), Some(bytes.len() as u64));
+    let window = read_conversation_window(path, kind, metadata.len(), max_bootstrap_bytes)?;
+    let base_offset = window.start;
+    crate::perf_timeline::mark_value("livebrief.bootstrap.bytes", Some(&binding.pty_session_id), Some(window.end - base_offset));
     let file_identity = file_identity(path, &metadata);
+    // A missing first record carries only ongoing process work across polls.
     let seed = seed.filter(|old| matches!(kind, "claude" | "claude-codex" | "codex")
-        && !old.cursor.path.as_os_str().is_empty());
-    let same_conversation = seed.filter(|old| old.brief.binding.agent_session_id == binding.agent_session_id);
+        && (!old.cursor.path.as_os_str().is_empty() || waiting_for_claude_record(&old.brief)));
+    let same_conversation = seed.filter(|old| !old.cursor.path.as_os_str().is_empty()
+        && old.brief.binding.agent_session_id == binding.agent_session_id);
     let mut adapter = AgentAdapter::new(kind)?;
     if let Some(old) = seed { adapter.inherit_before_replay(&old.adapter, same_conversation.is_some()); }
     if base_offset > 0 && same_conversation.is_none_or(|old| base_offset > old.cursor.committed_offset) {
         adapter.mark_truncated_history();
     }
+    if base_offset > 0 { adapter.mark_history_omitted(); }
     let mut reducer = LiveBriefReducer::new();
     if let Some(old) = same_conversation { reducer.inherit_open_work(&old.reducer); }
     let mut events = VecDeque::new();
     let mut history_events = Vec::new();
-    let parsed = complete_line_records(&bytes, base_offset);
-    let observed_end = base_offset.saturating_add(bytes.len() as u64);
+    let parsed = window.parsed();
+    let observed_end = window.end;
     reducer.naming_source(base_offset, observed_end, base_offset > 0 || parsed.skipped > 0, parsed.committed_end < observed_end);
     let (source_revision, decode_skipped) = apply_decoded_records(
         &mut adapter,
@@ -1652,6 +1716,7 @@ fn bootstrap_transcript_seeded(
         &mut history_events,
         parsed.records,
         0,
+        parsed.gap_before,
     )?;
     adapter.finish_replay();
     // Retain evidence only for still-open work omitted from the replacement;
@@ -1661,7 +1726,10 @@ fn bootstrap_transcript_seeded(
             && !events.iter().any(|current| current.event_id == event.event_id)).cloned().collect();
         inherited.append(&mut events);
         events = inherited;
-        while events.len() > RING_CAPACITY { events.pop_front(); }
+        while events.len() > RING_CAPACITY {
+            events.pop_front();
+            adapter.mark_history_omitted();
+        }
     }
     warn_skipped_lines(path, parsed.skipped.saturating_add(decode_skipped));
     // History is best-effort only: a corrupt or locked history.db must never
@@ -1700,10 +1768,9 @@ fn transcript_user_prompts(
     max: usize,
 ) -> Result<Vec<TranscriptPrompt>, String> {
     let metadata = std::fs::metadata(path).map_err(|error| format!("stat transcript: {error}"))?;
-    let (bytes, base_offset) =
-        read_bootstrap_window_limited(path, metadata.len(), MAX_PROMPT_SCAN_BYTES)?;
+    let window = read_conversation_window(path, kind, metadata.len(), MAX_PROMPT_SCAN_BYTES)?;
     let mut adapter = AgentAdapter::new(kind)?;
-    let parsed = complete_line_records(&bytes, base_offset);
+    let parsed = window.parsed();
     let mut prompts: VecDeque<TranscriptPrompt> = VecDeque::new();
     let mut source_revision = 0u64;
     for (raw, range) in parsed.records {
@@ -1717,6 +1784,12 @@ fn transcript_user_prompts(
             let SemanticEventKind::UserMessage { text, .. } = event.kind else {
                 continue;
             };
+            if adapter.grok_continues() {
+                if let Some(prompt) = prompts.back_mut() {
+                    append_chunk(&mut prompt.text, &text);
+                    continue;
+                }
+            }
             if text.trim().is_empty() {
                 continue;
             }
@@ -1746,6 +1819,15 @@ fn pane_transcript_user_prompts(pty_session_id: &str, max: usize) -> Vec<Transcr
         return Vec::new();
     };
     transcript_user_prompts(&path, kind, max).unwrap_or_default()
+}
+
+fn read_conversation_window(path: &Path, kind: &str, len: u64, budget: u64) -> Result<world_state::Window, String> {
+    if kind == "codex" {
+        return world_state::Window::codex(path, "livebrief", len, budget, true)
+            .map_err(|error| format!("read transcript: {error}"));
+    }
+    let (bytes, start) = read_bootstrap_window_limited(path, len, budget)?;
+    Ok(world_state::Window::plain(bytes, start))
 }
 
 /// Read at most `max_bytes` from the end of the file. If the window starts
@@ -1783,6 +1865,41 @@ fn read_bootstrap_window_limited(
     }
 }
 
+/// Grok writes one message as many chunk records. Keeping each as an event of
+/// its own would push the start of a long message out of the ring.
+fn fold_chunk(last: Option<&mut SemanticEventEnvelope>, chunk: &SemanticEventEnvelope) -> bool {
+    let Some(last) = last else { return false };
+    match (&mut last.kind, &chunk.kind) {
+        (SemanticEventKind::UserMessage { kind, text, digest }, SemanticEventKind::UserMessage { text: more, .. }) => {
+            append_chunk(text, more);
+            // The first chunk alone can read as an acknowledgement.
+            if *kind == UserMessageKind::Ack { *kind = adapter::classify_user_message(text, false, true); }
+            *digest = sha256_hex(adapter::normalize(text).as_bytes());
+        }
+        (SemanticEventKind::AgentMessage { text }, SemanticEventKind::AgentMessage { text: more }) => {
+            append_chunk(text, more);
+            last.occurred_at = chunk.occurred_at;
+        }
+        _ => return false,
+    }
+    last.source_revision = chunk.source_revision;
+    last.source_byte_end = chunk.source_byte_end;
+    true
+}
+
+fn append_chunk(text: &mut String, more: &str) {
+    if text.ends_with(FOLD_OMITTED) { return; }
+    let room = MAX_FOLDED_BYTES.saturating_sub(text.len());
+    if more.len() <= room {
+        text.push_str(more);
+        return;
+    }
+    let mut end = room;
+    while !more.is_char_boundary(end) { end -= 1; }
+    text.push_str(&more[..end]);
+    text.push_str(FOLD_OMITTED);
+}
+
 fn apply_decoded_records(
     adapter: &mut AgentAdapter,
     reducer: &mut LiveBriefReducer,
@@ -1790,6 +1907,7 @@ fn apply_decoded_records(
     history_events: &mut Vec<JournalEvent>,
     records: Vec<(&str, ByteRange)>,
     mut source_revision: u64,
+    gap_before: Option<usize>,
 ) -> Result<(u64, usize), String> {
     let mut skipped = 0;
     // Capture once before decoding, including context-only records (e.g.
@@ -1798,29 +1916,56 @@ fn apply_decoded_records(
     let seed = records.first().map(|(_, range)| {
         (range.start, source_revision, adapter.history_state())
     });
-    for (raw, range) in records {
+    let trailing_gap = gap_before == Some(records.len());
+    // The reducer takes a folded message once, when its run of chunks ends.
+    let mut folded = false;
+    for (index, (raw, range)) in records.into_iter().enumerate() {
+        if gap_before == Some(index) {
+            adapter.mark_background_gap();
+        }
         source_revision = source_revision.saturating_add(1);
         // Keep the naming reader's existing 1 MiB whole-line bound, including its newline.
         if range.end.saturating_sub(range.start) > MAX_LINE_BYTES as u64 { reducer.naming_unknown(); }
-        let Some(input) = live_record(raw) else { reducer.naming_unknown(); skipped += 1; continue; };
+        let decoded = match live_record(raw) {
+            Some(input) => adapter.decode_for_refresh(&input, range, source_revision)?,
+            None => None,
+        };
         // Journal hashes still refer to the exact original bytes on disk.
-        match adapter.decode_for_refresh(&input, range, source_revision)? {
+        match decoded {
             Some(decoded) => {
                 if let Some(delta) = adapter.take_telemetry_delta() {
                     reducer.apply_telemetry(delta);
                 }
                 for event in decoded {
-                    reducer.apply(&event);
                     history_events.push(JournalEvent::from_raw_line(event.clone(), raw));
+                    if adapter.grok_continues() && fold_chunk(events.back_mut(), &event) {
+                        folded = true;
+                        continue;
+                    }
+                    if std::mem::take(&mut folded) {
+                        if let Some(last) = events.back() { reducer.amend(last); }
+                    }
+                    reducer.apply(&event);
                     events.push_back(event);
                     if events.len() > RING_CAPACITY {
                         if let Some(event) = events.front() { reducer.naming_evicted(event); }
                         events.pop_front();
+                        adapter.mark_history_omitted();
                     }
                 }
             }
-            None => { reducer.naming_unknown(); skipped += 1; }
+            None => {
+                adapter.mark_background_gap();
+                reducer.naming_unknown();
+                skipped += 1;
+            }
         }
+    }
+    if folded {
+        if let Some(last) = events.back() { reducer.amend(last); }
+    }
+    if trailing_gap {
+        adapter.mark_background_gap();
     }
     if let Some(first) = history_events.get_mut(start) {
         first.seed = seed.map(Box::new);
@@ -1853,27 +1998,27 @@ fn advance_transcript_with_history(
     crate::perf_timeline::mark("livebrief.tail.enter", Some(&binding.pty_session_id));
     let mut file = crate::transcript_io::TranscriptFile::open("livebrief", &snapshot.cursor.path).map_err(|error| format!("open transcript tail: {error}"))?;
     file.seek(SeekFrom::Start(snapshot.cursor.read_offset)).map_err(|error| format!("seek transcript tail: {error}"))?;
-    let mut appended = Vec::new();
-    file.take(MAX_BOOTSTRAP_BYTES + 1).read_to_end(&mut appended).map_err(|error| format!("read transcript tail: {error}"))?;
-    if appended.len() as u64 > MAX_BOOTSTRAP_BYTES {
+    let mut input = file.take(MAX_BOOTSTRAP_BYTES + 1);
+    let base = snapshot.cursor.committed_offset;
+    let pending = std::mem::take(&mut snapshot.cursor.pending_bytes);
+    let window = if binding.agent_kind == "codex" {
+        world_state::Window::append(input, pending, base)
+            .map_err(|error| format!("read transcript tail: {error}"))?
+    } else {
+        let mut bytes = pending;
+        input.read_to_end(&mut bytes)
+            .map_err(|error| format!("read transcript tail: {error}"))?;
+        world_state::Window::plain(bytes, base)
+    };
+    // This is the physical end actually read, even if the file grew since
+    // the stat or a metadata row was elided from the decoding buffer.
+    let read_end = window.end;
+    let appended = read_end.saturating_sub(snapshot.cursor.read_offset);
+    if appended > MAX_BOOTSTRAP_BYTES {
         return Err("transcript tail exceeds bootstrap window".to_string());
     }
-    crate::perf_timeline::mark_value("livebrief.tail.bytes", Some(&binding.pty_session_id), Some(appended.len() as u64));
-    // Absolute end of what was actually read, as in the bootstrap. The stat'd
-    // length can already be behind it when the transcript grew between the
-    // stat and this read; resetting the cursor to that shorter length would
-    // replay the same bytes next tick (duplicate events, a torn anchor, and a
-    // needless full bootstrap to recover).
-    let read_end = snapshot.cursor.read_offset.saturating_add(appended.len() as u64);
-    // Reuse the tail allocation for a complete record or a deferred image.
-    let bytes = if snapshot.cursor.pending_bytes.is_empty() {
-        appended
-    } else {
-        let mut pending = std::mem::take(&mut snapshot.cursor.pending_bytes);
-        pending.extend_from_slice(&appended);
-        pending
-    };
-    let parsed = complete_line_records(&bytes, snapshot.cursor.committed_offset);
+    crate::perf_timeline::mark_value("livebrief.tail.bytes", Some(&binding.pty_session_id), Some(appended));
+    let parsed = window.parsed();
     snapshot.reducer.naming_source(0, read_end, parsed.skipped > 0, parsed.committed_end < read_end);
     let mut history_events = Vec::new();
     let committed_offset = parsed.committed_end;
@@ -1884,6 +2029,7 @@ fn advance_transcript_with_history(
         &mut history_events,
         parsed.records,
         snapshot.brief.binding.source_revision,
+        parsed.gap_before,
     )?;
     warn_skipped_lines(&snapshot.cursor.path, parsed.skipped.saturating_add(decode_skipped));
     let pending_bytes = parsed.pending_bytes;
@@ -2015,6 +2161,9 @@ struct ParsedRecords<'a> {
     committed_end: u64,
     /// Lines dropped because they were oversized or not valid UTF-8.
     skipped: usize,
+    /// Index of the first retained record after the last drop (len if trailing).
+    /// Only starts after this boundary still prove a job is running.
+    gap_before: Option<usize>,
 }
 
 /// Keep source hashes and offsets over the original borrowed slice. Only the
@@ -2034,6 +2183,7 @@ fn live_record(raw: &str) -> Option<std::borrow::Cow<'_, str>> {
 fn complete_line_records(bytes: &[u8], base_offset: u64) -> ParsedRecords<'_> {
     let mut records = Vec::new();
     let mut skipped = 0usize;
+    let mut gap_before = None;
     let mut start = 0usize;
     let mut committed_end = base_offset;
     while let Some(relative_end) = bytes[start..].iter().position(|byte| *byte == b'\n') {
@@ -2051,7 +2201,10 @@ fn complete_line_records(bytes: &[u8], base_offset: u64) -> ParsedRecords<'_> {
         match std::str::from_utf8(line) {
             Ok(text) if line.len() <= MAX_LINE_BYTES || (line.len() as u64 <= archive_images::MAX_IMAGE_LINE
                 && text.contains(r#""image""#) && text.contains(r#""data""#)) => records.push((text, range)),
-            _ => skipped += 1,
+            _ => {
+                skipped += 1;
+                gap_before = Some(records.len());
+            }
         }
     }
     // A write may pause inside data, before the block's type or even the end
@@ -2065,10 +2218,11 @@ fn complete_line_records(bytes: &[u8], base_offset: u64) -> ParsedRecords<'_> {
         if !deferred {
             committed_end = committed_end.saturating_add(tail.len() as u64);
             skipped += 1;
+            gap_before = Some(records.len());
         }
         Vec::new()
     };
-    ParsedRecords { records, pending_bytes, committed_end, skipped }
+    ParsedRecords { records, pending_bytes, committed_end, skipped, gap_before }
 }
 
 fn transcript_anchor(path: &Path, committed_offset: u64) -> Result<String, String> {
@@ -2305,6 +2459,88 @@ mod tests {
         assert_eq!(snapshot.events.len(), RING_CAPACITY);
         assert_eq!(snapshot.brief.event_seq, (RING_CAPACITY * 2) as u64);
     }
+    fn fix5_world_line() -> String {
+        let mut line = String::from(r#"{"timestamp":"2026-12-22T01:00:00Z","type":"world_state","payload":{"state":""#);
+        line.push_str(&"x".repeat(1_300_000));
+        line.push_str("\"}}\n");
+        line
+    }
+
+    #[test]
+    fn fix5_world_state_keeps_naming_offsets_and_background_coverage() {
+        let dir = tempfile::tempdir().unwrap();
+        let _unit_home = crate::unit_test_dirs::fixture_home(&dir);
+        let path = dir.path().join("known.jsonl");
+        let first = codex_user_line("first");
+        let prefix = first.clone() + &fix5_world_line() + &fix5_world_line();
+        let last = codex_user_line("second");
+        let input = prefix.clone() + &last;
+        std::fs::write(&path, &input).unwrap();
+        // The window covers every conversation byte but not the two non-message rows.
+        for budget in [MAX_BOOTSTRAP_BYTES, (first.len() + last.len()) as u64] {
+            let s = bootstrap_transcript_windowed(&path, "codex", &test_binding(), "epoch", budget).unwrap();
+            assert_eq!(user_message_texts(&s), ["first", "second"]);
+            assert_eq!(s.events.back().unwrap().source_byte_start, prefix.len() as u64);
+            assert_eq!(s.cursor.committed_offset, input.len() as u64);
+            assert!(!s.brief.autonomy.as_ref().unwrap().running_background.partial);
+            let plan = s.brief.naming_plan.unwrap();
+            assert!(plan.history_complete());
+            assert_eq!(plan.coverage.read_end, input.len() as u64);
+        }
+        let short = bootstrap_transcript_windowed(&path, "codex", &test_binding(), "epoch", last.len() as u64).unwrap();
+        assert!(short.brief.naming_plan.unwrap().coverage.source_unknown);
+    }
+
+    #[test]
+    fn fix5_world_state_split_append_waits_for_the_newline_without_a_gap() {
+        let dir = tempfile::tempdir().unwrap();
+        let _unit_home = crate::unit_test_dirs::fixture_home(&dir);
+        let path = dir.path().join("split.jsonl");
+        let line = fix5_world_line();
+        let start = codex_user_line("first");
+        for split in [16, MAX_LINE_BYTES + 8] {
+            std::fs::write(&path, start.clone() + &line[..split]).unwrap();
+            let s = bootstrap_transcript(&path, "codex", &test_binding(), "epoch").unwrap();
+            assert!(s.brief.naming_plan.as_ref().unwrap().coverage.source_unknown);
+            assert_eq!(s.cursor.committed_offset, start.len() as u64);
+            let tail = line[split..].to_owned() + &codex_user_line("second");
+            std::fs::OpenOptions::new().append(true).open(&path).unwrap().write_all(tail.as_bytes()).unwrap();
+            let next = advance_transcript_with_history(s, &path.metadata().unwrap(), &test_binding(), "epoch",
+                &mut TranscriptHistory::default()).unwrap();
+            assert!(next.brief.naming_plan.unwrap().history_complete());
+            assert!(!next.brief.autonomy.unwrap().running_background.partial);
+            assert_eq!(next.events.back().unwrap().source_byte_start, (start.len() + line.len()) as u64);
+            assert_eq!(next.cursor.read_offset, path.metadata().unwrap().len());
+        }
+    }
+
+    #[test]
+    fn fix5_world_state_only_allows_the_known_codex_header() {
+        let dir = tempfile::tempdir().unwrap();
+        let _unit_home = crate::unit_test_dirs::fixture_home(&dir);
+        let path = dir.path().join("unknown.jsonl");
+        let large = "z".repeat(1_300_000);
+        for bad in [
+            format!("junk{}", fix5_world_line()),
+            format!("{{\"payload\":{{\"type\":\"world_state\",\"s\":\"{large}\"}}}}\n"),
+            format!("{{\"type\":\"event_msg\",\"payload\":{{\"type\":\"world_state\",\"s\":\"{large}\"}}}}\n"),
+            format!("{{\"other\":\"{large}\",\"type\":\"world_state\"}}\n"),
+            codex_user_line(&large),
+            "not json\n".to_string(),
+            fix5_world_line().replace("\"}}\n", "\"}\n"),
+        ] {
+            std::fs::write(&path, bad + &codex_user_line("second")).unwrap();
+            let s = bootstrap_transcript(&path, "codex", &test_binding(), "epoch").unwrap();
+            assert!(s.brief.naming_plan.unwrap().coverage.source_unknown);
+            assert!(s.brief.autonomy.unwrap().running_background.partial);
+        }
+        let mut binding = test_binding();
+        binding.agent_kind = "claude".into();
+        std::fs::write(&path, fix5_world_line()).unwrap();
+        let s = bootstrap_transcript(&path, "claude", &binding, "epoch").unwrap();
+        assert!(s.brief.naming_plan.unwrap().coverage.source_unknown);
+    }
+
     #[test]
     fn core_naming_ring_source_holes_and_legacy_wire_are_conservative() {
         let dir = tempfile::tempdir().unwrap(); let _unit_home = crate::unit_test_dirs::fixture_home(&dir); let path = dir.path().join("naming.jsonl");
@@ -2681,6 +2917,183 @@ mod tests {
         assert_eq!(user_message_texts(&snapshot), vec!["first".to_string(), "second".to_string()]);
         assert_eq!(snapshot.brief.telemetry_health, "live");
         assert_eq!(snapshot.cursor.committed_offset, file_len);
+    }
+
+    fn check_badge_gap(first: &[u8], tail: Option<&[u8]>, later_jobs: usize) {
+        let dir = tempfile::tempdir().unwrap();
+        let _unit_home = crate::unit_test_dirs::fixture_home(&dir);
+        let path = dir.path().join("gap.jsonl");
+        let mut binding = test_binding();
+        binding.agent_kind = "claude-codex".into();
+        let initial = concat!(
+            r#"{"type":"user","timestamp":"2026-10-08T05:00:00Z","message":{"content":"old"}}"#, "\n",
+            r#"{"type":"tool_result","timestamp":"2026-10-08T05:00:02Z","tool_use_id":"call","toolUseResult":{"backgroundTaskId":"job"}}"#, "\n",
+            r#"{"type":"assistant","timestamp":"2026-10-08T05:00:03Z","message":{"stop_reason":"end_turn"}}"#, "\n",
+        );
+        std::fs::write(&path, [initial.as_bytes(), first].concat()).unwrap();
+        let mut snapshot = bootstrap_transcript(&path, "claude-codex", &binding, "epoch").unwrap();
+        if let Some(tail) = tail {
+            // Pending bytes are not a gap until they are actually discarded.
+            let work = snapshot.brief.autonomy.as_ref().unwrap().running_background;
+            assert_eq!((work.command, work.partial), (1, false));
+            std::fs::OpenOptions::new().append(true).open(&path).unwrap().write_all(tail).unwrap();
+            snapshot = advance_transcript_with_history(
+                snapshot, &path.metadata().unwrap(), &binding, "epoch", &mut TranscriptHistory::default(),
+            ).unwrap();
+        }
+        // A gap inside the current process cannot be revoked merely because
+        // the oldest retained record predates that process.
+        let start = adapter::parse_timestamp("2026-10-08T05:00:01Z").unwrap();
+        let current = snapshot.adapter.autonomy_at(unix_ms(), Some(start));
+        for state in [snapshot.brief.autonomy.as_ref().unwrap(), &current] {
+            assert_eq!(state.turn_state, autonomy::TurnState::Complete);
+            assert_eq!(state.armed_background_count, 1 + later_jobs);
+            let shown = state.running_background;
+            assert_eq!((shown.command, shown.agent, shown.partial), (0, later_jobs, true));
+        }
+    }
+
+    fn oversized_completion() -> String {
+        let content = format!(
+            "<task-notification><task-id>job</task-id><status>completed</status><output>{}</output></task-notification>",
+            "x".repeat(MAX_LINE_BYTES),
+        );
+        serde_json::json!({"type":"queue-operation","operation":"enqueue","content":content}).to_string() + "\n"
+    }
+
+    const LATER_JOB: &str = concat!(
+        r#"{"type":"tool_result","timestamp":"2026-10-08T05:00:06Z","tool_use_id":"next","toolUseResult":{"agentId":"child","isAsync":true}}"#, "\n",
+    );
+
+    #[test]
+    fn badge_gap_oversized_completion_during_bootstrap() {
+        check_badge_gap(oversized_completion().as_bytes(), None, 0);
+    }
+
+    #[test]
+    fn badge_gap_split_oversized_completion_on_append() {
+        let record = oversized_completion() + LATER_JOB;
+        let (first, tail) = record.as_bytes().split_at(MAX_LINE_BYTES - 1);
+        check_badge_gap(first, Some(tail), 1);
+    }
+
+    #[test]
+    fn badge_gap_invalid_utf8_before_a_known_start() {
+        let bytes = [b"\xff\n".as_slice(), LATER_JOB.as_bytes()].concat();
+        check_badge_gap(&bytes, None, 1);
+    }
+
+    #[test]
+    fn badge_gap_malformed_json_on_append() {
+        let tail = format!("{{bad json}}\n{LATER_JOB}");
+        check_badge_gap(b"", Some(tail.as_bytes()), 1);
+    }
+
+    fn grok_chunk(n: usize, update: &str, prompt: usize, text: &str) -> String {
+        serde_json::json!({"timestamp":1786900000,"method":"session/update","params":{"sessionId":"G1",
+            "update":{"sessionUpdate":update,"content":{"type":"text","text":text},"_meta":{"promptIndex":prompt}},
+            "_meta":{"eventId":format!("G1-{n}"),"promptId":format!("P{prompt}")}}}).to_string() + "\n"
+    }
+
+    fn grok_messages(path: &Path, snapshot: &SessionSnapshot) -> Vec<String> {
+        snapshot.events.iter().filter_map(|event| match &event.kind {
+            SemanticEventKind::UserMessage { text, .. } | SemanticEventKind::AgentMessage { text } => Some(text.clone()),
+            _ => None,
+        }).chain(transcript_user_prompts(path, "grok", 8).unwrap().into_iter().map(|prompt| prompt.text)).collect()
+    }
+
+    #[test]
+    fn grok_chunks_fold_into_one_message_that_keeps_its_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("updates.jsonl");
+        let mut records = grok_chunk(0, "user_message_chunk", 0, "hello ") + &grok_chunk(1, "user_message_chunk", 0, "\n")
+            + &grok_chunk(2, "user_message_chunk", 0, " big world");
+        for n in 0..400 { records += &grok_chunk(10 + n, "agent_message_chunk", 0, &format!("{n},")); }
+        std::fs::write(&path, &records).unwrap();
+        let binding = dormancy_binding("grok", "G1", "pane");
+        let snapshot = bootstrap_transcript(&path, "grok", &binding, "epoch").unwrap();
+        let reply = (0..400).map(|n| format!("{n},")).collect::<String>();
+        let prompt = "hello \n big world".to_string();
+        assert_eq!(grok_messages(&path, &snapshot), vec![prompt.clone(), reply.clone(), prompt.clone()]);
+        assert_eq!(snapshot.brief.latest_instruction.as_deref(), Some(prompt.as_str()));
+        assert_eq!(snapshot.brief.task.as_deref(), Some(prompt.as_str()));
+        assert_eq!(snapshot.events[0].event_id, "G1-0:0");
+        assert_eq!(snapshot.events[1].event_id, "G1-10:0");
+        assert_eq!(snapshot.events[1].source_byte_end, records.len() as u64);
+        // The naming proof follows the grown body.
+        let plan = snapshot.reducer.naming_plan();
+        assert_eq!(naming::project(&plan, snapshot.events.iter()).len(), 2);
+
+        // A later prompt and a tool in the middle of a reply each start anew.
+        let tool = serde_json::json!({"params":{"update":{"sessionUpdate":"tool_call","toolCallId":"c","title":"read_file"},
+            "_meta":{"eventId":"tool"}}}).to_string() + "\n";
+        records += &(grok_chunk(500, "user_message_chunk", 1, "again") + &grok_chunk(501, "agent_message_chunk", 1, "a")
+            + &tool + &grok_chunk(502, "agent_message_chunk", 1, "b") + &grok_chunk(503, "user_message_chunk", 2, "third")
+            + &grok_chunk(504, "user_message_chunk", 3, "fourth"));
+        std::fs::write(&path, &records).unwrap();
+        let snapshot = bootstrap_transcript(&path, "grok", &binding, "epoch").unwrap();
+        let shown: Vec<_> = grok_messages(&path, &snapshot);
+        assert_eq!(&shown[2..7], ["again", "a", "b", "third", "fourth"]);
+    }
+
+    #[test]
+    fn events_that_left_the_ring_or_the_read_window_are_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("updates.jsonl");
+        let tool = |n: usize| serde_json::json!({"params":{"update":{"sessionUpdate":"tool_call","toolCallId":format!("c{n}"),
+            "title":"read_file"},"_meta":{"eventId":format!("e{n}")}}}).to_string() + "\n";
+        for (count, omitted) in [(RING_CAPACITY, false), (RING_CAPACITY + 1, true)] {
+            std::fs::write(&path, (0..count).map(tool).collect::<String>()).unwrap();
+            let read = read_dormancy_record_events(&path, "grok", "G1", "pane").unwrap();
+            assert_eq!((read.events.len(), read.older_omitted), (RING_CAPACITY, omitted));
+        }
+        std::fs::write(&path, (0..8).map(tool).collect::<String>()).unwrap();
+        let binding = dormancy_binding("grok", "G1", "pane");
+        let windowed = bootstrap_transcript_windowed(&path, "grok", &binding, "epoch", tool(0).len() as u64 * 3).unwrap();
+        assert!(windowed.events.len() < 8 && windowed.adapter.history_omitted());
+    }
+
+    #[test]
+    fn grok_prompt_that_grows_replaces_its_instruction_and_reply_keeps_its_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("updates.jsonl");
+        let binding = dormancy_binding("grok", "G1", "pane");
+        let reply_time = |snapshot: &SessionSnapshot| snapshot.adapter.presend_reply_time(snapshot.events.back().unwrap());
+        let mut records = grok_chunk(0, "user_message_chunk", 0, "first task") + &grok_chunk(1, "agent_message_chunk", 0, "do")
+            + &grok_chunk(2, "agent_message_chunk", 0, "ne");
+        std::fs::write(&path, &records).unwrap();
+        let snapshot = bootstrap_transcript(&path, "grok", &binding, "epoch").unwrap();
+        assert_eq!(reply_time(&snapshot), Some(1_786_900_000_000));
+        // After a tool the reply is a message of its own.
+        let tool = serde_json::json!({"params":{"update":{"sessionUpdate":"tool_call","toolCallId":"c","title":"read_file"},
+            "_meta":{"eventId":"tool"}}}).to_string() + "\n";
+        records += &(tool + &grok_chunk(3, "agent_message_chunk", 0, "after"));
+        std::fs::write(&path, &records).unwrap();
+        let snapshot = bootstrap_transcript(&path, "grok", &binding, "epoch").unwrap();
+        assert_eq!(reply_time(&snapshot), Some(1_786_900_000_000));
+
+        records += &(grok_chunk(4, "user_message_chunk", 1, "second ") + &grok_chunk(5, "user_message_chunk", 1, "task"));
+        std::fs::write(&path, &records).unwrap();
+        let snapshot = bootstrap_transcript(&path, "grok", &binding, "epoch").unwrap();
+        assert_eq!(snapshot.brief.task.as_deref(), Some("first task / second task"));
+        assert_eq!(snapshot.brief.latest_instruction.as_deref(), Some("second task"));
+
+        records += &(grok_chunk(6, "user_message_chunk", 2, "ok") + &grok_chunk(7, "user_message_chunk", 2, ", now test it"));
+        std::fs::write(&path, &records).unwrap();
+        let snapshot = bootstrap_transcript(&path, "grok", &binding, "epoch").unwrap();
+        assert_eq!(snapshot.brief.latest_instruction.as_deref(), Some("ok, now test it"));
+        assert_eq!(snapshot.brief.task.as_deref(), Some("first task / second task / ok, now test it"));
+        let named = naming::project(&snapshot.reducer.naming_plan(), snapshot.events.iter());
+        assert!(named.iter().any(|event| matches!(&event.kind,
+            SemanticEventKind::UserMessage { text, .. } if text == "ok, now test it")));
+    }
+
+    #[test]
+    fn folded_grok_message_stops_at_its_bound() {
+        let mut text = "a".repeat(MAX_FOLDED_BYTES - 1);
+        append_chunk(&mut text, "あい");
+        append_chunk(&mut text, "tail");
+        assert_eq!(text, "a".repeat(MAX_FOLDED_BYTES - 1) + FOLD_OMITTED);
     }
 
     #[test]
@@ -3501,6 +3914,251 @@ mod tests {
         assert!(user_message_texts(&missing).is_empty());
     }
 
+    fn clear_badge_snapshots(same_process: bool, completed: bool) -> (SessionSnapshot, SessionSnapshot) {
+        clear_badge_with_prefix(same_process, completed, "")
+    }
+
+    fn monitor_records(completed: bool) -> String {
+        let mut records = include_str!("../../../tests/fixtures/livebrief_autonomy/claude-monitor.jsonl").trim_end().to_owned();
+        if completed {
+            let notice = serde_json::json!({
+                "type": "queue-operation", "operation": "enqueue", "uuid": "queued",
+                "timestamp": "2026-10-08T05:21:00Z",
+                "content": "<task-notification><task-id>id-00592</task-id><status>completed</status></task-notification>"
+            });
+            records.push_str(&format!("\n{notice}"));
+        }
+        records
+    }
+
+    fn clear_badge_with_prefix(same_process: bool, completed: bool, prefix: &str) -> (SessionSnapshot, SessionSnapshot) {
+        let dir = tempfile::tempdir().unwrap();
+        let _home = crate::unit_test_dirs::fixture_home(&dir);
+        let path = dir.path().join("monitor.jsonl");
+        let records = monitor_records(completed);
+        std::fs::write(&path, format!("{prefix}{records}\n")).unwrap();
+        let old = LiveBinding { agent_kind: "claude".into(), ..test_binding() };
+        let now = adapter::parse_timestamp("2026-10-08T05:22:00Z").unwrap();
+        let start = adapter::parse_timestamp("2026-10-08T04:50:00Z").unwrap();
+        let process = AgentProcessIdentity { pid: 41, started_at_seconds: (start / 1000) as u64 };
+        let prior = bootstrap_transcript(&path, "claude", &old, "epoch").unwrap();
+        let prior = refresh_autonomy_for_process(Some(prior), None, now, Some(start), Some(process)).unwrap();
+        assert_eq!(prior.brief.autonomy.as_ref().unwrap().running_background.monitor, usize::from(!completed));
+        assert_eq!(prior.brief.autonomy.as_ref().unwrap().running_background.partial, !prefix.is_empty());
+
+        let new = LiveBinding { agent_session_id: "agent-2".into(), ..old };
+        let owner = if same_process { process } else { AgentProcessIdentity { pid: 42, ..process } };
+        let step = |previous: &SessionSnapshot, path: Option<PathBuf>, at| {
+            let read = refresh_bound_transcript(Some(previous), &new, "claude", "agent-2", "epoch",
+                &mut TranscriptHistory::default(), |_, _| path.clone());
+            let next = refresh_autonomy_for_process(read, Some(previous), at, Some(start), Some(owner)).unwrap();
+            keep_last_picture(Some(previous), next)
+        };
+        let waiting = step(&prior, None, now + 1000);
+        let waiting = step(&waiting, None, now + 2000);
+        let after = dir.path().join("new.jsonl");
+        std::fs::write(&after, claude_user_line("new prompt").replace("2026-08-20T12:00:00.000Z", "2026-10-08T05:22:03Z")).unwrap();
+        let live = step(&waiting, Some(after), now + 3000);
+        (waiting, live)
+    }
+
+    #[test]
+    fn clear_badge_keeps_the_verified_monitor_while_waiting_for_a_record() {
+        let (waiting, _) = clear_badge_snapshots(true, false);
+        assert_eq!(waiting.brief.telemetry_detail.as_deref(), Some("recordNotFound"));
+        assert!(waiting.brief.last_successful_read_at.is_none());
+        assert!(waiting.brief.latest_instruction.is_none());
+        assert!(waiting.events.is_empty());
+        let work = waiting.brief.autonomy.as_ref().unwrap().running_background;
+        assert_eq!((work.command, work.agent, work.monitor, work.partial), (0, 0, 1, false));
+        let mut refreshed = waiting.brief.clone();
+        refreshed.updated_at += 15_000;
+        assert!(brief_changed(&waiting.brief, &refreshed));
+        let expired = adapter::parse_timestamp("2026-10-08T06:22:00Z").unwrap();
+        assert_eq!(waiting.adapter.autonomy_at(expired, None).running_background.monitor, 0);
+    }
+
+    #[test]
+    fn clear_badge_keeps_the_verified_monitor_after_the_first_prompt() {
+        let (_, live) = clear_badge_snapshots(true, false);
+        assert_eq!(user_message_texts(&live), vec!["new prompt"]);
+        let work = live.brief.autonomy.as_ref().unwrap().running_background;
+        assert_eq!((work.command, work.agent, work.monitor, work.partial), (0, 0, 1, false));
+    }
+
+    #[test]
+    fn clear_badge_keeps_post_gap_work_partial_during_the_wait_and_after_replay() {
+        let (waiting, live) = clear_badge_with_prefix(true, false, "{bad json}\n");
+        for snapshot in [waiting, live] {
+            let work = snapshot.brief.autonomy.as_ref().unwrap().running_background;
+            assert_eq!((work.monitor, work.partial), (1, true), "{}", snapshot.brief.telemetry_health);
+        }
+    }
+
+    fn clear_gap_replay(wait_polls: usize, same_process: bool) -> SessionSnapshot {
+        let dir = tempfile::tempdir().unwrap();
+        let _home = crate::unit_test_dirs::fixture_home(&dir);
+        let old = LiveBinding { agent_kind: "claude".into(), ..test_binding() };
+        let path = dir.path().join("old.jsonl");
+        // The monitor finished and left one undelivered notice. The final
+        // unreadable record could have started another job.
+        std::fs::write(&path, format!("{}\n{{bad json}}\n", monitor_records(true))).unwrap();
+        let now = adapter::parse_timestamp("2026-10-08T05:22:00Z").unwrap();
+        let start = adapter::parse_timestamp("2026-10-08T04:50:00Z").unwrap();
+        let process = AgentProcessIdentity { pid: 41, started_at_seconds: (start / 1000) as u64 };
+        let prior = bootstrap_transcript(&path, "claude", &old, "epoch").unwrap();
+        let mut previous = refresh_autonomy_for_process(Some(prior), None, now, Some(start), Some(process)).unwrap();
+        let state = previous.brief.autonomy.as_ref().unwrap();
+        let work = state.running_background;
+        assert_eq!((work.command, work.agent, work.monitor, work.partial), (0, 0, 0, true));
+        assert_eq!(state.pending_notification_count, 1);
+
+        let new = LiveBinding { agent_session_id: "agent-2".into(), ..old };
+        let owner = if same_process { process } else { AgentProcessIdentity { pid: 42, ..process } };
+        let step = |prior: &SessionSnapshot, path: Option<PathBuf>, at| {
+            let read = refresh_bound_transcript(Some(prior), &new, "claude", "agent-2", "epoch",
+                &mut TranscriptHistory::default(), |_, _| path.clone());
+            let next = refresh_autonomy_for_process(read, Some(prior), at, Some(start), Some(owner)).unwrap();
+            keep_last_picture(Some(prior), next)
+        };
+        for poll in 1..=wait_polls {
+            previous = step(&previous, None, now + poll as i64 * 1000);
+            assert!(waiting_for_claude_record(&previous.brief));
+            assert!(previous.brief.autonomy.is_none());
+            assert_eq!(previous.adapter.autonomy_at(now, None).pending_notification_count, 1);
+        }
+        let after = dir.path().join("new.jsonl");
+        std::fs::write(&after, concat!(
+            r#"{"type":"user","timestamp":"2026-10-08T05:22:03Z","message":{"content":"new"}}"#, "\n",
+            r#"{"type":"tool_result","timestamp":"2026-10-08T05:22:04Z","tool_use_id":"new-call","toolUseResult":{"backgroundTaskId":"new-job"}}"#, "\n",
+        )).unwrap();
+        let live = step(&previous, Some(after), now + 5000);
+        assert_eq!(live.brief.telemetry_health, "live");
+        let state = live.brief.autonomy.as_ref().unwrap();
+        let work = state.running_background;
+        assert_eq!((work.command, work.agent, work.monitor), (1, 0, 0));
+        assert_eq!(state.pending_notification_count, 1);
+        live
+    }
+
+    #[test]
+    fn clear_badge_keeps_a_gap_with_no_known_jobs_across_empty_polls() {
+        let live = clear_gap_replay(2, true);
+        assert!(live.brief.autonomy.as_ref().unwrap().running_background.partial);
+    }
+
+    #[test]
+    fn clear_badge_keeps_a_gap_when_the_first_poll_is_already_live() {
+        let live = clear_gap_replay(0, true);
+        assert!(live.brief.autonomy.as_ref().unwrap().running_background.partial);
+    }
+
+    #[test]
+    fn clear_badge_does_not_carry_a_trailing_gap_to_another_pid_on_the_same_pty() {
+        for polls in [0, 2] {
+            let live = clear_gap_replay(polls, false);
+            assert!(!live.brief.autonomy.as_ref().unwrap().running_background.partial);
+        }
+    }
+
+    #[test]
+    fn clear_badge_expires_a_trailing_gap_when_the_new_record_predates_a_restart() {
+        let restart = adapter::parse_timestamp("2026-10-08T05:22:03.500Z").unwrap();
+        for polls in [0, 2] {
+            let live = clear_gap_replay(polls, true);
+            let work = live.adapter.autonomy_at(restart + 2000, Some(restart)).running_background;
+            assert_eq!((work.command, work.partial), (1, false));
+        }
+    }
+
+    #[test]
+    fn clear_badge_does_not_rearm_completed_work_or_duplicate_its_notification() {
+        let (waiting, live) = clear_badge_snapshots(true, true);
+        let now = adapter::parse_timestamp("2026-10-08T05:22:03Z").unwrap();
+        assert!(waiting.brief.autonomy.is_none());
+        assert_eq!(waiting.adapter.autonomy_at(now, None).pending_notification_count, 1);
+        assert_eq!(live.brief.autonomy.as_ref().unwrap().running_background.monitor, 0);
+    }
+
+    #[test]
+    fn clear_badge_does_not_count_work_from_a_different_process_on_the_same_pty() {
+        let (waiting, live) = clear_badge_snapshots(false, false);
+        for snapshot in [waiting, live] {
+            assert_eq!(snapshot.brief.autonomy.as_ref().map_or(0, |a| a.running_background.monitor), 0);
+        }
+    }
+
+    #[test]
+    fn clear_waits_for_the_new_claude_record_without_retaining_the_previous_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let _home = crate::unit_test_dirs::fixture_home(&dir);
+        for kind in ["claude", "claude-codex"] {
+            let old = LiveBinding { agent_kind: kind.into(), ..test_binding() };
+            let path = dir.path().join(format!("{kind}-old.jsonl"));
+            std::fs::write(&path, claude_user_line("previous turn")).unwrap();
+            let prior = refresh_bound_transcript(None, &old, kind, "agent-1", "epoch",
+                &mut TranscriptHistory::default(), |_, _| Some(path.clone())).unwrap();
+            assert_eq!(user_message_texts(&prior), vec!["previous turn"]);
+
+            let missing = |prior: &SessionSnapshot, binding: &LiveBinding| {
+                let next = refresh_bound_transcript(Some(prior), binding, kind, &binding.agent_session_id,
+                    "epoch", &mut TranscriptHistory::default(), |_, _| None).unwrap();
+                keep_last_picture(Some(prior), next)
+            };
+            // The SessionStart hook can replace the mapping before the first user turn.
+            let new = LiveBinding { agent_session_id: "agent-2".into(), ..old.clone() };
+            let waiting = missing(&prior, &new);
+            let again = missing(&waiting, &new);
+            for snapshot in [&waiting, &again] {
+                assert_eq!(snapshot.brief.binding.agent_session_id, "agent-2");
+                assert_eq!(snapshot.brief.telemetry_health, "unavailable");
+                assert_eq!(snapshot.brief.telemetry_detail.as_deref(), Some("recordNotFound"));
+                assert!(snapshot.events.is_empty());
+                assert!(snapshot.brief.latest_instruction.is_none());
+            }
+
+            let path = dir.path().join(format!("{kind}-new.jsonl"));
+            std::fs::write(&path, claude_user_line("new turn")).unwrap();
+            let next = refresh_bound_transcript(Some(&again), &new, kind, "agent-2", "epoch",
+                &mut TranscriptHistory::default(), |_, _| Some(path.clone())).unwrap();
+            let recovered = keep_last_picture(Some(&again), next);
+            assert_eq!(recovered.brief.telemetry_health, "live");
+            assert_eq!(user_message_texts(&recovered), vec!["new turn"]);
+        }
+    }
+
+    #[test]
+    fn clear_waits_for_the_new_claude_record_but_preserves_process_background_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let _home = crate::unit_test_dirs::fixture_home(&dir);
+        let path = dir.path().join("monitor.jsonl");
+        std::fs::write(&path, include_str!("../../../tests/fixtures/livebrief_autonomy/claude-monitor.jsonl")).unwrap();
+        let old = LiveBinding { agent_kind: "claude".into(), ..test_binding() };
+        let now = adapter::parse_timestamp("2026-10-08T05:22:00Z").unwrap();
+        let prior = bootstrap_transcript(&path, "claude", &old, "epoch").unwrap();
+        assert_eq!(prior.adapter.autonomy_at(now, None).armed_background_count, 1);
+        let missing = |binding: &LiveBinding| {
+            let mut snapshot = unavailable_snapshot(binding.clone(), "unavailable", "epoch");
+            snapshot.brief.telemetry_detail = Some("recordNotFound".into());
+            snapshot
+        };
+        // Losing an existing record still means a failed read.
+        let lost = keep_last_picture(Some(&prior), missing(&old));
+        assert_eq!(lost.brief.telemetry_detail.as_deref(), Some("readFailed"));
+        assert_eq!(lost.brief.telemetry_health, "ended");
+
+        let new = LiveBinding { agent_session_id: "agent-2".into(), ..old };
+        let waiting = keep_last_picture(Some(&lost), missing(&new));
+        let again = keep_last_picture(Some(&waiting), missing(&new));
+        assert_eq!(again.brief.telemetry_detail.as_deref(), Some("recordNotFound"));
+        let next_path = dir.path().join("after.jsonl");
+        std::fs::write(&next_path, claude_user_line("first request")).unwrap();
+        let next = refresh_bound_transcript(Some(&again), &new, "claude", "agent-2", "epoch",
+            &mut TranscriptHistory::default(), |_, _| Some(next_path.clone())).unwrap();
+        assert_eq!(next.adapter.autonomy_at(now + 2000, None).armed_background_count, 1);
+        assert_eq!(user_message_texts(&next), vec!["first request"]);
+    }
+
     #[test]
     fn a_bound_conversation_without_a_record_recovers_when_its_first_record_arrives() {
         let dir = tempfile::tempdir().unwrap(); let _unit_home = crate::unit_test_dirs::fixture_home(&dir);
@@ -3938,6 +4596,6 @@ pub(crate) fn history_fixture_batch(
     }).collect();
     let mut journal = Vec::new();
     apply_decoded_records(adapter, &mut LiveBriefReducer::new(), &mut VecDeque::new(),
-        &mut journal, records, 0).unwrap();
+        &mut journal, records, 0, None).unwrap();
     journal
 }

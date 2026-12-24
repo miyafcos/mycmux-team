@@ -107,6 +107,32 @@ impl LiveBriefReducer {
         }
     }
 
+    /// A message already applied grew in place: no new instruction or activity.
+    pub(crate) fn amend(&mut self, event: &SemanticEventEnvelope) {
+        // Grown past an acknowledgement, it is an instruction not taken yet.
+        if self.naming.outgrew_acknowledgement(event) { return self.apply(event); }
+        self.event_seq = self.event_seq.saturating_add(1);
+        self.last_event_at = Some(event.occurred_at);
+        self.naming.amend(event);
+        match &event.kind {
+            SemanticEventKind::UserMessage { text, .. } if self.task_source_event_ids.last() == Some(&event.event_id) => {
+                if let (Some(task), Some(old)) = (&mut self.task, &self.latest_instruction) {
+                    if task.ends_with(old.as_str()) {
+                        task.truncate(task.len() - old.len());
+                        task.push_str(text);
+                    }
+                }
+                self.latest_instruction = Some(text.clone());
+            }
+            SemanticEventKind::AgentMessage { text } => {
+                if let Some(activity) = self.activity.as_mut().filter(|activity| activity.2 == event.event_id) {
+                    activity.1 = text.chars().take(160).collect();
+                }
+            }
+            _ => {}
+        }
+    }
+
     pub fn to_brief(&self, binding: LiveBinding, health: &str, service_epoch: &str, now: i64) -> LiveSessionBrief {
         let activity = self.open_tools.last().map(|(_, tool, target, id)| (tool.clone(), activity_text(tool, target.as_deref()), id.clone())).or_else(|| self.activity.clone());
         let pending = self.pending.clone();

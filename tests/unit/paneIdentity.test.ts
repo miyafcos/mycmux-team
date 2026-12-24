@@ -123,3 +123,137 @@ describe("numeric registry evidence", () => {
     expect(result.homes.size).toBe(0);
   });
 });
+
+describe("dashboard project evidence", () => {
+  const registry = [
+    { section: "dev", label: "こまち / ＡＢＣ （本体）", path: "D:/repo" },
+    { section: "dev", label: "コマチ/abc (branch)", path: "E:/branch" },
+    { section: "docs", label: "白樺", path: "D:/books/shirakaba" },
+    { section: "docs", label: "上巻/試験/数学", path: "D:/a" },
+    { section: "docs", label: "下巻/試験/数学", path: "D:/b" },
+  ];
+  const workspace = { id: "today", name: "白樺" };
+  const dashboard = (tabs: PaneEvidence[], entries = registry, ws = [workspace]) =>
+    resolvePaneIdentities({ dashboard: true, grouping: true, allowLabelProjects: true,
+      tabs, registry: entries, workspaces: ws }).tabs;
+  const manual = (id: string, label: string, extra: Partial<PaneEvidence> = {}) =>
+    tab(id, { labelSource: "user", label, ...extra });
+
+  it("groups complete normalized labels across drives and workspaces regardless of registry order", () => {
+    const tabs = [tab("repo", { cwd: "d:\\REPO\\src" }), tab("branch", { workspaceId: "other", cwd: "E:/branch" }),
+      manual("name", "コマチ/ＡＢＣ｜用件"), manual("exact", "こまち/abc")];
+    const result = dashboard(tabs);
+    expect(result.get("repo")?.project).not.toBeNull();
+    expect(result.get("repo")?.project?.display).not.toMatch(/[（(]/);
+    for (const item of tabs) expect(result.get(item.id)?.project).toEqual(result.get("repo")?.project);
+    expect(result).toEqual(dashboard(tabs, [...registry].reverse()));
+  });
+
+  it("keeps distinct sections and full prefixes separate even if abbreviated titles are identical", () => {
+    const entries = [...registry, { section: "other", label: "白樺 (PDF)", path: "D:/other" }];
+    const r = dashboard([tab("a", { cwd: "D:/a" }), tab("b", { cwd: "D:/b" }),
+      tab("docs", { cwd: "D:/books/shirakaba" }), tab("other", { cwd: "D:/other" }),
+      manual("ambiguous", "白樺｜編集"), tab("launcher")], entries);
+    expect(r.get("a")?.project?.display).toBe("上巻/試験/数学");
+    expect(r.get("b")?.project?.display).toBe("下巻/試験/数学");
+    expect(new Set(["a", "b", "docs", "other"].map(id => r.get(id)?.project?.key)).size).toBe(4);
+    expect(r.get("ambiguous")?.project).toBeNull();
+    expect(r.get("launcher")?.project).toBeNull();
+  });
+
+  it("blocks tied roots even for inherited or named tabs but keeps the deepest unambiguous folder", () => {
+    const entries = [...registry, { section: "docs", label: "別の案件", path: "D:\\repo\\" },
+      { section: "docs", label: "一意の案件", path: "D:/repo/book" }];
+    const r = dashboard([tab("parent", { cwd: "D:/books/shirakaba" }),
+      manual("tie", "白樺", { cwd: "D:/REPO/doc", parentTabId: "parent" }),
+      manual("child", "白樺", { cwd: "D:/repo/book/edit", parentTabId: "parent" }),
+      tab("outside", { cwd: "D:/repository" })], entries);
+    expect(r.get("tie")?.project).toBeNull();
+    expect(r.get("child")?.project?.display).toBe("一意の案件");
+    expect(r.get("outside")?.project).toBeNull();
+  });
+
+  it("uses manual project prefixes locally and never propagates them to another workspace in either direction", () => {
+    const r = dashboard([manual("a", "見本講座｜撮影"), manual("b", "見本講座|進捗"),
+      tab("child", { parentTabId: "a" }), tab("grandchild", { parentTabId: "child", workspaceId: "other" }),
+      manual("same", "見本講座｜進捗", { workspaceId: "other", parentTabId: "another" }),
+      tab("another")], [], [{ id: "today", name: "請求書" }, { id: "other", name: "請求書" }]);
+    expect(r.get("a")?.project?.display).toBe("見本講座");
+    expect(r.get("a")?.project?.key).toBe(r.get("b")?.project?.key);
+    expect(r.get("child")?.projectReason).toBe("lineage");
+    expect(r.get("same")?.project?.key).not.toBe(r.get("a")?.project?.key);
+    expect(r.get("grandchild")?.project).toBeNull();
+    expect(r.get("another")?.project).toBeNull();
+  });
+
+  it("inherits registered projects across workspaces in both directions independently of tab order", () => {
+    const tabs = [tab("leaf", { parentTabId: "middle" }), tab("middle", { parentTabId: "parent" }),
+      tab("parent", { parentTabId: "root", workspaceId: "other", cwd: "D:/a" }), tab("root")];
+    const r = dashboard(tabs);
+    for (const id of ["root", "middle", "leaf"]) {
+      expect(r.get(id)?.project).toEqual(r.get("parent")?.project);
+      expect(r.get(id)?.projectReason).toBe("lineage");
+    }
+    expect(r).toEqual(dashboard([...tabs].reverse()));
+  });
+
+  it("absorbs launchers and anonymous seats only into a unique, uncontested manual project workspace", () => {
+    const tabs = [tab("resident", { cwd: "D:/books/shirakaba" }), tab("new", { cwd: "C:/Users/sample" }), tab("unknown")];
+    const r = dashboard(tabs);
+    expect(r.get("new")?.project).toEqual(r.get("resident")?.project);
+    expect(r.get("unknown")?.projectReason).toBe("workspace_name");
+    const auto = { ...workspace, nameSource: "auto" as const };
+    expect(dashboard(tabs, registry, [auto]).get("unknown")?.project).toBeNull();
+    expect(dashboard([...tabs, tab("second", { cwd: "D:/a" })]).get("new")?.project).toBeNull();
+    expect(dashboard([tab("a"), tab("b", { workspaceId: "other" })], [], [
+      { id: "today", name: "請求書" }, { id: "other", name: "請求書" },
+    ]).get("a")?.project).toBeNull();
+  });
+
+  describe("manual workspace named after a registered project's last segment", () => {
+    const ws = { id: "today", name: "AIパスポート" };
+    const entries = [{ section: "書籍", label: "青葉出版/AIパスポート", path: "C:/projects/passport" }];
+    const resident = tab("resident", { cwd: "C:/projects/passport/chapter" });
+    const launcher = tab("launcher", { cwd: "C:/Users/sample", labelSource: undefined });
+    const unnamed = tab("unnamed", { cwd: "C:/Users/sample" });
+
+    it("assigns both the launcher and unnamed seat to the only resident project", () => {
+      const r = dashboard([launcher, resident, unnamed], entries, [ws]);
+      const project = r.get("resident")?.project;
+      expect(project?.display).toBe("青葉出版/AIパスポート");
+      for (const seat of [launcher, unnamed]) {
+        expect(r.get(seat.id)).toMatchObject({ project, projectReason: "workspace_name" });
+      }
+    });
+
+    it("requires local evidence and an exact manual name even when the suffix is unique", () => {
+      const elsewhere = { ...resident, workspaceId: "other" };
+      const auto = { ...ws, nameSource: "auto" as const };
+      expect(dashboard([launcher, elsewhere], entries, [ws, { id: "other", name: "別室" }])
+        .get("launcher")?.project).toBeNull();
+      expect(dashboard([launcher, resident], entries, [auto]).get("launcher")?.project).toBeNull();
+      expect(dashboard([launcher, resident], entries, [{ ...ws, name: "パスポート" }])
+        .get("launcher")?.project).toBeNull();
+    });
+
+    it("keeps competing residents separate and leaves the launcher unassigned despite identical suffixes", () => {
+      const other = { section: "書籍", label: "別の出版社/AIパスポート", path: "D:/other" };
+      const r = dashboard([resident, launcher, tab("other", { cwd: other.path })], [...entries, other], [ws]);
+      expect(r.get("resident")?.project?.display).toBe("青葉出版/AIパスポート");
+      expect(r.get("other")?.project?.display).toBe("別の出版社/AIパスポート");
+      expect(r.get("resident")?.project?.key).not.toBe(r.get("other")?.project?.key);
+      expect(r.get("launcher")?.project).toBeNull();
+      const mixed = dashboard([resident, launcher, tab("second", { cwd: "D:/a" })], [...entries, ...registry], [ws]);
+      expect(mixed.get("launcher")?.project).toBeNull();
+    });
+  });
+
+  it("does not manufacture a project from roles, auto names, folder fragments, titles or a shared home", () => {
+    const entries = [...registry, { section: "docs", label: "共通ホーム", path: "C:/Users/sample" }];
+    const r = dashboard([manual("a", "確認｜1"), manual("b", "レビュー｜全件"),
+      tab("auto", { label: "白樺｜作業", sessionTitle: "上巻/試験/数学" }),
+      tab("guess", { cwd: "C:/Users/sample/白樺" }), manual("plain", "未登録の名前")],
+    entries, [{ id: "today", name: "作業中" }]);
+    expect([...r.values()].every(identity => identity.project === null)).toBe(true);
+  });
+});

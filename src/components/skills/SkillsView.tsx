@@ -13,7 +13,9 @@ import { SkillsExplorer } from "./SkillsExplorer";
 import { SkillDetail } from "./SkillDetail";
 import { SkillHighlight } from "./SkillHighlight";
 import { startSkill } from "./skillLaunch";
+import { useAgentServiceDetectionStore } from "../../stores/agentServiceDetectionStore";
 import { skillsStrings as s } from "./skillsStrings";
+import { AGENT_DISPLAY_NAMES } from "../../lib/agentDisplayKind";
 import "./skills.css";
 
 export function SkillUsage({ row }: { row: SkillRow }) {
@@ -45,6 +47,8 @@ function ManagedSkillsView({ initialSkillId = null, onClose, api = skillsApi, in
     } catch (error) { if (token === alive.current) setNotice(s.error(String(error))); }
     finally { if (token === alive.current) setBusy(false); }
   };
+  // Which extra start buttons exist depends on the CLIs installed right now.
+  useEffect(() => { void useAgentServiceDetectionStore.getState().refresh(); }, []);
   useEffect(() => {
     alive.current++; const token = alive.current; let fresh = false;
     void api.cached().then(data => { if (data && !fresh && token === alive.current) setCatalog(data); }).catch(error => { if (token === alive.current) setNotice(s.cacheError(String(error))); });
@@ -94,7 +98,7 @@ function ManagedSkillsView({ initialSkillId = null, onClose, api = skillsApi, in
         <nav className="skills-rail" aria-label={s.shelves}>{specials.map(railItem)}<h3>{s.shelf}</h3>{catalog?.categories.map(category => <button key={category.id} onClick={() => goShelf(category.id)} className={shelf === category.id ? "selected" : ""} aria-pressed={shelf === category.id}><span style={{ color: categoryTone(category.id) }}><SkillSymbol symbol={category.symbol} size={15} /></span><span>{category.name}</span><small>{countShelf(category.id)}</small></button>)}<h3>{s.other}</h3>{extras.map(railItem)}</nav>
         {!expanded && <section className="skills-list" aria-label={s.list}>
           <div className="skills-list-toolbar"><strong>{query ? s.searchResults : catalog?.categories.find(c => c.id === shelf)?.name ?? [...specials, ...extras].find(i => i.id === shelf)?.label}</strong><small>{matches.length}</small><div className="skills-header-spacer" />
-            <select aria-label={s.filterAgent} value={agent} onChange={e => setAgent(e.target.value)}><option value="all">{s.all}</option>{visible("claude") && <option value="claude">Claude</option>}{visible("codex") && <option value="codex">Codex</option>}</select>
+            <select aria-label={s.filterAgent} value={agent} onChange={e => setAgent(e.target.value)}><option value="all">{s.all}</option>{visible("claude") && <option value="claude">{AGENT_DISPLAY_NAMES.claude}</option>}{visible("codex") && <option value="codex">{AGENT_DISPLAY_NAMES.codex}</option>}</select>
             <select aria-label={s.sort} value={sort} onChange={e => setSort(e.target.value)}><option value="usage">{s.sortUsage}</option><option value="name">{s.sortName}</option><option value="recent">{s.sortRecent}</option><option value="size">{s.sortSize}</option></select></div>
           {shelf === "bundled" ? <div className="skills-empty">{bundled.map(item => <p key={item.name}><code>{item.name}</code> <span>{s.bundledState(item.state)}</span></p>)}</div> : <div className="skills-rows" role="listbox" aria-label={s.list} aria-activedescendant={selected ? `skill-row-${selected}` : undefined} tabIndex={0} ref={virtual.ref} onScroll={virtual.onScroll}>
             <div style={{ height: virtual.paddingTop }} />{matches.slice(virtual.start, virtual.end).map((item: SkillMatch, index) => <div key={item.row.id} style={{ height: 76 }}>{query && (virtual.start + index === 0 || matches[virtual.start + index - 1]?.group !== item.group) && <div className="skills-match-group">{s.groups[item.group]}</div>}

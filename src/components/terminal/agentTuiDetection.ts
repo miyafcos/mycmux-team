@@ -46,7 +46,8 @@ export const AGENT_TUI_COMMAND_NAMES: ReadonlySet<string> = new Set([
  * neither the command name nor `MYCMUX_AGENT_KIND` identifies the agent.
  */
 export const AGENT_TUI_LAUNCH_TARGETS: ReadonlySet<string> = new Set(
-  LAUNCHABLE_AGENTS.map((entry) => entry.target),
+  // Resume targets are not catalog rows; agy has no session kind to identify it instead.
+  [...LAUNCHABLE_AGENTS.map((entry) => entry.target), "agy-resume"],
 );
 
 export function getCommandName(command: string): string {

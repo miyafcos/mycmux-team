@@ -1180,3 +1180,63 @@ def test_guard_binds_a_single_child_to_its_pending_request(tmp_path, monkeypatch
     supported = hasattr(getattr(module, "_support", None), "read_ask_transcript")
     assert writes == (["1"] if supported and mismatch in (None, "result") else [])
     assert result["result"] == ("observed_delivered" if supported and mismatch is None else "escalate")
+
+
+def _child_logs(tmp_path, monkeypatch, **record):
+    """One kind-specific dispatch with a same-named log under both transcript roots."""
+    import dispatch_status
+    monkeypatch.setattr(dispatch_status, "PROJECTS", tmp_path / "claude")
+    monkeypatch.setattr(dispatch_status, "CLAUDE_CODEX_PROJECTS", tmp_path / "claude-codex")
+    logs = []
+    for root in (dispatch_status.PROJECTS, dispatch_status.CLAUDE_CODEX_PROJECTS):
+        folder = root / dispatch_status.slugify_cwd(str(tmp_path))
+        folder.mkdir(parents=True)
+        logs.append(folder / "child.jsonl")
+        logs[-1].write_text("{}\n", encoding="utf-8")
+    path = tmp_path / "ledger.jsonl"
+    ledger.append_record(path, {"slug": "260908-test", "status": "open", "tab_session_id": "s",
+                               "cwd": str(tmp_path), "claude_session_id": "child", **record})
+    (dispatch,) = ledger.load_dispatches(path)
+    return dispatch, logs
+
+
+@pytest.mark.parametrize("record,tab_kind", [
+    ({"target": "claude-codex"}, None),
+    ({"target": "claude-codex"}, "claude"),
+    ({}, "claude-codex"),
+])
+def test_transcript_path_reads_a_claude_codex_child_from_its_own_root(tmp_path, monkeypatch, record, tab_kind):
+    dispatch, (_, own) = _child_logs(tmp_path, monkeypatch, **record)
+    assert dg.transcript_path(dispatch, {"agent_kind": tab_kind} if tab_kind else None) == own
+
+
+@pytest.mark.parametrize("record,tab_kind", [
+    ({}, "grok"),
+    ({}, "agy"),
+    ({"target": "grok"}, None),
+    ({"target": "agy"}, "shell"),
+    ({"target": "codex"}, "claude"),
+])
+def test_transcript_path_never_hands_a_claude_log_to_another_cli(tmp_path, monkeypatch, record, tab_kind):
+    dispatch, _ = _child_logs(tmp_path, monkeypatch, **record)
+    assert dg.transcript_path(dispatch, {"agent_kind": tab_kind} if tab_kind else None) is None
+
+
+def test_transcript_path_keeps_the_claude_log_for_a_child_shown_as_a_shell(tmp_path, monkeypatch):
+    dispatch, (claude, _) = _child_logs(tmp_path, monkeypatch, target="claude")
+    assert dg.transcript_path(dispatch, {"agent_kind": "shell"}) == claude
+
+
+def test_the_cycle_judges_activity_by_the_kind_the_tab_shows(tmp_path, monkeypatch):
+    import dispatch_status
+    seen = []
+    def activity(child, **kwargs):
+        seen.append(kwargs.get("kind"))
+        return Activity("UNKNOWN")
+    monkeypatch.setattr(dispatch_status, "dispatch_activity", activity)
+    monkeypatch.setattr(dg, "transcript_path", lambda *a, **kw: None)
+    bridge = FakeBridge()
+    bridge.tabs[0]["agent_kind"] = "claude-codex"
+    guard, *_ = setup(tmp_path, bridge)
+    guard.cycle()
+    assert seen == ["claude-codex"]

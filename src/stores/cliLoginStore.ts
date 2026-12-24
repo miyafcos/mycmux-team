@@ -29,8 +29,10 @@ import {
 } from "../lib/cliAccounts";
 import { evictTerminalCache } from "../components/terminal/terminalCache";
 import type { Pane, PaneTab } from "../types";
+import { listGeminiAccounts } from "../lib/geminiAccounts";
 import { useCliAccountStore } from "./cliAccountStore";
 import { useDashboardViewStore } from "./dashboardViewStore";
+import { useGeminiAccountStore } from "./geminiAccountStore";
 import { usePaneMetadataStore } from "./paneMetadataStore";
 import { useToastStore } from "./toastStore";
 import { useUiStore } from "./uiStore";
@@ -140,6 +142,61 @@ function openLoginTab(home: string | undefined, label: string, launchEnv: Record
   return tab;
 }
 
+const GEMINI_LOGIN_POLL_MS = 5_000;
+let geminiWatch = 0;
+
+function tabIsOpen(sessionId: string): boolean {
+  return useWorkspaceListStore.getState().workspaces.some(workspace =>
+    workspace.panes.some(pane => pane.tabs.some(tab => tab.sessionId === sessionId)));
+}
+
+/**
+ * agy reports no completion, so the sign-in it saves is read while its login
+ * tab is open. A changed account (or a sign-in after none) is the completion.
+ */
+function watchGeminiLogin(sessionId: string): void {
+  const watch = ++geminiWatch;
+  // Undefined until the first read; null while signed out or unreadable then.
+  let previous: string | null | undefined;
+  let switched = useGeminiAccountStore.getState().lastSwitch;
+  const poll = async () => {
+    const atStart = useGeminiAccountStore.getState().lastSwitch;
+    const accounts = await listGeminiAccounts().catch(() => null);
+    if (watch !== geminiWatch || !tabIsOpen(sessionId) || accounts?.supported === false) return;
+    const live = accounts?.live;
+    // A switch made in the settings changes the account without a sign-in.
+    const { busy, lastSwitch } = useGeminiAccountStore.getState();
+    const bySwitch = busy !== null || lastSwitch !== switched;
+    switched = atStart;
+    if (live?.error) {
+      previous ??= null;
+    } else if (live) {
+      const signedIn = live.present ? live.matched_profile_id ?? live.email ?? "" : null;
+      if (!bySwitch && signedIn !== null && previous !== undefined && signedIn !== previous) {
+        announceGeminiLogin(sessionId, live.email);
+        return;
+      }
+      previous = signedIn;
+    }
+    setTimeout(() => void poll(), GEMINI_LOGIN_POLL_MS);
+  };
+  void poll();
+}
+
+// The tab stays: agy is a session the user may want to keep talking to.
+function announceGeminiLogin(sessionId: string, email: string | null): void {
+  useToastStore.getState().pushToast(
+    `Gemini に${email ? `「${email}」で` : ""}ログインしました。ログインに使ったタブは一時のタブで、次の起動には残りません。`,
+    "info",
+    { label: "タブを閉じる", run: () => closeLoginTab(sessionId) },
+    undefined,
+    60_000,
+  );
+  void useGeminiAccountStore.getState().fetch();
+  // A cache-only read would keep the previous account's Gemini row.
+  void useUsageStore.getState().fetch(true);
+}
+
 let openingGemini = false;
 
 export async function openGeminiLogin(): Promise<boolean> {
@@ -147,7 +204,11 @@ export async function openGeminiLogin(): Promise<boolean> {
   openingGemini = true;
   try {
     const home = await homeDir().catch(() => undefined);
-    if (openLoginTab(home, "Gemini ログイン", { MYCMUX_LAUNCH_TARGET: "agy" })) return true;
+    const tab = openLoginTab(home, "Gemini ログイン (一時)", { MYCMUX_LAUNCH_TARGET: "agy" });
+    if (tab) {
+      watchGeminiLogin(tab.sessionId);
+      return true;
+    }
   } catch {
     // The layout can change while the home directory is being resolved.
   } finally {
@@ -382,5 +443,6 @@ export const useCliLoginStore = create<CliLoginState>((set, get) => {
 });
 
 export function __resetCliLoginStoreForTests(): void {
+  geminiWatch += 1;
   useCliLoginStore.setState({ byProvider: { ...EMPTY_BY_PROVIDER } });
 }

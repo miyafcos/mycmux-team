@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 import { beforeEach, afterEach, describe, expect, it, vi } from "vitest";
 const mocks = vi.hoisted(() => ({ destroy: vi.fn(async () => {}), isMain: vi.fn(() => false) }));
 vi.mock("@tauri-apps/api/window", () => ({ getCurrentWindow: () => ({ label: "child", destroy: mocks.destroy }) }));
@@ -10,6 +11,9 @@ vi.mock("../../src/components/terminal/XTermWrapper", () => ({
 }));
 import * as ipc from "../../src/lib/ipc";
 import { transferWindowWorkspacesAndClose, __resetWindowCloseStateForTests } from "../../src/components/layout/SocketListener";
+import { useComposerStore } from "../../src/stores/composerStore";
+import { DASHBOARD_INBOX_COLUMN_ID } from "../../src/stores/dashboardViewStore";
+import { __resetToastStoreForTests, useToastStore } from "../../src/stores/toastStore";
 import { useWorkspaceListStore } from "../../src/stores/workspaceListStore";
 import type { DetachedWorkspace } from "../../src/lib/detachedPane";
 
@@ -23,7 +27,11 @@ beforeEach(() => {
     panes: [{ id: "pane", agentId: "shell", sessionId: tab.sessionId, activeTabId: tab.id, tabs: [tab] }] };
   useWorkspaceListStore.getState()._replaceWorkspaces([workspace]);
 });
-afterEach(() => { vi.restoreAllMocks(); vi.clearAllMocks(); useWorkspaceListStore.getState()._replaceWorkspaces([]); });
+afterEach(() => {
+  vi.restoreAllMocks(); vi.clearAllMocks(); useWorkspaceListStore.getState()._replaceWorkspaces([]);
+  useComposerStore.setState(useComposerStore.getInitialState());
+  __resetToastStoreForTests();
+});
 
 describe("drag-only handoff", () => {
   it("publishes browser metadata on the final return handoff", async () => {
@@ -58,6 +66,37 @@ describe("drag-only handoff", () => {
     expect(mocks.destroy).not.toHaveBeenCalled();
     if (failed === "publish") expect(release).not.toHaveBeenCalled();
     expect(useWorkspaceListStore.getState().workspaces).toHaveLength(1);
+  });
+
+  it.each(["before", "during"])("keeps the detached window when drafts appear %s publication", async when => {
+    const inbox = DASHBOARD_INBOX_COLUMN_ID;
+    const composer = useComposerStore.getState();
+    const image = new File(["image"], "unsent.png", { type: "image/png" });
+    const edit = () => {
+      composer.setDraft(inbox, "unsent text");
+      composer.setDashboardImages("pty-original", [image]);
+    };
+    if (when === "before") edit();
+    const publish = vi.spyOn(ipc, "publishWindowFragment").mockResolvedValue()
+      .mockImplementationOnce(async () => { if (when === "during") edit(); });
+    const release = vi.spyOn(ipc, "releaseWorkspaces").mockResolvedValue(1);
+    await transferWindowWorkspacesAndClose("mycmux-w2");
+    expect(publish).toHaveBeenCalledTimes(when === "before" ? 0 : 1);
+    expect(release).not.toHaveBeenCalled();
+    expect(mocks.destroy).not.toHaveBeenCalled();
+    expect(useWorkspaceListStore.getState().workspaces).toHaveLength(1);
+    expect(useComposerStore.getState().draftBySession[inbox]).toBe("unsent text");
+    expect(useComposerStore.getState().dashboardImagesBySession["pty-original"][0]).toBe(image);
+    const notice = useToastStore.getState().transferReservationNotice;
+    expect(notice?.message).toContain("画像");
+    expect(notice?.message).toContain("受信箱");
+    expect(notice?.message).not.toContain("unsent");
+    expect(document.body.hasAttribute("inert")).toBe(false);
+    composer.clearDraft(inbox);
+    composer.setDashboardImages("pty-original", []);
+    await transferWindowWorkspacesAndClose("mycmux-w2");
+    expect(release).toHaveBeenCalledOnce();
+    expect(mocks.destroy).toHaveBeenCalledOnce();
   });
 
   it("cannot destroy its own receiving window", async () => {

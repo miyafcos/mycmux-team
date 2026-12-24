@@ -5,13 +5,13 @@ import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 const mocks = vi.hoisted(() => ({
-  invoke: vi.fn(), mappings: vi.fn(), send: vi.fn(), release: vi.fn(), connectRelease: vi.fn(), buildCards: vi.fn(),
+  invoke: vi.fn(), mappings: vi.fn(), tail: vi.fn(), send: vi.fn(), release: vi.fn(), connectRelease: vi.fn(), buildCards: vi.fn(),
   hold: vi.fn((_id: string) => mocks.release), connect: vi.fn(() => mocks.connectRelease),
 }));
 vi.mock("@tauri-apps/api/core", async original => ({ ...await original<typeof import("@tauri-apps/api/core")>(), invoke: mocks.invoke }));
 vi.mock("../../src/lib/ipc", async original => ({ ...await original<typeof import("../../src/lib/ipc")>(), readAgentSessionMappings: mocks.mappings }));
 vi.mock("../../src/stores/liveBriefStore", async original => ({ ...await original<typeof import("../../src/stores/liveBriefStore")>(), holdDetailSession: mocks.hold, connectLiveBriefStore: mocks.connect }));
-vi.mock("../../src/components/layout/socketCommands", () => ({ handleSocketCommand: mocks.send }));
+vi.mock("../../src/components/layout/socketCommands", () => ({ handleSocketCommand: mocks.send, readPaneTail: mocks.tail }));
 vi.mock("../../src/components/dashboard/dashboardModel", async original => {
   const actual = await original<typeof import("../../src/components/dashboard/dashboardModel")>();
   mocks.buildCards.mockImplementation(actual.buildDashboardCards);
@@ -95,7 +95,7 @@ beforeEach(() => {
   vi.spyOn(document, "hidden", "get").mockReturnValue(false);
   mocks.invoke.mockReset(); mocks.invoke.mockResolvedValue(null);
   mocks.mappings.mockReset(); mocks.mappings.mockResolvedValue({});
-  mocks.send.mockReset(); mocks.send.mockResolvedValue({ confirmed: true });
+  mocks.tail.mockReset(); mocks.send.mockReset(); mocks.send.mockResolvedValue({ confirmed: true });
   for (const mock of [mocks.hold, mocks.release, mocks.connect, mocks.connectRelease, mocks.buildCards, onTerminal, onEscape, onVisible]) mock.mockClear();
   useSettingsStore.setState({ conversationHistoryMode: "legacy", agentTabContent: "conversation" });
   useWorkspaceListStore.setState({ workspaces: [workspace], activeWorkspaceId: "w" });
@@ -112,6 +112,68 @@ beforeEach(() => {
 });
 afterEach(async () => { await act(async () => root.unmount()); host.remove(); window.getSelection()?.removeAllRanges(); vi.restoreAllMocks(); vi.unstubAllGlobals(); vi.useRealTimers(); });
 describe("full-tab conversation", () => {
+  it("adds the path of a pasted image to the reply draft", async () => {
+    vi.stubGlobal("FileReader", class {
+      result = "data:image/png;base64,aW1hZ2U=";
+      onload?: () => void;
+      readAsDataURL() { queueMicrotask(() => this.onload?.()); }
+    });
+    mocks.invoke.mockImplementation(async command => command === "save_dashboard_attachment" ? "D:/saved/a.png" : null);
+    await render();
+    const paste = async (files: File[], text: string) => {
+      const event = new Event("paste", { bubbles: true, cancelable: true });
+      Object.defineProperty(event, "clipboardData", { value: { files, getData: () => text } });
+      await act(async () => input.current!.dispatchEvent(event));
+      return event.defaultPrevented;
+    };
+    expect(await paste([], "plain")).toBe(false);
+    expect(await paste([new File(["image"], "shot.png", { type: "image/png" })], "")).toBe(true);
+    await vi.waitFor(() => expect(useComposerStore.getState().draftBySession[sessionId]).toBe("D:/saved/a.png\n"));
+    expect(mocks.send).not.toHaveBeenCalled();
+  });
+  it("writes a pasted image after the IME conversion and sends it after the later text", async () => {
+    vi.stubGlobal("FileReader", class {
+      result = "data:image/png;base64,aW1hZ2U=";
+      onload?: () => void;
+      readAsDataURL() { queueMicrotask(() => this.onload?.()); }
+    });
+    mocks.invoke.mockImplementation(async command => command === "save_dashboard_attachment" ? "D:/saved/a.png" : null);
+    await render({ kind: "claude" });
+    const draft = () => useComposerStore.getState().draftBySession[sessionId];
+    const compose = (type: string) => act(async () => input.current!.dispatchEvent(new CompositionEvent(type, { bubbles: true })));
+    const paste = new Event("paste", { bubbles: true, cancelable: true });
+    Object.defineProperty(paste, "clipboardData", { value: { files: [new File(["image"], "shot.png", { type: "image/png" })], getData: () => "" } });
+    await compose("compositionstart");
+    await act(async () => input.current!.dispatchEvent(paste));
+    await vi.waitFor(() => expect(mocks.invoke).toHaveBeenCalledWith("save_dashboard_attachment", expect.anything()));
+    await act(async () => {});
+    expect(draft()).toBeUndefined();
+    await compose("compositionend");
+    expect(draft()).toBe("D:/saved/a.png\n");
+    expect(input.current!.selectionStart).toBe(draft()!.length);
+    await act(async () => useComposerStore.getState().setDraft(sessionId, `${draft()}これを見て`));
+    await key(input.current!, "Enter");
+    await vi.waitFor(() => expect(mocks.send).toHaveBeenCalled());
+    expect(JSON.stringify(mocks.send.mock.calls[0])).toContain("これを見て\\nD:/saved/a.png\\u001b[201~");
+    expect(useComposerStore.getState().dashboardOptimisticMessagesBySession[sessionId]?.[0].text).toBe("これを見て\nD:/saved/a.png");
+  });
+  it("sends a pasted image alone as a message on macOS, whose path begins like a command", async () => {
+    vi.stubGlobal("FileReader", class {
+      result = "data:image/png;base64,aW1hZ2U=";
+      onload?: () => void;
+      readAsDataURL() { queueMicrotask(() => this.onload?.()); }
+    });
+    const path = "/Users/sample/.mycmux/attachments/20261223/a.png";
+    mocks.invoke.mockImplementation(async command => command === "save_dashboard_attachment" ? path : null);
+    await render({ kind: "claude" });
+    const paste = new Event("paste", { bubbles: true, cancelable: true });
+    Object.defineProperty(paste, "clipboardData", { value: { files: [new File(["image"], "shot.png", { type: "image/png" })], getData: () => "" } });
+    await act(async () => input.current!.dispatchEvent(paste));
+    await vi.waitFor(() => expect(useComposerStore.getState().draftBySession[sessionId]).toBe(`${path}\n`));
+    await key(input.current!, "Enter");
+    await vi.waitFor(() => expect(mocks.send).toHaveBeenCalled());
+    expect(useComposerStore.getState().dashboardOptimisticMessagesBySession[sessionId]?.[0].text).toBe(path);
+  });
   it("renders formatted history, a reply field and a terminal button without a close button", async () => {
     await render();
     expect(panel()).not.toBeNull();
@@ -395,14 +457,15 @@ describe("full-tab conversation", () => {
     expect(useAgentTabViewStore.getState().views[tabId]).toBe("conversation");
     expect(localStorage.getItem(AGENT_TAB_VIEW_KEY)).toBe(stored);
   });
-  it("shows a new bound Claude tab as empty and restores its remembered conversation after the record arrives", async () => {
+  it("leaves the terminal unobstructed until the first conversation record arrives", async () => {
     vi.useFakeTimers(); setupArchive();
     useAgentTabViewStore.getState().setView(tabId, "conversation");
     const stored = localStorage.getItem(AGENT_TAB_VIEW_KEY);
     useLiveBriefStore.setState({ briefsBySession: { [sessionId]: brief({ agentKind: "claude", telemetryHealth: "unavailable", telemetryDetail: "recordNotFound" }) }, eventsBySession: { [sessionId]: [] } });
     await render({ kind: "claude" });
     await act(async () => vi.advanceTimersByTimeAsync(20));
-    expect(host.querySelector("[data-agent-tab-fallback=empty]")?.textContent).toBe(agentTabStrings.fallback.empty);
+    expect(host.querySelector("[data-agent-tab-fallback=empty]")?.textContent).toBe("");
+    expect(host.querySelector(".agent-tab-conversation-fallback")).toBeNull();
     expect(panel()).toBeNull();
     expect(onVisible).toHaveBeenLastCalledWith(false, false);
     await act(async () => useLiveBriefStore.setState({ briefsBySession: { [sessionId]: brief({ agentKind: "claude" }) }, eventsBySession: { [sessionId]: events() } }));
@@ -415,10 +478,10 @@ describe("full-tab conversation", () => {
     expect(mocks.send).not.toHaveBeenCalled();
   });
   it.each([undefined, 0, 37])("positions fallback at the same content top as the conversation (%s)", async top => {
-    useLiveBriefStore.setState({ briefsBySession: { [sessionId]: brief({ telemetryHealth: "unavailable", telemetryDetail: "recordNotFound" }) }, eventsBySession: { [sessionId]: [] } });
+    useLiveBriefStore.setState({ briefsBySession: { [sessionId]: brief({ telemetryHealth: "unavailable", telemetryDetail: "readError" }) }, eventsBySession: { [sessionId]: [] } });
     const fullTab = { card: null, cards: [], active: false, inputRef: input, onEscape, onVisible, top };
     await act(async () => root.render(<TerminalTranscriptPanel sessionId={sessionId} tabId={tabId} agentKind="grok" onClose={onTerminal} fullTab={fullTab} />));
-    const fallback = host.querySelector<HTMLElement>("[data-agent-tab-fallback=empty]")!;
+    const fallback = host.querySelector<HTMLElement>("[data-agent-tab-fallback=unreadable]")!;
     expect(fallback.style.top).toBe((top ?? 0) + "px");
     expect(panel()).toBeNull();
     await act(async () => useLiveBriefStore.setState({ briefsBySession: { [sessionId]: brief() }, eventsBySession: { [sessionId]: events() } }));
@@ -586,6 +649,101 @@ describe("full-tab conversation", () => {
       expect(host.textContent).toContain("archive response");
     }
   });
+  it.each(["unpolled", "unmapped", "kind", "metadata", "before click", "same"])("checks a screen question against the displayed archive before answering (%s)", async source => {
+    vi.useFakeTimers();
+    const reader = traceReader();
+    setupArchive();
+    useLiveBriefStore.setState({ briefsBySession: { [sessionId]: brief({ agentKind: "claude" }) } });
+    await renderReadableArchive();
+    await act(async () => reader().setFollowing(false));
+    if (source === "unpolled") {
+      mocks.mappings.mockResolvedValue({ [sessionId]: { agent_kind: "claude", session_id: "agent-2" } });
+    } else if (source === "unmapped") {
+      mocks.mappings.mockResolvedValue({});
+      await act(async () => vi.advanceTimersByTimeAsync(3000));
+      await act(async () => reader().freeze("sourceChanged"));
+    }
+    const lines: string[] = JSON.parse(readFileSync(resolve(import.meta.dirname, "../fixtures/askQuestionScreens.json"), "utf8")).single;
+    mocks.tail.mockResolvedValueOnce(lines).mockResolvedValue([]);
+    const previous = mocks.invoke.getMockImplementation()!;
+    mocks.invoke.mockImplementation(async (command, ...args) => command === "get_session_input_revision" ? 7
+      : command === "agent_prompt_try_answer" ? true : previous(command, ...args));
+    await act(async () => {
+      if (source === "kind" || source === "unmapped") useLiveBriefStore.setState({ briefsBySession: {
+        [sessionId]: brief({ agentKind: source === "kind" ? "codex" : "claude", agentSessionId: "" }),
+      } });
+      if (source === "metadata") usePaneMetadataStore.setState({ metadata: { [sessionId]: { agentKind: "claude", agentSessionId: "agent-2" } } });
+      useSessionAttentionStore.setState({ attentionBySession: { [sessionId]: {
+        sessionId, sessionEpoch: 1, sessionRevision: 3, attentionId: "question-in-pty",
+        kind: "input", detail: null, uiState: "waiting", stateSince: Date.now(), occurrenceOrder: 1,
+      } } });
+      ingestAskQuestionLines(sessionId, lines, Date.now(), 7);
+    });
+    expect(host.textContent).toContain("archive response");
+    const option = host.querySelector<HTMLButtonElement>('[data-ask-question-option="1"]');
+    if (source === "before click") {
+      expect(option).not.toBeNull();
+      mocks.mappings.mockResolvedValue({ [sessionId]: { agent_kind: "claude", session_id: "agent-2" } });
+    }
+    await act(async () => { option?.click(); await vi.advanceTimersByTimeAsync(100); });
+    if (source !== "same") {
+      expect(mocks.send).not.toHaveBeenCalled();
+      if (source !== "before click") expect(option).toBeNull();
+      expect(mocks.invoke).not.toHaveBeenCalledWith("agent_prompt_try_answer", expect.anything());
+    } else {
+      expect(option).not.toBeNull();
+      expect(mocks.send).toHaveBeenCalledExactlyOnceWith("pane.send_text", expect.objectContaining({
+        sessionId, text: "1", expectedAgentKind: "claude", expectedAgentSessionId: "agent-1",
+      }));
+    }
+  });
+
+  it("blocks send and retry while reading the previous conversation and keeps the draft until switching", async () => {
+    vi.useFakeTimers();
+    const reader = traceReader();
+    setupArchive();
+    useLiveBriefStore.setState({ briefsBySession: { [sessionId]: brief({ agentKind: "claude" }) } });
+    await renderReadableArchive();
+    await act(async () => {
+      reader().setFollowing(false);
+      const composer = useComposerStore.getState();
+      const id = composer.addDashboardOptimisticMessage(sessionId, "earlier failure");
+      composer.setDashboardOptimisticMessageState(sessionId, id, "failed", "not delivered");
+      composer.setDraft(sessionId, "draft for A");
+    });
+    const send = () => host.querySelector<HTMLButtonElement>('button[aria-label="送信"]')!;
+    const retry = () => host.querySelector<HTMLButtonElement>(".cmux-dashboard-optimistic-retry button")!;
+    expect(send().disabled).toBe(false);
+    expect(retry().disabled).toBe(false);
+    setupArchive(archivePage({ readerId: "next-reader", items: [archiveItem("assistant", 0, "replacement response")] }));
+    mocks.mappings.mockResolvedValue({ [sessionId]: { agent_kind: "claude", session_id: "agent-2" } });
+    await act(async () => vi.advanceTimersByTimeAsync(3000));
+    expect(host.textContent).toContain("archive response");
+    expect(host.textContent).toContain("新しい会話が始まっています");
+    expect(send().disabled).toBe(true);
+    expect((await key(input.current!, "Enter", { isComposing: true })).defaultPrevented).toBe(false);
+    await act(async () => useLiveBriefStore.setState({ briefsBySession: {
+      [sessionId]: brief({ agentKind: "claude", agentSessionId: "agent-2" }),
+    } }));
+    await key(input.current!, "Enter");
+    expect(mocks.send).not.toHaveBeenCalled();
+    expect(send().disabled).toBe(true);
+    expect(retry().disabled).toBe(true);
+    await act(async () => { send().click(); retry().click(); });
+    expect(input.current!.value).toBe("draft for A");
+    expect(mocks.send).not.toHaveBeenCalled();
+    await act(async () => host.querySelector<HTMLButtonElement>(".cmux-archive-switch button")!.click());
+    await act(async () => vi.advanceTimersByTimeAsync(20));
+    expect(host.textContent).toContain("replacement response");
+    expect(input.current!.value).toBe("draft for A");
+    expect(mocks.send).not.toHaveBeenCalled();
+    expect(send().disabled).toBe(false);
+    await key(input.current!, "Enter");
+    expect(mocks.send).toHaveBeenCalledOnce();
+    expect(mocks.send).toHaveBeenCalledWith("pane.send_text", expect.objectContaining({
+      sessionId, enter: true, expectedAgentKind: "claude", expectedAgentSessionId: "agent-2",
+    }));
+  });
   it("removes the retained conversation immediately when the descriptor changes", async () => {
     vi.useFakeTimers();
     setupArchive();
@@ -736,6 +894,21 @@ describe("reading-view toolbar and attention", () => {
     await append("after returning");
     expect(log.scrollTop).toBe(1660);
     expect(host.querySelector(".agent-tab-new-records")).toBeNull();
+  });
+
+  it("offers new records when the last reply grows under the same ID while reading above it", async () => {
+    await render();
+    const log = host.querySelector<HTMLElement>("[role=log]")!;
+    const grown = (text: string, sourceByteEnd: number) => ({ ...events()[1], eventId: "grok reply", sourceByteEnd, kind: { type: "agentMessage", text } });
+    const show = (text: string, end: number) => act(async () =>
+      useLiveBriefStore.setState({ eventsBySession: { [sessionId]: [...events(), grown(text, end)] as never } }));
+    await show("はじめ", 1_000);
+    Object.defineProperties(log, { scrollHeight: { configurable: true, value: 2000 }, clientHeight: { configurable: true, value: 500 } });
+    await act(async () => { log.scrollTop = 100; log.dispatchEvent(new Event("scroll", { bubbles: false })); });
+    await show("はじめ", 1_000);
+    expect(host.querySelector(".agent-tab-new-records")).toBeNull();
+    await show("はじめ、続き", 1_200);
+    expect(host.querySelector(".agent-tab-new-records")).not.toBeNull();
   });
 
   it("marks new replies briefly at the bottom and offers new records while reading above it", async () => {

@@ -1,7 +1,7 @@
 //! Record-local archive presentation. No reducer, clock, telemetry, PTY or DB.
 use std::collections::HashMap;
 use serde_json::Value;
-use super::adapter::{claude_human_queued_command, collect_codex_user_text, collect_text, extract_target, is_codex_injected_block, is_injected_user_text, parse_question, parse_timestamp};
+use super::adapter::{claude_human_queued_command, collect_codex_user_text, collect_text, extract_target, is_codex_injected_block, is_injected_user_text, is_machine_user_record, parse_question, parse_timestamp};
 use super::archive_scan::STRUCTURED_BYTES;
 use super::sha256_hex;
 
@@ -96,6 +96,13 @@ pub fn project(kind: &str, value: &Value) -> Vec<Draft> {
                         _ => {}
                     }
                 }
+                if payload["role"] == "user" {
+                    for (index, part) in payload["content"].as_array().into_iter().flatten().enumerate() {
+                        if part["type"] == "input_image" {
+                            push(index as u32 + 1, "attachment", RECORDED_IMAGE.into(), None, None, None, None);
+                        }
+                    }
+                }
             }
             ("response_item", "function_call" | "custom_tool_call") => {
                 let tool = payload["name"].as_str().unwrap_or("unknown");
@@ -107,7 +114,20 @@ pub fn project(kind: &str, value: &Value) -> Vec<Draft> {
             ("response_item", "function_call_output" | "custom_tool_call_output") => {
                 push(0, "toolResult", collect_text(payload.get("output")).unwrap_or_default(), string(payload, "call_id"), None, None, None);
             }
-            ("session_meta" | "turn_context", _) | ("response_item", "reasoning") | ("event_msg", "task_started" | "task_complete" | "turn_aborted" | "token_count" | "agent_message" | "agent_reasoning") => {}
+            // Codex's own tools have no common argument field: show what was recorded.
+            ("response_item", "web_search_call" | "tool_search_call" | "image_generation_call") => {
+                let detail = payload.get("action").or_else(|| payload.get("arguments"));
+                let target = detail.and_then(|v| v.as_str().map_or_else(|| bounded_target(&v.to_string()), bounded_target));
+                push(0, "toolCall", recorded_fields(payload), string(payload, "call_id"), inner.strip_suffix("_call").map(str::to_string), target, None);
+            }
+            ("response_item", "tool_search_output") => {
+                push(0, "toolResult", recorded_fields(payload), string(payload, "call_id"), None, None, None);
+            }
+            ("compacted", _) => push(0, "boundary", COMPACTED.into(), None, None, None, None),
+            ("event_msg", "thread_rolled_back") => push(0, "boundary", "直前のやり取りは取り消されました".into(), None, None, None, None),
+            ("session_meta" | "turn_context" | "world_state", _) | ("response_item", "reasoning") | ("event_msg", "task_started" | "task_complete" | "turn_aborted" | "token_count" | "agent_message" | "agent_reasoning") => {}
+            // Each repeats a record shown above.
+            ("event_msg", "context_compacted" | "exec_command_end" | "mcp_tool_call_end" | "patch_apply_end" | "web_search_end" | "image_generation_end") => {}
             _ => push(0, "diagnostic", "未対応の記録（元の記録を表示できます）".into(), None, None, None, None),
         }
         return out;
@@ -123,7 +143,9 @@ pub fn project(kind: &str, value: &Value) -> Vec<Draft> {
                 let text = blocks.iter().filter(|b| b["type"] == "text").filter_map(|b| b["text"].as_str()).collect::<Vec<_>>().join("\n");
                 (!text.trim().is_empty()).then_some(text)
             } else { collect_text(message.get("content")) };
-            if let Some(text) = text.filter(|s| value["isMeta"] != true && !is_injected_user_text(s)) {
+            if text.as_deref().is_some_and(|s| s.trim_start().starts_with("[Request interrupted by user")) {
+                push(0, "boundary", "中断しました".into(), None, None, None, None);
+            } else if let Some(text) = text.filter(|s| value["isMeta"] != true && !is_injected_user_text(s) && !is_machine_user_record(value, s)) {
                 push(0, "user", text, None, None, None, None);
             }
             if let Some(blocks) = message["content"].as_array() {
@@ -158,7 +180,7 @@ pub fn project(kind: &str, value: &Value) -> Vec<Draft> {
             }
         }
         "tool_result" => push(0, "toolResult", collect_text(value.get("content")).unwrap_or_default(), string(value, "tool_use_id").or_else(|| string(value, "toolUseId")), None, None, None),
-        "system" if value["subtype"] == "compact_boundary" => push(0, "boundary", "会話の要約・圧縮".into(), None, None, None, None),
+        "system" if value["subtype"] == "compact_boundary" => push(0, "boundary", COMPACTED.into(), None, None, None, None),
         "system" | "progress" | "file-history-snapshot" | "queue-operation" | "summary"
         | "custom-title" | "ai-title" | "agent-name" | "last-prompt" => {}
         "api-request" | "api-request-blob" | "api-request-shape" | "atis-latch" | "mode"
@@ -168,6 +190,16 @@ pub fn project(kind: &str, value: &Value) -> Vec<Draft> {
     }
     out
 }
+pub const COMPACTED: &str = "会話の要約・圧縮";
+pub const RECORDED_IMAGE: &str = "画像 (端末で確認してください)";
+/// A Codex item without the fields that only identify it, or hold image bytes.
+fn recorded_fields(payload: &Value) -> String {
+    let mut fields = payload.clone();
+    if let Some(map) = fields.as_object_mut() {
+        for key in ["type", "id", "call_id", "result"] { map.remove(key); }
+    }
+    fields.to_string()
+}
 fn string(v: &Value, key: &str) -> Option<String> { v[key].as_str().filter(|s| !s.is_empty()).map(str::to_string) }
 fn bounded_target(raw: &str) -> Option<String> {
     if bounded_value(raw.as_bytes()).is_err() { return None; }
@@ -176,9 +208,24 @@ fn bounded_target(raw: &str) -> Option<String> {
 fn question_text(raw: &str) -> String {
     // JSON embedded in a string needs its own structural admission before
     // the existing pure helper can allocate a second Value.
-    if bounded_value(raw.as_bytes()).is_err() { return raw.to_string(); }
-    let (prompt, _, options) = parse_question(raw);
+    let Ok(value) = bounded_value(raw.as_bytes()) else { return raw.to_string(); };
+    if let Some(text) = listed_questions(&value) { return text; }
+    let (mut prompt, _, options) = parse_question(raw);
+    // request_permissions states why it asks instead of asking a question.
+    if let (None, Some(reason)) = (value.get("question").or(value.get("prompt")).or(value.get("message")), value["reason"].as_str()) {
+        prompt = reason.to_string();
+    }
     if options.is_empty() { prompt } else { format!("{}\n{}", prompt, options.iter().map(|o| o.label.as_str()).collect::<Vec<_>>().join("\n")) }
+}
+/// AskUserQuestion and request_user_input carry a list of questions.
+fn listed_questions(value: &Value) -> Option<String> {
+    let blocks = value["questions"].as_array()?.iter().filter_map(|question| {
+        let mut lines = vec![question["question"].as_str()?];
+        lines.extend(question["options"].as_array().into_iter().flatten()
+            .filter_map(|option| option["label"].as_str().or(option.as_str())));
+        Some(lines.join("\n"))
+    }).collect::<Vec<_>>();
+    (!blocks.is_empty()).then(|| blocks.join("\n\n"))
 }
 
 pub fn turn_key(turn: &str) -> String { sha256_hex(turn.as_bytes()) }
@@ -253,6 +300,32 @@ mod tests {
                 assert!(project(provider, &record).is_empty(), "{provider}: {excluded}");
             }
             assert!(project(provider, &json!({"type":"queue-operation","operation":"enqueue","content":"Add a closing word."})).is_empty());
+        }
+    }
+
+    #[test]
+    fn claude_notices_and_summaries_are_not_shown_as_the_operator() {
+        for provider in ["claude", "claude-codex"] {
+            let notice = json!({"type":"user","message":{"content":"<task-notification><task-id>job</task-id></task-notification>"}});
+            assert!(project(provider, &notice).is_empty(), "{provider}");
+            let peer = json!({"type":"user","origin":{"kind":"peer"},"message":{"content":"from another session"}});
+            assert!(project(provider, &peer).is_empty(), "{provider}");
+
+            // The boundary and summary records written by a real compaction.
+            let boundary = json!({"type":"system","subtype":"compact_boundary","content":"Conversation compacted"});
+            let summary = json!({"type":"user","isVisibleInTranscriptOnly":true,"isCompactSummary":true,
+                "message":{"role":"user","content":"H11_SUMMARY <system-reminder>fixture</system-reminder>"}});
+            let rows = [boundary, summary].iter().flat_map(|record| project(provider, record)).collect::<Vec<_>>();
+            assert_eq!(rows.iter().map(|row| row.kind).collect::<Vec<_>>(), vec!["boundary"], "{provider}");
+
+            for content in [json!("[Request interrupted by user]"),
+                json!([{"type":"text","text":"[Request interrupted by user for tool use]"}])] {
+                let rows = project(provider, &json!({"type":"user","message":{"content":content}}));
+                assert_eq!((rows.len(), rows[0].kind, rows[0].text.as_str()), (1, "boundary", "中断しました"), "{provider}");
+            }
+            let quoted = "Please inspect this log: [Request interrupted by user] <task-notification>";
+            let rows = project(provider, &json!({"type":"user","message":{"content":quoted}}));
+            assert_eq!((rows[0].kind, rows[0].text.as_str()), ("user", quoted), "{provider}");
         }
     }
 
@@ -358,6 +431,59 @@ mod tests {
         assert!(bounded_value(v.to_string().as_bytes()).is_ok());
         let rows=project("codex",&v);assert_eq!(rows[0].text,raw);assert_eq!(rows[0].kind,"question");
         assert_eq!(bounded_target(r#"{"file_path":"/synthetic"}"#),Some("/synthetic".into()));
+    }
+
+    #[test]
+    fn recorded_questions_show_every_question_and_choice() {
+        let one = json!({"questions":[{"header":"Color","question":"Which color?","multiSelect":false,
+            "options":[{"label":"Red","description":"warm"},{"label":"Blue"}]}]});
+        let two = json!({"questions":[{"id":"a","question":"First?","options":[{"label":"Yes"}]},
+            {"id":"b","question":"Second?"}]});
+        let old = json!({"question":"Proceed?","options":[{"label":"Yes"},{"label":"No"}]});
+        for (input, expected) in [(one, "Which color?\nRed\nBlue"), (two, "First?\nYes\n\nSecond?"), (old, "Proceed?\nYes\nNo")] {
+            for provider in ["claude", "claude-codex"] {
+                let rows = project(provider, &json!({"type":"assistant","message":{"content":[
+                    {"type":"tool_use","id":"ask","name":"AskUserQuestion","input":input}]}}));
+                assert_eq!((rows[0].kind, rows[0].text.as_str()), ("question", expected), "{provider}");
+            }
+            let rows = project("codex", &json!({"type":"response_item","payload":{"type":"function_call",
+                "name":"request_user_input","call_id":"ask","arguments":input.to_string()}}));
+            assert_eq!((rows[0].kind, rows[0].text.as_str()), ("question", expected));
+        }
+        let rows = project("codex", &json!({"type":"response_item","payload":{"type":"function_call",
+            "name":"request_permissions","arguments":r#"{"reason":"Write outside the folder"}"#}}));
+        assert_eq!(rows[0].text, "Write outside the folder");
+    }
+
+    #[test]
+    fn codex_tools_compaction_rollback_and_images_are_readable() {
+        let response = |payload: Value| project("codex", &json!({"type":"response_item","payload":payload}));
+        let event = |kind: &str| project("codex", &json!({"type":"event_msg","payload":{"type":kind}}));
+        for (kind, tool) in [("web_search_call", "web_search"), ("tool_search_call", "tool_search"), ("image_generation_call", "image_generation")] {
+            let rows = response(json!({"type":kind,"call_id":"c","action":{"query":"orchard"},"result":"AAAA"}));
+            assert_eq!((rows.len(), rows[0].kind, rows[0].tool.as_deref()), (1, "toolCall", Some(tool)), "{kind}");
+            assert_eq!(rows[0].target.as_deref(), Some("orchard"));
+            assert!(rows[0].text.contains("orchard") && !rows[0].text.contains("AAAA"));
+        }
+        let rows = response(json!({"type":"tool_search_output","call_id":"c","tools":[]}));
+        assert_eq!((rows[0].kind, rows[0].call_id.as_deref()), ("toolResult", Some("c")));
+
+        // One compaction is written as both records: it is one separator.
+        let rows = [project("codex", &json!({"type":"compacted","payload":{"message":"summary"}})), event("context_compacted")].concat();
+        assert_eq!(rows.iter().map(|row| (row.kind, row.text.as_str())).collect::<Vec<_>>(), vec![("boundary", COMPACTED)]);
+        let rows = event("thread_rolled_back");
+        assert_eq!((rows[0].kind, rows[0].text.as_str()), ("boundary", "直前のやり取りは取り消されました"));
+        for kind in ["exec_command_end", "mcp_tool_call_end", "patch_apply_end", "web_search_end", "image_generation_end"] {
+            assert!(event(kind).is_empty(), "{kind}");
+        }
+        assert_eq!(event("future_event")[0].kind, "diagnostic");
+        assert_eq!(response(json!({"type":"future_item"}))[0].kind, "diagnostic");
+
+        let image = json!({"type":"input_image","image_url":"data:image/png;base64,AAAA"});
+        let rows = response(json!({"type":"message","role":"user","content":[{"type":"input_text","text":"look"}, image, image]}));
+        assert_eq!(rows.iter().map(|row| (row.kind, row.slot)).collect::<Vec<_>>(), vec![("user", 0), ("attachment", 2), ("attachment", 3)]);
+        let rows = response(json!({"type":"message","role":"user","content":[image]}));
+        assert_eq!((rows.len(), rows[0].kind), (1, "attachment"));
     }
 
     #[test]

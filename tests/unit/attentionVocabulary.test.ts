@@ -11,6 +11,8 @@ type DashboardStringKey = keyof typeof dashboardStrings;
 const functionExclusions: Readonly<Record<string, string>> = {};
 
 const functionSamples: Partial<Record<DashboardStringKey, readonly unknown[][]>> = {
+  childAnswers: [[1], [3]],
+  viewersInPlace: [["案件", true, false], ["Workspace 1", false, true], ["Workspace A", true, true]],
   collapsedDone: [[1]],
   collapsedIdle: [[1]],
   clearDoneButton: [[1]],
@@ -34,7 +36,8 @@ const functionSamples: Partial<Record<DashboardStringKey, readonly unknown[][]>>
   askQuestionStopReason: [["busy"], ["stale_question"], ["other"]],
   userTurnNavAriaLabel: [[3, 12]],
   interventionRejected: [["reason"]],
-  interventionReason: [["target_missing"], ["transport"], ["other"]],
+  interventionReason: [["target_missing"], ["transport"], ["reply_contains_control_character"], ["reply_too_large"],
+    ["empty_reply"], ["foreground_agent_ownership"], ["other"]],
   lastCheckedAgo: [[1]],
   noUpdateFor: [[1]],
   removeMention: [["agent"]],

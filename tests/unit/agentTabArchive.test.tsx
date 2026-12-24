@@ -38,7 +38,7 @@ beforeEach(() => {
     getSnapshot: () => state, subscribe: (listener: () => void) => { listeners.add(listener); return () => listeners.delete(listener); },
     get snapshot() { return state; }, visible: true,
     setBeforeMutation: (fn: (() => void) | null) => { beforeMutation = fn; },
-    setVisible: vi.fn(), setSelection: vi.fn(), setAnchor: vi.fn(), cancelSearch: vi.fn(),
+    setVisible: vi.fn(), setDashboardColumn: vi.fn(), setSelection: vi.fn(), setAnchor: vi.fn(), cancelSearch: vi.fn(),
     setFollowing: (following: boolean) => update({ following }),
     find: vi.fn(async (predicate: (item: ArchiveItem) => boolean) => state.items.find(predicate) ?? null),
     latest: vi.fn(async () => update({ following: true, newTail: false })),
@@ -52,6 +52,45 @@ afterEach(async () => {
 });
 
 describe("archive layout confined to a tab", () => {
+  it.each([false, true])("hides Claude paste delimiters but keeps the original receipt (tab = %s)", async tabPresentation => {
+    const body = "one\n  two  \nthree\nfour";
+    const text = '\n\n<pasted_content id="p1">\n' + body + '\n</pasted_content id="p1">\n';
+    state = { ...state, items: [item(0, "user", { text, timestamp: 1 })] };
+    const onUserMessages = vi.fn();
+    await render({ tabPresentation, onUserMessages });
+    expect(host.querySelector(".is-user .cmux-dashboard-msg-plain")?.textContent).toBe(body);
+    expect(onUserMessages).toHaveBeenCalledWith([expect.objectContaining({ text })]);
+    expect(state.items[0].text).toBe(text);
+  });
+
+  it("keeps literal Codex tags in the bubble and the expanded body", async () => {
+    const codex = { ...descriptor, expectedAgentKind: "codex" } as const;
+    const text = '\n\n<pasted_content id="p1">\none\ntwo\nthree\nfour\n</pasted_content id="p1">\n';
+    state = { ...state, descriptor: codex, items: [
+      item(0, "user", { text }), item(1, "user", { text: text.slice(0, text.indexOf("three")), wrappedPaste: true, bodyRef: "full" }),
+    ] };
+    vi.mocked(reader.readBody).mockResolvedValueOnce({ text, cursor: null, sourceText: false });
+    await render({ descriptor: codex });
+    expect(Array.from(host.querySelectorAll(".is-user .cmux-dashboard-msg-plain"), row => row.textContent))
+      .toEqual(state.items.map(row => row.text));
+    await act(async () => host.querySelector<HTMLButtonElement>('[aria-label="本文の続きを表示"]')!.click());
+    expect(host.querySelector(".cmux-archive-body pre")?.textContent).toBe(text);
+  });
+
+  it("hides a verified Claude paste wrapper across the preview and both body pages", async () => {
+    const first = '\r\n\r\n<pasted_content id="p1">\r\none\r\ntwo';
+    const last = '\r\nthree\r\nfour\r\n</pasted_content id="p1">\r\n';
+    state = { ...state, items: [item(0, "user", { text: first, bodyRef: "full", wrappedPaste: true })] };
+    vi.mocked(reader.readBody).mockResolvedValueOnce({ text: first, cursor: "next", sourceText: false })
+      .mockResolvedValueOnce({ text: last, cursor: null, sourceText: false });
+    await render();
+    expect(host.querySelector(".is-user .cmux-dashboard-msg-plain")?.textContent).toBe("one\r\ntwo");
+    await act(async () => host.querySelector<HTMLButtonElement>('[aria-label="本文の続きを表示"]')!.click());
+    expect(host.querySelector(".cmux-archive-body pre")?.textContent).toBe("one\r\ntwo");
+    await act(async () => host.querySelector<HTMLButtonElement>('.cmux-archive-body [aria-label="続きへ"]')!.click());
+    expect(host.querySelector(".cmux-archive-body pre")?.textContent).toBe("\r\nthree\r\nfour");
+  });
+
   it("groups tab tools, hides them in the dashboard and keeps the full archive intact", async () => {
     await render();
     const groups = host.querySelectorAll<HTMLDetailsElement>(".agent-tab-tool-group");

@@ -16,12 +16,18 @@ pub struct CodexPaths {
     pub auth: PathBuf,
 }
 
+/// The default Codex home: `CODEX_HOME`, else `~/.codex`. Only the place is decided here; nothing
+/// in it is read.
+pub fn default_codex_home() -> Option<PathBuf> {
+    env::var("CODEX_HOME")
+        .ok()
+        .map(PathBuf::from)
+        .or_else(|| dirs::home_dir().map(|home| home.join(".codex")))
+}
+
 impl CodexPaths {
     pub fn resolve() -> Result<Self, String> {
-        let directory = env::var("CODEX_HOME")
-            .ok()
-            .map(PathBuf::from)
-            .or_else(|| dirs::home_dir().map(|home| home.join(".codex")))
+        let directory = default_codex_home()
             .ok_or_else(|| ERR_LIVE_LOGIN_UNAVAILABLE.to_string())?;
         Ok(Self {
             auth: directory.join("auth.json"),

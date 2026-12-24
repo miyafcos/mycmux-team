@@ -6,14 +6,19 @@
 //! matter where it was installed, and both lists were permanently empty there.
 
 use crsm_core::path_norm::home_dir;
+use crsm_core::preview::trim_preview;
 use crsm_core::sessions::{load_cached_sessions, CACHE_FRESH_TTL_SECS};
 use crsm_core::{
-    create_handoff_file, list_all_sessions, rank_sessions, AgentKind, HandoffRequest, ListOptions,
-    SessionEntry,
+    create_handoff_file, list_all_sessions, rank_sessions, AgentKind, HandoffRequest,
+    HandoffResult, ListOptions, SessionEntry,
 };
 use serde_json::Value;
+use std::collections::BTreeMap;
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::{Arc, Condvar, Mutex};
+use std::time::SystemTime;
 
 /// What the palette asks for when it does not say; kept here so a caller that
 /// omits `limit` gets the same page as before.
@@ -173,6 +178,111 @@ fn load_sessions_with(
     }
 }
 
+/// crsm-core's own floor for "somebody typed into this".
+const MIN_TYPED_CHARS: usize = 10;
+/// Well past the lines crsm-core reads, so a follow-up typed after a long first
+/// task still keeps the conversation listed.
+const TYPED_SCAN_LINES: usize = 2000;
+
+/// The verdict for a transcript, with the size and time it was read at.
+static TYPED_VERDICTS: Mutex<BTreeMap<PathBuf, (u64, Option<SystemTime>, bool)>> =
+    Mutex::new(BTreeMap::new());
+
+/// The first prompt launcher.ps1 and launcher.sh give a new task.
+fn is_task_bootstrap(text: &str) -> bool {
+    let text = text.trim();
+    text.starts_with("Read '") && text.ends_with("' and follow the instructions in it.")
+}
+
+/// Injected records that crsm-core skips too, plus the launchers' own prompts.
+fn is_typed_text(text: &str) -> bool {
+    let text = text.trim_start();
+    !(is_task_bootstrap(text)
+        || text.starts_with('<')
+        || text.starts_with("# AGENTS.md")
+        || text.starts_with("[Request interrupted")
+        || text.starts_with("Handoff from previous session."))
+}
+
+fn typed_chars(record: &Value) -> usize {
+    // Claude keeps {type: "user", message}, Codex {type: "response_item", payload}.
+    let message = match record["type"].as_str() {
+        Some("user") => &record["message"],
+        Some("response_item") => &record["payload"],
+        _ => return 0,
+    };
+    let injected = ["isMeta", "isCompactSummary", "isSidechain"]
+        .iter()
+        .any(|flag| record[*flag] == true);
+    if injected || message["role"] != "user" {
+        return 0;
+    }
+    let texts: Vec<&str> = match &message["content"] {
+        Value::String(text) => vec![text],
+        Value::Array(parts) => parts
+            .iter()
+            .filter(|part| matches!(part["type"].as_str(), Some("text" | "input_text")))
+            .filter_map(|part| part["text"].as_str())
+            .collect(),
+        _ => Vec::new(),
+    };
+    texts
+        .into_iter()
+        .filter(|text| is_typed_text(text))
+        .map(|text| text.chars().count())
+        .sum()
+}
+
+/// None when the transcript cannot be read, which leaves crsm-core's verdict.
+fn has_typed_prompt(path: &Path) -> Option<bool> {
+    let metadata = std::fs::metadata(path).ok()?;
+    let stamp = (metadata.len(), metadata.modified().ok());
+    let mut verdicts = TYPED_VERDICTS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(&(len, modified, typed)) = verdicts.get(path) {
+        if (len, modified) == stamp {
+            return Some(typed);
+        }
+    }
+    let file = crate::transcript_io::TranscriptFile::open("crsm", path).ok()?;
+    let mut chars = 0;
+    let typed = BufReader::new(file)
+        .lines()
+        .map_while(Result::ok)
+        .take(TYPED_SCAN_LINES)
+        .filter(|line| line.contains("\"user\""))
+        .filter_map(|line| serde_json::from_str::<Value>(&line).ok())
+        .any(|record| {
+            chars += typed_chars(&record);
+            chars >= MIN_TYPED_CHARS
+        });
+    verdicts.insert(path.to_path_buf(), (stamp.0, stamp.1, typed));
+    Some(typed)
+}
+
+/// crsm-core only knows the handoff wording, so it counts the prompt of a new
+/// task as typed by the user. Take that verdict again here.
+fn discount_task_bootstrap(entry: &mut SessionEntry) {
+    let bootstrap =
+        |line: &str| is_task_bootstrap(line.strip_prefix("user: ").unwrap_or(line));
+    if !entry.preview.lines().any(bootstrap) {
+        return;
+    }
+    if entry.has_user_messages {
+        if let Some(typed) = entry.transcript_path.as_deref().and_then(has_typed_prompt) {
+            entry.has_user_messages = typed;
+        }
+    }
+    // Codex titles leave injected prompts out, as they do for a handoff.
+    if entry.kind == AgentKind::Codex {
+        let kept: Vec<&str> = entry.preview.lines().filter(|line| !bootstrap(line)).collect();
+        entry.label = kept
+            .first()
+            .map(|line| trim_preview(line, 100))
+            .unwrap_or_else(|| entry.id.clone());
+        entry.preview = kept.join("\n");
+    }
+}
+
 /// The same order `crsm list` applies: drop what nobody typed into, then either
 /// rank against the query or take the most recent. `--all` has no caller here,
 /// so headless and handoff sessions stay hidden.
@@ -181,6 +291,7 @@ fn select_sessions(
     query: Option<&str>,
     limit: usize,
 ) -> Vec<SessionEntry> {
+    sessions.iter_mut().for_each(discount_task_bootstrap);
     sessions.retain(|entry| entry.has_user_messages);
     match query {
         Some(query) => rank_sessions(&sessions, query, limit),
@@ -237,6 +348,76 @@ fn parse_agent_kind(value: &str) -> Result<AgentKind, String> {
     AgentKind::from_str(value.trim())
 }
 
+/// CLIs that can read a handoff note but keep no transcript crsm can read.
+fn note_only_cli(value: &str) -> Option<&'static str> {
+    match value.trim() {
+        "grok" => Some("grok"),
+        "agy" => Some("agy"),
+        _ => None,
+    }
+}
+
+fn parse_handoff_source(value: &str) -> Result<AgentKind, String> {
+    match note_only_cli(value) {
+        Some(name) => Err(format!("{name} の会話は読み取れないため、引き継ぎ元にできません")),
+        None => parse_agent_kind(value),
+    }
+}
+
+/// The kind crsm-core writes the note for, and the name to put on it instead.
+fn parse_handoff_target(value: &str) -> Result<(AgentKind, Option<&'static str>), String> {
+    match note_only_cli(value) {
+        Some(name) => Ok((AgentKind::Claude, Some(name))),
+        None => Ok((parse_agent_kind(value)?, None)),
+    }
+}
+
+/// crsm-core names a note by the second and overwrites one of the same name, so
+/// notes are written one at a time and each moves to a name of its own.
+static HANDOFF_NOTES: Mutex<()> = Mutex::new(());
+
+fn create_own_handoff_note(
+    relabel: Option<&str>,
+    create: impl FnOnce() -> Result<HandoffResult, String>,
+) -> Result<HandoffResult, String> {
+    let _writing = HANDOFF_NOTES.lock().unwrap_or_else(|e| e.into_inner());
+    let mut result = create()?;
+    claim_handoff_note(&mut result, relabel)?;
+    Ok(result)
+}
+
+/// crsm-core only uses the target in the note's header and file name, so a note
+/// written for Claude is relabelled for a CLI it does not know.
+fn claim_handoff_note(result: &mut HandoffResult, relabel: Option<&str>) -> Result<(), String> {
+    let written = result.path.clone();
+    let target = result.target_kind.as_str();
+    let stem = written
+        .file_name()
+        .and_then(|file| file.to_str())
+        .and_then(|file| file.strip_suffix(&format!("-to-{target}.md")))
+        .ok_or_else(|| "unexpected handoff file name".to_string())?;
+    let name = relabel.unwrap_or(target);
+    let unique = uuid::Uuid::new_v4().simple().to_string();
+    let path = written.with_file_name(format!("{stem}-to-{name}-{}.md", &unique[..8]));
+    std::fs::rename(&written, &path).map_err(|error| format!("rename handoff: {error}"))?;
+    if let Some(name) = relabel {
+        let note = std::fs::read_to_string(&path)
+            .map_err(|error| format!("read handoff: {error}"))?;
+        let note = note.replacen(
+            "- Target agent: claude\n",
+            &format!("- Target agent: {name}\n"),
+            1,
+        );
+        std::fs::write(&path, note).map_err(|error| format!("write handoff: {error}"))?;
+    }
+    result.bootstrap_prompt = result.bootstrap_prompt.replace(
+        written.to_string_lossy().as_ref(),
+        path.to_string_lossy().as_ref(),
+    );
+    result.path = path;
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn crsm_list_sessions(
     query: Option<String>,
@@ -268,20 +449,27 @@ pub async fn crsm_create_handoff(
     recent_turns: Option<usize>,
 ) -> Result<Value, String> {
     let from_kind = match from_kind.filter(|value| !value.trim().is_empty()) {
-        Some(value) => Some(parse_agent_kind(&value)?),
+        Some(value) => Some(parse_handoff_source(&value)?),
         None => None,
     };
-    let target_kind = parse_agent_kind(&target_kind)?;
+    let (target_kind, relabel) = parse_handoff_target(&target_kind)?;
     let recent_turns = recent_turns.unwrap_or(DEFAULT_RECENT_TURNS);
     crate::util::task::run_blocking("crsm handoff", move || {
-        let result = create_handoff_file(&HandoffRequest {
-            session_id,
-            from_kind,
-            target_kind,
-            recent_turns,
-        })
-        .map_err(|error| error.to_string())?;
-        serde_json::to_value(result).map_err(|error| format!("serialize crsm handoff: {error}"))
+        let result = create_own_handoff_note(relabel, || {
+            create_handoff_file(&HandoffRequest {
+                session_id,
+                from_kind,
+                target_kind,
+                recent_turns,
+            })
+            .map_err(|error| error.to_string())
+        })?;
+        let mut value = serde_json::to_value(result)
+            .map_err(|error| format!("serialize crsm handoff: {error}"))?;
+        if let Some(name) = relabel {
+            value["target_kind"] = serde_json::json!(name);
+        }
+        Ok(value)
     })
     .await
 }
@@ -290,7 +478,6 @@ pub async fn crsm_create_handoff(
 mod tests {
     use super::*;
     use chrono::{Duration as ChronoDuration, Utc};
-    use std::path::PathBuf;
 
     fn entry(id: &str, cwd: &str, minutes_ago: i64, has_user_messages: bool) -> SessionEntry {
         SessionEntry {
@@ -552,6 +739,133 @@ mod tests {
             assert_eq!(coordinator.status(), (1, false));
             assert!(coordinator.claim(None).unwrap().1);
         }
+    }
+
+    #[test]
+    fn note_only_clis_receive_handoffs_but_cannot_send_them() {
+        for name in ["grok", "agy"] {
+            assert_eq!(parse_handoff_target(name), Ok((AgentKind::Claude, Some(name))));
+            assert_eq!(
+                parse_handoff_source(name),
+                Err(format!("{name} の会話は読み取れないため、引き継ぎ元にできません"))
+            );
+        }
+        assert_eq!(parse_handoff_target("codex"), Ok((AgentKind::Codex, None)));
+        assert_eq!(parse_handoff_source("claude"), Ok(AgentKind::Claude));
+        assert!(parse_handoff_target("shell").is_err());
+    }
+
+    /// What crsm-core does: the same name for every note of one second.
+    fn write_core_note(dir: &Path, session: &str) -> Result<HandoffResult, String> {
+        let path = dir.join("20261223T000000Z-codex-to-claude.md");
+        std::fs::write(&path, format!("# {session}\n\n- Target agent: claude\n- Original cwd: x\n"))
+            .map_err(|error| error.to_string())?;
+        Ok(HandoffResult {
+            bootstrap_prompt: format!("Read \"{}\".", path.to_string_lossy()),
+            path,
+            from_kind: AgentKind::Codex,
+            target_kind: AgentKind::Claude,
+            from_session_id: session.to_string(),
+            cwd: "x".to_string(),
+        })
+    }
+
+    #[test]
+    fn handoffs_of_one_second_keep_their_own_notes() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let targets = [None, Some("grok"), Some("agy"), None, Some("grok"), Some("agy")];
+        let results: Vec<_> = std::thread::scope(|scope| {
+            let writers: Vec<_> = targets
+                .iter()
+                .enumerate()
+                .map(|(index, relabel)| {
+                    let dir = dir.path();
+                    scope.spawn(move || {
+                        create_own_handoff_note(*relabel, || {
+                            let result = write_core_note(dir, &format!("session-{index}"));
+                            std::thread::sleep(std::time::Duration::from_millis(5));
+                            result
+                        })
+                        .expect("handoff note")
+                    })
+                })
+                .collect();
+            writers.into_iter().map(|writer| writer.join().unwrap()).collect()
+        });
+
+        for (index, (relabel, result)) in targets.iter().zip(&results).enumerate() {
+            let name = relabel.unwrap_or("claude");
+            let file = result.path.file_name().unwrap().to_string_lossy().into_owned();
+            assert!(file.starts_with(&format!("20261223T000000Z-codex-to-{name}-")), "{file}");
+            assert!(result.bootstrap_prompt.contains(&file), "{}", result.bootstrap_prompt);
+            let note = std::fs::read_to_string(&result.path).expect("read note");
+            assert!(note.starts_with(&format!("# session-{index}\n")), "{note}");
+            assert!(note.contains(&format!("- Target agent: {name}\n- Original cwd: x")), "{note}");
+        }
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), targets.len());
+    }
+
+    const BOOTSTRAP: &str =
+        "Read 'C:/Users/a b/.mycmux/agent-prompts/task.md' and follow the instructions in it.";
+
+    /// A conversation as crsm-core reports it: the launch prompt counted as typed.
+    fn launched(dir: &Path, kind: AgentKind, id: &str, later: &[&str]) -> SessionEntry {
+        let codex = kind == AgentKind::Codex;
+        let record = |role: &str, text: &str| {
+            if codex {
+                serde_json::json!({"type": "response_item", "payload": {"type": "message",
+                    "role": role, "content": [{"type": "input_text", "text": text}]}})
+            } else {
+                serde_json::json!({"type": role, "message": {"role": role, "content": text}})
+            }
+        };
+        let mut records = vec![
+            record("user", "<environment_context>cwd</environment_context>"),
+            record("user", BOOTSTRAP),
+        ];
+        records.extend((0..200).map(|_| record("assistant", "working")));
+        records.extend(later.iter().map(|text| record("user", text)));
+        let path = dir.join(format!("{id}.jsonl"));
+        let body: Vec<String> = records.iter().map(Value::to_string).collect();
+        std::fs::write(&path, body.join("\n")).expect("write transcript");
+        let mut session = entry(id, "C:/work", 1, true);
+        session.kind = kind;
+        session.transcript_path = Some(path);
+        session.preview = if codex {
+            format!("{BOOTSTRAP}\nworking on it")
+        } else {
+            format!("user: {BOOTSTRAP}\nassistant: working on it")
+        };
+        session.label = trim_preview(session.preview.lines().next().unwrap(), 100);
+        session
+    }
+
+    #[test]
+    fn a_launch_prompt_alone_does_not_list_a_conversation() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let sessions = vec![
+            launched(dir.path(), AgentKind::Claude, "claude-untouched", &[]),
+            launched(dir.path(), AgentKind::ClaudeCodex, "bridge-untouched", &[]),
+            launched(dir.path(), AgentKind::Codex, "codex-untouched", &[]),
+            launched(dir.path(), AgentKind::Claude, "claude-typed", &["please also check the tests"]),
+            launched(dir.path(), AgentKind::Codex, "codex-typed", &["please also check the tests"]),
+            entry("ordinary", "C:/work", 1, true),
+        ];
+
+        let selected = select_sessions(sessions, None, 10);
+
+        assert_eq!(ids(&selected), ["claude-typed", "codex-typed", "ordinary"]);
+        assert_eq!(selected[1].label, "working on it");
+        assert_eq!(selected[1].preview, "working on it");
+    }
+
+    #[test]
+    fn a_prompt_typed_after_the_list_was_read_brings_the_conversation_back() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let before = launched(dir.path(), AgentKind::Claude, "later", &[]);
+        assert!(select_sessions(vec![before], None, 10).is_empty());
+        let after = launched(dir.path(), AgentKind::Claude, "later", &["one more thing please"]);
+        assert_eq!(ids(&select_sessions(vec![after], None, 10)), ["later"]);
     }
 
     #[test]

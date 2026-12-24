@@ -30,6 +30,16 @@ pub enum BackgroundState {
     Unknown,
 }
 
+/// Display only. No command text, identifiers or scheduled wakeups cross this boundary.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RunningBackground {
+    pub command: usize,
+    pub agent: usize,
+    pub monitor: usize,
+    #[serde(default)]
+    pub partial: bool,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionAutonomy {
@@ -37,20 +47,43 @@ pub struct SessionAutonomy {
     pub open_tool_count: usize,
     pub armed_background_count: usize,
     #[serde(default)]
+    pub running_background: RunningBackground,
+    #[serde(default)]
     pub background_state: BackgroundState,
     #[serde(default)]
     pub pending_notification_count: usize,
     #[serde(default)]
     pub turn_started_at: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notification_turn_started_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub latest_work_started_at: Option<i64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BackgroundKind {
+    Command,
+    Agent,
+    Monitor,
+    Wakeup,
+}
+
+// Only a local start can establish notification delivery in this conversation.
+// Inherited work can count for the badge after the process is verified.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BackgroundStart {
+    Local,
+    Inherited,
+    Continued,
+    Unverified,
 }
 
 #[derive(Clone, Debug)]
 struct BackgroundWork {
     started_at: i64,
     expires_at: Option<i64>,
-    scheduled: bool,
+    kind: BackgroundKind,
+    origin: BackgroundStart,
 }
 
 impl BackgroundWork {
@@ -62,6 +95,9 @@ impl BackgroundWork {
 #[derive(Clone, Debug)]
 struct PendingNotification {
     task_id: String,
+    // Saved before the terminal enqueue removes its task. Only the first
+    // matching delivery may use this evidence.
+    source_started_at: Option<i64>,
     delivery_id: Option<String>,
     // An anonymous duplicate remove cannot establish a definite delivery ID.
     provisional_remove_id: Option<String>,
@@ -87,11 +123,17 @@ pub struct AutonomyTracker {
     turn: TurnState,
     turn_at: Option<i64>,
     turn_started_at: Option<i64>,
+    notification_source_at: Option<i64>,
     open_tools: HashMap<String, i64>,
     tool_inputs: HashMap<String, (String, Value)>,
     background: HashMap<String, BackgroundWork>,
+    // Codex reports individual children, not a complete inventory of jobs.
+    codex_children: HashMap<String, i64>,
     background_known: bool,
     first_record_at: Option<i64>,
+    // Unlike a missing head, a skipped line can be inside the current process.
+    skipped_background_records: bool,
+    first_record_after_gap: Option<i64>,
     pending_notifications: Vec<PendingNotification>,
     // Keep delivery proof with each enqueue, including IDs first seen on remove.
     next_notification_ordinal: u64,
@@ -107,11 +149,15 @@ impl Default for AutonomyTracker {
             turn: TurnState::Idle,
             turn_at: None,
             turn_started_at: None,
+            notification_source_at: None,
             open_tools: HashMap::new(),
             tool_inputs: HashMap::new(),
             background: HashMap::new(),
+            codex_children: HashMap::new(),
             background_known: true,
             first_record_at: None,
+            skipped_background_records: false,
+            first_record_after_gap: None,
             pending_notifications: Vec::new(),
             next_notification_ordinal: 0,
             last_event_at: None,
@@ -123,8 +169,27 @@ impl Default for AutonomyTracker {
 impl AutonomyTracker {
     pub fn mark_truncated_history(&mut self, has_background: bool) {
         self.turn = TurnState::Unknown;
+        self.forget_unverified_jobs();
         if has_background {
             self.background_known = false;
+        }
+    }
+
+    pub fn mark_background_gap(&mut self) {
+        self.skipped_background_records = true;
+        self.first_record_after_gap = None;
+        self.forget_unverified_jobs();
+    }
+
+    fn forget_unverified_jobs(&mut self) {
+        // A gap may have hidden a terminal record. Keep the existing fallback,
+        // but require a new observation before displaying any pre-gap job.
+        self.codex_children.clear();
+        for work in self.background.values_mut() {
+            work.origin = BackgroundStart::Unverified;
+        }
+        for notice in &mut self.pending_notifications {
+            notice.source_started_at = None;
         }
     }
 
@@ -146,13 +211,41 @@ impl AutonomyTracker {
                 && current(*at, process_started_at)
                 && self.turn_started_at.is_some_and(|start| *at >= start)
         });
-        let background = self
+        let mut latest_work_started_at = tools.max();
+        let mut armed_background_count = 0;
+        let gap_in_process = self.skipped_background_records
+            && self.first_record_after_gap.is_none_or(|at| current(at, process_started_at));
+        let mut running_background = RunningBackground {
+            partial: !background_known || gap_in_process || !self.codex_children.is_empty(),
+            ..Default::default()
+        };
+        for work in self
             .background
             .values()
-            .filter(|work| !work.scheduled && work.alive(now, process_started_at))
-            .map(|work| work.started_at);
+            .filter(|work| work.alive(now, process_started_at))
+        {
+            armed_background_count += 1;
+            if work.kind != BackgroundKind::Wakeup {
+                latest_work_started_at = latest_work_started_at.max(Some(work.started_at));
+            }
+            if matches!(work.origin, BackgroundStart::Local | BackgroundStart::Continued) {
+                match work.kind {
+                    BackgroundKind::Command => running_background.command += 1,
+                    BackgroundKind::Agent => running_background.agent += 1,
+                    BackgroundKind::Monitor => running_background.monitor += 1,
+                    BackgroundKind::Wakeup => {}
+                }
+            } else if work.kind != BackgroundKind::Wakeup {
+                running_background.partial = true;
+            }
+        }
+        running_background.agent += self
+            .codex_children
+            .values()
+            .filter(|at| current(**at, process_started_at))
+            .count();
         SessionAutonomy {
-            latest_work_started_at: tools.chain(background).max(),
+            latest_work_started_at,
             turn_state: if turn_is_current {
                 self.turn
             } else {
@@ -163,11 +256,8 @@ impl AutonomyTracker {
                 .values()
                 .filter(|at| current(**at, process_started_at))
                 .count(),
-            armed_background_count: self
-                .background
-                .values()
-                .filter(|work| work.alive(now, process_started_at))
-                .count(),
+            armed_background_count,
+            running_background,
             background_state: if background_known {
                 BackgroundState::Known
             } else {
@@ -181,6 +271,13 @@ impl AutonomyTracker {
             turn_started_at: self
                 .turn_started_at
                 .filter(|at| current(*at, process_started_at)),
+            notification_turn_started_at: self.turn_started_at.filter(|_| {
+                self.turn == TurnState::Active
+                    && turn_is_current
+                    && self
+                        .notification_source_at
+                        .is_some_and(|at| current(at, process_started_at))
+            }),
         }
     }
 
@@ -206,11 +303,38 @@ impl AutonomyTracker {
         self.pending_source_event_at = None;
     }
 
+    pub(super) fn preserve_background_gap(&mut self, previous: &Self, start: Option<i64>) {
+        // A gap found during replay is newer. For a gap at the old tail, the
+        // first record in the new conversation can bound it for a later restart.
+        if previous.skipped_background_records && !self.skipped_background_records {
+            self.skipped_background_records = true;
+            self.first_record_after_gap = previous.first_record_after_gap
+                .or_else(|| self.first_record_at.filter(|at| current(*at, start)));
+        }
+    }
+
+    pub(super) fn confirm_continuing_background(&mut self) {
+        for work in self.background.values_mut() {
+            if work.origin == BackgroundStart::Inherited {
+                work.origin = BackgroundStart::Continued;
+            }
+        }
+    }
+
     // Called before decoding the replacement window, never after it.
     pub fn inherit_current_work(&mut self, previous: &Self, now: i64, start: Option<i64>) {
         for (id, work) in &previous.background {
             if work.alive(now, start) {
-                self.background.insert(id.clone(), work.clone());
+                self.background.insert(
+                    id.clone(),
+                    BackgroundWork {
+                        origin: match work.origin {
+                            BackgroundStart::Local | BackgroundStart::Continued => BackgroundStart::Inherited,
+                            _ => BackgroundStart::Unverified,
+                        },
+                        ..work.clone()
+                    },
+                );
             }
         }
         for (id, at) in &previous.open_tools {
@@ -226,7 +350,11 @@ impl AutonomyTracker {
                 .pending_notifications
                 .iter()
                 .filter(|notice| current(notice.at, start))
-                .cloned(),
+                .cloned()
+                .map(|mut notice| {
+                    notice.source_started_at = None;
+                    notice
+                }),
         );
         self.next_notification_ordinal = previous.next_notification_ordinal;
         if !previous.background_known
@@ -241,6 +369,7 @@ impl AutonomyTracker {
     pub fn prune(&mut self, now: i64, start: Option<i64>) {
         self.rebase_event_clock(now);
         self.background.retain(|_, work| work.alive(now, start));
+        self.codex_children.retain(|_, at| current(*at, start));
         self.open_tools.retain(|_, at| current(*at, start));
         self.tool_inputs
             .retain(|id, _| self.open_tools.contains_key(id));
@@ -264,14 +393,18 @@ impl AutonomyTracker {
         self.background.len()
     }
 
-    pub fn observe(&mut self, provider: &str, value: &Value, at: i64) {
+    pub fn observe(&mut self, provider: &str, value: &Value, at: i64, recorded: bool) {
         if value.get("isSidechain").and_then(Value::as_bool) == Some(true) {
             return;
         }
+        if self.skipped_background_records && recorded {
+            self.first_record_after_gap.get_or_insert(at);
+        }
         self.first_record_at = Some(self.first_record_at.map_or(at, |first| first.min(at)));
         let changed = match provider {
-            "claude" => self.claude(value, at),
-            "codex" => self.codex(value, at),
+            "claude" => self.claude(value, at, recorded),
+            "codex" => self.codex(value, at, recorded),
+            "grok" => self.grok(value, at),
             _ => false,
         };
         if changed {
@@ -282,9 +415,23 @@ impl AutonomyTracker {
     fn begin(&mut self, at: i64, explicit: bool) {
         if explicit || self.turn != TurnState::Active {
             self.turn_started_at = Some(at);
+            self.notification_source_at = None;
         }
         self.turn = TurnState::Active;
         self.turn_at = Some(at);
+    }
+
+    fn begin_notification(&mut self, at: i64, explicit: bool, source: Option<i64>) {
+        let newer = self.turn_at.is_some_and(|prior| at > prior);
+        let continuing = self.turn == TurnState::Active && self.notification_source_at.is_some();
+        // A fresh user delivery can follow a Done hook before the preceding
+        // turn's end reaches the transcript. Duplicate routes have no source.
+        let next_delivery = continuing && explicit && newer && source.is_some();
+        let resumed = self.turn == TurnState::Complete && newer;
+        self.begin(at, explicit && (!continuing || next_delivery));
+        if resumed || next_delivery {
+            self.notification_source_at = source;
+        }
     }
 
     fn finish(&mut self, at: i64) -> bool {
@@ -308,9 +455,52 @@ impl AutonomyTracker {
         self.open_tools.remove(id).is_some()
     }
 
-    fn codex(&mut self, value: &Value, at: i64) -> bool {
+    // Only the end of a Grok turn is read. Nothing here marks one as running,
+    // so an end that was never recorded cannot leave a tab working.
+    fn grok(&mut self, value: &Value, at: i64) -> bool {
+        let update = value.pointer("/params/update").unwrap_or(value);
+        match string(update, "sessionUpdate") {
+            Some("turn_completed") => {
+                // A background command's wake is not the end of a turn.
+                let wake = string(update, "prompt_id")
+                    .or_else(|| string(update, "promptId"))
+                    .is_some_and(|id| id.starts_with("task-completed-"));
+                !wake && self.finish(at)
+            }
+            Some("user_message_chunk" | "agent_message_chunk" | "tool_call")
+                if self.turn == TurnState::Complete =>
+            {
+                self.turn = TurnState::Idle;
+                self.turn_at = Some(at);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn codex(&mut self, value: &Value, at: i64, recorded: bool) -> bool {
         let payload = value.get("payload").unwrap_or(value);
         match (string(value, "type"), string(payload, "type")) {
+            (Some("event_msg"), Some("item_completed"))
+                if payload.pointer("/item/type").and_then(Value::as_str)
+                    == Some("SubAgentActivity") =>
+            {
+                let item = &payload["item"];
+                if let Some(id) = string(item, "agent_thread_id")
+                    .filter(|id| Some(*id) != string(payload, "thread_id"))
+                {
+                    match string(item, "kind") {
+                        Some("started") if recorded => {
+                            self.codex_children.insert(id.to_owned(), at);
+                        }
+                        Some("completed" | "failed" | "stopped" | "interrupted" | "cancelled") => {
+                            self.codex_children.remove(id);
+                        }
+                        _ => {}
+                    }
+                }
+                false // Do not advance the parent's turn or its activity clock.
+            }
             (Some("event_msg"), Some("task_started")) => {
                 self.begin(at, true);
                 true
@@ -336,7 +526,7 @@ impl AutonomyTracker {
         }
     }
 
-    fn claude(&mut self, value: &Value, at: i64) -> bool {
+    fn claude(&mut self, value: &Value, at: i64, recorded: bool) -> bool {
         let message = value.get("message").unwrap_or(value);
         match string(value, "type") {
             Some("system") if string(value, "subtype") == Some("turn_duration") => {
@@ -356,7 +546,7 @@ impl AutonomyTracker {
                     let enqueue = string(value, "operation") == Some("enqueue");
                     let absorbed = string(value, "operation") == Some("remove")
                         && string(value, "reason") == Some("absorbed_mid_turn");
-                    let changed = self.notifications(
+                    let (changed, source) = self.notifications(
                         text,
                         at,
                         enqueue,
@@ -365,7 +555,9 @@ impl AutonomyTracker {
                         true,
                     );
                     if absorbed && text.contains("<task-notification>") {
-                        self.begin(at, false);
+                        let source =
+                            source.filter(|_| recorded && is_task_notification(value, text));
+                        self.begin_notification(at, false, source);
                         return true;
                     }
                     changed
@@ -412,7 +604,12 @@ impl AutonomyTracker {
                         }
                     }
                 }
-                if string(message, "stop_reason") == Some("end_turn") {
+                let stop = string(message, "stop_reason");
+                if stop == Some("end_turn")
+                    || (self.turn == TurnState::Active
+                        && self.notification_source_at.is_some()
+                        && matches!(stop, Some("stop_sequence" | "max_tokens")))
+                {
                     return self.finish(at);
                 }
                 if recognized {
@@ -441,6 +638,7 @@ impl AutonomyTracker {
                                         value.get("toolUseResult"),
                                         part.get("is_error").and_then(Value::as_bool) == Some(true),
                                         at,
+                                        recorded,
                                     );
                                     recognized = true;
                                 }
@@ -453,9 +651,16 @@ impl AutonomyTracker {
                     self.abort(at);
                     return true;
                 }
-                for content in text {
-                    if claude_user_starts_turn(value, content) {
-                        self.notifications(
+                let mut inputs = text
+                    .into_iter()
+                    .filter(|content| claude_user_starts_turn(value, content));
+                if let Some(first) = inputs.next() {
+                    // One model input may contain a notification and further text
+                    // parts. All parts belong to the same parent turn.
+                    let mut notification_input = false;
+                    let mut delivered_source = None;
+                    for content in std::iter::once(first).chain(inputs) {
+                        let (_, source) = self.notifications(
                             content,
                             at,
                             false,
@@ -463,9 +668,17 @@ impl AutonomyTracker {
                             notification_delivery_id(value),
                             false,
                         );
-                        self.begin(at, true);
-                        recognized = true;
+                        if is_task_notification(value, content) {
+                            notification_input = true;
+                            delivered_source = delivered_source.max(source);
+                        }
                     }
+                    if notification_input {
+                        self.begin_notification(at, true, delivered_source.filter(|_| recorded));
+                    } else {
+                        self.begin(at, true);
+                    }
+                    recognized = true;
                 }
                 recognized
             }
@@ -479,6 +692,7 @@ impl AutonomyTracker {
                         value.get("toolUseResult"),
                         value.get("is_error").and_then(Value::as_bool) == Some(true),
                         at,
+                        recorded,
                     );
                     true
                 } else {
@@ -489,7 +703,14 @@ impl AutonomyTracker {
         }
     }
 
-    fn arm_result(&mut self, call_id: &str, result: Option<&Value>, failed: bool, at: i64) {
+    fn arm_result(
+        &mut self,
+        call_id: &str,
+        result: Option<&Value>,
+        failed: bool,
+        at: i64,
+        recorded: bool,
+    ) {
         let tool = self.tool_inputs.remove(call_id);
         let Some(result) = result else { return };
         if failed
@@ -498,8 +719,19 @@ impl AutonomyTracker {
         {
             return;
         }
+        let mut arm = |id: String, kind, expires_at| {
+            self.background.insert(
+                id,
+                BackgroundWork {
+                    started_at: at,
+                    expires_at,
+                    kind,
+                    origin: if recorded { BackgroundStart::Local } else { BackgroundStart::Unverified },
+                },
+            );
+        };
         if let Some(id) = string(result, "backgroundTaskId") {
-            self.arm(id.to_owned(), at, None, false);
+            arm(id.to_owned(), BackgroundKind::Command, None);
         }
         if let Some(id) = string(result, "taskId") {
             if result.get("persistent").and_then(Value::as_bool).is_some() {
@@ -508,20 +740,19 @@ impl AutonomyTracker {
                     .and_then(Value::as_i64)
                     .filter(|ms| *ms >= 0)
                     .map(|ms| at.saturating_add(ms).saturating_add(EXPIRY_GRACE_MS));
-                self.arm(id.to_owned(), at, expiry, false);
+                arm(id.to_owned(), BackgroundKind::Monitor, expiry);
             }
         }
         if result.get("isAsync").and_then(Value::as_bool) == Some(true) {
             if let Some(id) = string(result, "agentId") {
-                self.arm(id.to_owned(), at, None, false);
+                arm(id.to_owned(), BackgroundKind::Agent, None);
             }
         }
         if let Some(scheduled) = string(result, "scheduledFor").and_then(parse_timestamp) {
-            self.arm(
+            arm(
                 format!("wakeup:{call_id}"),
-                at,
+                BackgroundKind::Wakeup,
                 Some(scheduled.saturating_add(EXPIRY_GRACE_MS)),
-                true,
             );
         }
         if let Some((name, input)) = tool {
@@ -545,20 +776,10 @@ impl AutonomyTracker {
             if name == "ScheduleWakeup"
                 && result.get("stopped").and_then(Value::as_bool) == Some(true)
             {
-                self.background.retain(|_, work| !work.scheduled);
+                self.background
+                    .retain(|_, work| work.kind != BackgroundKind::Wakeup);
             }
         }
-    }
-
-    fn arm(&mut self, id: String, at: i64, expires_at: Option<i64>, scheduled: bool) {
-        self.background.insert(
-            id,
-            BackgroundWork {
-                started_at: at,
-                expires_at,
-                scheduled,
-            },
-        );
     }
 
     fn dequeue_notification(&mut self, text: Option<&str>, delivery_id: Option<&str>) {
@@ -602,8 +823,9 @@ impl AutonomyTracker {
         delivered: bool,
         delivery_id: Option<&str>,
         absorbed: bool,
-    ) -> bool {
+    ) -> (bool, Option<i64>) {
         let mut changed = false;
+        let mut delivered_source = None;
         for rest in text.split("<task-notification>").skip(1) {
             let block = rest.split("</task-notification>").next().unwrap_or(rest);
             let Some(id) = tag(block, "task-id") else {
@@ -615,6 +837,22 @@ impl AutonomyTracker {
                     .iter()
                     .any(|notice| notice.task_id == id);
             let content = super::sha256_hex(block.as_bytes());
+            let terminal = matches!(
+                tag(block, "status"),
+                Some("completed" | "killed" | "failed" | "stopped")
+            );
+            let source = self
+                .background
+                .get(id)
+                .filter(|work| {
+                    terminal
+                        && rest.contains("</task-notification>")
+                        && work.origin == BackgroundStart::Local
+                        && work.kind != BackgroundKind::Wakeup
+                        && work.started_at <= at
+                        && work.alive(at, None)
+                })
+                .map(|work| work.started_at);
             if enqueue
                 && known
                 && !self.pending_notifications.iter().any(|notice| {
@@ -626,6 +864,7 @@ impl AutonomyTracker {
             {
                 self.pending_notifications.push(PendingNotification {
                     task_id: id.to_owned(),
+                    source_started_at: source,
                     delivery_id: delivery_id.map(str::to_owned),
                     provisional_remove_id: None,
                     content: content.clone(),
@@ -639,13 +878,11 @@ impl AutonomyTracker {
                 self.next_notification_ordinal += 1;
                 changed = true;
             }
-            if matches!(
-                tag(block, "status"),
-                Some("completed" | "killed" | "failed" | "stopped")
-            ) {
+            if terminal {
                 changed |= self.background.remove(id).is_some();
             }
             if delivered {
+                delivered_source = delivered_source.max(source);
                 let same_content = |notice: &PendingNotification| {
                     notice.task_id == id && notice.content == content
                 };
@@ -699,6 +936,9 @@ impl AutonomyTracker {
                 if let Some(index) = identified.or(handed_off).or(provisional).or(other_route).or(pending) {
                     let notice = &mut self.pending_notifications[index];
                     let was_delivered = notice.delivered();
+                    if !was_delivered && notice.at <= at && rest.contains("</task-notification>") {
+                        delivered_source = delivered_source.max(notice.source_started_at.take());
+                    }
                     if notice.delivery_id.is_none() {
                         if (absorbed && other_route == Some(index)) || provisional == Some(index) {
                             notice.provisional_remove_id = delivery_id.map(str::to_owned);
@@ -718,8 +958,30 @@ impl AutonomyTracker {
                 }
             }
         }
-        changed
+        (changed, delivered_source)
     }
+}
+
+fn is_task_notification(value: &Value, text: &str) -> bool {
+    let origin = value.pointer("/origin/kind").and_then(Value::as_str);
+    let turn_origin = string(value, "turnOrigin");
+    if !matches!(origin, None | Some("task-notification"))
+        || !matches!(turn_origin, None | Some("task_notification"))
+    {
+        return false;
+    }
+    let mut text = text.trim_start();
+    // Only an explicitly tagged delivery can have injected text in front of
+    // its XML. Ordinary prose quoting a task notification is not a receipt.
+    if origin.is_some() || turn_origin.is_some() {
+        while let Some(rest) = text.strip_prefix("<system-reminder>") {
+            let Some((_, next)) = rest.split_once("</system-reminder>") else {
+                return false;
+            };
+            text = next.trim_start();
+        }
+    }
+    text.starts_with("<task-notification>")
 }
 
 fn notification_delivery_id(value: &Value) -> Option<&str> {

@@ -9,12 +9,16 @@ import { useTearoutStore, regrabTearoutWindow } from "../../lib/tearout/runtime"
 import { nativePaneTearoutEnabled } from "../../lib/tearout/feature";
 import { useSettingsStore } from "../../stores/settingsStore";
 import { useWorkspaceListStore } from "../../stores/workspaceListStore";
-import type { ArtifactDiscardConsent } from "../../stores/artifactDraftStore";
+import { hasDirtyArtifactDrafts, type ArtifactDiscardConsent } from "../../stores/artifactDraftStore";
+import { windowHasUnsentDrafts } from "../../lib/tearout/dockDrafts";
 import { confirmPaneClose } from "../../lib/paneCloseConfirmation";
 import { getTabDisplayLabel } from "../../lib/tabDisplayLabel";
 import { closePreparedTrialWindow, closeWindowWorkspacesAndDestroy, prepareTrialWindowClose } from "./SocketListener";
-import { agentWireTrialBoot, cancelTrialClose, trialClosePresentation } from "../../lib/agentWireProduct";
+import { agentWireTrialBoot, cancelPreparedTrialClose, trialClosePresentation } from "../../lib/agentWireProduct";
 import { tearoutStrings } from "./tearoutStrings";
+import {
+  beginTrialClose, clearClosingNotice, endTrialClose, showClosingNotice, showTabClosingNotice, turnAwayTrialClose,
+} from "../../stores/closingNoticeStore";
 import { TearoutRecord } from "../../lib/tearout/record";
 import { windowLabel } from "../../lib/windowContext";
 import { getWindowFragments } from "../../lib/ipc";
@@ -147,7 +151,17 @@ export default function NativePaneShell() {
   const close = async () => {
     if (closing) return;
     setClosing(true);
+    // The window's X, Alt+F4 and the taskbar hold the same mark (C3 R0 review R3-1): a close begun one
+    // way is not prepared, asked or cancelled by a request the other way.
+    let trialMark: number | undefined;
     try {
+      if (agentWireTrialBoot()) {
+        trialMark = beginTrialClose();
+        if (trialMark === undefined) {
+          turnAwayTrialClose();
+          return;
+        }
+      }
       const peerWindowCount = tabs.length > 1
         ? new Set((await getWindowFragments()).map((fragment) => fragment.window_label)
           .filter((label) => label && label !== windowLabel())).size
@@ -156,15 +170,25 @@ export default function NativePaneShell() {
       if (agentWireTrialBoot()) {
         const plan = await prepareTrialWindowClose();
         if (!plan) return;
+        // Words shown below are taken down unless the window went (C3 R0 review Q-2); only these words
+        // (review R2-1).
+        let wordsUp: number | undefined;
         try {
           const { panes: confirmedPanes, targetLabels } = trialClosePresentation(
             plan, useWorkspaceListStore.getState().workspaces, { kind: "window" },
           );
-          if (!await confirmPaneClose(confirmedPanes, targetLabels.length === 1 ? "pane" : "window",
+          const scope = targetLabels.length === 1 ? "pane" : "window";
+          if ((targetLabels.length || hasDirtyArtifactDrafts() || windowHasUnsentDrafts()) && !await confirmPaneClose(confirmedPanes, scope,
             { peerWindowCount, targetLabels, closingWindow: true, approvedDrafts })) return;
-          await closePreparedTrialWindow(plan, approvedDrafts);
+          // As on a window's X, say what is happening while the tabs are stopped, in the words of the
+          // confirmation just answered. A window with nothing to stop asks nothing and shows nothing.
+          if (targetLabels.length) {
+            wordsUp = scope === "pane" ? showTabClosingNotice() : showClosingNotice(peerWindowCount);
+          }
+          if (await closePreparedTrialWindow(plan, approvedDrafts)) wordsUp = undefined;
         } finally {
-          await cancelTrialClose(plan.operation).catch(() => {});
+          if (wordsUp !== undefined) clearClosingNotice(wordsUp);
+          await cancelPreparedTrialClose(plan);
         }
         return;
       }
@@ -174,6 +198,7 @@ export default function NativePaneShell() {
       setFailed(true);
       console.warn("[tearout] close failed", error);
     } finally {
+      endTrialClose(trialMark);
       setClosing(false);
     }
   };

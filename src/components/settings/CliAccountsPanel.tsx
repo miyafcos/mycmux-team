@@ -11,6 +11,7 @@ import { geminiNeedsLogin, rowMessage } from "../../lib/accountRows";
 import { GEMINI_ADD_ACCOUNT, countAgyTabs, geminiAccountMessage, geminiSwitchWarningText, type GeminiProfile } from "../../lib/geminiAccounts";
 import { useGeminiAccountStore } from "../../stores/geminiAccountStore";
 import { useToastStore } from "../../stores/toastStore";
+import { useAgentServiceVisibility } from "../../hooks/useAgentServiceVisibility";
 import { usePaneMetadataStore } from "../../stores/paneMetadataStore";
 import { useWorkspaceListStore } from "../../stores/workspaceListStore";
 import { revealInExplorer, type CliAccountProfile, type CliOrphanSnapshot, type SwitchableCliProvider } from "../../lib/ipc";
@@ -226,6 +227,7 @@ function ProviderPanel({ provider, divided, onLoginOpened }: {
   const loginInFlight = useCliLoginStore((state) => Boolean(state.byProvider[provider]));
   const startLogin = useCliLoginStore((state) => state.start);
   const providerBusy = busyProfileId !== null;
+  const serviceVisible = useAgentServiceVisibility();
   const captureBusyKey = `capture:${provider}`;
   const intendedProfile = intendedActiveId
     ? allProfiles.find((profile) => profile.id === intendedActiveId)
@@ -278,6 +280,10 @@ function ProviderPanel({ provider, divided, onLoginOpened }: {
         <p role="status" style={noteStyle}>
           {live.identity_key ? "現在のログインの登録を確認しています…" : "Grok でログインし直してください。"}
         </p>
+      )}
+
+      {provider === "codex" && serviceVisible("claude-codex") && (
+        <p style={noteStyle}>claude-codex で GPT のモデルを使うときも、このアカウントの枠を使います。</p>
       )}
 
       <AutoSwitchToggle provider={provider} profiles={profiles} live={live} />
@@ -382,7 +388,7 @@ function GeminiManagement({ onLoginOpened }: { onLoginOpened?: () => void }) {
     }
     if (await openGeminiLogin()) onLoginOpened?.();
   };
-  return <section aria-label="Gemini" data-account-provider="gemini" style={{
+  return <section aria-label="Gemini" data-account-provider="gemini" tabIndex={-1} style={{
     display: "grid", gap: "var(--cmux-space-5)", borderTop: "1px solid var(--cmux-border-hairline)",
     paddingTop: "var(--cmux-space-7)",
   }}>
@@ -394,6 +400,7 @@ function GeminiManagement({ onLoginOpened }: { onLoginOpened?: () => void }) {
       </span>}
     </div>
     {needsLogin && <p style={noteStyle}>{rowMessage(row)}</p>}
+    {live && !supported && <p style={noteStyle}>{geminiAccountMessage("cli_account.error.gemini_unsupported", cliAccountMessage)}</p>}
     {supported && (profiles.length === 0
       ? <p style={noteStyle}>登録済みアカウントはありません</p>
       : <div style={listFrameStyle}>
@@ -415,10 +422,14 @@ function GeminiProfileRow({ profile, active }: { profile: GeminiProfile; active:
   const busy = useGeminiAccountStore(state => state.busy);
   const switchTo = useGeminiAccountStore(state => state.switchTo);
   const remove = useGeminiAccountStore(state => state.remove);
+  const rename = useGeminiAccountStore(state => state.rename);
+  const [editing, setEditing] = useState(false);
+  const [labelDraft, setLabelDraft] = useState(profile.label);
   const refreshUsage = useUsageStore(state => state.fetch);
   const handleSwitch = async () => {
     if (active || busy) return;
-    const warning = geminiSwitchWarningText(countAgyTabs(useWorkspaceListStore.getState().workspaces), profile.label);
+    const warning = geminiSwitchWarningText(countAgyTabs(useWorkspaceListStore.getState().workspaces,
+      usePaneMetadataStore.getState().volatileMetadata), profile.label);
     const ok = await confirm(warning, { title: "Gemini のアカウントを切り替える", kind: "warning",
       okLabel: "切り替える", cancelLabel: "キャンセル" }).catch(() => false);
     if (ok && await switchTo(profile.id)) void refreshUsage(true);
@@ -430,14 +441,27 @@ function GeminiProfileRow({ profile, active }: { profile: GeminiProfile; active:
       okLabel: "削除", cancelLabel: "キャンセル" }).catch(() => false);
     if (ok) await remove(profile.id);
   };
+  const cancelRename = () => {
+    setEditing(false);
+    setLabelDraft(profile.label);
+  };
+  const handleRename = async () => {
+    const trimmed = labelDraft.trim();
+    if (!trimmed || trimmed === profile.label) cancelRename();
+    else if (await rename(profile.id, trimmed)) setEditing(false);
+  };
   return <div data-gemini-profile={profile.id} style={{ display: "flex", alignItems: "center",
     gap: "var(--cmux-space-3)", padding: "var(--cmux-space-3) var(--cmux-space-5)" }}>
-    <span style={{ flex: 1, minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}
-      title={profile.email}>{profile.label}{profile.label !== profile.email ? ` (${profile.email})` : ""}</span>
+    {editing
+      ? <LabelEditor value={labelDraft} onChange={setLabelDraft} onSave={() => void handleRename()}
+        onCancel={cancelRename} disabled={busy !== null} />
+      : <span style={{ flex: 1, minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}
+        title={profile.email}>{profile.label}{profile.label !== profile.email ? ` (${profile.email})` : ""}</span>}
     {active
       ? <span style={{ color: "var(--cmux-text-tertiary)", fontSize: "var(--cmux-font-size-xs)" }}>使用中</span>
       : <button type="button" disabled={busy !== null} onClick={() => void handleSwitch()}
         style={{ ...inlineButtonStyle, ...(busy !== null ? disabledButtonStyle : {}) }}>切り替え</button>}
+    {!editing && <RowButton label="名前" onClick={() => { setLabelDraft(profile.label); setEditing(true); }} disabled={busy !== null} />}
     <button type="button" disabled={busy !== null || active} onClick={() => void handleDelete()}
       title={active ? "ログイン中のアカウントは、別のアカウントへ切り替えてから削除できます" : undefined}
       style={{ ...inlineButtonStyle, ...(busy !== null || active ? disabledButtonStyle : {}) }}>削除</button>
@@ -546,37 +570,8 @@ function ProfileRow({
       <div style={{ minWidth: 0, display: "flex", flexDirection: "column", gap: "var(--cmux-space-1)" }}>
         <span style={{ display: "flex", alignItems: "center", gap: "var(--cmux-space-3)", minWidth: 0 }}>
           {editing ? (
-            <span
-              style={{ display: "flex", flex: 1, minWidth: 0, gap: "var(--cmux-space-2)" }}
-              onBlur={(event) => {
-                if (!providerBusy && !event.currentTarget.contains(event.relatedTarget as Node | null)) cancelRename();
-              }}
-            >
-              <input
-                value={labelDraft}
-                onChange={(event) => setLabelDraft(event.target.value)}
-                onKeyDown={(event) => {
-                  if (event.key === "Enter" && !event.nativeEvent.isComposing) void handleRename();
-                  if (event.key === "Escape" && !event.nativeEvent.isComposing) {
-                    cancelRename();
-                  }
-                }}
-                autoFocus
-                style={{
-                  flex: 1,
-                  minWidth: 0,
-                  fontSize: "inherit",
-                  fontFamily: "inherit",
-                  background: "var(--cmux-bg)",
-                  color: "var(--cmux-text)",
-                  border: "1px solid var(--cmux-border)",
-                  borderRadius: 3,
-                  padding: "1px 4px",
-                }}
-              />
-              <RowButton label="保存" onClick={() => void handleRename()} disabled={providerBusy} />
-              <RowButton label="取消" onClick={cancelRename} disabled={providerBusy} />
-            </span>
+            <LabelEditor value={labelDraft} onChange={setLabelDraft} onSave={() => void handleRename()}
+              onCancel={cancelRename} disabled={providerBusy} />
           ) : (
             <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{profile.label}</span>
           )}
@@ -616,6 +611,49 @@ function ProfileRow({
       </span>
       <TabAccountSettings profile={profile} onLoginOpened={onLoginOpened} />
     </div>
+  );
+}
+
+/** A name field that cancels when focus leaves it, unless a save is running. */
+function LabelEditor({ value, onChange, onSave, onCancel, disabled }: {
+  value: string;
+  onChange: (value: string) => void;
+  onSave: () => void;
+  onCancel: () => void;
+  disabled: boolean;
+}) {
+  return (
+    <span
+      style={{ display: "flex", flex: 1, minWidth: 0, gap: "var(--cmux-space-2)" }}
+      onBlur={(event) => {
+        if (!disabled && !event.currentTarget.contains(event.relatedTarget as Node | null)) onCancel();
+      }}
+    >
+      <input
+        value={value}
+        onChange={(event) => onChange(event.target.value)}
+        onKeyDown={(event) => {
+          if (event.key === "Enter" && !event.nativeEvent.isComposing) onSave();
+          if (event.key === "Escape" && !event.nativeEvent.isComposing) {
+            onCancel();
+          }
+        }}
+        autoFocus
+        style={{
+          flex: 1,
+          minWidth: 0,
+          fontSize: "inherit",
+          fontFamily: "inherit",
+          background: "var(--cmux-bg)",
+          color: "var(--cmux-text)",
+          border: "1px solid var(--cmux-border)",
+          borderRadius: 3,
+          padding: "1px 4px",
+        }}
+      />
+      <RowButton label="保存" onClick={onSave} disabled={disabled} />
+      <RowButton label="取消" onClick={onCancel} disabled={disabled} />
+    </span>
   );
 }
 

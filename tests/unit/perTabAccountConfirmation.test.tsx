@@ -172,6 +172,17 @@ describe("V3 account panel", () => {
     expect(host.textContent).not.toContain("0123456789");
     expect(calls("get_account_usage")).toHaveLength(0);
   });
+  it.each(["codex", "grok"] as const)("shows a %s account that reports a weekly window only", async provider => {
+    useCliAccountStore.setState({ profiles: [profile(provider)], active: { claude: null, codex: null, grok: null } });
+    current = evidence("matched", provider);
+    useUsageStore.setState({ accounts: [{
+      provider, profile_id: "selected", label: "仕事用", email: null, plan: null, registered: true, is_active: false,
+      needs_relogin: false, state: "ok", five_hour: null, seven_day: { pct: 64, resets_at: "" },
+      seven_day_sonnet: null, seven_day_opus: null, model_windows: [], error_code: null, retry_at: null, fetched_at: "",
+    }] });
+    await mount(<TabAccountPanel tab={tab(provider)} provider={provider} onClose={() => {}} />);
+    expect(fieldValues()).toContainEqual(["仕事用 の使用量", "週 64%"]);
+  });
   it("shows missing usage, no global selection, and a label without an email", async () => {
     useCliAccountStore.setState({ profiles: [{ ...profile("claude"), email: null }], active: { claude: null, codex: null, grok: null } });
     await mount(<TabAccountPanel tab={tab()} provider="claude" onClose={() => {}} />);

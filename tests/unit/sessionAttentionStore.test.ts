@@ -5,6 +5,8 @@ import type {
   SessionStatusChangedPayload,
   SessionStatusSnapshotPayload,
 } from "../../src/lib/ipc";
+import type { LiveSessionBrief } from "../../src/lib/livebrief";
+import { presentSessionState } from "../../src/lib/sessionStatePresentation";
 import type { PaneTab, Workspace } from "../../src/types";
 const ipcMocks = vi.hoisted(() => ({
   getSessionStatusSnapshot: vi.fn(),
@@ -201,6 +203,43 @@ describe("summarizeUnseenAttention", () => {
 });
 
 describe("seen attention identity", () => {
+  it("ends an F-07 parent response on a later done hook even when the first done ID is retained", () => {
+    const store = useSessionAttentionStore.getState();
+    const identity = { sessionId: "session-a", agentKind: "claude-codex", agentSessionId: "parent" };
+    const brief = {
+      ptySessionId: identity.sessionId, agentKind: identity.agentKind, agentSessionId: identity.agentSessionId,
+      telemetryHealth: "live", ptyGeneration: 3, lastSuccessfulReadAt: 400,
+      autonomy: { turnState: "active", turnStartedAt: 200, notificationTurnStartedAt: 200,
+        openToolCount: 0, armedBackgroundCount: 0 },
+    } as LiveSessionBrief;
+    function feed(revision: number, observedAt: number, sampledAt: number) {
+      const done = session("session-a", "done-1", "done", revision, 100);
+      return { ...done, status: { ...done.status, health: "fresh", session_epoch: 3,
+        attention: { ...done.status.attention, observed_at: observedAt },
+        last_monitor_at: sampledAt, last_evidence_at: sampledAt } };
+    }
+    function presented() {
+      const state = useSessionAttentionStore.getState();
+      return presentSessionState({ identity, brief, now: 400,
+        attention: state.attentionBySession["session-a"], signals: state.statusSignalsBySession["session-a"] });
+    }
+    store.applySnapshot(snapshot([feed(1, 100, 100)]));
+    expect(presented()).toBe("running");
+    // A retry, a newer monitor sample, and a snapshot read are not new completions.
+    store.applyChanged(changed(feed(1, 100, 100), "server", 2));
+    store.applyChanged(changed(feed(2, 100, 250), "server", 3));
+    store.applySnapshot(snapshot([feed(2, 100, 250)], "server", 3));
+    expect(presented()).toBe("running");
+    expect(useSessionAttentionStore.getState().statusSignalsBySession["session-a"].doneObservedAt).toBe(100);
+    store.applyChanged(changed(feed(3, 300, 300), "server", 4));
+    expect(useSessionAttentionStore.getState().attentionBySession["session-a"])
+      .toMatchObject({ attentionId: "done-1", stateSince: 100 });
+    expect(presented()).toBe("done");
+    store.applySnapshot(snapshot([feed(3, 300, 300)], "server", 4));
+    expect(presented()).toBe("done");
+    expect(useSessionAttentionStore.getState().statusSignalsBySession["session-a"].doneObservedAt).toBe(300);
+  });
+
   it("does not light again for detail changes under the same attention id", () => {
     const store = useSessionAttentionStore.getState();
     store.applySnapshot(snapshot([session("session-a", "attention-1", "approval", 1, 100, "Proceed?")]));

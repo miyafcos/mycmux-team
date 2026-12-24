@@ -110,6 +110,7 @@ describe("C1-C3 close transaction", () => {
     const closing = closePaneOperation(target, "ui");
     await vi.waitFor(() => expect(mocks.confirm).toHaveBeenCalledOnce(), { timeout: 1000 });
     expect(mocks.kill).not.toHaveBeenCalled(); expect(retained()).toBe(true);
+    expect(useComposerStore.getState().closingSessions?.has("pty-0-0")).toBe(false);
     decide(false);
     expect(await closing).toMatchObject({ status: "cancelled" });
     expect(mocks.kill).not.toHaveBeenCalled(); expect(getClosedPaneCount()).toBe(0);
@@ -183,16 +184,27 @@ describe("C1-C3 close transaction", () => {
     const first = closePaneOperation(target, "ui");
     await vi.advanceTimersByTimeAsync(PANE_CLOSE_TIMEOUT_MS + 1);
     expect(await first).toMatchObject({ status: "pending" }); expect(retained()).toBe(true); expect(getClosedPaneCount()).toBe(0);
+    expect(useComposerStore.getState().closingSessions?.has("pty-0-0")).toBe(true);
     const again = closePaneOperation(target, "ui");
     await vi.advanceTimersByTimeAsync(PANE_CLOSE_TIMEOUT_MS + 1);
     expect(await again).toMatchObject({ status: "pending" }); expect(mocks.kill).toHaveBeenCalledOnce();
     kill.resolve(); await vi.advanceTimersByTimeAsync(0);
+    expect(useComposerStore.getState().closingSessions.has("pty-0-0")).toBe(false);
     expect(retained()).toBe(false); expect(getClosedPaneCount()).toBe(1); expect(mocks.kill).toHaveBeenCalledOnce();
   });
 
   it("rechecks a changed target after each confirmation", async () => {
     mocks.confirm.mockImplementationOnce(async () => {
       const w = fixture(2); w.panes[0].tabs[0].sessionId = "replacement"; replace(w); return true;
+    }).mockResolvedValueOnce(false);
+    expect(await closePaneOperation(target, "ui")).toMatchObject({ status: "cancelled" });
+    expect(mocks.confirm).toHaveBeenCalledTimes(2); expect(mocks.kill).not.toHaveBeenCalled();
+  });
+
+  it("C3 R0 keeps the default close asking again when a live tab is renamed during the dialog, as v0.90.17 did", async () => {
+    // Comparing without names is for the trial close only (third review C, DESIGN-C3 section 12).
+    mocks.confirm.mockImplementationOnce(async () => {
+      const w = fixture(2); w.panes[0].tabs[0] = { ...w.panes[0].tabs[0], label: "renamed-during-dialog" }; replace(w); return true;
     }).mockResolvedValueOnce(false);
     expect(await closePaneOperation(target, "ui")).toMatchObject({ status: "cancelled" });
     expect(mocks.confirm).toHaveBeenCalledTimes(2); expect(mocks.kill).not.toHaveBeenCalled();
@@ -364,5 +376,33 @@ describe("C1-C3 close transaction", () => {
     expect(await closing).toMatchObject({ status: "pending" }); expect(useUiStore.getState().activePaneId).toBe("pty-0-0");
     kill.resolve(); await vi.advanceTimersByTimeAsync(0);
     expect(useUiStore.getState().activePaneId).toBe("pty-1-0"); expect(getClosedPaneCount()).toBe(1);
+  });
+});
+
+describe("unsent reply-box input across the close question", () => {
+  const draft = () => useComposerStore.setState({ draftBySession: { "pty-0-0": "half written" } });
+  beforeEach(() => useComposerStore.setState({ draftBySession: {}, pendingBySession: {}, paneSendsBySession: {},
+    dashboardImagesBySession: {}, mentionTokensBySession: {} }));
+
+  it("keeps the draft when the person answers no", async () => {
+    draft();
+    mocks.confirm.mockResolvedValue(false);
+    expect(await closePaneOperation(target, "ui")).toMatchObject({ status: "cancelled" });
+    expect(useComposerStore.getState().draftBySession["pty-0-0"]).toBe("half written");
+  });
+
+  it("asks again for a draft written while the question was open", async () => {
+    mocks.confirm.mockImplementationOnce(async () => { draft(); return true; }).mockResolvedValueOnce(false);
+    expect(await closePaneOperation(target, "ui", { draftsAccepted: true })).toMatchObject({ status: "cancelled" });
+    expect(mocks.confirm).toHaveBeenCalledTimes(2);
+    expect(mocks.confirm.mock.calls[1][2].draftsAccepted).toBe(false);
+    expect(mocks.kill).not.toHaveBeenCalled();
+  });
+
+  it("asks once when the draft was already there, or was sent while asking", async () => {
+    draft();
+    mocks.confirm.mockImplementationOnce(async () => { useComposerStore.setState({ draftBySession: {} }); return true; });
+    expect(await closePaneOperation(target, "ui")).toMatchObject({ status: "closed" });
+    expect(mocks.confirm).toHaveBeenCalledOnce();
   });
 });

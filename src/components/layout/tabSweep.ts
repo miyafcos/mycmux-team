@@ -1,9 +1,11 @@
+import { activityAgeMs } from "../../lib/activityAge";
 import type { PtyMetadataSnapshot, SessionOutputSnapshot } from "../../lib/ipc";
 import type { PaneMetadata } from "../../stores/paneMetadataStore";
 import type { PaneTab, Workspace } from "../../types";
 import { reconcileSplitColumnsForPanes } from "../../lib/layoutColumns";
 import { codexRestoreNoticeEpoch, ptyExitConfirmed } from "../../lib/codexRestoreLifecycle";
 import { isRestorableTab } from "../../lib/tabLifecycle";
+import { WORKING_INDICATOR_PATTERNS } from "../../lib/workingIndicators";
 import { aiProviderDef, type AiProviderId } from "../../lib/aiModels";
 import { aiSettingsStrings } from "../settings/settingsStrings";
 import {
@@ -17,6 +19,8 @@ import { useDashboardViewStore } from "../../stores/dashboardViewStore";
 import { isDetachedDashboardHost } from "../../lib/dashboardHost";
 
 export const TAB_SWEEP_TAIL_LINES = 8;
+// Read to judge a tab: a task list or an offer box can push the running row far above the input.
+export const TAB_SWEEP_SCREEN_LINES = 24;
 export const TAB_NAMING_TAIL_LINES = 14;
 export const TAB_NAMING_LABEL_MAX = 20;
 export const TAB_SWEEP_OPEN_EVENT = "mycmux:tab-sweep-open";
@@ -165,6 +169,8 @@ const STATUS_LINE_PATTERNS: readonly RegExp[] = [
   /^5h\s+.+[|│]\s*7d\s+/i,
   /^CC\s+\S+\s+[|│]\s*sid\s+/i,
   /^Context\s+\d+%\s+used\s+·/i,
+  /^← for agents\b/,
+  /^⚠ \d+ warnings? · f2 to view$/,
   /^(?:context left|tokens? left|auto-compact)/i,
 ];
 
@@ -181,9 +187,19 @@ interface PromptMatch {
   input: string;
 }
 
+// What an empty Codex 0.177.4 composer shows.
+const CODEX_PLACEHOLDERS: ReadonlySet<string> = new Set(["Ask Codex to do anything", "Ask a follow-up question"]);
+
+function codexInput(text: string): string {
+  const input = text.trim();
+  return CODEX_PLACEHOLDERS.has(input) ? "" : input;
+}
+
 function matchPromptLine(line: string): PromptMatch | null {
   const claudeIndex = line.lastIndexOf("❯");
   if (claudeIndex >= 0) return { input: line.slice(claudeIndex + 1).trim() };
+  const codex = line.match(/^\s*›(?:\s(.*))?$/);
+  if (codex) return { input: codexInput(codex[1] ?? "") };
   const patterns = [
     /^\s*PS\s+[A-Za-z]:\\[^>\r\n]*>\s*(.*)$/i,
     /^\s*(?:[A-Za-z]:\\|\\\\)[^>\r\n]*>\s*(.*)$/,
@@ -204,31 +220,131 @@ function findLastPrompt(tail: readonly string[]): { index: number; match: Prompt
   return null;
 }
 
+interface Composer {
+  /** First row of the input area; everything from here down is not output. */
+  start: number;
+  /** The unsent draft, "" when the box is empty. */
+  input: string;
+  /** False when the box alone does not prove that the CLI waits for input. */
+  ready: boolean;
+}
+
+const BOX_RULE = /^[─━]{8,}/;
+
+/** Grok draws a framed box with its key hints as the last row. */
+function findGrokComposer(rows: readonly string[]): Composer | null {
+  const hints = rows[rows.length - 1] ?? "";
+  if (!hints.includes("Ctrl+x:shortcuts") || !/^\s*└─.*┘\s*$/.test(rows[rows.length - 2] ?? "")) return null;
+  let top = rows.length - 3;
+  while (top >= 0 && /^\s*│.*│\s*$/.test(rows[top])) top -= 1;
+  if (!/^\s*┌─.*┐\s*$/.test(rows[top] ?? "")) return null;
+  const inner = rows.slice(top + 1, -2).map((row) => row.trim().slice(1, -1).trim());
+  if (!inner[0]?.startsWith(">")) return null;
+  const typed = [inner[0].slice(1), ...inner.slice(1)].join("").trim();
+  // A suggestion is drawn inside an empty box; "Enter:send" appears once something was typed.
+  const suggestion = hints.includes("accept suggestion") && !hints.includes("Enter:send");
+  let start = top;
+  for (let i = top - 1; i >= Math.max(0, top - 6); i -= 1) {
+    if ((rows[i] ?? "").trim().startsWith("Help improve Grok")) start = i;
+  }
+  return { start, input: suggestion ? "" : typed, ready: !hints.includes("Ctrl+c:cancel") };
+}
+
+/** Claude, Codex and agy draw the prompt row between two rules, with hints below. */
+function findRuledComposer(rows: readonly string[]): Composer | null {
+  for (let i = rows.length - 2; i >= Math.max(1, rows.length - 6); i -= 1) {
+    if (!BOX_RULE.test(rows[i - 1]) || !BOX_RULE.test(rows[i + 1])) continue;
+    const footer = rows.slice(i + 2);
+    const agy = rows[i].match(/^>(?:\s(.*))?$/);
+    if (agy) {
+      if (footer.length > 1) return null;
+      return { start: i - 1, input: (agy[1] ?? "").trim(), ready: footer[0]?.startsWith("? for shortcuts") === true };
+    }
+    const agent = rows[i].match(/^([❯›])(?:\s(.*))?$/);
+    if (!agent) continue;
+    // A shell prompt below means the agent has left and this box is old output.
+    if (footer.length > 4 || footer.some((row) => matchPromptLine(row) !== null)) return null;
+    const text = (agent[2] ?? "").trim();
+    return { start: i - 1, input: agent[1] === "›" ? codexInput(text) : text, ready: true };
+  }
+  return null;
+}
+
+function findComposer(tail: readonly string[]): Composer | null {
+  let end = tail.length;
+  while (end > 0 && !(tail[end - 1] ?? "").trim()) end -= 1;
+  const rows = tail.slice(0, end);
+  return findGrokComposer(rows) ?? findRuledComposer(rows);
+}
+
+// Claude's spinner and Codex's footer say a turn is running without the interrupt wording.
+const SWEEP_WORKING_PATTERNS: readonly RegExp[] = [
+  ...WORKING_INDICATOR_PATTERNS,
+  /^\s*[·✢✳✶✻✽*]\s+[^\s…]+…(?:\s+\(.*\))?\s*$/,
+  // With a task list the spinner names the task, so only its clock tells it from prose. A narrow pane wraps its last part.
+  /^\s*[·✢✳✶✻✽*]\s+\S.*…\s+\((?:\d+h\s*)?(?:\d+m\s*)?\d+s\b/,
+  /^\s*[\u2800-\u28ff]\s+\S/,
+  /^\s*Context \d+% used · .*· (?:Working|Waiting|Thinking|Starting)\s*$/,
+];
+
+/** The turn is over, but the screen names commands the CLI left running: closing the tab would stop them. */
+function hasBackgroundCommands(tail: readonly string[]): boolean {
+  const above = tail.slice(0, findComposer(tail)?.start ?? tail.length);
+  // An earlier turn's row keeps the count it ended with, so only the latest one tells what runs now.
+  let done = above.length - 1;
+  while (done >= 0 && !/^\s*[·✢✳✶✻✽*]\s+\S.* for .*\d+s\b.* · done /.test(above[done])) done -= 1;
+  if (done >= 0 && /· \d+ \S.* still running\b/.test(above.slice(done, done + 2).map((line) => line.trim()).join(" "))) return true;
+  return above.slice(-4).some((line) => /\b\d+ background terminals? running\b/.test(line));
+}
+
+export function hasWorkingScreen(tail: readonly string[]): boolean {
+  return tail.some((line) => SWEEP_WORKING_PATTERNS.some((pattern) => pattern.test(line))) || hasBackgroundCommands(tail);
+}
+
+// A bare prompt counts only near the bottom; higher up it is a command already sent.
+function nearRows(tail: readonly string[]): readonly string[] {
+  return tail.slice(-TAB_SWEEP_TAIL_LINES);
+}
+
 export function hasQueuedInput(tail: readonly string[]): boolean {
-  const prompt = findLastPrompt(tail);
+  const composer = findComposer(tail);
+  if (composer) return composer.input.length > 0;
+  const rows = nearRows(tail);
+  const prompt = findLastPrompt(rows);
   if (!prompt) return false;
   if (prompt.match.input.length > 0 && !isIgnoredPromptDecoration(prompt.match.input)) return true;
-  return tail.slice(prompt.index + 1).some((nextLine) => !isIgnoredPromptDecoration(nextLine));
+  return rows.slice(prompt.index + 1).some((nextLine) => !isIgnoredPromptDecoration(nextLine));
 }
 
 export function getQueuedInputPreview(tail: readonly string[]): string | undefined {
-  const prompt = findLastPrompt(tail);
+  const composer = findComposer(tail);
+  if (composer) return composer.input || undefined;
+  const rows = nearRows(tail);
+  const prompt = findLastPrompt(rows);
   if (!prompt || !hasQueuedInput(tail)) return undefined;
   if (prompt.match.input.length > 0 && !isIgnoredPromptDecoration(prompt.match.input)) {
     return prompt.match.input;
   }
-  return tail
+  return rows
     .slice(prompt.index + 1)
     .map((line) => line.trim())
     .find((line) => !isIgnoredPromptDecoration(line));
 }
 
 export function hasIdlePrompt(tail: readonly string[]): boolean {
-  return findLastPrompt(tail) !== null && !hasQueuedInput(tail);
+  if (hasWorkingScreen(tail) || hasQueuedInput(tail)) return false;
+  const composer = findComposer(tail);
+  return composer ? composer.ready : findLastPrompt(nearRows(tail)) !== null;
+}
+
+/** What a row shows and the judge reads: the output above the input box, when there is any. */
+function sweepTail(screen: readonly string[]): string[] {
+  const above = screen.slice(0, findComposer(screen)?.start ?? screen.length);
+  return (above.length > 0 ? above : screen).slice(-TAB_SWEEP_TAIL_LINES);
 }
 
 export function lastMeaningfulTailLine(tail: readonly string[]): string {
-  for (let index = tail.length - 1; index >= 0; index -= 1) {
+  for (let index = (findComposer(tail)?.start ?? tail.length) - 1; index >= 0; index -= 1) {
     const line = (tail[index] ?? "").trim().replace(/\s+/g, " ");
     if (!line || isIgnoredPromptDecoration(line)) continue;
     const prompt = matchPromptLine(line);
@@ -239,8 +355,9 @@ export function lastMeaningfulTailLine(tail: readonly string[]): string {
 }
 
 export function formatLastOutputAge(lastOutputAt: number | null, now: number): string {
-  if (lastOutputAt === null) return "最後の出力時刻は不明";
-  const elapsedSeconds = Math.max(0, Math.floor((now - lastOutputAt) / 1000));
+  const age = activityAgeMs(lastOutputAt, now);
+  if (age === null) return "最後の出力時刻は不明";
+  const elapsedSeconds = Math.floor(age / 1000);
   if (elapsedSeconds < 60) return `最終出力から${elapsedSeconds}秒`;
   const elapsedMinutes = Math.floor(elapsedSeconds / 60);
   if (elapsedMinutes < 60) return `最終出力から${elapsedMinutes}分`;
@@ -256,8 +373,9 @@ export function formatLastOutputAge(lastOutputAt: number | null, now: number): s
  * sentence can never silently blank the compact form.
  */
 export function formatLastOutputAgeCompact(lastOutputAt: number | null, now: number): string | null {
-  if (lastOutputAt === null) return null;
-  const elapsedSeconds = Math.max(0, Math.floor((now - lastOutputAt) / 1000));
+  const age = activityAgeMs(lastOutputAt, now);
+  if (age === null) return null;
+  const elapsedSeconds = Math.floor(age / 1000);
   if (elapsedSeconds < 60) return `${elapsedSeconds}秒`;
   const elapsedMinutes = Math.floor(elapsedSeconds / 60);
   if (elapsedMinutes < 60) return `${elapsedMinutes}分`;
@@ -529,10 +647,13 @@ export async function scanTabs(
           lockReasons.push("unsupported_tab");
         } else {
           try {
-            tail = await source.readTail(tab.sessionId, TAB_SWEEP_TAIL_LINES);
-            if (hasQueuedInput(tail)) {
+            const screen = await source.readTail(tab.sessionId, TAB_SWEEP_SCREEN_LINES);
+            tail = sweepTail(screen);
+            if (hasQueuedInput(screen)) {
               lockReasons.push("queued_input");
-            } else if (!hasIdlePrompt(tail)) {
+            } else if (hasWorkingScreen(screen)) {
+              if (!lockReasons.includes("working")) lockReasons.push("working");
+            } else if (!hasIdlePrompt(screen)) {
               lockReasons.push("not_at_prompt");
             }
           } catch {

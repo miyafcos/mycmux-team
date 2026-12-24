@@ -172,8 +172,7 @@ export function NextActionSuggestions(props: NextActionSuggestionsProps) {
     if (!aiSuggestion || aiSuggestion.status === "failed") retryActiveSession();
   };
   if (!requested) return <section className="cmux-dashboard-next-actions is-balanced" data-next-action-status="not-requested">
-    <span>{eligible ? dashboardStrings.nextActionNotRequested : dashboardStrings.nextActionWaitSettle}</span>
-    <button type="button" disabled={!canRead || sending} onClick={request}>提案を読む</button>
+    <button type="button" disabled={!canRead || sending} title={!canRead || sending ? "返答が終わると読めます" : undefined} onClick={request}>提案を読む</button>
   </section>;
   if (!aiSuggestion) return <section className="cmux-dashboard-next-actions is-balanced" role="status">
     <span>{elapsed < 30 ? `提案を読み取っています（${elapsed}秒）` : "提案の読み取りに時間がかかっています。再試行できます"}</span>

@@ -19,6 +19,7 @@ pub(crate) const EPHEMERAL_LAUNCH_ENV_KEYS: &[&str] = &[
     "MYCMUX_LAUNCH_COMMAND",
     "MYCMUX_LAUNCH_MODEL",
     "MYCMUX_LAUNCH_EFFORT",
+    "MYCMUX_LAUNCH_SKILL",
     "MYCMUX_LAUNCH_CODEX_COLLAB",
     "MYCMUX_LAUNCH_COLLAB",
     "MYCMUX_LAUNCH_SUBAGENT_MODELS",
@@ -54,6 +55,7 @@ pub(crate) const EPHEMERAL_LAUNCH_ENV_KEYS: &[&str] = &[
     "MYCMUX_HANDOFF_PROMPT_FILE",
     "MYCMUX_HANDOFF_FROM_SESSION",
     "MYCMUX_HANDOFF_LAUNCH_KIND",
+    "MYCMUX_HANDOFF_PROMPT_TEXT",
     "MYCMUX_LAUNCH_KIND",
     "MYCMUX_CODEX_RESTORE_REASON",
     "MYCMUX_CODEX_RESTORE_GENERATION",
@@ -133,6 +135,7 @@ mod open_with;
 #[cfg(target_os = "windows")]
 mod open_with_windows;
 mod pocket;
+mod pocket_server;
 mod perf_timeline;
 mod pty;
 mod session_retention;
@@ -534,6 +537,7 @@ app_commands![
             commands::workspace::save_persistent_data,
             commands::claude_codex_models::claude_codex_model_choices,
             commands::codex_models::codex_model_choices,
+            commands::agy_models::agy_model_choices,
             agent_services::detect_agent_services,
             commands::launcher::launcher_dirs_get,
             commands::launcher::launcher_dirs_set_section_label,
@@ -711,6 +715,10 @@ app_commands![
             pocket::get_pocket_entry,
             status_feed::get_session_status_snapshot,
             socket::socket_response,
+            // Keep these two before the agent_wire block: tests/test_agent_wire_product.py
+            // pins that block as the last ten entries.
+            pocket_server::get_pocket_setup,
+            pocket_server::set_pocket_enabled,
             agent_wire::ipc::agent_wire_status,
             agent_wire::ipc::agent_wire_set_enabled,
             agent_wire::ipc::agent_wire_start,
@@ -720,6 +728,7 @@ app_commands![
             agent_wire::ipc::agent_wire_answer,
             agent_wire::ipc::agent_wire_close,
             agent_wire::ipc::agent_wire_history,
+            agent_wire::ipc::agent_wire_set_agent_enabled,
 ];
 
 fn startup_with_cutoff<T>(
@@ -779,8 +788,8 @@ pub fn run() {
 
     let (scrollback_startup_cutoff, (agent_wire_trial, agent_wire_runtime)) =
         startup_with_cutoff(std::time::SystemTime::now, || {
-            let trial = agent_wire::Trial::read_at_startup(test_profile::runtime_dir());
-            let runtime = agent_wire::Coordinator::from_boot(&trial);
+            let mut trial = agent_wire::Trial::read_at_startup(test_profile::runtime_dir());
+            let runtime = agent_wire::Coordinator::boot(&mut trial);
             (trial, runtime)
         });
     let initial_open_paths = open_with::paths_from_args(
@@ -869,6 +878,7 @@ pub fn run() {
             next_id: std::sync::atomic::AtomicUsize::new(1),
         })
         .manage(commands::quit::QuitCoordinator::new())
+        .manage(pocket_server::PocketRuntime::real())
         .manage(settings_flush::PreferenceWrites::default())
         .manage(usage::UsageState::new())
         .manage(std::sync::Arc::new(cli_accounts::setup_token::SetupTokenRegistry::default()))
@@ -879,6 +889,8 @@ pub fn run() {
 
             let app_handle = app.handle().clone();
             db::storage::record_run_start(&app_handle);
+            // Brings the phone server back when the user had turned it on.
+            pocket_server::autostart(&app_handle);
             commands::webpane::listen_for_operator_focus_acceptance(&app_handle);
             watchdog::start(app_handle.clone());
             watchdog::main_webview_created();

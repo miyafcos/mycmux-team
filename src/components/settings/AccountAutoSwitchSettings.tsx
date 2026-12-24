@@ -11,6 +11,9 @@ import { checkboxLabelStyle } from "./tabStyles";
 export const AUTO_SWITCH_INTRO =
   "「自動で切り替える」をオンにすると、使用中のアカウントが上限 (100%) に達したとき、チェックした候補のうち空きが最も多いアカウントに切り替えます。判断には過去5分以内に取得した使用量だけを使います。切り替え後の5分間は次の切り替えをしません。失敗や警告があったとき、切り替え後も同じアカウントが上限のままのときは、自動切り替えをオフにします。";
 
+const GROK_UNREAD_TARGET_NOTE =
+  "残量を確かめられないアカウントは、切り替え先に選びません。使っていないアカウントは、時間がたつと残量を確かめられなくなります。";
+
 export function AutoSwitchToggle({
   provider,
   profiles,
@@ -77,6 +80,11 @@ export function AutoSwitchToggle({
           {status ?? (enabled ? "監視しています" : "オフ")}
         </span>
       </div>
+      {provider === "grok" && profiles.length > 1 && (
+        <div style={{ fontSize: "var(--cmux-font-size-xs)", color: "var(--cmux-text-dim)" }}>
+          {GROK_UNREAD_TARGET_NOTE}
+        </div>
+      )}
       {hint && (
         <div
           style={{

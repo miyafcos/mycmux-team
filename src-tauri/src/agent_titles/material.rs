@@ -1,6 +1,8 @@
 //! Current, bounded naming evidence with read-only spec references. No model calls.
 use super::{chunk, valid_session, TitleRequest, ADAPTERS};
-use crate::livebrief::{AgentAdapter, ByteRange, LiveBriefReducer, LiveSessionBrief, SemanticEventEnvelope, SemanticEventKind, UserMessageKind};
+#[cfg(test)]
+use crate::livebrief::ByteRange;
+use crate::livebrief::{AgentAdapter, LiveBriefReducer, LiveSessionBrief, SemanticEventEnvelope, SemanticEventKind, UserMessageKind};
 use crate::livebrief::naming::NamingPlan;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -65,18 +67,25 @@ fn select(mut plan: NamingPlan, events: Vec<SemanticEventEnvelope>) -> BoundEven
     let incomplete_event_ids = plan.entries.iter().filter(|entry| !entry.complete).map(|entry| entry.event_id.clone()).collect();
     BoundEvents {events: selected, incomplete_event_ids, plan: Some(plan)}
 }
+fn naming_window(path: &Path, kind: &str, budget: u64, tail: bool) -> Option<crate::livebrief::world_state::Window> {
+    use crate::livebrief::world_state::Window;
+    let len = std::fs::metadata(path).ok()?.len();
+    if kind == "codex" {
+        return Window::codex(path, "agent_titles", len, budget, tail).ok();
+    }
+    let base = if tail { len.saturating_sub(budget) } else { 0 };
+    Some(Window::plain(chunk(path, budget, tail)?, base))
+}
+
 fn read_current(path: &Path, kind: &str, deadline: Instant) -> BoundEvents {
     if Instant::now() >= deadline { return BoundEvents::default(); }
     let Ok(mut adapter) = AgentAdapter::new(kind) else { return BoundEvents::default(); };
-    let Ok(metadata) = std::fs::metadata(path) else { return BoundEvents::default(); };
-    let start = metadata.len().saturating_sub(2 * 1024 * 1024);
-    let Some(bytes) = chunk(path, 2 * 1024 * 1024, true) else { return BoundEvents::default(); };
+    let Some(window) = naming_window(path, kind, 2 * 1024 * 1024, true) else { return BoundEvents::default(); };
     let mut reducer = LiveBriefReducer::new();
-    reducer.naming_source(start, start + bytes.len() as u64, start > 0, false);
-    let mut offset = start; let mut events = VecDeque::new();
-    for (revision, line) in bytes.split_inclusive(|b| *b == b'\n').enumerate() {
+    reducer.naming_source(window.start, window.end, window.start > 0 || window.incomplete(), false);
+    let mut events = VecDeque::new();
+    for (revision, (range, line)) in window.lines().enumerate() {
         if Instant::now() >= deadline { reducer.naming_unknown(); break; }
-        let range = ByteRange { start: offset, end: offset + line.len() as u64 }; offset = range.end;
         if !line.ends_with(b"\n") || line.len() > 1024 * 1024 { reducer.naming_unknown(); continue; }
         let Ok(raw) = std::str::from_utf8(line) else { reducer.naming_unknown(); continue; };
         if raw.trim().is_empty() { continue; }
@@ -118,12 +127,10 @@ fn fallback(request: NamingRequest, deadline: Instant) -> NamingMaterial {
     add_sources(request, result, None, deadline)
 }
 fn read_initial(path: &Path, kind: &str, deadline: Instant) -> Option<(String, NamingInputSource)> {
-    let bytes = chunk(path, 4 * 1024 * 1024, false)?;
+    let window = naming_window(path, kind, 4 * 1024 * 1024, false)?;
     let mut adapter = AgentAdapter::new(kind).ok()?;
-    let mut offset = 0;
-    for (revision, line) in bytes.split_inclusive(|byte| *byte == b'\n').enumerate() {
+    for (revision, (range, line)) in window.lines().enumerate() {
         if Instant::now() >= deadline || line.len() > 1024 * 1024 { return None; }
-        let range = ByteRange {start:offset, end:offset + line.len() as u64}; offset = range.end;
         let raw = std::str::from_utf8(line).ok()?;
         if raw.trim().is_empty() { continue; }
         for event in adapter.decode_record(raw.trim_end(), range, revision as u64).ok()? {
@@ -443,3 +450,50 @@ mod snapshot_export {
 #[cfg(test)]
 #[path = "material_fix2_tests.rs"]
 mod fix2_tests;
+
+#[cfg(test)]
+mod grok_material_tests {
+    use super::*;
+    use crate::agent_home_roots::{Origin, RecordRoot};
+    use crate::cli_accounts::{account_homes, CliProvider};
+
+    const ID: &str = "11111111-1111-4111-8111-111111111111";
+
+    fn put(root: &Path, text: &str) -> std::path::PathBuf {
+        let path = root.join("encoded-cwd").join(ID).join("updates.jsonl");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let line = serde_json::json!({"timestamp": 1_700_000_000, "method": "session/update", "params": {
+            "sessionId": ID, "_meta": {"eventId": "grok-user-1", "agentTimestampMs": 1_700_000_000_000_i64},
+            "update": {"sessionUpdate": "user_message_chunk", "content": {"type": "text", "text": text}}}});
+        std::fs::write(&path, format!("{line}\n")).unwrap();
+        path
+    }
+
+    #[test]
+    fn grok_record_supplies_the_request_from_the_tab_account_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let global = vec![RecordRoot { origin: Origin::Global, path: dir.path().join("global/sessions") }];
+        let home = crate::agent_home_roots::select_session_roots(CliProvider::Grok, global.clone(), true,
+            || Ok(Some(account_homes::test_context(CliProvider::Grok, dir.path().join("A"))))).unwrap();
+        put(&global[0].path, "global request");
+        put(&home[0].path, "account request");
+        let path = super::super::locate_grok_in_roots(&home, ID).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let selected = read_current(&path, "grok", deadline);
+        let request = NamingRequest { title: TitleRequest { tab_id: "tab".into(), agent_kind: "grok".into(),
+            agent_session_id: Some(ID.into()), cwd: String::new() }, pty_session_id: "pty".into(),
+            codex_lookup: None, waiting_for_agent: false };
+        let material = material_from_selection(request, selected);
+        assert_eq!(material.latest_instruction.as_deref(), Some("account request"));
+        assert_eq!(material.material_status.as_deref(), Some("ready"));
+        assert_eq!(read_initial(&path, "grok", deadline).unwrap().0, "account request");
+        // The same ID under two origins is ambiguous, never a guess.
+        assert!(super::super::locate_grok_in_roots(&[global, home].concat(), ID).is_none());
+    }
+
+    #[test]
+    fn grok_adapter_locates_records() {
+        let adapter = ADAPTERS.iter().find(|adapter| adapter.kind == "grok").unwrap();
+        assert!(adapter.locate as usize == super::super::locate_grok as usize);
+    }
+}

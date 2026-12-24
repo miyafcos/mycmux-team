@@ -1,17 +1,18 @@
-use super::{child_env, store, trial};
+use super::{child_command, store, trial};
+#[cfg(not(test))]
 use crate::cli_accounts::CliProvider;
 use std::ffi::OsString;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 
 pub(super) fn dedicated_home(directory: &Path) -> Result<PathBuf, &'static str> {
     let home = directory.join("codex-home");
     store::directory(directory).map_err(|_| "trial_home_unverified")?;
     store::directory(&home).map_err(|_| "trial_home_unverified")?;
     let home = dunce::canonicalize(home).map_err(|_| "trial_home_unverified")?;
-    let global = dirs::home_dir().ok_or("trial_home_unverified")?.join(".codex");
+    let global = super::default_account::terminal_home(directory)?;
     let mut roots = vec![global];
+    #[cfg(not(test))]
     roots.extend(crate::agent_home_roots::all(CliProvider::Codex).into_iter().flat_map(|root| {
         let parent = root.path.parent().map(Path::to_path_buf);
         std::iter::once(root.path).chain(parent)
@@ -28,19 +29,6 @@ pub(super) fn dedicated_home(directory: &Path) -> Result<PathBuf, &'static str> 
         }
     }
     Ok(home)
-}
-
-/// Before the first shared app-server: make the dedicated home as a plain
-/// directory inside the verified trial directory, then verify it as above.
-/// An existing entry (also a link or a junction) is never replaced.
-pub(super) fn create_dedicated_home(directory: &Path) -> Result<PathBuf, &'static str> {
-    store::directory(directory).map_err(|_| "trial_home_unverified")?;
-    match std::fs::create_dir(directory.join("codex-home")) {
-        Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-        Err(_) => return Err("trial_home_unverified"),
-    }
-    dedicated_home(directory)
 }
 
 fn contains(parent: &Path, child: &Path) -> bool {
@@ -70,14 +58,18 @@ fn resolve_boundary(path: &Path) -> Option<PathBuf> {
     }
 }
 
-fn path() -> Option<OsString> {
+/// The search path a child of the conversation view runs with: the pseudo terminal's on Windows, this
+/// process's elsewhere. Gemini's and Grok's children use it too (`acp_child`).
+pub(super) fn path() -> Option<OsString> {
     #[cfg(windows)]
     { portable_pty::CommandBuilder::new("codex").get_env("PATH").map(OsString::from) }
     #[cfg(not(windows))]
     { std::env::var_os("PATH") }
 }
 
-fn native_image(candidate: &Path) -> Option<PathBuf> {
+/// A file that is the program itself (an `.exe` on Windows, an executable binary elsewhere), not a
+/// script or a wrapper. Gemini's and Grok's images pass the same check (`acp_child`).
+pub(super) fn native_image(candidate: &Path) -> Option<PathBuf> {
     let path = dunce::canonicalize(candidate).ok()?;
     let mut file = trial::open_record(&path).ok()?;
     let mut header = [0; 4];
@@ -122,36 +114,42 @@ fn find_codex(search: &OsString) -> Option<PathBuf> {
     None
 }
 
-fn private_environment(name: &std::ffi::OsStr) -> bool {
-    let key = name.to_string_lossy().to_ascii_uppercase();
-    key == "CLAUDECODE"
-        || ["MYCMUX_", "__CMUX_", "CLAUDE_CODE_", "CODEX_", "GROK_", "OPENAI_", "ANTHROPIC_", "GOOGLE_", "GEMINI_"]
-            .iter().any(|prefix| key.starts_with(prefix))
-        || ["API_KEY", "ACCESS_TOKEN", "AUTH_TOKEN", "SECRET", "PASSWORD", "CREDENTIAL", "PRIVATE_KEY"]
-            .iter().any(|word| key.contains(word))
-        || key.ends_with("_TOKEN")
+/// What the shared app-server is started with. By default Codex keeps a thread loaded 30–60 s after
+/// `thread/unsubscribe`, and a close waits until the thread is unloaded (`unload_close_targets`), so
+/// the last window's X took about a minute. With no grace the thread unloads at once (C3 R0 design
+/// §2.2 no. 3, the test machine 12/5: 60.9 s from agreeing to exit with the default grace; 4.9 s with
+/// this argument and no such line in the home's `config.toml`. The rollout was the same, and a later
+/// `thread/resume` brought the turn back). Only a close unsubscribes. T3 Code starts Codex the same
+/// way. Codex 0.172.0 logs a setting it does not know and starts as before. A later Codex that refused
+/// the value would not start, and nothing starts it again without it (review Q-11, kept as known).
+pub(super) const APP_SERVER_ARGS: [&str; 5] = ["-c", "thread_unload_delay_secs=0", "app-server", "--listen", "stdio://"];
+
+/// Where Codex was found, and the search path it runs with.
+struct Located {
+    image: PathBuf,
+    search: OsString,
 }
 
-pub(super) fn command(home: &Path, cwd: &Path) -> Result<tokio::process::Command, &'static str> {
+fn locate() -> Result<Located, &'static str> {
     let search = path().ok_or("trial_cli_path_unavailable")?;
     let image = find_codex(&search).ok_or("trial_cli_not_found")?;
-    let mut command = Command::new(image);
-    command.current_dir(cwd)
-        .args(["app-server", "--listen", "stdio://"])
-        .env("PATH", search)
-        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
-    for name in std::env::vars_os().map(|(key, _)| key) {
-        if private_environment(&name) { command.env_remove(name); }
-    }
-    child_env::prepare(
-        &mut command, std::env::vars_os().map(|(key, _)| key), true, Some(home),
-    )?;
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(crate::util::process::CREATE_NO_WINDOW);
-    }
-    Ok(command.into())
+    Ok(Located { image, search })
+}
+
+pub(super) fn command(cwd: &Path) -> Result<tokio::process::Command, &'static str> {
+    app_server_command(locate()?, cwd)
+}
+
+fn app_server_command(codex: Located, cwd: &Path) -> Result<tokio::process::Command, &'static str> {
+    codex_command(codex, cwd, &APP_SERVER_ARGS)
+}
+
+// The shared builder also removes inherited account-home and terminal hook variables.
+fn codex_command(codex: Located, cwd: &Path, args: &[&str]) -> Result<tokio::process::Command, &'static str> {
+    child_command::command(child_command::Child {
+        agent: super::slots::AgentKind::Codex, image: &codex.image, args, cwd, search: Some(codex.search), added: &[],
+        group_leader: false, codex_home: None,
+    })
 }
 
 pub(super) fn birth(pid: u32) -> Option<u64> {
@@ -167,41 +165,120 @@ mod tests {
     use std::ffi::OsStr;
 
     #[test]
-    fn c2i_the_first_start_makes_the_dedicated_home_and_keeps_an_existing_entry() {
+    fn reading_legacy_history_never_creates_or_replaces_the_dedicated_home() {
         let runtime = tempfile::tempdir().unwrap();
         let directory = runtime.path().join("v1");
         std::fs::create_dir(&directory).unwrap();
         assert_eq!(dedicated_home(&directory), Err("trial_home_unverified"), "nothing makes it before the first start");
-        let home = create_dedicated_home(&directory).expect("a plain directory inside the trial directory");
+        assert!(!directory.join("codex-home").exists());
+        std::fs::create_dir(directory.join("codex-home")).unwrap();
+        let home = dedicated_home(&directory).unwrap();
         assert_eq!(home, dunce::canonicalize(directory.join("codex-home")).unwrap());
         std::fs::write(home.join("config.toml"), "# kept
 ").unwrap();
-        assert_eq!(create_dedicated_home(&directory), Ok(home.clone()), "an existing home is reused as it is");
+        assert_eq!(dedicated_home(&directory), Ok(home.clone()), "an existing home is reused as it is");
         assert_eq!(std::fs::read_to_string(home.join("config.toml")).unwrap(), "# kept
 ");
         let other = runtime.path().join("other");
         std::fs::create_dir(&other).unwrap();
         std::fs::write(other.join("codex-home"), "not a directory").unwrap();
-        assert_eq!(create_dedicated_home(&other), Err("trial_home_unverified"));
-        assert_eq!(create_dedicated_home(&runtime.path().join("missing")), Err("trial_home_unverified"));
+        assert_eq!(dedicated_home(&other), Err("trial_home_unverified"));
+        assert_eq!(dedicated_home(&runtime.path().join("missing")), Err("trial_home_unverified"));
         #[cfg(unix)]
         {
             let linked = runtime.path().join("linked");
             std::fs::create_dir(&linked).unwrap();
             std::os::unix::fs::symlink(&home, linked.join("codex-home")).unwrap();
-            assert_eq!(create_dedicated_home(&linked), Err("trial_home_unverified"), "a link is not followed");
+            assert_eq!(dedicated_home(&linked), Err("trial_home_unverified"), "a link is not followed");
         }
+    }
+
+    #[test]
+    fn c3_the_shared_app_server_unloads_a_closed_conversation_at_once() {
+        // The override is a global option, so it comes before the subcommand (C3 R0 design §2.2 no. 3).
+        assert_eq!(APP_SERVER_ARGS, ["-c", "thread_unload_delay_secs=0", "app-server", "--listen", "stdio://"]);
+    }
+
+    fn arguments(command: &tokio::process::Command) -> Vec<String> {
+        command.as_std().get_args().map(|value| value.to_string_lossy().into_owned()).collect()
+    }
+
+    fn sample_codex() -> Located {
+        Located { image: PathBuf::from("codex"), search: OsString::from("") }
+    }
+
+    #[test]
+    fn samehome3_app_server_removes_codex_home_even_if_the_parent_set_it() {
+        let folder = tempfile::tempdir().unwrap();
+        let command = app_server_command(sample_codex(), folder.path()).unwrap();
+        for key in ["CODEX_HOME", "CODEX_SQLITE_HOME"] {
+            let entry = command.as_std().get_envs().find(|(name, _)| name.eq_ignore_ascii_case(key));
+            assert!(matches!(entry, Some((_, None))), "{key} must be explicitly removed");
+        }
+        assert_eq!(arguments(&command), ["-c", "thread_unload_delay_secs=0", "app-server", "--listen", "stdio://"]);
+    }
+
+    #[test]
+    fn c3_the_shared_app_server_starts_with_its_arguments_in_the_conversation_folder() {
+        // Review Q-12: the constant alone did not show that the start uses it.
+        let folder = tempfile::tempdir().unwrap();
+        let command = app_server_command(sample_codex(), folder.path()).unwrap();
+        assert_eq!(arguments(&command), APP_SERVER_ARGS);
+        assert_eq!(command.as_std().get_current_dir(), Some(folder.path()));
+        let codex_home = command.as_std().get_envs().find(|(name, _)| name.eq_ignore_ascii_case("CODEX_HOME")).and_then(|(_, value)| value);
+        assert_eq!(codex_home, None);
     }
 
     #[test]
     fn child_excludes_terminal_selectors_credentials_and_variable_case_aliases() {
         for name in ["mYcMuX_Example", "__cmux_example", "CoDeX_SQLite_HOME",
             "claudecode", "claude_code_other", "openai_auth_token", "other_api_key", "other_TOKEN"] {
-            assert!(private_environment(OsStr::new(name)), "{name}");
+            assert!(child_command::private_environment(OsStr::new(name)), "{name}");
         }
         for name in ["HOME", "PATH", "HTTP_PROXY", "TERM"] {
-            assert!(!private_environment(OsStr::new(name)), "{name}");
+            assert!(!child_command::private_environment(OsStr::new(name)), "{name}");
         }
+        // The rule reaches Codex's child: no name it covers is passed on, whatever this process inherited.
+        let folder = tempfile::tempdir().unwrap();
+        let command = codex_command(sample_codex(), folder.path(), &APP_SERVER_ARGS).unwrap();
+        for (name, _) in std::env::vars_os().filter(|(name, _)| child_command::private_environment(name)) {
+            let entry = command.as_std().get_envs().find(|(key, _)| key.eq_ignore_ascii_case(&name));
+            assert!(matches!(entry, Some((_, None))), "{} must be removed", name.to_string_lossy());
+        }
+    }
+
+    #[test]
+    fn codex_uses_the_terminal_environment_exclusions_and_preserves_the_shared_builder() {
+        let folder = tempfile::tempdir().unwrap();
+        let search = OsString::from("sample-search");
+        let codex = Located { image: PathBuf::from("codex"), search: search.clone() };
+        let built = codex_command(codex, folder.path(), &APP_SERVER_ARGS).unwrap();
+        let mut before = std::process::Command::new("codex");
+        before.current_dir(folder.path()).args(APP_SERVER_ARGS).env("PATH", &search);
+        for name in std::env::vars_os().map(|(key, _)| key) {
+            if child_command::private_environment(&name) { before.env_remove(name); }
+        }
+        super::super::child_env::prepare(&mut before, std::env::vars_os().map(|(key, _)| key), false, None).unwrap();
+        let envs = |command: &std::process::Command| command.get_envs()
+            .map(|(name, value)| (name.to_os_string(), value.map(OsStr::to_os_string))).collect::<Vec<_>>();
+        let built = built.as_std();
+        assert_eq!(built.get_program(), before.get_program());
+        assert_eq!(built.get_args().collect::<Vec<_>>(), before.get_args().collect::<Vec<_>>());
+        assert_eq!(built.get_current_dir(), before.get_current_dir());
+        assert_eq!(envs(built), envs(&before));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn c3g_codex_s_child_stays_in_mycmux_s_process_group() {
+        let folder = tempfile::tempdir().unwrap();
+        let codex = Located { image: PathBuf::from("/bin/sh"), search: std::env::var_os("PATH").unwrap_or_default() };
+        let mut child = codex_command(codex, folder.path(), &["-c", "sleep 30"]).unwrap()
+            .stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null())
+            .spawn().unwrap();
+        let group = unsafe { libc::getpgid(child.id().unwrap() as libc::pid_t) };
+        child.kill().await.unwrap();
+        assert_eq!(group, unsafe { libc::getpgid(0) });
     }
 }
 

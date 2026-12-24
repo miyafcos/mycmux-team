@@ -883,7 +883,7 @@ def build_parser() -> argparse.ArgumentParser:
     declare_tab.add_argument("--session", required=True)
     declare_tab.add_argument("--label", required=True)
     declare_tab.add_argument("--prompt")
-    declare_tab.add_argument("--target", choices=("claude", "codex", "grok"))
+    declare_tab.add_argument("--target", choices=("claude", "codex", "claude-codex", "grok", "agy"))
     declare_tab.add_argument(
         "--origin",
         choices=("agent", "human"),
@@ -1072,6 +1072,11 @@ def add_launch_mode_request_args(
 ) -> None:
     if namespace.handoff_from_kind and not namespace.handoff_from_session:
         raise RuntimeError("--handoff-from-kind requires --handoff-from-session")
+    if namespace.handoff_from_kind == "grok":
+        raise RuntimeError(
+            "--handoff-from-kind grok is not supported: grok conversations cannot be read. "
+            "Pass instructions with --prompt-file instead"
+        )
 
     profile = claude_launch_values(namespace)
     if profile and (namespace.target != "claude" or namespace.resume_session is not None):

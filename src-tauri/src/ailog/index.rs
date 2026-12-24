@@ -371,6 +371,9 @@ fn default_roots() -> Vec<(&'static str, PathBuf)> {
     if let Some(path) = crate::ailog::claude_root() {
         roots.push((KIND_CLAUDE, path));
     }
+    if let Some(path) = crate::ailog::claude_codex_root() {
+        roots.push((KIND_CLAUDE_CODEX, path));
+    }
     for kind in [KIND_CODEX, KIND_GROK] {
         roots.extend(crate::agent_home_roots::all(crate::agent_home_roots::provider(kind).unwrap())
             .into_iter().map(|root| (kind, root.path)));
@@ -843,6 +846,7 @@ pub async fn run_index(
                 }
             }
             let post_process_started = Instant::now();
+            drop_claude_labelled_copies(&tx, &mut touched)?;
             let count = touched.len();
             if touched.iter().any(|(kind,_)|kind==KIND_CODEX) {
                 crate::ailog::accounting::reconcile_codex_copies(&tx, &mut touched)?;
@@ -1956,6 +1960,13 @@ fn read_and_parse(
         KIND_GROK => parse_grok::parse_chunk(&text, fallback),
         other => return Err(format!("unsupported ailog kind: {other}")),
     };
+    // claude-codex writes Claude's transcript shape; its sessions keep their own
+    // kind so they join the source rows recorded under it.
+    if job.kind == KIND_CLAUDE_CODEX {
+        for session in data.sessions.values_mut() {
+            session.kind = KIND_CLAUDE_CODEX;
+        }
+    }
     if job.kind == KIND_GROK {
         let (cwd, model) = grok_supplemental_metadata(&job.path);
         for session in data.sessions.values_mut() {
@@ -2603,6 +2614,62 @@ fn delete_session(tx: &Transaction<'_>, kind: &str, session_id: &str) -> Result<
             params![kind, session_id],
         )
         .map_err(|err| format!("delete {table}: {err}"))?;
+    }
+    Ok(())
+}
+
+/// Earlier versions filed an archived claude-codex session as "claude". Drop
+/// that copy once the claude-codex rows exist, or it counts twice. Every pass
+/// looks: the replacement can come from this pass, a repair or a reimport.
+fn drop_claude_labelled_copies(
+    tx: &Transaction<'_>,
+    touched: &mut HashSet<(String, String)>,
+) -> Result<(), String> {
+    let copies: Vec<(String, String)> = {
+        let mut stmt = tx
+            .prepare(
+                "SELECT sf.path, e.source_session_id FROM source_file sf
+                 CROSS JOIN usage_occurrence e ON e.kind=?1 AND e.source_path=sf.path
+                 WHERE sf.kind=?2 AND EXISTS (SELECT 1 FROM session n
+                     WHERE n.kind=?2 AND n.session_id=e.source_session_id)
+                 UNION
+                 SELECT sf.path, sf.session_id FROM source_file sf
+                 JOIN session o ON o.kind=?1 AND o.session_id=sf.session_id
+                 JOIN session n ON n.kind=?2 AND n.session_id=sf.session_id
+                 WHERE sf.kind=?2 AND NOT EXISTS (SELECT 1 FROM source_file c
+                     WHERE c.kind=?1 AND c.session_id=sf.session_id)",
+            )
+            .map_err(|e| format!("prepare claude copies: {e}"))?;
+        let rows = stmt
+            .query_map(params![KIND_CLAUDE, KIND_CLAUDE_CODEX], |row| Ok((row.get(0)?, row.get(1)?)))
+            .map_err(|e| format!("scan claude copies: {e}"))?;
+        rows.collect::<Result<_, _>>()
+            .map_err(|e| format!("read claude copy: {e}"))?
+    };
+    for (path, session_id) in copies {
+        rollup::mark_session_dirty(tx, KIND_CLAUDE, &session_id)?;
+        let key = (KIND_CLAUDE.to_string(), session_id.clone());
+        if source_count_for_session(tx, KIND_CLAUDE, &session_id, None)? == 0 {
+            delete_session(tx, KIND_CLAUDE, &session_id)?;
+            touched.remove(&key);
+        } else {
+            // A real claude record shares the id: keep every turn it witnesses.
+            tx.execute(
+                "DELETE FROM turn WHERE kind=?1 AND session_id=?2
+                 AND execution_key IN (SELECT execution_key FROM usage_occurrence
+                     WHERE kind=?1 AND source_path=?3)
+                 AND NOT EXISTS (SELECT 1 FROM usage_occurrence e INDEXED BY ix_usage_occurrence_execution
+                     WHERE e.kind=turn.kind AND e.execution_key=turn.execution_key AND e.source_path!=?3)",
+                params![KIND_CLAUDE, session_id, path],
+            )
+            .map_err(|e| format!("delete claude copy turns: {e}"))?;
+            touched.insert(key);
+        }
+        tx.execute(
+            "DELETE FROM usage_occurrence WHERE kind=?1 AND source_path=?2 AND source_session_id=?3",
+            params![KIND_CLAUDE, path, session_id],
+        )
+        .map_err(|e| format!("delete claude copy usage: {e}"))?;
     }
     Ok(())
 }

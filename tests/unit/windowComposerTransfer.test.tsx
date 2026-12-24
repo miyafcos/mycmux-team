@@ -381,6 +381,15 @@ it("does not offer a draft again after the tab moves B to C, is recovered, and r
   bridge.label = second.label;
   await act(async () => {
     await dock(second, first);
+    await vi.waitFor(() => expect(bridge.emitTo).toHaveBeenCalledWith(
+      second.label, "mycmux://tearout-receipt", expect.objectContaining({ token: "dock-result", error: "unsaved" }),
+    ));
+  });
+  expect(second.composer.getState().draftBySession[sessionId]).toBe(message);
+  expect(bridge.destroy).not.toHaveBeenCalledWith(second.label);
+  await act(async () => second.composer.getState().clearDraft(sessionId));
+  await act(async () => {
+    await dock(second, first);
     await vi.waitFor(() => expect(bridge.destroy).toHaveBeenCalledWith(second.label));
   });
   expect(first.list.getState().workspaces.flatMap(ws => ws.panes).flatMap(pane => pane.tabs).map(tab => tab.sessionId)).toEqual([sessionId]);

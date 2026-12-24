@@ -125,13 +125,16 @@ export const USAGE_DANGER_PCT = 95;
 type HeadlineWindows = Pick<ProfileUsage, "five_hour" | "seven_day"> & {
   state: string;
   provider?: CliProvider;
+  model_windows?: ProfileUsage["model_windows"];
 };
 
 export function worstWindowPct(row: HeadlineWindows): number | null {
   const usable = row.state === "ok" || row.state === "cooldown";
   if (!usable) return null;
   if (row.provider === "grok") return row.seven_day?.pct ?? null;
-  const values = [row.five_hour?.pct, row.seven_day?.pct].filter(
+  // Gemini reports every limit as a named window.
+  const named = row.provider === "gemini" ? row.model_windows ?? [] : [];
+  const values = [row.five_hour?.pct, row.seven_day?.pct, ...named.map((entry) => entry.window.pct)].filter(
     (pct): pct is number => typeof pct === "number",
   );
   return values.length > 0 ? Math.max(...values) : null;
@@ -337,6 +340,10 @@ export function staleWindowsNote(row: ProfileUsage): string {
 /** What to show in place of the numbers. Empty string means "show numbers". */
 export function rowMessage(row: ProfileUsage): string {
   if (row.state === "ok") return "";
+  // No CLI renews a saved Grok login while another account is in use.
+  if (row.provider === "grok" && !row.is_active && row.error_code === "usage.error.token_expired_active") {
+    return "切り替えると残量が表示されます。";
+  }
   if (row.state === "cooldown" && row.retry_at) {
     // 頃: the time is a local backoff estimate, not the server's word.
     return `取得を一時停止しています。${formatUpdatedAt(row.retry_at)} 頃に再開します。`;

@@ -1,7 +1,7 @@
 import { applyNamingPatches, type NamingPatches } from "../lib/autoNameRecovery";
 import { create } from "zustand";
 import { v4 as uuid } from "uuid";
-import type { Workspace, GridTemplateId, AgentSessionKind } from "../types";
+import type { Workspace, GridTemplateId, AgentSessionKind, PaneTab } from "../types";
 import { normalizeReadableSplitColumns, reconcileSplitColumnsForPanes } from "../lib/layoutColumns";
 import {
   columnDividerPinsMatch,
@@ -15,6 +15,7 @@ import {
 import { adjacentWorkspace, lostLastWorkspaceTab } from "../lib/workspaceRemoval";
 import { normalizeWorkspaceColor } from "../lib/workspaceColors";
 import { isPreparingLayoutQuit } from "../lib/layoutQuit";
+import { isSpentGrokFork } from "../lib/grokFork";
 import {
   PersistentLayoutValidationError,
   persistentLayoutEquals,
@@ -416,6 +417,7 @@ interface WorkspaceListState {
     sessionId: string,
     payload: PaneAgentSessionPayload | null,
   ) => PaneAgentSessionUpdateResult;
+  setTabLastProcess: (sessionId: string, lastProcess: string | undefined) => void;
 }
 
 function reconcileWorkspaceList(state: WorkspaceListState, replacement: Workspace[]) {
@@ -801,12 +803,16 @@ export const useWorkspaceListStore = create<WorkspaceListState>((set, get) => ({
               delete next.agentSessionId;
               return next;
             }
-            return {
+            const next = {
               ...tab,
               claudeSessionId: payload.claudeSessionId ?? tab.claudeSessionId,
               agentKind: payload.agentKind ?? tab.agentKind,
               agentSessionId: payload.agentSessionId ?? tab.agentSessionId,
             };
+            // Run again, a Grok fork would fail on the id it already used. Without
+            // the command, a restore resumes the tab like any saved conversation.
+            if (isSpentGrokFork(next.commandArgv, next.agentSessionId)) delete next.commandArgv;
+            return next;
           });
 
           // Mirror the live session onto the pane only when the matched tab is
@@ -860,6 +866,18 @@ export const useWorkspaceListStore = create<WorkspaceListState>((set, get) => ({
       clearReportedLiveAgentSessionConflicts(sessionId, key);
     }
     return result;
+  },
+
+  setTabLastProcess: (sessionId, lastProcess) => {
+    const stale = (tab: PaneTab) => tab.sessionId === sessionId && tab.lastProcess !== lastProcess;
+    if (!get().workspaces.some((ws) => ws.panes.some((pane) => pane.tabs.some(stale)))) return;
+    commitLayoutMutation(set, (state) => ({
+      workspaces: state.workspaces.map((ws) => ws.panes.some((pane) => pane.tabs.some(stale))
+        ? { ...ws, panes: ws.panes.map((pane) => pane.tabs.some(stale)
+          ? { ...pane, tabs: pane.tabs.map((tab) => stale(tab) ? { ...tab, lastProcess } : tab) }
+          : pane) }
+        : ws),
+    }), "metadata");
   },
 }));
 // A throwing background listener must not stop the layout change that notified it half-way.

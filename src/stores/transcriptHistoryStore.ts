@@ -1,8 +1,12 @@
 import { shallow } from "zustand/shallow";
+import { useComposerStore } from "./composerStore";
+import { useLiveBriefStore } from "./liveBriefStore";
+import { useRecentInputStore } from "./recentInputStore";
+import { useSessionAttentionStore } from "./sessionAttentionStore";
 import {
   closeTranscriptHistory, openTranscriptHistory, readTranscriptHistoryPage,
   refreshTranscriptHistoryTail, readTranscriptHistoryBody, readTranscriptHistoryImage, heartbeatTranscriptHistory,
-  type ArchiveItem, type TranscriptDescriptor, type TranscriptPage, type TranscriptBodyPage,
+  type ArchiveItem, type LiveSessionBrief, type TranscriptDescriptor, type TranscriptPage, type TranscriptBodyPage,
 } from "../lib/livebrief";
 
 export const ARCHIVE_PAGE_LIMIT = 5;
@@ -47,6 +51,7 @@ const errorCode = (error: unknown) => {
 export const canRetryHistoryRead = (state: HistoryState): boolean => state.following ||
   ["cursorExpired", "readerClosed", "readError", "recordMissing", "unlinked", "unavailable"].includes(state.error ?? "");
 const pause = (ms = 0) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+class TailCacheFull extends Error {}
 function admit(key: string, page: TranscriptPage, owner: string): CachedPage {
   const known = cache.get(key);
   if (known) { cache.delete(key); cache.set(key, known); return known; }
@@ -64,6 +69,49 @@ function admit(key: string, page: TranscriptPage, owner: string): CachedPage {
   }
   if (cacheBytes + bytes > ARCHIVE_CACHE_BYTES || cache.size >= 1024) throw new Error("readerBusy");
   const entry = { key, page, bytes, pins: 0, owner }; cache.set(key, entry); cacheBytes += bytes; return entry;
+}
+
+// Keep the same bounds as a single reply from the archive. Count the original
+// envelopes too, so joining slices never understates their UTF-8 cost.
+const TAIL_ITEMS = 100;
+const TAIL_BYTES = 512 * 1024;
+function joinTail(last: CachedPage, incoming: CachedPage): CachedPage | undefined {
+  const bytes = last.bytes + incoming.bytes;
+  const before = last.page, after = incoming.page;
+  if (before.items.length + after.items.length > TAIL_ITEMS || bytes > TAIL_BYTES) return;
+  // Other readers may still be displaying either immutable page. Only trade
+  // in entries whose pins belong exclusively to this window.
+  const retiring = [last, incoming].filter(e => e.pins === (e === last ? 1 : 0) && cache.get(e.key) === e);
+  const nextBytes = cacheBytes + bytes - retiring.reduce((n, e) => n + e.bytes, 0);
+  if (nextBytes > ARCHIVE_CACHE_BYTES || cache.size - retiring.length >= 1024) return;
+  const page = { ...after, olderCursor: before.olderCursor, reachedStart: before.reachedStart,
+    items: before.items.concat(after.items) };
+  const key = incoming.owner + ":tail-window:" + ++sliceSequence;
+  const joined = { owner: incoming.owner, key, page, bytes, pins: 1 };
+  for (const retired of retiring) cache.delete(retired.key);
+  last.pins--;
+  cache.set(key, joined);
+  cacheBytes = nextBytes;
+  return joined;
+}
+
+function appendInOrder(rows: readonly ArchiveItem[], added: ArchiveItem[]): readonly ArchiveItem[] | undefined {
+  let previous = rows[rows.length - 1];
+  const ids = new Set<string>();
+  for (const item of added) {
+    if (ids.has(item.occurrenceId) || (previous && (BigInt(item.sourceStart) < BigInt(previous.sourceStart)
+      || (item.sourceStart === previous.sourceStart && item.slot <= previous.slot)))) return;
+    ids.add(item.occurrenceId);
+    previous = item;
+  }
+  return rows.some(item => ids.has(item.occurrenceId)) ? undefined : rows.concat(added);
+}
+
+function inputMarker(d: TranscriptDescriptor, brief: LiveSessionBrief | undefined) {
+  if (!brief || brief.ptySessionId !== d.ptySessionId || brief.agentKind !== d.expectedAgentKind
+    || brief.agentSessionId !== d.expectedAgentSessionId) return;
+  const { serviceEpoch, ptyInstanceId, ptyGeneration, ptyInputRevision } = brief;
+  return { serviceEpoch, ptyInstanceId, ptyGeneration, ptyInputRevision };
 }
 
 /** One backend lease and queue per exact source in this webview. Viewports,
@@ -100,6 +148,32 @@ class Connection {
     if (connections.get(descriptorKey(this.descriptor)) === this) connections.delete(descriptorKey(this.descriptor));
   }
   private pendingPage: TranscriptPage | null = null;
+  private readonly openedAt = Date.now();
+  private inputBaseline: ReturnType<typeof inputMarker>;
+  // The normal archive walker yields after 2,048 entries or 50 ms. A small
+  // missing tree never needs a locatingRecord continuation.
+  get locatingRecord(): boolean {
+    return this.pendingPage?.diagnostics.some(d => d.reason === "locatingRecord") ?? false;
+  }
+  hasRecordHint(): boolean {
+    const { ptySessionId } = this.descriptor;
+    if (useComposerStore.getState().dashboardSentAtBySession[ptySessionId] > this.openedAt) return true;
+    const brief = useLiveBriefStore.getState().briefsBySession[ptySessionId];
+    if (brief) {
+      const input = inputMarker(this.descriptor, brief);
+      if (!input) return false;
+      if (brief.telemetryHealth === "live" && (brief.lastSuccessfulReadAt ?? 0) > this.openedAt) return true;
+      // A first brief can arrive late. Only an increase on the same PTY
+      // signals new input, including input sent through another window.
+      const base = this.inputBaseline ??= input;
+      if (input.serviceEpoch !== base.serviceEpoch || input.ptyInstanceId !== base.ptyInstanceId
+        || input.ptyGeneration !== base.ptyGeneration) return false;
+      if (input.ptyInputRevision > base.ptyInputRevision) return true;
+    }
+    const recent = useRecentInputStore.getState().recentBySession[ptySessionId]?.at;
+    const hook = useSessionAttentionStore.getState().statusSignalsBySession[ptySessionId]?.hookTurnActiveAt;
+    return (recent ?? 0) > this.openedAt || (hook ?? 0) > this.openedAt;
+  }
   private waits = new Map<ReturnType<typeof setTimeout>, () => void>();
   private resumeJob?: () => void;
   private observed(): boolean {
@@ -180,6 +254,8 @@ class Connection {
     }
   }
   constructor(readonly descriptor: TranscriptDescriptor, shared: boolean) {
+    // Every new scan replaces this connection, consuming all earlier hints.
+    this.inputBaseline = inputMarker(descriptor, useLiveBriefStore.getState().briefsBySession[descriptor.ptySessionId]);
     this.key = `${descriptorKey(descriptor)}:${++connectionSequence}`;
     if (shared) connections.set(descriptorKey(descriptor), this);
     let firstReady!: () => void, firstFailed!: (error: unknown) => void;
@@ -216,6 +292,12 @@ class Connection {
     // A pre-open may be disposed before a UI subscribes.
     const failed=(error:unknown)=>{
       this.initialFailure=errorCode(error);firstFailed(error);
+      // A failed continuation still owns a lease. Do not occupy a reader
+      // slot for the whole retry interval or while waiting for manual retry.
+      if (this.readerId && this.locatingRecord && (this.initialFailure === "recordMissing" || this.initialFailure === "ambiguousSource")) {
+        void closeTranscriptHistory(this.readerId).catch(() => {});
+        this.readerId = null;
+      }
       if(connections.get(descriptorKey(this.descriptor))===this)connections.delete(descriptorKey(this.descriptor));
     };
     void this.initial.catch(failed);void this.firstPage.catch(failed);
@@ -286,7 +368,14 @@ class Connection {
       if (this.closed) throw new Error("cursorExpired");
       this.rememberFence(page);
       // Tail sampling must not be memoized: the same old fence can grow.
-      const entry=admit(tail || page.scanContinuation ? `${key}:slice:${++sliceSequence}` : key,page,this.key); entry.cursor=cursor; return entry;
+      let entry: CachedPage;
+      try { entry = admit(tail || page.scanContinuation ? `${key}:slice:${++sliceSequence}` : key, page, this.key); }
+      catch (error) {
+        if (tail && page.items.length && errorCode(error) === "readerBusy") throw new TailCacheFull("readerBusy");
+        throw error;
+      }
+      entry.cursor = cursor;
+      return entry;
     }).finally(() => this.inFlight.delete(key));
     this.inFlight.set(key, request); return request;
   }
@@ -326,7 +415,7 @@ class Connection {
     if (this.polling || this.running) return;
     for (const reader of visible) reader.resumeFollow();
     const ready = visible.filter(r => r.snapshot.status === "ready" && !r.snapshot.loading && !r.snapshot.error);
-    const readers = ready.filter(r => r.canFollow() && r.snapshot.reachedFence);
+    const readers = ready.filter(r => r.canAppendTail() && r.snapshot.reachedFence);
     const first = readers[0];
     if (!first?.snapshot.newerCursor) {
       if (!ready.length || !this.readerId || now - this.heartbeatAt < 1500) return;
@@ -389,6 +478,8 @@ export class TranscriptHistoryReader {
   private bindingSequence = 0;
   private beforeMutation: ((replacementId?: string) => void) | null = null;
   private selection = false;
+  private dashboardColumn = false;
+  private tailPaused = false;
   private pendingBinding: TranscriptDescriptor | null = null;
   private retry: ReturnType<typeof setTimeout> | undefined;
   private retryDelay = 1500;
@@ -428,9 +519,13 @@ export class TranscriptHistoryReader {
   }
   releaseDistantPage(): boolean {
     if (this.selection || this.retained.length <= 1) return false;
+    const { loading, following } = this.snapshot;
+    if (this.dashboardColumn && !following && loading !== "older") return false;
     this.beforeMutation?.();
-    const index = this.distantPageIndex();
-    if (index < 0 || (this.snapshot.following && index === this.retained.length - 1)) return false;
+    // Latest explicitly replaces the reading anchor, even if it was on page one.
+    const index = this.dashboardColumn && following && loading === "initial" ? 0 : this.distantPageIndex();
+    if (index < 0 || (following && index === this.retained.length - 1)) return false;
+    if (index === this.retained.length - 1) this.tailPaused = true;
     this.retained.splice(index, 1)[0].pins--;
     this.publishWindow(this.retained[this.retained.length - 1].page);
     return true;
@@ -483,7 +578,8 @@ export class TranscriptHistoryReader {
     if (this.partial) this.partial.pins--;
     this.partial = null;
   }
-  private install(entry: CachedPage, direction: Direction, navigate = false, replacement?: ArchiveItem): boolean {
+  private install(entry: CachedPage, mode: Direction | "tail", navigate = false, replacement?: ArchiveItem): boolean {
+    const direction = mode === "tail" ? "newer" : mode;
     if (entry.owner !== this.conn.key || !sameDescriptor(this.snapshot.descriptor, this.conn.descriptor) || entry.page.readerId !== this.conn.readerId) return false;
     if (!cache.has(entry.key)) entry = admit(entry.key, entry.page, entry.owner);
     const page = entry.page;
@@ -493,9 +589,27 @@ export class TranscriptHistoryReader {
     if (replacement) this.anchorId = replacement.occurrenceId;
     // Initial/target replacement is an explicit move, including a partial
     // page restored by a unique-target search. It still occupies one slot.
-    if (direction === "initial") this.releaseWindow();
-    const adding = page.scanContinuation || !this.retained.some(old => old.key === entry.key);
+    if (direction === "initial") { this.releaseWindow(); this.tailPaused = false; }
+    const adding = !!page.scanContinuation || !this.retained.some(old => old.key === entry.key);
+    let append = this.dashboardColumn && mode === "tail" && adding && !this.partial && !page.scanContinuation;
+    const last = this.retained[this.retained.length - 1];
+    if (append && last) {
+      const joined = joinTail(last, entry);
+      if (joined) {
+        this.retained[this.retained.length - 1] = joined;
+        this.retryDelay = 1500;
+        this.publishWindow(page, true);
+        return true;
+      }
+    }
     if (direction !== "initial" && adding && this.retained.length >= ARCHIVE_PAGE_LIMIT) {
+      // Automatic polling must not undo an explicit read of older messages.
+      if (mode === "tail" && !this.snapshot.following) {
+        this.tailPaused = true;
+        this.markTail();
+        return false;
+      }
+      append = false;
       const index = this.distantPageIndex(direction, !navigate && !(direction === "newer" && this.snapshot.following));
       if (index < 0) {
         // Keep the signed cursors and visible window for a later retry after
@@ -504,6 +618,9 @@ export class TranscriptHistoryReader {
         return false;
       }
       this.retained.splice(index, 1)[0].pins--;
+      // An earlier page may have been at EOF when sampled. Its signed
+      // forward cursor still belongs to that fence, not the discarded end.
+      if (direction === "older") this.tailPaused = true;
     }
     if (this.partial) { this.partial.pins--; this.partial = null; }
     if (page.scanContinuation) { this.continuationDirection=direction; entry.pins++; this.partial = entry; }
@@ -514,13 +631,21 @@ export class TranscriptHistoryReader {
       if (direction !== "initial") entry.pins++;
     }
     if (!page.scanContinuation) this.retryDelay = 1500;
-    this.publishWindow(page);
+    this.publishWindow(page, append);
     return true;
   }
-  private publishWindow(page: TranscriptPage): void {
+  private publishWindow(page: TranscriptPage, append = false): void {
     const frozen = this.snapshot.status === "frozen";
     const error = frozen ? this.snapshot.error : null;
     const pages = [...this.retained.map((e) => e.page), ...(this.partial ? [this.partial.page] : [])];
+    const items = (append && appendInOrder(this.snapshot.items, page.items)) || this.orderedItems(pages);
+    const first = this.retained[0]?.page; const last = this.retained[this.retained.length-1]?.page;
+    this.update({ readerId: page.readerId, sourceGeneration: page.sourceGeneration || this.snapshot.sourceGeneration, status: frozen ? "frozen" : page.sourceGeneration ? "ready" : "opening", pages, items,
+      continuation: page.scanContinuation, olderCursor: first ? first.olderCursor : page.olderCursor, newerCursor: last ? last.newerCursor : page.newerCursor,
+      reachedStart: first?.reachedStart ?? page.reachedStart, reachedFence: last?.reachedFence ?? page.reachedFence,
+      notice: page.diagnostics[0]?.reason ?? null, error });
+  }
+  private orderedItems(pages: TranscriptPage[]): readonly ArchiveItem[] {
     const items = new Map<string, ArchiveItem>();
     const previous = new Map(this.snapshot.items.map(item => [item.occurrenceId, item]));
     for (const p of pages) for (const item of p.items) {
@@ -531,11 +656,7 @@ export class TranscriptHistoryReader {
     }
     const ordered = [...items.values()].sort((a, b) => { const x = BigInt(a.sourceStart), y = BigInt(b.sourceStart); return x === y ? a.slot-b.slot : x<y ? -1 : 1; });
     const sameWindow = ordered.length === this.snapshot.items.length && ordered.every((item, index) => item === this.snapshot.items[index]);
-    const first = this.retained[0]?.page; const last = this.retained[this.retained.length-1]?.page;
-    this.update({ readerId: page.readerId, sourceGeneration: page.sourceGeneration || this.snapshot.sourceGeneration, status: frozen ? "frozen" : page.sourceGeneration ? "ready" : "opening", pages, items: sameWindow ? this.snapshot.items : ordered,
-      continuation: page.scanContinuation, olderCursor: first ? first.olderCursor : page.olderCursor, newerCursor: last ? last.newerCursor : page.newerCursor,
-      reachedStart: first?.reachedStart ?? page.reachedStart, reachedFence: last?.reachedFence ?? page.reachedFence,
-      notice: page.diagnostics[0]?.reason ?? null, error });
+    return sameWindow ? this.snapshot.items : ordered;
   }
   private async continueWork(direction: Direction, seq: number, navigate = false, valid: () => boolean = () => true): Promise<void> {
     const conn = this.conn;
@@ -567,11 +688,12 @@ export class TranscriptHistoryReader {
   }
   async receiveTail(entry: CachedPage, conn = this.conn, cursor = entry.cursor): Promise<void> {
     if (!this.belongsTo(conn) || entry.owner !== conn.key || cursor !== this.snapshot.newerCursor) return;
-    if (this.snapshot.loading || !this.canFollow() || !this.visible) { this.update({ newTail: true }); return; }
+    if (this.snapshot.loading || !this.canAppendTail() || !this.visible) { this.update({ newTail: true }); return; }
     const seq = ++this.sequence; this.update({ loading: "newer" });
     try {
-      if (!entry.page.items.length && !entry.page.scanContinuation && entry.page.reachedFence) { this.update({newerCursor:entry.page.newerCursor ?? cursor, newTail:false, notice:null}); return; }
-      if (!this.install(entry,"newer")) return; await this.continueWork("newer",seq);
+      if (!entry.page.items.length && !entry.page.scanContinuation && entry.page.reachedFence) { this.update({newerCursor:entry.page.newerCursor ?? cursor, newTail:!this.snapshot.following && this.snapshot.newTail, notice:null}); return; }
+      if (!this.snapshot.following) this.markTail(conn);
+      if (!this.install(entry,"tail")) return; await this.continueWork("newer",seq);
       await this.catchUp(seq, conn);
     } catch (error) { if (this.current(seq, conn)) this.report(error, conn); }
     finally { if (this.current(seq, conn)) this.update({ loading: null }); }
@@ -579,25 +701,40 @@ export class TranscriptHistoryReader {
   canFollow(): boolean {
     return this.snapshot.following && !this.selection && !this.pendingBinding;
   }
+  // A dashboard column can extend its current window without following
+  // the bottom. Never use this to replace a binding, selection or anchor.
+  setDashboardColumn(enabled: boolean): void { this.dashboardColumn = enabled; }
+  canAppendTail(): boolean {
+    if (this.canFollow()) return true;
+    if (!this.dashboardColumn || this.selection || this.pendingBinding || this.tailPaused) return false;
+    const last = this.retained[this.retained.length - 1];
+    return this.retained.length < ARCHIVE_PAGE_LIMIT
+      || !!last && last.page.items.length < TAIL_ITEMS && last.bytes < TAIL_BYTES;
+  }
   private async catchUp(seq: number, conn: Connection): Promise<void> {
-    while (this.current(seq, conn) && !this.snapshot.reachedFence && this.visible && this.canFollow()) {
+    while (this.current(seq, conn) && !this.snapshot.reachedFence && this.visible && this.canAppendTail()) {
       await pause();
-      if (!this.current(seq, conn) || !this.visible || !this.canFollow()) return;
+      if (!this.current(seq, conn) || !this.visible || !this.canAppendTail()) return;
       const cursor = this.snapshot.newerCursor;
       if (!cursor) throw new Error("cursorExpired");
       const next = await conn.request(cursor);
-      if (!this.current(seq, conn) || !this.canFollow() || !this.visible) return;
+      if (!this.current(seq, conn) || !this.canAppendTail() || !this.visible) return;
       if (!next.page.reachedFence && next.page.newerCursor === cursor) throw new Error("cursorExpired");
-      if (!this.install(next, "newer")) return;
+      if (!this.install(next, "tail")) return;
       await this.continueWork("newer", seq);
     }
-    if (this.current(seq, conn) && this.snapshot.reachedFence && this.snapshot.newTail) this.update({ newTail: false });
+    if (this.current(seq, conn) && this.snapshot.following && this.snapshot.reachedFence && this.snapshot.newTail) this.update({ newTail: false });
   }
   resumeFollow(): void {
     if (!this.visible || this.selection || this.pendingBinding || this.snapshot.status === "closed"
         || this.snapshot.loading || (typeof document !== "undefined" && document.hidden)) return;
     if (this.snapshot.error) {
-      this.scheduleRetry();
+      // Reuse the ordinary visible poll. A hint can wake discovery, but
+      // opening the archive still checks the exact mapping and file identity.
+      if (this.snapshot.error === "recordMissing" && this.retryDelay > 3000 && this.conn.hasRecordHint()) {
+        this.retryDelay = 1500;
+        this.reopen(this.snapshot.descriptor, true);
+      } else this.scheduleRetry();
       return;
     }
     if (this.snapshot.continuation) {
@@ -617,6 +754,7 @@ export class TranscriptHistoryReader {
   }
   setFollowing(following: boolean): void {
     if (this.pendingBinding) return;
+    if (following) this.tailPaused = false;
     this.update({ following, newTail: following ? false : this.snapshot.newTail });
     if (following) this.resumeFollow();
   }
@@ -629,6 +767,7 @@ export class TranscriptHistoryReader {
     if (!selected) this.resumeFollow();
   }
   setVisible(visible: boolean): void {
+    if (visible && !this.visible && this.snapshot.error === "recordMissing") this.retryDelay = 1500;
     this.visible = visible;
     this.conn.visibilityChanged();
     if (visible) this.resumeFollow();
@@ -662,17 +801,20 @@ export class TranscriptHistoryReader {
     this.retry = undefined;
   }
   private mayRetry(): boolean {
-    return !this.selection && !this.pendingBinding && canRetryHistoryRead(this.snapshot);
+    return !this.selection && !this.pendingBinding && this.snapshot.error !== "ambiguousSource"
+      && canRetryHistoryRead(this.snapshot);
   }
   private scheduleRetry(): void {
     if (this.retry !== undefined || !this.visible || !this.mayRetry() || !this.snapshot.error
         || this.snapshot.status === "closed" || (typeof document !== "undefined" && document.hidden)) return;
+    const limit = this.snapshot.error !== "recordMissing" ? 5000 : this.conn.locatingRecord ? 30_000 : 3000;
+    const delay = Math.min(this.retryDelay, limit);
     this.retry = setTimeout(() => {
       this.retry = undefined;
       if (!this.visible || !this.mayRetry() || !this.snapshot.error || (typeof document !== "undefined" && document.hidden)) return;
-      this.retryDelay = Math.min(5000, this.retryDelay * 2);
+      this.retryDelay = Math.min(limit, delay * 2);
       this.reopen(this.snapshot.descriptor, true);
-    }, this.snapshot.error === "recordMissing" ? Math.min(3000, this.retryDelay) : this.retryDelay);
+    }, delay);
   }
   recoverStalled(conn: Connection): void {
     if (!this.belongsTo(conn) || this.pendingBinding) return;
@@ -680,6 +822,11 @@ export class TranscriptHistoryReader {
   }
   report(error: unknown, conn = this.conn): void {
     if (!this.belongsTo(conn) || this.pendingBinding) return;
+    if (error instanceof TailCacheFull && this.dashboardColumn && !this.snapshot.following) {
+      this.tailPaused = true;
+      this.markTail(conn);
+      return;
+    }
     const code = errorCode(error);
     if (code === "readerBusy" && this.snapshot.readerId && !this.snapshot.continuation) {
       this.update({ loading: null, notice: code });

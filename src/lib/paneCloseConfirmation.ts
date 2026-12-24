@@ -2,7 +2,9 @@ import { confirm } from "./appConfirmation";
 import { pendingArtifactDiscard, type ArtifactDiscardConsent } from "../stores/artifactDraftStore";
 import type { Pane } from "../types";
 import { usePaneMetadataStore } from "../stores/paneMetadataStore";
-import { collectLiveAgentTabs, collectPaneCloseVictims, paneCloseImpactMessage } from "./paneCloseImpact";
+import { useComposerStore } from "../stores/composerStore";
+import { windowComposerSessions } from "./tearout/dockDrafts";
+import { collectLiveAgentTabs, collectPaneCloseVictims, paneCloseImpactMessage, sessionsWithUnsentDrafts } from "./paneCloseImpact";
 import { agentCloseDialogOptions } from "./agentCloseDialog";
 import type { PaneCloseTarget } from "./paneClosePreflight";
 
@@ -22,6 +24,25 @@ export interface PaneCloseConfirmOptions {
   /** A detached window may present its contents as a single pane. */
   closingWindow?: boolean;
   approvedDrafts?: ArtifactDiscardConsent;
+  /** The caller's own question already named the unsent drafts, so they alone do not ask again. */
+  draftsAccepted?: boolean;
+}
+
+const LISTED_TABS = 8;
+
+/** Names every tab of a small close. A window can hold dozens, which pushed the buttons off the screen: then it counts them
+ * by workspace, since the running ones are already named above. */
+function closingTabs(labels: readonly string[]): string {
+  if (labels.length <= LISTED_TABS) return labels.join("\n");
+  const counts = new Map<string, number>();
+  for (const label of labels) {
+    const workspace = label.split(" / 表示場所 ", 1)[0];
+    counts.set(workspace, (counts.get(workspace) ?? 0) + 1);
+  }
+  const rows = [...counts].map(([workspace, count]) => `・${workspace}: ${count} 個`);
+  const rest = rows.length - LISTED_TABS;
+  return [`閉じるタブは ${labels.length} 個です。`, ...rows.slice(0, LISTED_TABS),
+    ...(rest > 0 ? [`ほか ${rest} 個のワークスペース`] : [])].join("\n");
 }
 
 export async function confirmPaneClose(
@@ -34,7 +55,11 @@ export async function confirmPaneClose(
     : scope === "workspace"
       ? pendingArtifactDiscard(panes.flatMap(pane => pane.tabs.map(tab => tab.id)), options.approvedDrafts)
       : undefined;
-  if (pending && options.targetLabels?.length === 0 && !pending.files) return true;
+  const sessions = panes.flatMap(pane => pane.tabs.map(tab => tab.sessionId));
+  if (scope === "window" || options.closingWindow) sessions.push(...windowComposerSessions());
+  const unsent = sessionsWithUnsentDrafts(sessions, useComposerStore.getState()).length > 0;
+  const askForDrafts = unsent && !options.draftsAccepted;
+  if (pending && options.targetLabels?.length === 0 && !pending.files && !askForDrafts) return true;
   const metadata = usePaneMetadataStore.getState().metadata;
   const volatileMetadata = usePaneMetadataStore.getState().volatileMetadata;
   const victims = collectPaneCloseVictims(panes, metadata, volatileMetadata);
@@ -42,10 +67,11 @@ export async function confirmPaneClose(
   // A pane holding nothing live closes unprompted, the way it always has.
   // A workspace never did: it asked every time, and it keeps asking even when
   // no tab looks busy, because the close takes every pane in it.
-  if (!pending?.files && !options.targetLabels?.length && victims.length === 0 && (scope === "pane" || scope === "tab")) return true;
+  if (!pending?.files && !options.targetLabels?.length && !askForDrafts
+    && victims.length === 0 && (scope === "pane" || scope === "tab")) return true;
 
   const body = scope === "tab"
-    ? `「${victims[0].label}」は稼働中です。このタブを閉じて終了しますか？`
+    ? victims.length > 0 ? `「${victims[0].label}」は稼働中です。このタブを閉じて終了しますか？` : "このタブを閉じますか？"
     : scope === "pane" && liveAgentTabs.length > 0
     ? `実行中のエージェントのタブが ${liveAgentTabs.length} 個あります。対象のタブをまとめて閉じますか？`
     : victims.length > 0
@@ -57,9 +83,10 @@ export async function confirmPaneClose(
     : peers > 0
       ? `\nこのウィンドウのワークスペースとタブは、次回の起動時に復元されません。他の ${peers} 個のウィンドウはそのまま使えます。`
       : "\n閉じるときにワークスペースとタブの自動保存を試みます。次回は最後に保存された状態で開き直します。";
-  const named = scope === "workspace" && options.workspaceName
+  const draftNote = unsent ? "\n未送信の下書きがあります。閉じると消えます。" : "";
+  const named = (scope === "workspace" && options.workspaceName
     ? `ワークスペース「${options.workspaceName}」\n${body}`
-    : `${body}${outcome}`;
+    : `${body}${outcome}`) + draftNote;
   const selectedCount = panes.reduce((count, pane) => count + pane.tabs.length, 0);
   const behindCount = Math.max(0, selectedCount - 1);
   const title = scope === "tab"
@@ -71,7 +98,7 @@ export async function confirmPaneClose(
         : "このタブを閉じます";
 
   const listed = options.targetLabels?.length
-    ? named + "\n\n" + options.targetLabels.join("\n")
+    ? named + "\n\n" + closingTabs(options.targetLabels)
     : named;
   const message = pending?.files ? listed + "\n\n保存していない資料の変更は失われます。\n「" + pending.files + "」" : listed;
   const accepted = await confirm(message, {
@@ -86,6 +113,7 @@ export async function confirmPaneClose(
           cancelLabel: "やめる",
         }),
     ...(pending?.files ? { okLabel: "破棄して閉じる", cancelLabel: "戻る" } : {}),
+    ...(scope === "window" || options.closingWindow ? { restoreWindow: true } : {}),
   }).catch(() => false);
   return accepted && (!pending || pending.accept());
 }

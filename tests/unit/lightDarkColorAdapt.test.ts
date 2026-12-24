@@ -1,10 +1,11 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
 import {
   LightDarkColorAdapt,
   LightDarkColorAdaptController,
   shouldAdaptLightColors,
   shouldAdaptLightColorsForPane,
 } from "../../src/lib/lightDarkColorAdapt";
+import { usePaneMetadataStore } from "../../src/stores/paneMetadataStore";
 import { VT_SCAN_VECTORS } from "./vtScanVectors";
 
 describe("LightDarkColorAdapt", () => {
@@ -78,6 +79,50 @@ describe("LightDarkColorAdapt", () => {
     const adapter = new LightDarkColorAdapt();
     const source = "x".repeat(1024 * 1024);
     expect(adapter.transform(source)).toBe(source);
+  });
+});
+
+describe("a pane agy was started in", () => {
+  const configured = ["agy"];
+  const adapts = (launchTarget?: string) =>
+    shouldAdaptLightColorsForPane("bash", "node", configured, { sessionId: "agy-pane", launchTarget });
+
+  afterEach(() => usePaneMetadataStore.setState({ volatileMetadata: {} }));
+
+  it("keeps adapting while the title names a child of agy", () => {
+    for (const target of ["agy", "gemini", "antigravity"]) expect(adapts(target)).toBe(true);
+    expect(adapts("codex")).toBe(false);
+    expect(adapts(undefined)).toBe(false);
+  });
+
+  it("follows the observed CLI over the launch target", () => {
+    usePaneMetadataStore.getState().setLiveAgent("agy-pane", "antigravity", true);
+    expect(adapts(undefined)).toBe(true);
+    usePaneMetadataStore.getState().setLiveAgent("agy-pane", "claude", true);
+    expect(adapts("agy")).toBe(false);
+  });
+
+  it("stops adapting once agy has exited to the shell", () => {
+    usePaneMetadataStore.getState().setLiveAgent("agy-pane", null, false);
+    expect(adapts("agy")).toBe(true);
+    usePaneMetadataStore.getState().setLiveAgent("agy-pane", null, true);
+    expect(adapts("agy")).toBe(false);
+  });
+
+  it("adapts from the start, and again after the pane is attached to another window", () => {
+    // A new or adopted PTY is alive before anything has looked at what it runs.
+    const unobserved = () => usePaneMetadataStore.setState(state => ({ volatileMetadata: { ...state.volatileMetadata,
+      "agy-pane": { liveAgentKind: null, ptyAlive: true, liveAgentObservationKnown: false } } }));
+    unobserved();
+    expect(adapts("agy")).toBe(true);
+    expect(adapts(undefined)).toBe(false);
+    usePaneMetadataStore.getState().setLiveAgent("agy-pane", "antigravity", true);
+    unobserved();
+    expect(adapts("agy")).toBe(true);
+  });
+
+  it("stays off when the user removed agy from the setting", () => {
+    expect(shouldAdaptLightColorsForPane("bash", "node", [], { sessionId: "agy-pane", launchTarget: "agy" })).toBe(false);
   });
 });
 

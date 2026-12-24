@@ -103,6 +103,6 @@ it("C2CR-023 names standard waits and labels cooperating agents without exposing
   const rows = render([], reconcileTrialConversation(undefined, { ...status, snapshotNotices: notes }).items);
   expect(rows[0]?.textContent).toContain("待機");
   expect(rows[0]?.textContent).not.toContain("sleep");
-  expect(rows[1]?.textContent).toContain("協力先");
+  expect(rows[1]?.textContent).toContain("サブエージェント 1");
   expect(rows[1]?.textContent).not.toContain("sample-child-id");
 });

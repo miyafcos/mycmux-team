@@ -8,8 +8,8 @@
 //! chips without a mycmux release.
 //!
 //! The selection follows what the proxy's dispatcher publishes to Claude Code's
-//! /model picker (`GET /router/v1/models`): the gpt, claude and fugu profiles,
-//! plus the fcc profile's cloud `open_router/` ids. gemini is outside that
+//! /model picker (`GET /router/v1/models`): the gpt, claude, fugu and OpenCode
+//! Go profiles, plus the fcc profile's cloud `open_router/` ids. gemini is outside that
 //! shared discovery, and the fcc profile's local routes (`fcc-default`,
 //! `ollama/`) hold less context than the main profile's guard.
 //!
@@ -37,11 +37,12 @@ pub struct ModelChoice {
 
 /// Profiles in the order the chips list them, each with the family segment the
 /// dispatcher puts in a gateway picker id (`_picker_model_id` in its routes.py).
-const PROFILES: [(&str, &str); 4] = [
+const PROFILES: [(&str, &str); 5] = [
     ("gpt", "codex"),
     ("claude", "claude"),
     ("fugu", "fugu"),
     ("fcc", "fcc"),
+    ("opencodego", "opencode-go"),
 ];
 
 /// The family rows whose display names double as chip labels, in the order a
@@ -51,7 +52,7 @@ const ALIAS_FAMILIES: [&str; 4] = ["fable", "opus", "sonnet", "haiku"];
 /// The only fcc ids the main profile's picker publishes.
 const FCC_SHARED_PREFIX: &str = "open_router/";
 
-fn models_json_path() -> Option<PathBuf> {
+pub(crate) fn models_json_path() -> Option<PathBuf> {
     // Same base the claude-codex launcher resolves ($HomeDir in claude-codex.ps1).
     let home = std::env::var_os("CLAUDE_CODEX_HOME")
         .filter(|value| !value.is_empty())
@@ -81,7 +82,14 @@ pub fn choices_from_models_json(text: &str) -> Vec<ModelChoice> {
             // A plain id is routed by its prefix; an id with a slash only
             // passes Claude Code's --model check in the gateway spelling
             // (a bare "grok-4.3" is sent to codex and refused there).
-            let value = if id.contains('/') {
+            let value = if profile == "opencodego" {
+                // Its ids already start with the family ("opencode-go/<model>"),
+                // and the dispatcher publishes no other spelling.
+                match id.strip_prefix(family).and_then(|rest| rest.strip_prefix('/')) {
+                    Some(model) if !model.is_empty() => format!("anthropic/gateway/{id}"),
+                    _ => continue,
+                }
+            } else if id.contains('/') {
                 format!("anthropic/gateway/{family}/{id}")
             } else {
                 id.to_string()
@@ -119,7 +127,7 @@ fn label_for(backend: &Value, id: &str) -> String {
 
 /// A label reaches a chip and a terminal menu, so control characters (escape
 /// sequences, line breaks) are dropped before it is trimmed.
-fn clean_label(name: &str) -> String {
+pub(super) fn clean_label(name: &str) -> String {
     name.chars().filter(|c| !c.is_control()).collect::<String>().trim().to_string()
 }
 

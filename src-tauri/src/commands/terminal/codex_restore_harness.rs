@@ -52,8 +52,8 @@ fn launch(app: &AppHandle, pty: &str, command: &str, args: Vec<String>, env: Has
         |existing| crate::tearout::attachment_epoch::issue_e2e_context(pty, &context_window, existing),
         attachment_window, None).unwrap();
 }
-fn wait_for(mut condition: impl FnMut() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(8);
+fn wait_for(timeout: Duration, mut condition: impl FnMut() -> bool) {
+    let deadline = Instant::now() + timeout;
     while !condition() && Instant::now() < deadline { std::thread::sleep(Duration::from_millis(30)); }
     assert!(condition(), "native fixture timed out");
 }
@@ -83,9 +83,14 @@ fn check_case(app: &AppHandle, home: &Path, command: &str, interpreter: bool, la
     let result = std::panic::catch_unwind(|| {
         let (spawn_command, _, spawn_env) = LAUNCHES.get().unwrap().lock().unwrap().get(&pty).unwrap().clone();
         assert_eq!(spawn_command, if cfg!(windows) { "powershell.exe" } else { "/bin/bash" }, "R10-2: real create_session_blocking must select the bounded helper for every enrolled executable");
-        wait_for(|| !records(&log).is_empty());
-        if mode == "report-fault" { wait_for(|| String::from_utf8_lossy(&output.lock().unwrap()).contains("Codex restore outcome could not be recorded")); }
-        else { wait_for(|| report.is_file()); }
+        // A cold Windows PowerShell can take over 8s to reach the fixture,
+        // including command discovery on the fresh path. The separate wait
+        // for the restore report stays short once the CLI has actually run.
+        let launch_timeout = Duration::from_secs(if cfg!(windows) { 30 } else { 8 });
+        let report_timeout = Duration::from_secs(8);
+        wait_for(launch_timeout, || !records(&log).is_empty());
+        if mode == "report-fault" { wait_for(report_timeout, || String::from_utf8_lossy(&output.lock().unwrap()).contains("Codex restore outcome could not be recorded")); }
+        else { wait_for(report_timeout, || report.is_file()); }
         // Allow any erroneous replay and report delivery to happen before assertions.
         std::thread::sleep(Duration::from_millis(350));
         let reserved: Vec<_> = spawn_env.keys().filter(|key| key.eq_ignore_ascii_case("MYCMUX_CODEX_RESTORE_REASON") || key.eq_ignore_ascii_case("MYCMUX_CODEX_RESTORE_GENERATION")).collect();
@@ -95,7 +100,11 @@ fn check_case(app: &AppHandle, home: &Path, command: &str, interpreter: bool, la
         assert_eq!(spawn_env.get("MYCMUX_CODEX_RESTORE_REASON").map(String::as_str), (mode == "missing").then_some("validation-failed"));
         let calls = records(&log);
         assert_eq!(calls.len(), 1, "bounded invocation/fresh count: {calls:?}");
-        let expected: Vec<&str> = if mode == "missing" { vec!["--no-alt-screen"] } else { vec!["resume", "--no-alt-screen", A] };
+        let expected = if mode == "missing" {
+            vec!["-c", "check_for_update_on_startup=false", "--no-alt-screen"]
+        } else {
+            vec!["-c", "check_for_update_on_startup=false", "resume", "--no-alt-screen", A]
+        };
         let actual: Vec<_> = calls[0]["args"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
         let expected = if interpreter { std::iter::once("/synthetic/codex.js").chain(expected).collect::<Vec<_>>() } else { expected };
         assert_eq!(actual, expected, "R10-2: actual caller must preserve exact A or fresh interpreter prefix");

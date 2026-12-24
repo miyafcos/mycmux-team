@@ -947,6 +947,7 @@ pub(crate) fn lock_layout_directory(dir: &Path, timeout: Duration) -> Result<Opt
 
 const RUN_IN_PROGRESS: &[u8] = b"running\n";
 const COORDINATED_QUIT: &[u8] = b"coordinated-quit\n";
+const CLOSED: &[u8] = b"closed\n";
 
 fn write_run_marker(path: &Path, status: &[u8]) -> Result<(), String> {
     crate::util::atomic_write::AtomicWrite::new("run marker", "Failed to install run marker")
@@ -965,9 +966,26 @@ fn start_run_marker(path: &Path) -> Result<bool, String> {
 
 pub(crate) fn record_run_start(app: &tauri::AppHandle) {
     match data_path(app).and_then(|data| start_run_marker(&data.with_file_name("persist-run"))) {
-        Ok(true) => crate::diag::log("[persist] previous run ended without a coordinated quit"),
+        Ok(true) => crate::diag::log("[persist] previous run ended without closing (killed, crashed or powered off)"),
         Ok(false) => {}
         Err(error) => crate::diag_warn!("persist", "{error}"),
+    }
+}
+
+/// Closing the last window ends the run without the quit exchange. Left as "running",
+/// the next start would report every such exit as if the app had been killed.
+pub(crate) fn record_run_closed(app: &tauri::AppHandle) {
+    if let Err(error) = data_path(app).and_then(|data| close_run_marker(&data.with_file_name("persist-run"))) {
+        crate::diag_warn!("persist", "{error}");
+    }
+}
+
+fn close_run_marker(path: &Path) -> Result<(), String> {
+    match fs::read(path) {
+        Ok(contents) if contents == RUN_IN_PROGRESS => write_run_marker(path, CLOSED),
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!("Failed to read run marker: {error}")),
     }
 }
 
@@ -2706,6 +2724,20 @@ mod tests {
         write_run_marker(&marker, COORDINATED_QUIT).unwrap();
         assert!(!start_run_marker(&marker).unwrap());
         assert_eq!(fs::read(marker).unwrap(), RUN_IN_PROGRESS);
+    }
+
+    #[test]
+    fn closing_the_last_window_ends_the_run_and_keeps_a_coordinated_quit() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("persist-run");
+        close_run_marker(&marker).unwrap();
+        assert!(!marker.exists());
+        start_run_marker(&marker).unwrap();
+        close_run_marker(&marker).unwrap();
+        assert!(!start_run_marker(&marker).unwrap());
+        write_run_marker(&marker, COORDINATED_QUIT).unwrap();
+        close_run_marker(&marker).unwrap();
+        assert_eq!(fs::read(marker).unwrap(), COORDINATED_QUIT);
     }
 
     fn layout_with_tab_counts(counts: &[usize]) -> Vec<WorkspaceConfig> {

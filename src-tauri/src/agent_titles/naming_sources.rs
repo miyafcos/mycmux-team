@@ -57,7 +57,7 @@ fn matching_header(path: &Path, cwd: &str, started_at: u64) -> Result<Option<Str
     if matches!(source.as_str(), Some("subagent" | "exec"))
         || source.as_object().is_some_and(|source| source.contains_key("subagent"))
         || !payload["parent_thread_id"].is_null() || payload["thread_source"] == "subagent"
-        || payload["originator"] == "codex_exec" { return Ok(None); }
+        || matches!(payload["originator"].as_str(), Some("codex_exec" | "mycmux")) { return Ok(None); }
     let recorded_cwd = payload["cwd"].as_str().ok_or(LookupFailure::Incomplete)?;
     if normalize_cwd_key(recorded_cwd) != normalize_cwd_key(cwd) { return Ok(None); }
     let id = payload["id"].as_str().filter(|id| valid_session(id)).ok_or(LookupFailure::Incomplete)?;
@@ -143,6 +143,18 @@ mod tests {
             started_at: 1791964800000,
         }
     }
+    #[test]
+    fn samehome_title_does_not_report_an_unrelated_conversation_as_a_contender() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("rollout-sample.jsonl");
+        for (name, expected) in [("mycmux", None), ("mycmux-extra", Some("sample")), ("codex-tui", Some("sample"))] {
+            let value = serde_json::json!({"type":"session_meta","timestamp":"2026-10-14T08:00:00Z",
+                "payload":{"id":"sample","cwd":"C:/work","source":"vscode","originator":name}});
+            std::fs::write(&path, format!("{value}\n")).unwrap();
+            assert_eq!(matching_header(&path, "C:/work", lookup().started_at).unwrap().as_deref(), expected);
+        }
+    }
+
     #[test]
     fn resolves_a_unique_matching_header_only_with_confirmed_ownership() {
         let root = tempfile::tempdir().unwrap();

@@ -813,7 +813,9 @@ def test_terminal_batches_keep_backend_flowing_while_layout_is_unwritable() -> N
         "const enforcePendingBatchCap = (): void => {",
         "trimmed.needsScrollbackResync",
         "terminalScrollbackResyncNeeded.add(sessionId);",
-        "const syncDroppedBatchScrollbackIfNeeded = async (): Promise<void> => {",
+        # C3 R1 third round: it says whether the missed output was written, so the attach keeps
+        # the refit waiting after a failed read (was `Promise<void>`).
+        'const syncDroppedBatchScrollbackIfNeeded = async (): Promise<"written" | "unwritable" | "pending"> => {',
         "await syncDroppedBatchScrollbackIfNeeded();",
         "function rememberTerminalRawTail(sessionId: string, chunk: Uint8Array): void",
         "function replaceTerminalRawTail(sessionId: string, scrollback: Uint8Array): void",

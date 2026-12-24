@@ -64,6 +64,9 @@ def transcript_path(home, layout_cwd: str):
     return home / ".claude" / "projects" / project / f"{SESSION_ID}.jsonl"
 
 
+DECLARED_PROMPT = 'Check the "sample" & report.\nSecond line: 日本語'
+
+
 def capture_launch(
     shell: str, root: Path, flag: str | None,
     *, launcher: Path | None = None, mode: str = "new", target: str = "claude",
@@ -170,8 +173,11 @@ def capture_launch(
     if mode == "handoff":
         note = root / handoff_name
         note.write_text("Continue the sample.\n", encoding="utf-8")
-        env.update(MYCMUX_HANDOFF="claude", MYCMUX_HANDOFF_FROM="claude",
+        env.update(MYCMUX_HANDOFF=target, MYCMUX_HANDOFF_FROM="claude",
                    MYCMUX_HANDOFF_FROM_SESSION=SESSION_ID, MYCMUX_HANDOFF_PROMPT_FILE=str(note))
+    if mode == "declared":
+        env.update(MYCMUX_HANDOFF=target, MYCMUX_HANDOFF_FROM_SESSION="external",
+                   MYCMUX_HANDOFF_LAUNCH_KIND="new", MYCMUX_HANDOFF_PROMPT_TEXT=DECLARED_PROMPT)
     if mode == "child-bash":
         env["MYCMUX_LAUNCH_TARGET"] = "shell"
         env["TEST_CHILD_BASH"] = "1"
@@ -405,7 +411,7 @@ def test_missing_profile_keeps_resume_behavior(shell, windows_bash, mode, launch
 
 @pytest.mark.parametrize(("target", "model", "effort"), [
     ("claude", "opus", "high"), ("codex", "gpt-6.2-sol", "high"),
-    ("grok", None, None), ("agy", "gemini-4-carbon-high", "high"),
+    ("grok", None, None), ("agy", "gemini-4-carbon-high", "high"), ("agy", None, None),
 ])
 def test_windows_picker_matches_bash_argv_and_preserves_no_color(tmp_path, target, model, effort):
     opts = dict(target=target, model=model, effort=effort)
@@ -415,13 +421,23 @@ def test_windows_picker_matches_bash_argv_and_preserves_no_color(tmp_path, targe
     def picker_argv(result):
         argv = result["argv"]
         if target == "codex" and len(argv) > 1 and argv[1].startswith("shell_environment_policy.set.MYCMUX_PANE_SESSION_ID="):
-            return argv[2:]
+            return argv[4:]
         return argv
 
+    if target == "codex":
+        # The tool environment of a codex seat names both its pane and its tab.
+        for result in (bash, powershell):
+            # PowerShell 5.1 drops the quotes on the way to a native program;
+            # codex reads an unquoted value as the same string.
+            assert result["argv"][3].replace('"', "") == f"shell_environment_policy.set.MYCMUX_TAB_ID={SESSION_ID}"
     assert picker_argv(powershell) == picker_argv(bash)
     if target == "agy":
-        assert powershell["NO_COLOR"] == "1"
-        assert powershell["no_color_after"] == ["before"]
+        # With nothing picked the command is one word; it must still be agy.
+        for result in (bash, powershell):
+            assert Path(result["executable"]).stem == "agy"
+            assert result["argv"] == (["--model", model, "--effort", effort] if model else [])
+            assert result["NO_COLOR"] == "1"
+            assert result["no_color_after"] == ["before"]
 
 
 def test_windows_bash_exports_the_home_shim_selection_to_child_shells(tmp_path):
@@ -462,7 +478,29 @@ def test_powershell_preserves_complete_settings_and_handoff_arguments(tmp_path):
     settings = tmp_path / dirname / "claude-launch/profiles" / PROFILE_NAME / "settings.json"
     assert actual["argv"][1] == str(settings)
     assert json.loads(Path(actual["argv"][1]).read_text(encoding="utf-8")) == {"env": PROFILE_ENV}
-    assert actual["argv"][-1] == f'Handoff from previous session. Read "{tmp_path / note}" and continue from where it left off.'
+    assert actual["argv"][-1] == f"Handoff from previous session. Read '{tmp_path / note}' and continue from where it left off."
+
+
+@pytest.mark.parametrize(("shell", "windows_bash"), SHELLS)
+@pytest.mark.parametrize("target", ["grok", "agy"])
+def test_a_declared_prompt_reaches_the_cli_through_a_file(shell, windows_bash, target, tmp_path):
+    if windows_bash and target == "agy":
+        pytest.skip("agy ships as agy.exe, which the .cmd recorder cannot stand in for")
+    actual = capture_launch(shell, tmp_path, None, target=target, mode="declared", windows_bash=windows_bash)
+    (note,) = (tmp_path / "runtime/agent-prompts").glob("declared-*.md")
+    assert note.read_bytes().decode("utf-8") == DECLARED_PROMPT
+    prompt = actual["argv"][-1]
+    assert prompt.startswith("Read '") and prompt.endswith("' and follow the instructions in it."), prompt
+    assert Path(prompt[len("Read '"):prompt.rindex("'")]).samefile(note)
+    if target == "agy":
+        assert actual["argv"][-2] == "-i" and actual["NO_COLOR"] == "1"
+
+
+@pytest.mark.parametrize("target", ["codex", "grok"])
+def test_powershell_passes_a_spaced_instruction_path_as_one_argument(target, tmp_path):
+    note = "notes with spaces.md"
+    actual = capture_launch("powershell", tmp_path, "1", target=target, mode="handoff", handoff_name=note)
+    assert actual["argv"][-1] == f"Handoff from previous session. Read '{tmp_path / note}' and continue from where it left off."
 
 def test_dispatch_guard_receives_no_conversation_environment(tmp_path):
     actual = capture_launch("bash", tmp_path, "1", guard_probe=True)

@@ -24,8 +24,8 @@ import { useRetainedViews } from "../../lib/retainedViews";
 import { hasTearoutSessionAttachment, useTearoutAttachmentRevision, isTearoutSessionDormant, startDormantTearoutSession, tearoutAttachmentGeneration } from "../../lib/tearout/sessionAttachment";
 import { recordPerf } from "../../lib/perfTimeline";
 import PaneTabBar from "./PaneTabBar";
-import { trialUiEnabled, type AgentWireTabProjection } from "../../lib/agentWireProduct";
-import { selectTrialTab, useTrialConversationStore, useTrialPaneTab, useTrialWindow } from "../../stores/trialConversationStore";
+import { trialUiEnabled, type AgentWireTabProjection, type TrialAgent } from "../../lib/agentWireProduct";
+import { selectTrialTab, trialStartingNote, useTrialConversationStore, useTrialPaneTab, useTrialStarting, useTrialWindow } from "../../stores/trialConversationStore";
 import { TrialConversation } from "../terminal/TrialConversation";
 import { terminalPaneStrings } from "./terminalPaneStrings";
 import { repaintDisplayFromMenu } from "../terminal/manualTerminalDisplay";
@@ -253,7 +253,7 @@ const RetainedTerminalSession = memo(function RetainedTerminalSession({
 
 const TerminalPane = memo(function TerminalPane({
   pane, workspaceId, onClose, onSplitRight, onSplitDown, retainedTabLimit = 2, trial,
-}: TerminalPaneProps & { trial?: { tab?: AgentWireTabProjection; error?: string } }) {
+}: TerminalPaneProps & { trial?: { tab?: AgentWireTabProjection; error?: string; starting?: TrialAgent } }) {
   const trialEnabled = trial !== undefined;
   const trialTab = trial?.tab;
   const trialError = trial?.error;
@@ -939,6 +939,7 @@ const TerminalPane = memo(function TerminalPane({
       )}
 
       {trialError && <div className="trial-conversation__error" role="alert">{trialError}</div>}
+      {trial?.starting && <div className="trial-conversation__starting" role="status">{trialStartingNote(trial.starting)}</div>}
       {trialTab && <TrialConversation key={trialTab.tabId} tab={trialTab} visible={isPaneVisible} />}
       <div ref={hoverContentRef} data-agent-tab-content="true" data-pane-hover-focus-surface={hoverFocusEnabled ? "terminal" : undefined}
         style={{ flex: 1, minHeight: 0, overflow: "hidden", position: "relative", background: "transparent",
@@ -1053,6 +1054,7 @@ const TerminalPane = memo(function TerminalPane({
               agentKind: savedAgentSession?.kind ?? activeTab.agentKind ?? activeTabMetadataAgentKind,
               launchEnv,
               processTitle: activeTabMetadataProcessTitle,
+              live: activeTabVolatileMetadata,
             }}
           />
         </ErrorBoundary>
@@ -1112,7 +1114,8 @@ const TrialTerminalPane = memo(function TrialTerminalPane(props: TerminalPanePro
   useTrialWindow();
   const tab = useTrialPaneTab({ workspaceId: props.workspaceId, paneId: props.pane.id });
   const error = useTrialConversationStore(state => state.error);
-  return <TerminalPane {...props} trial={{ tab, error }} />;
+  const starting = useTrialStarting({ workspaceId: props.workspaceId, paneId: props.pane.id });
+  return <TerminalPane {...props} trial={{ tab, error, starting }} />;
 });
 
 export default trialUiEnabled ? TrialTerminalPane : TerminalPane;
